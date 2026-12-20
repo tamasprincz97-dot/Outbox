@@ -10,6 +10,15 @@ This document joins the static allocation inventory of Princz.Outbox (worktree a
 - 3 entries are new, found only in the measurements (source `measured`, ids M-01 to M-03).
 - No reviewer refuted any finding, so the refuted list is empty. The array would carry such entries with `verdict: "refuted"` and `inInventory: false`.
 
+Two of the seven merged pairs disagree on the frequency. The entry that `merge.py` reads first is kept (merged areas, then traces, by file name), and the other one stays under `duplicates`:
+
+<!-- table DUPLICATES -->
+| Kept | Frequency | Merged into it | Its frequency |
+|---|---|---|---|
+| DL-09 | per-period | G1-02 | per-poll |
+| DL-12 | per-period | G1-05 | per-poll |
+<!-- end DUPLICATES -->
+
 By verdict, the entries are:
 
 | Verdict | Entries |
@@ -43,10 +52,11 @@ Only then is the weight normalized, once per stage: the window's allocation coun
 
 **These values are sampled tick-weight estimates, not measured costs.** A tick carries the bytes allocated since the previous tick, so its weight can belong to other allocations. The estimate can be too high or too low for one site: 80 B of AMQP symbols received more than 1,500 B, and an 8,456 B array received about 7,500 B. Use the estimates to find a stack, and a direct probe to size it.
 
-Two arms, rabbit and amqp10, ended with exit 134 after the trace window, so their windows are "diagnostic". The jetstream window is "invalid": its counts span 69.8 seconds and its allocation counter covers 60. It gets ticks and weight but no value per message.
+Two arms, rabbit and amqp10, ended with exit 134 after the trace window, so their windows are "diagnostic". They are shown, but no range, median or rank below uses them. The jetstream window is "invalid": its counts span 69.8 seconds and its allocation counter covers 60. It gets ticks and weight but no value per message.
 
 The weight of every arm is fully accounted for:
 
+<!-- table WEIGHT -->
 | Arm | Window | Total weight | Matched, library | Matched, no managed caller | Unmatched, library | Unmatched, no managed caller | Not library |
 |---|---|---|---|---|---|---|---|
 | rabbit | diagnostic | 2,136,232,400 | 130,095,168 (6.09%) | 2,967,392 (0.14%) | 106,096 (0.00%) | 48,580,576 (2.27%) | 1,954,483,168 (91.49%) |
@@ -59,6 +69,7 @@ The weight of every arm is fully accounted for:
 | kafka | usable | 1,705,400,152 | 204,527,800 (11.99%) | 42,638,872 (2.50%) | 106,600 (0.01%) | 10,546,152 (0.62%) | 1,447,580,728 (84.88%) |
 | dekaf | usable | 1,964,069,480 | 213,261,456 (10.86%) | 3,942,120 (0.20%) | 213,200 (0.01%) | 14,283,048 (0.73%) | 1,732,369,656 (88.20%) |
 | jetstream | invalid | 1,569,325,688 | 160,180,672 (10.21%) | 20,535,952 (1.31%) | 212,528 (0.01%) | 473,104,528 (30.15%) | 915,292,008 (58.32%) |
+<!-- end WEIGHT -->
 
 "Not library" is the harness, plus stacks with runtime frames only. Library-linked stacks without an inventory id are at most 0.02% of an arm's weight, or at most 2.4 B per message on one path. The stacks without a managed caller are a different matter. They leave 0.6-2.6% of the weight unresolved on most arms, 13.5% on rabbit-b512 and 30.1% on jetstream. The number of matched ids says nothing about the accuracy of the bytes.
 
@@ -68,18 +79,16 @@ The "inventory predicts" column below is the sum of the inventory's own estimate
 - Per-batch, per-save and per-poll items are divided by 100.
 - The payload is 4 KB MessagePack on the Kafka and Dekaf arms, 8 KB MessagePack on rabbit-msgpack, 512 B JSON on rabbit-b512, and 8 KB JSON on the others. The sizes come from `review/process.csv`.
 - The ids in each path model are listed in `reconcile.py` (MODEL). The write model leaves out the conditional WN-16 (payload buffer growth), which is one reason why every arm's estimate is higher than the prediction.
-- The inbox model describes the Npgsql inbox. It does not apply to rabbit-ef.
+- The inbox model describes the Npgsql inbox. It does not apply to rabbit-ef, where the table says "not modelled". The store model of the dispatch path applies to every arm.
 
 
 ## Accounted against measured, per arm and path
 
 "Of it, library frame first" is the part whose first non-runtime frame is a Princz frame. The rest was allocated by a third-party package that the library called.
 
+<!-- table RECON -->
 | Arm | Window | Path | Inventory predicts (B/msg) | Library-linked, tick estimate (B/msg) | Of it, library frame first | Matched to ids | Not matched | Ticks |
 |---|---|---|---|---|---|---|---|---|
-| rabbit | diagnostic | write | 7 | 43.91 | 0.00 | 43.91 | 0.00 | 27 |
-| rabbit | diagnostic | dispatch | 334 | 219.46 | 69.68 | 218.61 | 0.85 | 258 |
-| rabbit | diagnostic | inbox | 1,278 | 956.07 | 139.79 | 956.07 | 0.00 | 916 |
 | rabbit-copy | usable | write | 7 | 47.77 | 0.00 | 47.77 | 0.00 | 21 |
 | rabbit-copy | usable | dispatch | 334 | 176.03 | 68.55 | 174.48 | 1.56 | 113 |
 | rabbit-copy | usable | inbox | 1,278 | 808.26 | 94.30 | 808.26 | 0.00 | 360 |
@@ -91,10 +100,7 @@ The "inventory predicts" column below is the sum of the inventory's own estimate
 | rabbit-b512 | usable | inbox | 1,278 | 1,292.09 | 182.00 | 1,292.09 | 0.00 | 1484 |
 | rabbit-ef | usable | write | 7 | 88.75 | 0.00 | 88.75 | 0.00 | 34 |
 | rabbit-ef | usable | dispatch | 334 | 204.09 | 85.65 | 202.73 | 1.36 | 150 |
-| rabbit-ef | usable | inbox | 1,278 | 52,134.92 | 206.35 | 52,134.92 | 0.00 | 27540 |
-| amqp10 | diagnostic | write | 7 | 38.12 | 0.00 | 38.12 | 0.00 | 21 |
-| amqp10 | diagnostic | dispatch | 10,398 | 9,953.40 | 189.39 | 9,953.40 | 0.00 | 9468 |
-| amqp10 | diagnostic | inbox | 1,278 | 974.02 | 154.38 | 974.02 | 0.00 | 695 |
+| rabbit-ef | usable | inbox | not modelled | 52,134.92 | 206.35 | 52,134.92 | 0.00 | 27540 |
 | amqp10-rerun | usable | write | 7 | 53.68 | 0.82 | 53.68 | 0.00 | 31 |
 | amqp10-rerun | usable | dispatch | 10,398 | 9,942.28 | 161.66 | 9,942.28 | 0.00 | 12013 |
 | amqp10-rerun | usable | inbox | 1,278 | 1,032.45 | 169.42 | 1,032.45 | 0.00 | 1122 |
@@ -107,6 +113,20 @@ The "inventory predicts" column below is the sum of the inventory's own estimate
 | jetstream | invalid | write | 7 | - | - | - | - | 10 |
 | jetstream | invalid | dispatch | 2,098 | - | - | - | - | 997 |
 | jetstream | invalid | inbox | 1,278 | - | - | - | - | 478 |
+<!-- end RECON -->
+
+The two windows with exit 134, as diagnostics only:
+
+<!-- table RECON-diagnostic -->
+| Arm | Window | Path | Inventory predicts (B/msg) | Library-linked, tick estimate (B/msg) | Of it, library frame first | Matched to ids | Not matched | Ticks |
+|---|---|---|---|---|---|---|---|---|
+| rabbit | diagnostic | write | 7 | 43.91 | 0.00 | 43.91 | 0.00 | 27 |
+| rabbit | diagnostic | dispatch | 334 | 219.46 | 69.68 | 218.61 | 0.85 | 258 |
+| rabbit | diagnostic | inbox | 1,278 | 956.07 | 139.79 | 956.07 | 0.00 | 916 |
+| amqp10 | diagnostic | write | 7 | 38.12 | 0.00 | 38.12 | 0.00 | 21 |
+| amqp10 | diagnostic | dispatch | 10,398 | 9,953.40 | 189.39 | 9,953.40 | 0.00 | 9468 |
+| amqp10 | diagnostic | inbox | 1,278 | 974.02 | 154.38 | 974.02 | 0.00 | 695 |
+<!-- end RECON-diagnostic -->
 
 
 ### Reading the comparison
@@ -120,10 +140,10 @@ The "inventory predicts" column below is the sum of the inventory's own estimate
 
 | Arm | Predicted (B/msg) | Tick estimate (B/msg) | Main differences |
 |---|---|---|---|
-| RabbitMQ | 334 | 176-219 | Message id string RQ-01 (96 B by code, 54-98 estimated). RQ-03 (32 B predicted, 16-37 estimated). |
+| RabbitMQ | 334 | 176-204 | Message id string RQ-01 (96 B by code, 54-98 estimated). RQ-03 (32 B predicted, 16-37 estimated). |
 | Confluent Kafka | 406 | 342 | Header key arrays KF-03: 130 B estimated. |
 | Dekaf | 270 | 153 | |
-| AMQP 1.0 | 10,398 | 9,942-9,953 | The totals are close, but the split is not. The direct probe gives 8,584 B for the encode including 80 B of symbols. The tick weights give 7,511-7,600 B to the encode (AM-18) and 1,538-1,756 B to the symbols (AM-22). |
+| AMQP 1.0 | 10,398 | 9,942 | The totals are close, but the split is not. The direct probe gives 8,584 B for the encode including 80 B of symbols. The tick weights give 7,511 B to the encode (AM-18) and 1,756 B to the symbols (AM-22). |
 | JetStream | 2,098 | none | The window is invalid. |
 
 The 512 B arm shows almost no ST-01, because 100 rows of 512 B need few refills that wait.
@@ -146,7 +166,7 @@ The EF inbox arm (rabbit-ef) has an estimate of 52,135 B per consumed message. T
 The paired process totals are the better evidence for IN-38. The same workload allocated 74,907 B per admitted message with AddDbContextFactory and 31,146 B with AddPooledDbContextFactory, in one run per setting.
 
 **Not library-linked and kept out of the ranking.**
-- The broker clients' consumer side without a managed caller (RabbitMQ HandleBasicDeliver, AMQP receive): 374-603 B per consumed message on the RabbitMQ and AMQP 1.0 arms.
+- The broker clients' consumer side without a managed caller (RabbitMQ HandleBasicDeliver, AMQP receive): 382-585 B per consumed message on the RabbitMQ and AMQP 1.0 arms with the Npgsql inbox.
 - The harness's payload decode in Workload.Validate, its business writes, and its producer loop.
 - I/O-loop stacks that name no stage. They have no message count to divide by, so they appear only in the weight table.
 
@@ -154,76 +174,79 @@ These are harness or consumer costs. The library only causes the consumer to run
 
 ## Measurements per inventory id
 
-The values are sampled tick-weight estimates. For jetstream the table gives the number of ticks. Where a direct probe exists, in the second table, it replaces the estimate in the ranking.
+The values are sampled tick-weight estimates. The last column holds the two diagnostic windows. For jetstream the table gives the number of ticks. Where a direct probe exists, in the second table, it replaces the estimate in the ranking.
 
-| Id | Owner | Frequency | Inventory bytes | Tick-weight estimate, B/msg per arm |
-|---|---|---|---|---|
-| IN-38 | third-party | per-message | unknown (KBs without a pooled factory) | rabbit-ef 41,097 |
-| IN-33 | third-party | per-save | unknown (small with nothing tracked; tens of KB with tracked | rabbit-ef 10,524 |
-| AM-18 | third-party | per-message | 48 B + (body + 256) B; about 824 B at a 512 B body with Head | amqp10 7,600, amqp10-rerun 7,511 |
-| AM-22 | third-party | per-message | 80 B default; +48 B per extra symbol | amqp10 1,538, amqp10-rerun 1,756 |
-| IN-18 | runtime | per-message | ~130-240 B per miss (DisposeAsync ~130, TryInsertAsync ~210, | rabbit 113, rabbit-copy 72, rabbit-msgpack 119, rabbit-b512 139, rabbit-ef 32, amqp10 122, amqp10-rerun 131, kafka 737, dekaf 752, jetstream (82 ticks) |
-| IN-20 | third-party | per-message | ~400-550 B | rabbit 446, rabbit-copy 381, rabbit-msgpack 368, rabbit-b512 627, rabbit-ef 205, amqp10 438, amqp10-rerun 466, kafka 559, dekaf 580, jetstream (230 ticks) |
-| KF-02 | third-party | per-message | About 310-400 B per report, as six objects of 32-72 B each.  | kafka 271 |
-| IN-21 | third-party | per-message | ~300-400 B | rabbit 210, rabbit-copy 202, rabbit-msgpack 164, rabbit-b512 251, amqp10 214, amqp10-rerun 227, kafka 262, dekaf 271, jetstream (87 ticks) |
-| AM-19 | third-party | per-message | about 144 B (112 + 32) | amqp10 268, amqp10-rerun 215 |
-| IN-19 | third-party | per-message | ~180 B | rabbit 127, rabbit-copy 85, rabbit-msgpack 96, rabbit-b512 178, amqp10 133, amqp10-rerun 129, kafka 85, dekaf 75, jetstream (53 ticks) |
-| KF-03 | third-party | per-message | 32-40 B per header. The three base headers (message-id, type | kafka 130 |
-| IN-32 | third-party | per-message | unknown (several hundred B, more for a new context) | rabbit-ef 123 |
-| ST-01 | third-party | per-row | about 120-200 B per box, about 3 boxes per buffer refill; me | rabbit 110, rabbit-copy 73, rabbit-msgpack 90, rabbit-b512 1, rabbit-ef 73, amqp10 80, amqp10-rerun 97, kafka 89, dekaf 103, jetstream (60 ticks) |
-| RQ-01 | library-code | per-message | 96 | rabbit 59, rabbit-copy 65, rabbit-msgpack 54, rabbit-b512 98, rabbit-ef 84 |
-| IN-16 | library-code | per-message | 48 B | rabbit-ef 89 |
-| KF-05 | runtime | per-message | About 88 B (a 72 B struct plus the object header) | kafka 87 |
-| AM-20 | third-party | per-message | about 328 B per frame (72 + 200 + 56) | amqp10 87, amqp10-rerun 58 |
-| AM-23 | third-party | per-message | about 240 B per write burst | amqp10 86, amqp10-rerun 51 |
-| WN-16 | library-code | per-save | 128 KB to 16 MB per miss | rabbit 26, rabbit-copy 29, rabbit-msgpack 57, rabbit-b512 2, rabbit-ef 65, amqp10 22, amqp10-rerun 39, kafka 22, dekaf 9, jetstream (5 ticks) |
-| KF-04 | third-party | per-message | 48 B | kafka 62 |
-| IN-15 | library-code | per-message | 48 B (3 references + 2 bools) | rabbit 27, rabbit-copy 22, rabbit-msgpack 39, rabbit-b512 43, amqp10 32, amqp10-rerun 39, kafka 57, dekaf 54, jetstream (11 ticks) |
-| M-01 | third-party | per-message | about 24-40 B; tick-weight estimate 20-55 B per consumed mes | rabbit 33, rabbit-copy 40, rabbit-msgpack 20, rabbit-b512 55, amqp10 35, amqp10-rerun 41, kafka 31, dekaf 24, jetstream (14 ticks) |
-| AM-03 | library-code | per-message | 136 B | amqp10 47, amqp10-rerun 55 |
-| AM-15 | third-party | per-message | about 112 B (48 + 64) | amqp10 43, amqp10-rerun 37 |
-| AM-01 | runtime | per-message | 104 B | amqp10 41, amqp10-rerun 24 |
-| RQ-03 | third-party | per-message | 32 | rabbit 20, rabbit-copy 17, rabbit-msgpack 19, rabbit-b512 37, rabbit-ef 16 |
-| AM-09 | library-code | per-message | 88 B (40 + 48) | amqp10 25, amqp10-rerun 33 |
-| DL-18 | runtime | per-message | ~32 B or ~40 B | dekaf 33 |
-| AM-07 | library-code | per-message | 88 B | amqp10 30, amqp10-rerun 22 |
-| AM-16 | third-party | per-message | 96 B (24 + 72) | amqp10 30, amqp10-rerun 26 |
-| IN-29 | third-party | per-message | ~24 B (non-retrying) to ~100-200 B (retrying) | rabbit-ef 30 |
-| RQ-04 | third-party | per-message | 40 | rabbit 24, rabbit-copy 23, rabbit-msgpack 30, rabbit-b512 25, rabbit-ef 30 |
-| IN-37 | library-code | per-message | 40 B (+ DI bookkeeping) | rabbit-ef 28 |
-| AM-04 | library-code | per-message | 96 B | amqp10 25, amqp10-rerun 16 |
-| AM-21 | third-party | per-message | 48 B (2 x 24), more if a params array is used | amqp10 18, amqp10-rerun 12 |
-| WN-01 | third-party | per-save | about 150-300 B per box; about 600-1,000 B per two-trip save | rabbit 11, rabbit-copy 18, rabbit-msgpack 6, rabbit-b512 4, rabbit-ef 12, amqp10 11, amqp10-rerun 11, kafka 15, dekaf 8, jetstream (2 ticks) |
-| ST-05 | third-party | per-poll | about 150 B each | rabbit 5, rabbit-copy 3, rabbit-msgpack 5, rabbit-b512 6, rabbit-ef 11, amqp10 4, amqp10-rerun 6, kafka 13, dekaf 9, jetstream (5 ticks) |
-| AM-14 | library-code | per-message | 24 B | amqp10 12, amqp10-rerun 5 |
-| ST-10 | third-party | per-batch | about 150 + 250 + 150 B | rabbit 4, rabbit-copy 8, rabbit-msgpack 4, rabbit-b512 10, rabbit-ef 1, amqp10 1, amqp10-rerun 2, kafka 9, dekaf 10, jetstream (4 ticks) |
-| WN-07 | third-party | per-save | about 56-100 B each; about 200-600 B per save | rabbit 6, rabbit-msgpack 6, rabbit-b512 2, rabbit-ef 8, amqp10 3, amqp10-rerun 3, kafka 5, dekaf 5 |
-| ST-04 | third-party | per-poll | about 200-300 B (large state machine) | rabbit 3, rabbit-copy 2, rabbit-msgpack 2, rabbit-b512 8, rabbit-ef 5, amqp10 3, amqp10-rerun 1, kafka 4, dekaf 8, jetstream (1 ticks) |
-| ST-13 | runtime | per-batch | about 150-300 B per box; the number of misses per batch was  | rabbit 4, rabbit-msgpack 6, rabbit-b512 4, amqp10 5, amqp10-rerun 4, kafka 7, dekaf 5 |
-| ST-02 | third-party | per-poll | about 150-200 B (unknown exactly; DbConnection/Component bas | rabbit 3, rabbit-copy 2, rabbit-b512 7, rabbit-ef 5, amqp10 1, amqp10-rerun 2, kafka 6, dekaf 6, jetstream (1 ticks) |
-| DL-01 | runtime | per-wake | ~96 B (P08 measured 97.7-101 B per warm wake; field layout n | rabbit 1, rabbit-b512 1, rabbit-ef 1, amqp10 2, kafka 6, dekaf 1 |
-| ST-08 | third-party | per-poll | about 150 B per box, object[] about 32 B, boxed Int32 24 B;  | rabbit 3, rabbit-copy 2, rabbit-msgpack 1, rabbit-b512 3, rabbit-ef 4, amqp10 4, amqp10-rerun 6, kafka 5, dekaf 6, jetstream (1 ticks) |
-| M-02 | third-party | per-message | tick-weight estimate 5-6 B per consumed message | rabbit-copy 5, rabbit-ef 6, jetstream (1 ticks) |
-| WN-04 | third-party | per-save | about 176 B | rabbit 1, rabbit-copy 1, rabbit-msgpack 5, rabbit-b512 3, rabbit-ef 4, amqp10 2, amqp10-rerun 1, kafka 3, dekaf 1, jetstream (3 ticks) |
-| ST-07 | library-code | per-batch | 80 B (6 references, lane, state, 3 bools) | rabbit 3, rabbit-copy 3, rabbit-b512 2, amqp10 1, kafka 2, dekaf 1 |
-| ST-09 | library-code | per-poll | about 140 B | rabbit 1, rabbit-msgpack 2, rabbit-b512 1, amqp10-rerun 2, kafka 2, dekaf 2, jetstream (1 ticks) |
-| DB-01 | library-code | per-batch | about 400-500 B (estimated from the number of lifted locals  | rabbit-b512 1, amqp10-rerun 2, kafka 2 |
-| ST-03 | third-party | per-poll | unknown, about 24-40 B | rabbit 2, rabbit-msgpack 1, rabbit-b512 1, kafka 1, dekaf 1 |
-| DL-05 | runtime | per-wake | 128-400 B per miss (estimates: WaitAsync ~128, RunAsync ~216 | rabbit 1, rabbit-msgpack 1, rabbit-b512 1, amqp10-rerun 1 |
-| ST-11 | third-party | per-batch | about 40-56 B (plus a pooled ArrayPool rent of per-element s | rabbit-b512 1, amqp10 1, amqp10-rerun 1, kafka 1 |
-| DL-03 | runtime | per-wake | ~176 B per missed box (estimated from the state machine's fi | rabbit 1, kafka 1 |
-| ST-06 | third-party | per-row | about 48 B + about 100 B | kafka 1 |
-| M-03 | third-party | per-message | not measured per acknowledgement; the sampled exception obje | jetstream (91 ticks) |
-| TO-01 | library-code | per-message | 96 B | jetstream (58 ticks) |
-| TO-11 | third-party | per-message | about 900 B per message, sampled (docs/performance/protoprom | jetstream (375 ticks) |
-| TO-12 | third-party | per-message | about 310 B per message, sampled (protopromise-step0-results | jetstream (79 ticks), jetstream (50 ticks) |
-| TO-13 | third-party | per-message | about 300-400 B (estimate: ~100-150 ReplyTask, 24 TCS, 64 Ta | jetstream (219 ticks) |
-| TO-14 | third-party | per-message | 104 B + about 96 B | jetstream (129 ticks), jetstream (52 ticks) |
-| TO-17 | third-party | per-message | about 300-600 B (estimate) | jetstream (62 ticks) |
+<!-- table PERID -->
+| Id | Owner | Frequency | Inventory bytes | Tick-weight estimate, B/msg per arm | Diagnostic windows, not ranked |
+|---|---|---|---|---|---|
+| IN-38 | third-party | per-message | unknown (KBs without a pooled factory) | rabbit-ef 41,097 |  |
+| IN-33 | third-party | per-save | unknown (small with nothing tracked; tens of KB with tracked | rabbit-ef 10,524 |  |
+| AM-18 | third-party | per-message | 48 B + (body + 256) B; about 824 B at a 512 B body with Head | amqp10-rerun 7,511 | amqp10 7,600 |
+| AM-22 | third-party | per-message | 80 B default; +48 B per extra symbol | amqp10-rerun 1,756 | amqp10 1,538 |
+| IN-18 | runtime | per-message | ~130-240 B per miss (DisposeAsync ~130, TryInsertAsync ~210, | rabbit-copy 72, rabbit-msgpack 119, rabbit-b512 139, rabbit-ef 32, amqp10-rerun 131, kafka 737, dekaf 752, jetstream (82 ticks) | rabbit 113, amqp10 122 |
+| IN-20 | third-party | per-message | ~400-550 B | rabbit-copy 381, rabbit-msgpack 368, rabbit-b512 627, rabbit-ef 205, amqp10-rerun 466, kafka 559, dekaf 580, jetstream (230 ticks) | rabbit 446, amqp10 438 |
+| KF-02 | third-party | per-message | About 310-400 B per report, as six objects of 32-72 B each.  | kafka 271 |  |
+| IN-21 | third-party | per-message | ~300-400 B | rabbit-copy 202, rabbit-msgpack 164, rabbit-b512 251, amqp10-rerun 227, kafka 262, dekaf 271, jetstream (87 ticks) | rabbit 210, amqp10 214 |
+| AM-19 | third-party | per-message | about 144 B (112 + 32) | amqp10-rerun 215 | amqp10 268 |
+| IN-19 | third-party | per-message | ~180 B | rabbit-copy 85, rabbit-msgpack 96, rabbit-b512 178, amqp10-rerun 129, kafka 85, dekaf 75, jetstream (53 ticks) | rabbit 127, amqp10 133 |
+| KF-03 | third-party | per-message | 32-40 B per header. The three base headers (message-id, type | kafka 130 |  |
+| IN-32 | third-party | per-message | unknown (several hundred B, more for a new context) | rabbit-ef 123 |  |
+| ST-01 | third-party | per-row | about 120-200 B per box, about 3 boxes per buffer refill; me | rabbit-copy 73, rabbit-msgpack 90, rabbit-b512 1, rabbit-ef 73, amqp10-rerun 97, kafka 89, dekaf 103, jetstream (60 ticks) | rabbit 110, amqp10 80 |
+| RQ-01 | library-code | per-message | 96 | rabbit-copy 65, rabbit-msgpack 54, rabbit-b512 98, rabbit-ef 84 | rabbit 59 |
+| IN-16 | library-code | per-message | 48 B | rabbit-ef 89 |  |
+| KF-05 | runtime | per-message | About 88 B (a 72 B struct plus the object header) | kafka 87 |  |
+| WN-16 | library-code | per-save | 128 KB to 16 MB per miss | rabbit-copy 29, rabbit-msgpack 57, rabbit-b512 2, rabbit-ef 65, amqp10-rerun 39, kafka 22, dekaf 9, jetstream (5 ticks) | rabbit 26, amqp10 22 |
+| KF-04 | third-party | per-message | 48 B | kafka 62 |  |
+| AM-20 | third-party | per-message | about 328 B per frame (72 + 200 + 56) | amqp10-rerun 58 | amqp10 87 |
+| IN-15 | library-code | per-message | 48 B (3 references + 2 bools) | rabbit-copy 22, rabbit-msgpack 39, rabbit-b512 43, amqp10-rerun 39, kafka 57, dekaf 54, jetstream (11 ticks) | rabbit 27, amqp10 32 |
+| M-01 | third-party | per-message | about 24-40 B; tick-weight estimate 20-55 B per consumed mes | rabbit-copy 40, rabbit-msgpack 20, rabbit-b512 55, amqp10-rerun 41, kafka 31, dekaf 24, jetstream (14 ticks) | rabbit 33, amqp10 35 |
+| AM-03 | library-code | per-message | 136 B | amqp10-rerun 55 | amqp10 47 |
+| AM-23 | third-party | per-message | about 240 B per write burst | amqp10-rerun 51 | amqp10 86 |
+| RQ-03 | third-party | per-message | 32 | rabbit-copy 17, rabbit-msgpack 19, rabbit-b512 37, rabbit-ef 16 | rabbit 20 |
+| AM-15 | third-party | per-message | about 112 B (48 + 64) | amqp10-rerun 37 | amqp10 43 |
+| AM-09 | library-code | per-message | 88 B (40 + 48) | amqp10-rerun 33 | amqp10 25 |
+| DL-18 | runtime | per-message | ~32 B or ~40 B | dekaf 33 |  |
+| IN-29 | third-party | per-message | ~24 B (non-retrying) to ~100-200 B (retrying) | rabbit-ef 30 |  |
+| RQ-04 | third-party | per-message | 40 | rabbit-copy 23, rabbit-msgpack 30, rabbit-b512 25, rabbit-ef 30 | rabbit 24 |
+| IN-37 | library-code | per-message | 40 B (+ DI bookkeeping) | rabbit-ef 28 |  |
+| AM-16 | third-party | per-message | 96 B (24 + 72) | amqp10-rerun 26 | amqp10 30 |
+| AM-01 | runtime | per-message | 104 B | amqp10-rerun 24 | amqp10 41 |
+| AM-07 | library-code | per-message | 88 B | amqp10-rerun 22 | amqp10 30 |
+| WN-01 | third-party | per-save | about 150-300 B per box; about 600-1,000 B per two-trip save | rabbit-copy 18, rabbit-msgpack 6, rabbit-b512 4, rabbit-ef 12, amqp10-rerun 11, kafka 15, dekaf 8, jetstream (2 ticks) | rabbit 11, amqp10 11 |
+| AM-04 | library-code | per-message | 96 B | amqp10-rerun 16 | amqp10 25 |
+| ST-05 | third-party | per-poll | about 150 B each | rabbit-copy 3, rabbit-msgpack 5, rabbit-b512 6, rabbit-ef 11, amqp10-rerun 6, kafka 13, dekaf 9, jetstream (5 ticks) | rabbit 5, amqp10 4 |
+| AM-21 | third-party | per-message | 48 B (2 x 24), more if a params array is used | amqp10-rerun 12 | amqp10 18 |
+| ST-10 | third-party | per-batch | about 150 + 250 + 150 B | rabbit-copy 8, rabbit-msgpack 4, rabbit-b512 10, rabbit-ef 1, amqp10-rerun 2, kafka 9, dekaf 10, jetstream (4 ticks) | rabbit 4, amqp10 1 |
+| WN-07 | third-party | per-save | about 56-100 B each; about 200-600 B per save | rabbit-msgpack 6, rabbit-b512 2, rabbit-ef 8, amqp10-rerun 3, kafka 5, dekaf 5 | rabbit 6, amqp10 3 |
+| ST-04 | third-party | per-poll | about 200-300 B (large state machine) | rabbit-copy 2, rabbit-msgpack 2, rabbit-b512 8, rabbit-ef 5, amqp10-rerun 1, kafka 4, dekaf 8, jetstream (1 ticks) | rabbit 3, amqp10 3 |
+| ST-13 | runtime | per-batch | about 150-300 B per box; the number of misses per batch was  | rabbit-msgpack 6, rabbit-b512 4, amqp10-rerun 4, kafka 7, dekaf 5 | rabbit 4, amqp10 5 |
+| ST-02 | third-party | per-poll | about 150-200 B (unknown exactly; DbConnection/Component bas | rabbit-copy 2, rabbit-b512 7, rabbit-ef 5, amqp10-rerun 2, kafka 6, dekaf 6, jetstream (1 ticks) | rabbit 3, amqp10 1 |
+| DL-01 | runtime | per-wake | ~96 B (P08 measured 97.7-101 B per warm wake; field layout n | rabbit-b512 1, rabbit-ef 1, kafka 6, dekaf 1 | rabbit 1, amqp10 2 |
+| ST-08 | third-party | per-poll | about 150 B per box, object[] about 32 B, boxed Int32 24 B;  | rabbit-copy 2, rabbit-msgpack 1, rabbit-b512 3, rabbit-ef 4, amqp10-rerun 6, kafka 5, dekaf 6, jetstream (1 ticks) | rabbit 3, amqp10 4 |
+| M-02 | third-party | per-message | tick-weight estimate 5-6 B per consumed message | rabbit-copy 5, rabbit-ef 6, jetstream (1 ticks) |  |
+| AM-14 | library-code | per-message | 24 B | amqp10-rerun 5 | amqp10 12 |
+| WN-04 | third-party | per-save | about 176 B | rabbit-copy 1, rabbit-msgpack 5, rabbit-b512 3, rabbit-ef 4, amqp10-rerun 1, kafka 3, dekaf 1, jetstream (3 ticks) | rabbit 1, amqp10 2 |
+| ST-07 | library-code | per-batch | 80 B (6 references, lane, state, 3 bools) | rabbit-copy 3, rabbit-b512 2, kafka 2, dekaf 1 | rabbit 3, amqp10 1 |
+| ST-09 | library-code | per-poll | about 140 B | rabbit-msgpack 2, rabbit-b512 1, amqp10-rerun 2, kafka 2, dekaf 2, jetstream (1 ticks) | rabbit 1 |
+| DB-01 | library-code | per-batch | about 400-500 B (estimated from the number of lifted locals  | rabbit-b512 1, amqp10-rerun 2, kafka 2 |  |
+| DL-05 | runtime | per-wake | 128-400 B per miss (estimates: WaitAsync ~128, RunAsync ~216 | rabbit-msgpack 1, rabbit-b512 1, amqp10-rerun 1 | rabbit 1 |
+| ST-03 | third-party | per-poll | unknown, about 24-40 B | rabbit-msgpack 1, rabbit-b512 1, kafka 1, dekaf 1 | rabbit 2 |
+| DL-03 | runtime | per-wake | ~176 B per missed box (estimated from the state machine's fi | kafka 1 | rabbit 1 |
+| ST-06 | third-party | per-row | about 48 B + about 100 B | kafka 1 |  |
+| ST-11 | third-party | per-batch | about 40-56 B (plus a pooled ArrayPool rent of per-element s | rabbit-b512 1, amqp10-rerun 1, kafka 1 | amqp10 1 |
+| M-03 | third-party | per-message | not measured per acknowledgement; the sampled exception obje | jetstream (91 ticks) |  |
+| TO-01 | library-code | per-message | 96 B | jetstream (58 ticks) |  |
+| TO-11 | third-party | per-message | about 900 B per message, sampled (docs/performance/protoprom | jetstream (375 ticks) |  |
+| TO-12 | third-party | per-message | about 310 B per message, sampled (protopromise-step0-results | jetstream (79 ticks), jetstream (50 ticks) |  |
+| TO-13 | third-party | per-message | about 300-400 B (estimate: ~100-150 ReplyTask, 24 TCS, 64 Ta | jetstream (219 ticks) |  |
+| TO-14 | third-party | per-message | 104 B + about 96 B | jetstream (129 ticks), jetstream (52 ticks) |  |
+| TO-17 | third-party | per-message | about 300-600 B (estimate) | jetstream (62 ticks) |  |
+<!-- end PERID -->
 
 
 Micro measurements that confirm or bound inventory entries:
 
+<!-- table MICRO -->
 | Id | Report | Benchmark | Measured |
 |---|---|---|---|
 | DB-01 | micro/probe.txt | dispatcher batch of 100, PublishParallelism 1 and 16, synchronous stub publisher | 0 B per batch |
@@ -250,20 +273,21 @@ Micro measurements that confirm or bound inventory entries:
 | G3-01 | review/calibration.txt | outbox.dead_letters pull, count known | 32 B per pull, together with G3-02 |
 | G3-03 | review/calibration.txt | outbox.partition.headroom pull, headroom known | 72 B per pull, together with G3-04 |
 | G3-05 | review/calibration.txt | outbox.oldest_pending_age pull | 72 B per pull, together with G3-06 |
+<!-- end MICRO -->
 
 
 ## Contradictions
 
 Eleven entries carry a `contradiction` object. The review withdrew several figures of the first version, so some of them now record that the inventory was right.
 
-1. **ST-01 (Npgsql read-buffer boxes on the claim).** The merged store totals say "about 55 B per KB of payload", which is 440 B per message at 8 KB. The tick estimates are 73-110 B at 8 KB, 89-103 B at 4 KB and about 1 B at 512 B. Only refills that have to wait for the socket allocate, and the estimate does not grow with the payload between 4 and 8 KB. The measurement is right, and it agrees with the same area's corrected figure of 85-100 B per message. That figure holds for full batches of 100; empty polls, partial batches, retries and chained saves were not measured separately.
+1. **ST-01 (Npgsql read-buffer boxes on the claim).** The merged store totals say "about 55 B per KB of payload", which is 440 B per message at 8 KB. The tick estimates are 73-97 B at 8 KB, 89-103 B at 4 KB and about 1 B at 512 B. Only refills that have to wait for the socket allocate, and the estimate does not grow with the payload between 4 and 8 KB. The measurement is right, and it agrees with the same area's corrected figure of 85-100 B per message. That figure holds for full batches of 100; empty polls, partial batches, retries and chained saves were not measured separately.
 2. **IN-18 (inbox pooled box misses).** The inventory says 12.7 B per message on RabbitMQ and 19.2 B on JetStream. The tick estimates are 72-139 B on the RabbitMQ and AMQP 1.0 arms with the Npgsql inbox, and 737-752 B on Kafka and Dekaf. The sampled boxes are 232 B (AttemptAsync), 256 B (BeginProcessingAsync) and 192 B (TryInsertAsync). Neither side gives a miss rate: the weights exceed the 680 B that one attempt with three new boxes would cost. Count new boxes directly before changing the builder.
 3. **IN-R01 (shared EF registration, line 25).** The first version attached about 41 KB per consumed message to this entry. No arm exercised it, so it has no measurement now.
 4. **IN-38 (generic EF registration, line 44).** The inventory says "KBs without a pooled factory". The tick estimate is 41,097 B per consumed message, and the pooled factory saved 43,762 B per admitted message in the paired runs. The cause is right and the size was understated. The group is inclusive EF work, not one allocation.
 5. **IN-33 (EF commit).** The inventory says "small with nothing tracked; tens of KB with tracked entities". The tick estimate is 10,524 B per consumed message for the whole commit group, including the harness's tracked business row. The earlier 7,551 B mixed two denominators: most of the samples were divided by produced messages and the rest by consumed messages. An empty handler was not measured.
 6. **SE-10 (serializer buffer growth "once per thread").** No sample belongs to this entry. The sampled growth is in the unit of work's payload writer, WN-16. The inventory is right.
 7. **WN-16 (payload writer growth).** The growth occurs with both codecs: 2-65 B per produced message with JSON and 9-57 B with MessagePack. The first version saw it only with MessagePack, because the generated JSON handler hid the library's frames from the owner rule. The stacks show the growth but not the cause of the pool misses. Record requested and returned capacities, concurrent leases and pool misses before choosing a change.
-8. **AM-22 (AMQPNetLite WriteSymbol).** The inventory says 80 B for the two default symbols, and the direct probe gives exactly 80 B. The inventory is right. The earlier estimate of 1,143-1,304 B per message is withdrawn: every sampled object is a 40 B array, and the weight came from other allocations between ticks. The table above shows 1,538-1,756 B, because it also counts the content-type symbol that is sampled under `Properties.WriteField`. The first version filed that one under AM-18.
+8. **AM-22 (AMQPNetLite WriteSymbol).** The inventory says 80 B for the two default symbols, and the direct probe gives exactly 80 B. The inventory is right. The earlier estimate of 1,143-1,304 B per message is withdrawn: every sampled object is a 40 B array, and the weight came from other allocations between ticks. The table above shows 1,756 B, because it also counts the content-type symbol that is sampled under `Properties.WriteField`. The first version filed that one under AM-18.
 9. **TO-11 (NATS RequestAsync box).** The inventory says about 900 B per message, taken from an older sampled run. The sampled box is 576 B. The earlier 546 B per message is withdrawn, because the JetStream window is invalid. There is no figure per message.
 10. **RQ-01 (RabbitMQ message id string, 96 B).** The tick estimates are 54-98 B per dispatched message. The inventory is right: ConfirmWaiter.Arm allocates one 96 B string for every message unconditionally, and every sampled string is 96 B. The spread shows how far a tick estimate can be from a known cost.
 11. **M-03 (NATS reply exceptions).** The first version gave about 130 B per produced message and an unknown source. A broker probe reproduced the source: the consumer's double acknowledgement throws and catches one exception each. The per-produced figure is dropped, and no allocation per acknowledgement was measured.
@@ -290,7 +314,7 @@ These were traced to source and added to the inventory with source `measured`:
 
 | Id | File:line | What | Measured | Owner |
 |---|---|---|---|---|
-| M-01 | Princz.Outbox.Persistence.Npgsql/Inbox/Repository/Npgsql/NpgsqlInboxRepository.cs:25 (and :57) | Npgsql's BeginTransaction closure (`<>c__DisplayClass167_0`) on every delivery. It is the inbox twin of ST-03, which the inbox area missed. | 20-55 B per consumed message (tick estimate), on the eight valid arms with the Npgsql inbox; also sampled on jetstream | third-party, from library code |
+| M-01 | Princz.Outbox.Persistence.Npgsql/Inbox/Repository/Npgsql/NpgsqlInboxRepository.cs:25 (and :57) | Npgsql's BeginTransaction closure (`<>c__DisplayClass167_0`) on every delivery. It is the inbox twin of ST-03, which the inbox area missed. | 20-55 B per consumed message (tick estimate), on the six usable arms with the Npgsql inbox; also sampled in the diagnostic windows and on jetstream | third-party, from library code |
 | M-02 | Princz.Outbox.Persistence.Npgsql/Inbox/Repository/Npgsql/NpgsqlInboxInsert.cs:46 | RowDescription column-name strings on inbox inserts that run on a connector without the prepared statement (see IN-46) | 5-6 B per consumed message (tick estimate) on rabbit-copy and rabbit-ef, from 2-3 samples each | third-party |
 | M-03 | (NATS.Client.Core, no managed caller) | NatsException and NatsDeserializeException, thrown and caught when the consumer's double acknowledgement gets its empty reply. DoubleAck asks for it with NatsRawSerializer<object?>, which falls through to NatsUtf8PrimitivesSerializer. | One caught exception per double acknowledgement, reproduced by `review/nats`. 91 ticks in the trace; bytes not measured. | third-party, from the harness consumer (Broker.JetStream.cs:88). Not the library publisher, which passes NatsPubAckReader.Default at NatsOutboxPublisher.cs:211. Keep the confirmed settlement. |
 
@@ -298,7 +322,7 @@ The pipeline's own pooled boxes appear in 1-2 samples per arm, about 1-2 B per m
 
 ## Ranking at the default options (BatchSize 100, PublishParallelism 16)
 
-Per-message and per-row items are counted directly, and per-batch and per-save items are divided by 100. Per-poll and per-wake items are listed separately as idle cost, and error paths separately too. Startup-only items are excluded. A direct probe or BenchmarkDotNet value is used first. Without one, the tick-weight estimate replaces the static estimate, as the median over the arms with a valid window. JetStream items have only their static estimates. Do not add values with different bases or different message counts.
+Per-message and per-row items are counted directly, and per-batch and per-save items are divided by 100. Per-poll and per-wake items are listed separately as idle cost, and error paths separately too. Startup-only items are excluded. A direct probe or BenchmarkDotNet value is used first. Without one, the tick-weight estimate replaces the static estimate, as the median over the arms with a usable window, so the two diagnostic windows do not count. JetStream items have only their static estimates. Do not add values with different bases or different message counts.
 
 ### Headline: what a message costs, by owner
 
@@ -312,13 +336,13 @@ Sized items on the default path are listed first. A transport row applies only w
 | 4 | IN-20 | third-party (Npgsql insert boxes) | Npgsql inbox | 368-627 | tick estimate |
 | 5 | AM-03, AM-04, AM-07, AM-09, AM-14 | library (Amqp10Messages.Create objects) | AMQP 1.0 | 432 together (136, 96, 88, 88, 24) | direct probe, split by object layout |
 | 6 | KF-02 | third-party (Confluent delivery report) | Confluent Kafka | 271 | tick estimate |
-| 7 | AM-19 | third-party (Amqp.Delivery) | AMQP 1.0 | 215-268 | tick estimate; 144 by layout |
-| 8 | IN-21 | third-party (Npgsql commit boxes) | Npgsql inbox | 164-271 | tick estimate |
-| 9 | KF-03 | third-party (Confluent header key bytes) | Confluent Kafka | 130 | tick estimate |
-| 10 | IN-18 | runtime (pool misses in library async methods) | Npgsql inbox | 72-139; 737-752 on Kafka and Dekaf | tick estimate; not a miss rate |
-| 11 | IN-19 | third-party (NpgsqlConnection per delivery) | Npgsql inbox | 75-178 | tick estimate |
-| 12 | RQ-01 | library (message id string) | RabbitMQ | 96 | object size, one per message by code |
-| 13 | ST-01 | third-party (Npgsql read-buffer refill boxes on the claim) | every transport, full batches | 73-110 at 4-8 KB rows | tick estimate |
+| 7 | IN-21 | third-party (Npgsql commit boxes) | Npgsql inbox | 164-271 | tick estimate |
+| 8 | AM-19 | third-party (Amqp.Delivery) | AMQP 1.0 | 215 | tick estimate from one usable window; 144 by layout |
+| 9 | IN-18 | runtime (pool misses in library async methods) | Npgsql inbox | 72-139; 737-752 on Kafka and Dekaf | tick estimate; not a miss rate |
+| 10 | KF-03 | third-party (Confluent header key bytes) | Confluent Kafka | 130 | tick estimate |
+| 11 | RQ-01 | library (message id string) | RabbitMQ | 96 | object size, one per message by code |
+| 12 | IN-19 | third-party (NpgsqlConnection per delivery) | Npgsql inbox | 75-178 | tick estimate |
+| 13 | ST-01 | third-party (Npgsql read-buffer refill boxes on the claim) | every transport, full batches | 73-103 at 4-8 KB rows | tick estimate |
 | 14 | KF-05 | runtime (boxed rd_kafka_message) | Confluent Kafka | 87 | tick estimate |
 | 15 | AM-22 | third-party (AMQPNetLite symbols) | AMQP 1.0 | 80, already in AM-18 | direct probe |
 | 16 | IN-15 | library (ProcessingSession) | Npgsql inbox | 22-57 (48 by layout) | tick estimate |
@@ -343,6 +367,7 @@ These cannot be removed without changing the third-party API in use.
 
 ### Full ranking: library-owned (top 45)
 
+<!-- table RANK-library -->
 | # | Id | Applies to | Frequency | B/msg at batch 100 | Basis | Default options | Verdict | Member | Type |
 |---|---|---|---|---|---|---|---|---|---|
 | 1 | WN-12 | Npgsql writer | per-message | 1,638 | estimate | no: Batch writer (v1, v1-onetrip), units with more than 1024 messages | confirmed | NpgsqlBatchWriteBuffer.TryReset | Insert (NpgsqlBatchCommand + 7 NpgsqlParameter<T>) per messa |
@@ -390,15 +415,17 @@ These cannot be removed without changing the third-party API in use.
 | 43 | TO-01 | NATS | per-message | 96 | estimate | yes | confirmed | NatsOutboxPublisher.FillHeaders | string |
 | 44 | TO-02 | NATS | per-message | 96 | estimate | no: only for rows that stored a CorrelationId | confirmed | NatsOutboxPublisher.FillHeaders | string |
 | 45 | TO-32 | Wolverine | per-message | 96 | estimate | no: only rows with a CorrelationId | confirmed | WolverineOutboxPublisher.SendRaw | string |
+<!-- end RANK-library -->
 
 ### Full ranking: third-party and runtime, caused by library calls (top 45)
 
 IN-34 is part of the IN-33 estimate, and AM-22 is part of AM-18.
 
+<!-- table RANK-thirdparty -->
 | # | Id | Applies to | Frequency | B/msg at batch 100 | Basis | Default options | Verdict | Member | Type |
 |---|---|---|---|---|---|---|---|---|---|
-| 1 | IN-38 | EF Core | per-message | 41,097 | tick-weight estimate (median of arms) | yes | confirmed | EFCoreInboxServiceCollectionExtensions.AddInboxSer | TDbContext and its EF internals |
-| 2 | IN-33 | EF Core | per-save | 10,524 | tick-weight estimate (median of arms) | no: EF repository, every committed delivery or group | confirmed | EFCoreInboxRepository<T>.ProcessingSession.CommitA | EF SaveChanges internals (entry lists, command batches, asyn |
+| 1 | IN-38 | EF Core | per-message | 41,097 | tick-weight estimate (median of usable arms) | yes | confirmed | EFCoreInboxServiceCollectionExtensions.AddInboxSer | TDbContext and its EF internals |
+| 2 | IN-33 | EF Core | per-save | 10,524 | tick-weight estimate (median of usable arms) | no: EF repository, every committed delivery or group | confirmed | EFCoreInboxRepository<T>.ProcessingSession.CommitA | EF SaveChanges internals (entry lists, command batches, asyn |
 | 3 | AM-18 | RabbitMQ AMQP 1.0 | per-message | 8,584 | direct probe at an 8,192 B body, includes AM-22 (904 B at 512 B) | yes | confirmed | Amqp.SenderLink.SendInternal -> Amqp.Message.Encod | Amqp.ByteBuffer + byte[] |
 | 4 | WE-01 | EF Core | per-row | 3,072 | estimate | no: always, on both the interceptor and the unit-of-work path (UoW: EFCore | confirmed | OutboxSaveChangesInterceptor.AddPendingMessages (E | ModificationCommand + List<ColumnModification> + 7 ColumnMod |
 | 5 | TO-18 | NATS | per-message | 1,536 | estimate | no: only with tracing on for the NATS.Net source | confirmed | NATS.Client.Core Telemetry (request and send activ | Activity (x2-3), tag storage, strings |
@@ -410,10 +437,10 @@ IN-34 is part of the IN-33 estimate, and AM-22 is part of AM-18.
 | 11 | IN-34 | EF Core | per-message | 500 | estimate | no: EF repository, every committed delivery or group | confirmed | EFCoreInboxRepository<T>.ProcessingSession.CommitA | EF async boxes + Npgsql Commit boxes |
 | 12 | IN-50 | Npgsql inbox | per-message | 500 | estimate | no: only with tracing on for Npgsql (for example OpenTelemetry AddNpgsql); | confirmed | NpgsqlInboxInsert.TryInsertAsync (Npgsql tracing) | Activity + tag nodes + 2 x (ExecutionContext + AsyncLocalVal |
 | 13 | RQ-11 | RabbitMQ | per-message | 500 | estimate | no: Only when RabbitMQ.Client's ActivitySource has listeners. SetNetworkTa | uncertain | RabbitMQ.Client.RabbitMQActivitySource.BasicPublis | Activity + tag storage (+ header strings) |
-| 14 | IN-45 | Npgsql inbox | per-message | 450 | estimate | no: More concurrent deliveries than Maximum Pool Size. Background duplicat | confirmed | NpgsqlInboxRepository.BeginProcessingAsync (pool w | Npgsql open boxes + channel AsyncOperation + CancellationTok |
-| 15 | IW-18 | MassTransit | per-message | 450 | estimate | no: Row has a valid traceparent, unconditionally. The code comment says th | confirmed | MassTransitOutboxPublisher.PublishAsync | Activity + ActivitySpanId hex string + 2 ExecutionContext/As |
-| 16 | TO-17 | NATS | per-message | 450 | estimate | no: only under write contention or back-pressure (other batches or threads | uncertain | CommandWriter.PublishAsync -> PublishStateMachineA | async box + SemaphoreSlim.TaskNode (+ CancellationPromise/ti |
-| 17 | IN-20 | Npgsql inbox | per-message | 446 | tick-weight estimate (median of arms) | yes | confirmed | NpgsqlInboxInsert.TryInsertAsync | Npgsql async state-machine boxes (ExecuteReader Task<NpgsqlD |
+| 14 | IN-20 | Npgsql inbox | per-message | 466 | tick-weight estimate (median of usable arms) | yes | confirmed | NpgsqlInboxInsert.TryInsertAsync | Npgsql async state-machine boxes (ExecuteReader Task<NpgsqlD |
+| 15 | IN-45 | Npgsql inbox | per-message | 450 | estimate | no: More concurrent deliveries than Maximum Pool Size. Background duplicat | confirmed | NpgsqlInboxRepository.BeginProcessingAsync (pool w | Npgsql open boxes + channel AsyncOperation + CancellationTok |
+| 16 | IW-18 | MassTransit | per-message | 450 | estimate | no: Row has a valid traceparent, unconditionally. The code comment says th | confirmed | MassTransitOutboxPublisher.PublishAsync | Activity + ActivitySpanId hex string + 2 ExecutionContext/As |
+| 17 | TO-17 | NATS | per-message | 450 | estimate | no: only under write contention or back-pressure (other batches or threads | uncertain | CommandWriter.PublishAsync -> PublishStateMachineA | async box + SemaphoreSlim.TaskNode (+ CancellationPromise/ti |
 | 18 | IN-31 | EF Core | per-message | 400 | estimate | no: only with EnableRetryOnFailure | confirmed | EFCoreInboxRepository<T>.ExecuteProcessingAsync | EF closure + Func + async lambda box + ExecuteImplementation |
 | 19 | RQ-06 | RabbitMQ | per-message | 376 | estimate | no: Window path: only when TrySend's Wait(0) fails because another thread  | confirmed | RabbitMqConfirmedChannel.SendAsync (also RabbitMqO | SemaphoreSlim.TaskNode + AsyncStateMachineBox + Cancellation |
 | 20 | AM-24 | RabbitMQ AMQP 1.0 | per-message | 350 | estimate | yes | corrected | Amqp.AsyncPump / Amqp.Session.OnDispose / Amqp.Sen | ByteBuffer + byte[] + Dispose + Accepted + List + object[] + |
@@ -422,29 +449,31 @@ IN-34 is part of the IN-33 estimate, and AM-22 is part of AM-18.
 | 23 | SE-01 | serializer | per-message | 312 | estimate | no: JSON codec, a message type with any member that an object, collection  | confirmed | SystemTextJsonOutboxSerializer.Serialize<T>(T, IBu | WriteStackFrame[] (4 frames) |
 | 24 | WN-15 | Npgsql writer | per-message | 312 | estimate | yes | confirmed | SystemTextJsonOutboxSerializer.Serialize<T> | WriteStackFrame[] |
 | 25 | TO-12 | NATS | per-message | 310 | estimate | yes | confirmed | ReplyTask<PubAckResponse>.GetResultAsync (NATS.Cli | AsyncStateMachineBox<<GetResultAsync>d__18> |
-| 26 | KF-02 | Kafka (Confluent) | per-message | 271 | tick-weight estimate (median of arms) | yes | corrected | KafkaDeliveryWaiter.Report | DeliveryReport<Null,Null>, Error, Message<Null,Null> (Produc |
+| 26 | KF-02 | Kafka (Confluent) | per-message | 271 | tick-weight estimate (median of usable arms) | yes | corrected | KafkaDeliveryWaiter.Report | DeliveryReport<Null,Null>, Error, Message<Null,Null> (Produc |
 | 27 | RQ-07 | RabbitMQ | per-message | 250 | estimate | no: Window slow path: the channel SendAsync or FinishSendAsync box plus th | corrected | SendAsync / FinishSendAsync (:172) / RabbitMqOutbo | PoolingAsyncValueTaskMethodBuilder StateMachineBox |
-| 28 | AM-19 | RabbitMQ AMQP 1.0 | per-message | 242 | tick-weight estimate (median of arms) | yes | confirmed | Amqp.SenderLink.SendInternal / Amqp.Delivery.GetDe | Amqp.Delivery + byte[4] |
-| 29 | IW-08 | RabbitMQ AMQP 1.0 | per-message | 240 | estimate | no: Only a merged format (for example MassTransit RawJson plus Wolverine n | uncertain | Amqp10Messages.Create | int[7] + Entry[7] (resize) |
-| 30 | IN-21 | Npgsql inbox | per-message | 221 | tick-weight estimate (median of arms) | yes | confirmed | NpgsqlInboxRepository.ProcessingSession.CommitAsyn | Npgsql Commit and ExecuteInternalCommand state-machine boxes |
+| 28 | IW-08 | RabbitMQ AMQP 1.0 | per-message | 240 | estimate | no: Only a merged format (for example MassTransit RawJson plus Wolverine n | uncertain | Amqp10Messages.Create | int[7] + Entry[7] (resize) |
+| 29 | IN-21 | Npgsql inbox | per-message | 239 | tick-weight estimate (median of usable arms) | yes | confirmed | NpgsqlInboxRepository.ProcessingSession.CommitAsyn | Npgsql Commit and ExecuteInternalCommand state-machine boxes |
+| 30 | AM-19 | RabbitMQ AMQP 1.0 | per-message | 215 | tick-weight estimate (median of usable arms) | yes | confirmed | Amqp.SenderLink.SendInternal / Amqp.Delivery.GetDe | Amqp.Delivery + byte[4] |
 | 31 | IN-24 | Npgsql inbox | per-row | 200 | estimate | no: only when a row is not yet in the read buffer (rare: 16-byte rows of a | confirmed | NpgsqlInboxInsertMany.InsertAsync | Npgsql Read state-machine box (Task<bool>) |
 | 32 | WN-09 | Npgsql writer | per-row | 200 | estimate | no: Copy mode; roughly once per 8 KB of row data that does not flush synch | confirmed | NpgsqlOutboxUnitOfWork.WriteCopyAsync | AsyncStateMachineBox (Task) per suspended StartRow/Write cal |
 | 33 | SE-08 | serializer | per-message | 150 | estimate | no: JSON rows on the MassTransit publisher, the only Deserialize caller in | uncertain | SystemTextJsonOutboxSerializer.Deserialize | ReadStackFrame[]; ArgumentState and Arguments<...> or boxed  |
 | 34 | IW-01 | dispatcher | per-message | 144 | estimate | no: Row carries a valid version-00 traceparent. Call site 1: OutboxDispatc | confirmed | TraceParentUtf8.TryParse | 2 x string (32-char trace id, 16-char span id) |
-| 35 | KF-03 | Kafka (Confluent) | per-message | 130 | tick-weight estimate (median of arms) | no: Every Produce call, including each retry after queue-full. Our ValueHe | confirmed | KafkaOutboxPublisher.TryProduce | byte[] per header (Encoding.UTF8.GetBytes(header.Key)) |
-| 36 | KF-R02 | Kafka (Dekaf) | per-message | 125 | estimate | no: BatchPublish on or isolated retry, and the client's hand-over is pendi | added-by-reviewer | KafkaDekafOutboxPublisher.PublishBatchAsync / Appe | PoolingAsyncValueTaskMethodBuilder StateMachineBox<AppendedA |
-| 37 | IN-32 | EF Core | per-message | 123 | tick-weight estimate (median of arms) | no: EF repository, every delivery or group | confirmed | EFCoreInboxRepository<T>.BeginProcessingAsync | EF RelationalTransaction + EF async boxes + diagnostics even |
-| 38 | IN-18 | Npgsql inbox | per-message | 122 | tick-weight estimate (median of arms) | no: Probabilistic: only on a cache miss, that is when more deliveries are  | confirmed | InboxProcessor.AttemptAsync (and every PoolingAsyn | PoolingAsyncValueTaskMethodBuilder(<T>).StateMachineBox<TSta |
-| 39 | IN-19 | Npgsql inbox | per-message | 112 | tick-weight estimate (median of arms) | no: always (first delivery and duplicate) | confirmed | NpgsqlInboxRepository.BeginProcessingAsync | NpgsqlConnection |
-| 40 | TO-14 | NATS | per-message | 104 | estimate | yes | confirmed | Task.WaitAsync(TimeSpan, CancellationToken) inside | Task.CancellationPromise<VoidTaskResult> + TimerQueueTimer ( |
-| 41 | IN-35 | EF Core | per-message | 100 | estimate | no: EF repository, every session | confirmed | EFCoreInboxRepository<T>.ProcessingSession.Dispose | EF async boxes and diagnostics event data |
-| 42 | TO-16 | NATS | per-message | 100 | estimate | yes | uncertain | NatsReadProtocolProcessor.ParseMessageHeader (NATS | string |
-| 43 | ST-01 | store | per-row | 90 | tick-weight estimate (median of arms) | no: only refills that suspend. The estimate of 85-100 B per message holds  | corrected | NpgsqlOutboxStore.ReadBatchAsync | AsyncStateMachineBox<int, NpgsqlReadBuffer.ColumnStream.<Rea |
+| 35 | IN-18 | Npgsql inbox | per-message | 131 | tick-weight estimate (median of usable arms) | no: Probabilistic: only on a cache miss, that is when more deliveries are  | confirmed | InboxProcessor.AttemptAsync (and every PoolingAsyn | PoolingAsyncValueTaskMethodBuilder(<T>).StateMachineBox<TSta |
+| 36 | KF-03 | Kafka (Confluent) | per-message | 130 | tick-weight estimate (median of usable arms) | no: Every Produce call, including each retry after queue-full. Our ValueHe | confirmed | KafkaOutboxPublisher.TryProduce | byte[] per header (Encoding.UTF8.GetBytes(header.Key)) |
+| 37 | KF-R02 | Kafka (Dekaf) | per-message | 125 | estimate | no: BatchPublish on or isolated retry, and the client's hand-over is pendi | added-by-reviewer | KafkaDekafOutboxPublisher.PublishBatchAsync / Appe | PoolingAsyncValueTaskMethodBuilder StateMachineBox<AppendedA |
+| 38 | IN-32 | EF Core | per-message | 123 | tick-weight estimate (median of usable arms) | no: EF repository, every delivery or group | confirmed | EFCoreInboxRepository<T>.BeginProcessingAsync | EF RelationalTransaction + EF async boxes + diagnostics even |
+| 39 | TO-14 | NATS | per-message | 104 | estimate | yes | confirmed | Task.WaitAsync(TimeSpan, CancellationToken) inside | Task.CancellationPromise<VoidTaskResult> + TimerQueueTimer ( |
+| 40 | IN-35 | EF Core | per-message | 100 | estimate | no: EF repository, every session | confirmed | EFCoreInboxRepository<T>.ProcessingSession.Dispose | EF async boxes and diagnostics event data |
+| 41 | TO-16 | NATS | per-message | 100 | estimate | yes | uncertain | NatsReadProtocolProcessor.ParseMessageHeader (NATS | string |
+| 42 | IN-19 | Npgsql inbox | per-message | 91 | tick-weight estimate (median of usable arms) | no: always (first delivery and duplicate) | confirmed | NpgsqlInboxRepository.BeginProcessingAsync | NpgsqlConnection |
+| 43 | ST-01 | store | per-row | 90 | tick-weight estimate (median of usable arms) | no: only refills that suspend. The estimate of 85-100 B per message holds  | corrected | NpgsqlOutboxStore.ReadBatchAsync | AsyncStateMachineBox<int, NpgsqlReadBuffer.ColumnStream.<Rea |
 | 44 | TO-24 | MassTransit | per-message | 88 | estimate | no: only rows with a stored, valid traceparent (the same helper is also re | confirmed | TraceParentUtf8.TryParse (called from MassTransitO | string (32 chars) + string (16 chars) |
-| 45 | KF-05 | Kafka (Confluent) | per-message | 87 | tick-weight estimate (median of arms) | yes | confirmed | KafkaDeliveryWaiter.Report | boxed Confluent.Kafka.Impl.rd_kafka_message |
+| 45 | KF-05 | Kafka (Confluent) | per-message | 87 | tick-weight estimate (median of usable arms) | yes | confirmed | KafkaDeliveryWaiter.Report | boxed Confluent.Kafka.Impl.rd_kafka_message |
+<!-- end RANK-thirdparty -->
 
 ### Required allocations
 
+<!-- table RANK-required -->
 | # | Id | Applies to | Frequency | B/msg at batch 100 | Basis | Default options | Verdict | Member | Type |
 |---|---|---|---|---|---|---|---|---|---|
 | 1 | SE-07 | MassTransit | per-message | 16,448 | estimate + payload length | no: MassTransit publisher only, every format: JSON, MessagePack, MemoryPac | confirmed | MassTransitOutboxPublisher.PublishAsync | message object graph (plus a box when the message type is a  |
@@ -460,6 +489,7 @@ IN-34 is part of the IN-33 estimate, and AM-22 is part of AM-18.
 | 11 | TO-30 | Wolverine | per-message | 24 | estimate + payload length | yes | confirmed | WolverineOutboxPublisher.SendRaw | byte[] |
 | 12 | WE-08 | EF Core | per-message | 24 | estimate + payload length | no: always (interceptor uses Serialize(object, Type); unit of work uses Se | confirmed | OutboxSaveChangesInterceptor.AddPendingMessages /  | byte[] |
 | 13 | IW-R02 | MassTransit | per-message | 0 | estimate + payload length | no: Every message sent through the MassTransit publisher. | added-by-reviewer | MassTransitOutboxPublisher.PublishAsync | deserialized message object graph |
+<!-- end RANK-required -->
 
 ### Idle cost: per poll and per wake (not per message)
 
@@ -477,6 +507,7 @@ The GetBacklogAsync items (the G1-* entries) are per poll only every 5 s, so the
 
 None of these was measurable in the e2e runs, which were never idle. The small per-message figures in the tick estimate column are the busy-time share.
 
+<!-- table IDLE -->
 | Id | Owner | Applies to | Frequency | Bytes each (estimate) | Tick estimate B/msg | Member | Type |
 |---|---|---|---|---|---|---|---|
 | G1-R01 | third-party | store | per-poll | 1536 |  | NpgsqlOutboxStore.GetBacklogAsync | formatted log string (about 1.5 KB for 750 UTF-16 chars) + p |
@@ -494,15 +525,15 @@ None of these was measurable in the e2e runs, which were never idle. The small p
 | G1-04 | library | store | per-poll | 300 |  | NpgsqlOutboxStore.GetBacklogAsync | PoolingAsyncValueTaskMethodBuilder<OutboxBacklog>.StateMachi |
 | PE-03 | runtime | store | per-poll | 275 |  | OutboxDispatcher.DispatchAsync (+ NpgsqlOutboxStor | PoolingAsyncValueTaskMethodBuilder StateMachineBox<TStateMac |
 | DL-05 | runtime | dispatcher | per-wake | 264 | 0.9 | OutboxBackgroundService.ExecuteAsync | PoolingAsyncValueTaskMethodBuilder StateMachineBox<...> for  |
-| ST-04 | third-party | store | per-poll | 250 | 3.1 | NpgsqlOutboxStore.ReadBatchAsync | AsyncStateMachineBox<NpgsqlDataReader, NpgsqlCommand.<Execut |
+| ST-04 | third-party | store | per-poll | 250 | 4.5 | NpgsqlOutboxStore.ReadBatchAsync | AsyncStateMachineBox<NpgsqlDataReader, NpgsqlCommand.<Execut |
 | RQ-05 | third-party | RabbitMQ | per-wake | 230 |  | RabbitMQ.Client.Impl.InboundFrame.ReadFromPipeAsyn | AsyncStateMachineBox<ReadFromPipeAsync> (non-pooled async Va |
 | ST-21 | third-party | dispatcher | per-wake | 225 |  | NpgsqlWalOutboxNotifier.WatchAsync | Npgsql read boxes (ReadMessageLong, ReadAsyncLong); message  |
 | PE-02 | third-party | store | per-poll | 200 |  | NpgsqlOutboxStore.OpenAsync / ReadBatchAsync | NpgsqlConnection + Npgsql internal async state-machine boxes |
 | G1-06 | third-party | store | per-poll | 180 |  | NpgsqlOutboxStore.OpenAsync | NpgsqlConnection |
 | DL-03 | runtime | dispatcher | per-wake | 176 | 0.9 | OutboxPipeline.Drain.StartLanes | PoolingAsyncValueTaskMethodBuilder.StateMachineBox<Drain.<Ru |
-| ST-02 | third-party | store | per-poll | 175 | 4.4 | NpgsqlOutboxStore.OpenAsync | Npgsql.NpgsqlConnection |
+| ST-02 | third-party | store | per-poll | 175 | 5.8 | NpgsqlOutboxStore.OpenAsync | Npgsql.NpgsqlConnection |
 | G1-03 | library | dispatcher | per-poll | 168 |  | OutboxBackgroundService.RefreshOldestPendingAgeAsy | PoolingAsyncValueTaskMethodBuilder.StateMachineBox<RefreshOl |
-| ST-05 | third-party | store | per-poll | 150 | 5.7 | NpgsqlOutboxStore.ReadBatchAsync | AsyncStateMachineBox<bool, NpgsqlDataReader.<NextResult>d__5 |
+| ST-05 | third-party | store | per-poll | 150 | 6.1 | NpgsqlOutboxStore.ReadBatchAsync | AsyncStateMachineBox<bool, NpgsqlDataReader.<NextResult>d__5 |
 | ST-08 | third-party | store | per-poll | 150 | 4.1 | NpgsqlOutboxReadBatch.EndAsync | AsyncStateMachineBox<VoidTaskResult, NpgsqlTransaction.<Disp |
 | PE-01 | library | store | per-poll | 144 |  | NpgsqlOutboxReadBatch.EndInBackgroundAsync | AsyncStateMachineBox<EndInBackgroundAsync> (Task<VoidTaskRes |
 | ST-09 | library | store | per-poll | 140 | 1.8 | NpgsqlOutboxReadBatch.EndInBackgroundAsync | AsyncStateMachineBox<VoidTaskResult, NpgsqlOutboxReadBatch.< |
@@ -517,10 +548,12 @@ None of these was measurable in the e2e runs, which were never idle. The small p
 | ST-18 | third-party | dispatcher | per-wake | 40 |  | NpgsqlOutboxNotifier.ListenAsync | AsyncStateMachineBox<bool, NpgsqlConnector.Wait> + read boxe |
 | ST-03 | third-party | store | per-poll | 32 | 0.9 | NpgsqlOutboxStore.ReadBatchAsync | Npgsql.NpgsqlConnection+<>c__DisplayClass167_0 |
 | G1-11 | third-party | store | per-poll | 32 |  | NpgsqlOutboxStore.GetBacklogAsync | string x2 |
+<!-- end IDLE -->
 
 
 ### Error paths (top 30)
 
+<!-- table ERROR -->
 | Id | Owner | Applies to | Frequency | Bytes each (estimate) | Tick estimate B/msg | Member | Type |
 |---|---|---|---|---|---|---|---|
 | DB-17 | library | core | error-path | 4120 |  | OutboxErrorText.ForStorage | string |
@@ -553,9 +586,11 @@ None of these was measurable in the e2e runs, which were never idle. The small p
 | IW-30 | library | Kafka (Dekaf) | error-path | 380 |  | KafkaDekafDeliveryWaiter.Arm | Headers + Header[6] + 2 x byte[36] |
 | IN-22 | third-party | Npgsql inbox | error-path (per failed message) | 350 |  | NpgsqlInboxRepository.EndDuplicateAsync | Npgsql Rollback and ExecuteInternalCommand state-machine box |
 | IW-27 | library | RabbitMQ | error-path | 275 |  | RabbitMqOutboxPublisher.StillMissing | string (interpolated) |
+<!-- end ERROR -->
 
 ### Periodic and per-connection items (top 30, not per message)
 
+<!-- table PERIODIC -->
 | Id | Owner | Applies to | Frequency | Bytes each (estimate) | Tick estimate B/msg | Member | Type |
 |---|---|---|---|---|---|---|---|
 | G1-13 | third-party | store | per-connection | 30720 |  | NpgsqlOutboxStore.OpenAsync | NpgsqlConnector, 8 KB read and write buffers, Socket/Network |
@@ -588,6 +623,7 @@ None of these was measurable in the e2e runs, which were never idle. The small p
 | G2-33 | third-party | core | per-period | 325 |  | OutboxCleanupService.CleanupAsync | string + boxed Int32 x5 (provider-dependent) |
 | RQ-13 | library | RabbitMQ | per-connection | 300 |  | RabbitMqConfirmedChannel..ctor / Options / RabbitM | objects, delegates |
 | G2-19 | library | store | per-period | 280 |  | OutboxPartitioning.InPrologueAsync | ArraySelectIterator<string,string> + string per table + stri |
+<!-- end PERIODIC -->
 
 ## Gaps the scope review named
 
@@ -621,6 +657,7 @@ None of these paths ran in a way the e2e traces could separate: the cleanup runs
 - `inventory.json`: the merged inventory (this reconciliation's step 1 to 3 output).
 - `static/fable-verify_<area>.json` for write-efcore, write-npgsql, dispatch-loop, dispatch-batch, transport-amqp10, transport-kafka, inbox and gap-1: the review verdicts, saved as given.
 - `static/merged_<area>.json` for store-npgsql, gap-2 and gap-3: the already merged areas, saved as given.
-- `reconcile-scripts/`: `merge.py` (merge and dedupe; run from the folder, it writes `inventory_raw.json` beside itself), `sites.py` (owner, caller and stage per stack, with raw weights and the windows of `review/windows.csv`), `match.py` (stack-to-id rules, weight check, normalization), `reconcile.py` (measurements, corrections, contradictions, ranking, tables, and `inventory.json`). Run them in that order with the data folder as the argument, in a scratch copy of this folder, because the intermediate files land beside the scripts.
-- `reconcile-scripts/test_ledger.py`: checks of the stage, ownership, window and weight rules. Run it with `python test_ledger.py`; it needs no scratch copy.
+- `reconcile-scripts/`: `merge.py` (merge and dedupe in a fixed file order), `sites.py` (owner, caller and stage per stack, with raw weights and the windows of `review/windows.csv`), `match.py` (stack-to-id rules, weight check, normalization), `reconcile.py` (measurements, corrections, contradictions, ranking, `inventory.json`, and the tables of this file). Run them in that order from any folder, with the data folder as the first argument. The intermediate files `inventory_raw.json`, `sites.json`, `match.json`, `tables.md` and `rank.json` land beside the scripts, or in the folder given as the second argument. They are not committed.
+- **Tables of this file.** `reconcile.py` writes `tables.md` and then replaces the lines between each pair of `table` and `end` comments here. The text around them, including the headline table, is written by hand and does not change by itself.
+- `reconcile-scripts/test_ledger.py`: checks of the stage, ownership, window and weight rules, of the file order, of the diagnostic windows, and that a rebuild gives the committed files. Run it with `python test_ledger.py`; it needs no scratch copy.
 - `review/`: the audit of the original rules, the window table, the direct probes and their results.

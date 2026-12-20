@@ -1,9 +1,10 @@
-"""Checks of sites.py and match.py. Plain asserts, no framework: python test_ledger.py
+"""Checks of merge.py, sites.py, match.py and reconcile.py. Plain asserts, no framework: python test_ledger.py
 
 The synthetic cases run both scripts on a small data folder in a temporary directory. The replay
 case runs them on the archived stacks and compares raw weights with review/diagnostics.csv, which audit.py computes itself.
+The rebuild cases run the whole pipeline in a temporary directory and compare it with the committed files.
 """
-import csv, json, os, shutil, subprocess, sys, tempfile
+import csv, json, os, re, shutil, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.dirname(HERE)
@@ -37,12 +38,16 @@ STACKS = {
 FIELDS = 'arm,window_status,ticks,weights,counter,produced,dispatched,consumed'.split(',')
 
 
-def run(data, cwd):
+def python(*args):
+    p = subprocess.run([sys.executable, '-B', *args], capture_output=True, text=True)
+    if p.returncode:
+        raise RuntimeError(p.stderr)
+
+
+def run(data, work):
     for script in ('sites.py', 'match.py'):
-        p = subprocess.run([sys.executable, '-B', os.path.join(HERE, script), data], cwd=cwd, capture_output=True, text=True)
-        if p.returncode:
-            raise RuntimeError(p.stderr)
-    with open(os.path.join(cwd, 'match.json'), encoding='utf-8') as f:
+        python(os.path.join(HERE, script), data, work)
+    with open(os.path.join(work, 'match.json'), encoding='utf-8') as f:
         return json.load(f)
 
 
@@ -156,6 +161,59 @@ def test_replay_agrees_with_the_audit():
             assert pick(arm, linked=True, stage='write')[k] == (get(name, 'legacy-linked-write')[k] - get(name, 'EF-commit-originally-write')[k]
                                                                 + get(name, 'resize-3rd-party<-harness')[k]), name
     close(round(pick(result['rabbit-ef'], id='IN-33')[2], 2), 10524.42)
+
+
+def text(*path):
+    with open(os.path.join(*path), encoding='utf-8') as f:  # universal newlines: a Windows checkout has CRLF
+        return f.read()
+
+
+def rebuild(data, work):
+    """reconcile.py on a data folder that only holds what it reads; returns the tables by name."""
+    os.makedirs(os.path.join(data, 'review'), exist_ok=True)
+    shutil.copy(os.path.join(DATA, 'review', 'process.csv'), os.path.join(data, 'review'))
+    shutil.copy(os.path.join(DATA, 'reconcile.md'), data)
+    python(os.path.join(HERE, 'reconcile.py'), data, work)
+    return dict(s.split('\n', 1) for s in re.split(r'^### ', text(work, 'tables.md'), flags=re.M)[1:])
+
+
+def test_merge_ignores_the_file_order():
+    shuffled = ("import glob, random, runpy, sys; listed = glob.glob; seed = random.Random(int(sys.argv.pop(1)))\n"
+                "glob.glob = lambda *a, **k: (lambda x: seed.sample(x, len(x)))(sorted(listed(*a, **k)))\n"
+                "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')")
+    results = set()
+    for seed in range(5):
+        with tempfile.TemporaryDirectory() as d:
+            python('-c', shuffled, str(seed), os.path.join(HERE, 'merge.py'), DATA, d)
+            results.add(text(d, 'inventory_raw.json'))
+    assert len(results) == 1, f'{len(results)} different inventories'
+    merged = {e['id']: e for e in json.loads(results.pop())['entries']}
+    assert merged['DL-09']['frequency'] == 'per-period'
+    assert [(x['id'], x['frequency']) for x in merged['DL-09']['duplicates']] == [('G1-02', 'per-poll')]  # the conflict stays visible
+
+
+def test_rebuild_gives_the_committed_files_and_diagnostics_do_not_rank():
+    with tempfile.TemporaryDirectory() as data, tempfile.TemporaryDirectory() as work:
+        python(os.path.join(HERE, 'merge.py'), DATA, work)
+        windows = run(DATA, work)
+        before = rebuild(data, work)
+        for name in ('inventory.json', 'reconcile.md'):
+            assert text(data, name) == text(DATA, name), f'{name} is not what the scripts build'
+        assert re.search(r'^\| rabbit-ef \| usable \| inbox \| not modelled \|', before['RECON'], re.M)
+
+        diagnostic = [a for a in windows if windows[a]['window']['status'] == 'diagnostic']
+        assert diagnostic == ['amqp10', 'rabbit'], diagnostic
+        for arm in diagnostic:
+            for row in windows[arm]['rows']:
+                if row['bytesPerMessage'] is not None:
+                    row['bytesPerMessage'] *= 10
+        with open(os.path.join(work, 'match.json'), 'w', encoding='utf-8') as f:
+            json.dump(windows, f)
+        after = rebuild(data, work)
+        changed = {name for name in before if before[name] != after[name]}
+        assert changed == {'RECON-diagnostic', 'PERID'}, changed
+        column = lambda t, n: [r.split(' | ')[n] for r in t.splitlines() if r.startswith('| ')]
+        assert column(before['PERID'], 4) == column(after['PERID'], 4)  # only the diagnostic column moved
 
 
 if __name__ == '__main__':

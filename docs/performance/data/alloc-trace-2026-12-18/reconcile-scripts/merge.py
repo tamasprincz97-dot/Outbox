@@ -1,10 +1,15 @@
 """Merge static traces, fable verdicts and merged areas into one inventory (step 1).
 
-usage: python merge.py <data dir>   writes <data dir>/inventory.json and rec/inventory_raw.json (pre-measurement)
+usage: python merge.py <data dir> [work dir]   writes inventory_raw.json (pre-measurement) to the work dir, by default this folder
+
+Two areas can report the same file, line and allocation type. The first entry wins, and the areas are read in a fixed order:
+the already merged areas (merged_*.json), then the traces (trace_*.json), each by file name. The other entry stays under
+`duplicates` with its own verdict, frequency and bytes; reconcile.py lists the pairs whose frequencies differ.
 """
 import glob, json, os, re, sys
 
 D = sys.argv[1]
+W = sys.argv[2] if len(sys.argv) > 2 else os.path.dirname(os.path.abspath(__file__))
 S = os.path.join(D, 'static')
 load = lambda p: json.load(open(p, encoding='utf-8'))
 
@@ -23,7 +28,7 @@ def add(f, area, verdict, reason, source):
 
 
 merged_areas = {}
-for p in glob.glob(os.path.join(S, 'merged_*.json')):
+for p in sorted(glob.glob(os.path.join(S, 'merged_*.json'))):  # glob order depends on the file system
     m = load(p)
     merged_areas[m['area']] = m
     for f in m['findings']:
@@ -32,7 +37,7 @@ for p in glob.glob(os.path.join(S, 'merged_*.json')):
     for r in m.get('refuted', []):
         refuted.append(dict(r, area=m['area']))
 
-for p in glob.glob(os.path.join(S, 'trace_*.json')):
+for p in sorted(glob.glob(os.path.join(S, 'trace_*.json'))):
     area = os.path.basename(p)[6:-5]
     if area in merged_areas:
         continue
@@ -66,7 +71,8 @@ for e in entries:
             if a not in o['areas']:
                 o['areas'].append(a)
         o['ids'] += [i for i in e['ids'] if i not in o['ids']]
-        o.setdefault('duplicates', []).append({'id': e['id'], 'area': e['areas'][0], 'verdict': e['verdict'], 'bytesEach': e.get('bytesEach')})
+        o.setdefault('duplicates', []).append({'id': e['id'], 'area': e['areas'][0], 'verdict': e['verdict'],
+                                               'frequency': e.get('frequency'), 'bytesEach': e.get('bytesEach')})
         continue
     byk[k] = e
     out.append(e)
@@ -106,5 +112,5 @@ for e in out:
     e['bytesEstimate'] = estimate2(t)
     e['measured'] = None
 
-json.dump({'entries': out, 'refuted': refuted}, open(os.path.join(os.path.dirname(__file__), 'inventory_raw.json'), 'w', encoding='utf-8'), indent=1)
+json.dump({'entries': out, 'refuted': refuted}, open(os.path.join(W, 'inventory_raw.json'), 'w', encoding='utf-8'), indent=1)
 print(len(entries), 'findings ->', len(out), 'after dedupe;', len(refuted), 'refuted;', sum(1 for e in out if e['bytesEstimate'] is None), 'without a byte figure')

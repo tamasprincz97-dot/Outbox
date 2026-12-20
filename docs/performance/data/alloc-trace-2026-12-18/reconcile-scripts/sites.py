@@ -1,6 +1,6 @@
-"""Step 1b: attribute every sampled stack of every arm. Writes sites.json (raw tick weights and tick counts, no scaling).
+"""Step 1b: attribute every sampled stack of every arm. Raw tick weights and tick counts, no scaling.
 
-usage: python sites.py <data dir>
+usage: python sites.py <data dir> [work dir]   writes sites.json to the work dir, by default this folder
 
 Window counts and window status come from review/windows.csv. The stage is decided from the full stack, before anything is
 divided. analyze.py's owner and path rules apply, with two corrections:
@@ -46,7 +46,7 @@ def attribute(A, frames):
     return stage, owner, site, A.short(caller), A.short(library)
 
 
-def main(data):
+def main(data, work=os.path.dirname(os.path.abspath(__file__))):
     sys.path.insert(0, os.path.join(data, 'e2e', 'scripts'))
     import analyze as A
     out = {}
@@ -71,8 +71,8 @@ def main(data):
         out[arm] = dict(window=window, rows=[
             dict(zip(('stage', 'owner', 'site', 'caller', 'library', 'type'), k), weight=w, ticks=ticks[k])
             for k, w in sorted(weights.items(), key=lambda kv: (-kv[1], kv[0]))])
-    json.dump(out, open('sites.json', 'w'), indent=0)
+    json.dump(out, open(os.path.join(work, 'sites.json'), 'w'), indent=0)
 
 
 if __name__ == '__main__':
-    main(sys.argv[1])
+    main(*sys.argv[1:])

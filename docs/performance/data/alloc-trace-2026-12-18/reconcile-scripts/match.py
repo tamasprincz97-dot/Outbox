@@ -1,6 +1,6 @@
 """Steps 2-3: map every sampled e2e allocation stack to an inventory id, per arm and stage, then normalize once.
 
-usage: python match.py <data dir>   reads sites.json (from sites.py), writes match.json
+usage: python match.py <data dir> [work dir]   reads sites.json (from sites.py) and writes match.json in the work dir, by default this folder
 Each rule: (inventory id, stage, Princz frame regex, type regex, first non-BCL site regex). First match wins.
 Rules match on the raw rows, so a row keeps its tick weight and tick count whatever happens to it. Every row lands in one bucket:
   matched      caused by the library, or a transport/Npgsql loop without a managed caller, and mapped to an inventory id
@@ -9,7 +9,7 @@ Rules match on the raw rows, so a row keeps its tick weight and tick count whate
 The weights of the three buckets add up to the window's total weight, which is asserted per arm. `linked` is False for a
 stack without a managed caller. per_message is the only place where a weight becomes bytes per message.
 """
-import json, re
+import json, os, re, sys
 
 R = [
     # store read path (dispatch)
@@ -151,8 +151,9 @@ def ledger(window, rows):
 
 
 if __name__ == '__main__':
-    res = {arm: ledger(a['window'], a['rows']) for arm, a in json.load(open('sites.json')).items()}
-    json.dump(res, open('match.json', 'w'), indent=0)
+    W = sys.argv[2] if len(sys.argv) > 2 else os.path.dirname(os.path.abspath(__file__))
+    res = {arm: ledger(a['window'], a['rows']) for arm, a in json.load(open(os.path.join(W, 'sites.json'))).items()}
+    json.dump(res, open(os.path.join(W, 'match.json'), 'w'), indent=0)
     for arm, r in res.items():
         print(f"{arm} ({r['window']['status']}) weight {r['window']['weight']:,} =", ' + '.join(f'{v:,} {b}' for b, v in r['buckets'].items()))
         for x in r['rows']:

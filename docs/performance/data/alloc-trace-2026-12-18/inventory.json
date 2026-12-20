@@ -1492,7 +1492,7 @@
   },
   "contradiction": {
    "claim": "Store totals text (merged store-npgsql): \"roughly 3 boxes x 150 B per 8 KB of rows read, so about 55 B per KB of payload\" (440 B per message at 8 KB).",
-   "measured": "e2e tick-weight estimates: 73-110 B per message at 8 KB bodies, 89-103 B at 4 KB, about 1 B at 512 B.",
+   "measured": "e2e tick-weight estimates: 73-97 B per message at 8 KB bodies, 89-103 B at 4 KB, about 1 B at 512 B.",
    "rightSide": "measurement (and the corrected per-message figure of 85-100 B)",
    "why": "Only refills that wait for the socket allocate, and the estimate does not grow with the body between 4 and 8 KB. It holds for full batches of 100 only."
   }
@@ -4584,6 +4584,7 @@
     "id": "G1-02",
     "area": "gap-1",
     "verdict": "confirmed",
+    "frequency": "per-poll",
     "bytesEach": "about 96 B"
    }
   ],
@@ -4684,6 +4685,7 @@
     "id": "G1-05",
     "area": "gap-1",
     "verdict": "confirmed",
+    "frequency": "per-poll",
     "bytesEach": "32 B"
    }
   ],
@@ -7934,6 +7936,7 @@
     "id": "AM-11",
     "area": "transport-amqp10",
     "verdict": "confirmed",
+    "frequency": "per-message",
     "bytesEach": "136 B"
    }
   ],
@@ -8304,6 +8307,7 @@
     "id": "RQ-09",
     "area": "transport-rabbitmq",
     "verdict": "confirmed",
+    "frequency": "per-message",
     "bytesEach": "24 + length (about 80-88 for a ~60-byte value)"
    }
   ],
@@ -8584,6 +8588,7 @@
     "id": "SE-17",
     "area": "serializers",
     "verdict": "confirmed",
+    "frequency": "per-connection",
     "bytesEach": "24 B + next power of two at least max(envelope length, 256)"
    }
   ],
@@ -8624,6 +8629,7 @@
     "id": "KF-R01",
     "area": "transport-kafka",
     "verdict": "added-by-reviewer",
+    "frequency": "per-message",
     "bytesEach": "24 B + length rounded up to 8 (80 B at 55 B)"
    }
   ],
@@ -15618,6 +15624,7 @@
     "id": "WN-20",
     "area": "write-npgsql",
     "verdict": "confirmed",
+    "frequency": "per-save",
     "bytesEach": "about 136 B"
    }
   ],

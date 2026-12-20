@@ -1,20 +1,25 @@
-"""Steps 2-4: attach measurements, apply the review's corrections, mark contradictions, rank, write inventory.json and tables.md.
+"""Steps 2-4: attach measurements, apply the review's corrections, mark contradictions, rank, write inventory.json and the tables of reconcile.md.
 
-usage: python reconcile.py <data dir>   (after merge.py, sites.py, match.py)
+usage: python reconcile.py <data dir> [work dir]   (after merge.py, sites.py, match.py with the same arguments)
+
+tables.md and rank.json go to the work dir, by default this folder. Each table of tables.md then replaces the lines between
+its `<!-- table NAME -->` and `<!-- end NAME -->` markers in <data dir>/reconcile.md. The text around the markers is written by hand.
+Only usable windows enter the medians, ranges and rankings. Diagnostic windows have their own table and column.
 """
 import collections, csv, json, os, re, statistics, sys
 
 D = sys.argv[1]
-H = os.path.dirname(os.path.abspath(__file__))
-inv = json.load(open(os.path.join(H, 'inventory_raw.json'), encoding='utf-8'))
+W = sys.argv[2] if len(sys.argv) > 2 else os.path.dirname(os.path.abspath(__file__))
+inv = json.load(open(os.path.join(W, 'inventory_raw.json'), encoding='utf-8'))
 E, refuted = inv['entries'], inv['refuted']
 byid = {}
 for e in E:
     for i in e['ids']:
         byid[i] = e
-match = json.load(open(os.path.join(H, 'match.json'), encoding='utf-8'))
+match = json.load(open(os.path.join(W, 'match.json'), encoding='utf-8'))
 
 ARMS = ['rabbit', 'rabbit-copy', 'rabbit-msgpack', 'rabbit-b512', 'rabbit-ef', 'amqp10', 'amqp10-rerun', 'kafka', 'dekaf', 'jetstream']
+USABLE = [a for a in ARMS if match[a]['window']['status'] == 'usable']
 with open(os.path.join(D, 'review', 'process.csv'), encoding='utf-8', newline='') as f:
     PAYLOAD = {x['arm']: int(x['body']) for x in csv.DictReader(f)}
 PAYLOAD.update({'rabbit': 8192, 'amqp10': 8192})  # exit 134, so not in process.csv; same body as their repeats
@@ -31,8 +36,8 @@ def total(arm, stage, *, i=None, bucket=None, owner=None, linked=True):
 
 
 def span(i, stage, *arms):
-    """'low-high' of an id's estimate over the named arms (default: every arm that sampled it)."""
-    v = [x for x in (total(a, stage, i=i) for a in arms or ARMS) if x]
+    """'low-high' of an id's estimate over the usable arms among the named ones (default: every usable arm that sampled it)."""
+    v = [x for x in (total(a, stage, i=i) for a in arms or USABLE if a in USABLE) if x]
     lo, hi = f'{min(v):,.0f}', f'{max(v):,.0f}'
     return lo if lo == hi else f'{lo}-{hi}'
 
@@ -214,6 +219,9 @@ MODEL = {
     'dispatch:amqp10': STORE + ['AM-01', 'AM-02', 'AM-03', 'AM-04', 'AM-07', 'AM-09', 'AM-14', 'AM-15', 'AM-16', 'AM-17', 'AM-18', 'AM-19', 'AM-20', 'AM-21', 'AM-22', 'AM-23'],
     'dispatch:jetstream': STORE + ['TO-01', 'TO-11', 'TO-12', 'TO-13', 'TO-14', 'TO-15', 'TO-16'],
 }
+EF_INBOX = ('rabbit-ef',)  # the inbox model lists the statements of the Npgsql inbox, so it predicts nothing for these arms
+
+
 def family(arm):
     return 'rabbit' if arm.startswith('rabbit') else 'amqp10' if arm.startswith('amqp10') else arm
 
@@ -221,7 +229,8 @@ recon = []
 for arm in ARMS:
     for path in ('write', 'dispatch', 'inbox'):
         ids = MODEL['dispatch:' + family(arm)] if path == 'dispatch' else MODEL[path]
-        recon.append(dict(arm=arm, status=match[arm]['window']['status'], path=path, accounted=sum(est(i, arm) for i in ids),
+        recon.append(dict(arm=arm, status=match[arm]['window']['status'], path=path,
+                          accounted=None if path == 'inbox' and arm in EF_INBOX else sum(est(i, arm) for i in ids),
                           linked=total(arm, path), libraryOnly=total(arm, path, owner='library'),
                           matched=total(arm, path, bucket='matched'), unmatched=total(arm, path, bucket='unmatched'),
                           ticks=sum(x['ticks'] for x in match[arm]['rows'] if x['stage'] == path and x['linked'])))
@@ -280,10 +289,10 @@ OPTIN = re.compile(r'\bonly\b|tracing|listener|StrictContentLeases|strict lease|
 ALL = E + list(new_entries.values())
 
 def measured_bpm(e):
-    """Median over the arms of the tick-weight estimate; rows with and without a managed caller add up within an arm."""
+    """Median over the arms with a usable window of the tick-weight estimate; rows with and without a managed caller add up within an arm."""
     arms = collections.Counter()
     for m in e.get('measured') or []:
-        if m.get('bytesPerMessage') is not None:
+        if m.get('windowStatus') == 'usable':
             arms[m['arm']] += m['bytesPerMessage']
     return statistics.median(arms.values()) if arms else None
 
@@ -331,7 +340,7 @@ for e in ALL:
         direct = DIRECT.get(e['ids'][0])
         tick = row['measured'] is not None
         row['bpm'] = round(direct[0] if direct else row['measured'] if tick else (est_ or 0) / div, 1)
-        row['basis'] = (direct[1] if direct else 'tick-weight estimate (median of arms)' if tick else
+        row['basis'] = (direct[1] if direct else 'tick-weight estimate (median of usable arms)' if tick else
                         'estimate + payload length' if e.get('payloadSized') else f'estimate / {div}' if div > 1 else 'estimate')
         rank.append(row)
     elif f in ('per-poll', 'per-wake'):
@@ -353,7 +362,7 @@ for e in ALL:
     out.append(e)
 for r in refuted:
     out.append(dict(r, ids=[r['id']], verdict='refuted', inInventory=False))
-json.dump(out, open(os.path.join(D, 'inventory.json'), 'w', encoding='utf-8'), indent=1, ensure_ascii=False)
+json.dump(out, open(os.path.join(D, 'inventory.json'), 'w', encoding='utf-8', newline='\n'), indent=1, ensure_ascii=False)
 
 # ---- tables for reconcile.md ----
 L = []
@@ -373,20 +382,27 @@ t(['Arm', 'Window', 'Total weight', 'Matched, library', 'Matched, no managed cal
     weight(a, 'unmatched', True), weight(a, 'unmatched', False), weight(a, 'not-library')) for a in ARMS])
 
 num = lambda v, n=2: '-' if v is None else f'{v:,.{n}f}'
-L.append('### RECON')
-t(['Arm', 'Window', 'Path', 'Inventory predicts (B/msg)', 'Library-linked, tick estimate (B/msg)', 'Of it, library frame first', 'Matched to ids', 'Not matched', 'Ticks'],
-  [(r['arm'], r['status'], r['path'], num(r['accounted'], 0), num(r['linked']), num(r['libraryOnly']), num(r['matched']), num(r['unmatched']), r['ticks']) for r in recon])
+for name, rows in (('RECON', [r for r in recon if r['status'] != 'diagnostic']), ('RECON-diagnostic', [r for r in recon if r['status'] == 'diagnostic'])):
+    L.append('### ' + name)
+    t(['Arm', 'Window', 'Path', 'Inventory predicts (B/msg)', 'Library-linked, tick estimate (B/msg)', 'Of it, library frame first', 'Matched to ids', 'Not matched', 'Ticks'],
+      [(r['arm'], r['status'], r['path'], 'not modelled' if r['accounted'] is None else num(r['accounted'], 0), num(r['linked']), num(r['libraryOnly']),
+        num(r['matched']), num(r['unmatched']), r['ticks']) for r in rows])
 
 L.append('### PERID')
 rows = []
-for i in sorted(meas, key=lambda x: (-max(m.get('bytesPerMessage') or 0 for m in meas[x]), x)):
+of = lambda ms, *status: [m for m in ms if m.get('windowStatus') in status]
+for i in sorted(meas, key=lambda x: (-max((m['bytesPerMessage'] for m in of(meas[x], 'usable')), default=0), x)):
     ms = [m for m in meas[i] if 'arm' in m]
     if not ms:
         continue
     e = byid[i]
-    arms = ', '.join(f"{m['arm']} " + (f"({m['ticks']} ticks)" if m['bytesPerMessage'] is None else f"{m['bytesPerMessage']:,.0f}") for m in ms)
-    rows.append((i, e.get('owner', ''), e.get('frequency', ''), e.get('bytesEach', '')[:60], arms))
-t(['Id', 'Owner', 'Frequency', 'Inventory bytes', 'Tick-weight estimate, B/msg per arm'], rows)
+    arms = lambda ms: ', '.join(f"{m['arm']} " + (f"({m['ticks']} ticks)" if m['bytesPerMessage'] is None else f"{m['bytesPerMessage']:,.0f}") for m in ms)
+    rows.append((i, e.get('owner', ''), e.get('frequency', ''), e.get('bytesEach', '')[:60], arms(of(ms, 'usable', 'invalid')), arms(of(ms, 'diagnostic'))))
+t(['Id', 'Owner', 'Frequency', 'Inventory bytes', 'Tick-weight estimate, B/msg per arm', 'Diagnostic windows, not ranked'], rows)
+
+L.append('### DUPLICATES')
+t(['Kept', 'Frequency', 'Merged into it', 'Its frequency'],
+  [(e['ids'][0], e.get('frequency'), d['id'], d['frequency']) for e in E for d in e.get('duplicates', []) if d['frequency'] != e.get('frequency')])
 
 L.append('### MICRO')
 t(['Id', 'Report', 'Benchmark', 'Measured'], PROBES)
@@ -402,6 +418,17 @@ for name, rows_ in (('IDLE', idle), ('ERROR', err[:30]), ('PERIODIC', periodic[:
     L.append('### ' + name)
     t(['Id', 'Owner', 'Applies to', 'Frequency', 'Bytes each (estimate)', 'Tick estimate B/msg', 'Member', 'Type'],
       [(r['id'], r['owner'], r['applies'], r['frequency'], r['estimate'], '' if r['measured'] is None else round(r['measured'], 1), r['member'][:50].replace('|', '/'), r['allocType'][:60].replace('|', '/')) for r in rows_])
-open(os.path.join(H, 'tables.md'), 'w', encoding='utf-8').write('\n'.join(L))
-json.dump({'rank': rank[:60], 'recon': recon, 'contradictions': C}, open(os.path.join(H, 'rank.json'), 'w'), indent=1)
+tables = '\n'.join(L)
+open(os.path.join(W, 'tables.md'), 'w', encoding='utf-8').write(tables)
+json.dump({'rank': rank[:60], 'recon': recon, 'contradictions': C}, open(os.path.join(W, 'rank.json'), 'w'), indent=1)
+with open(os.path.join(D, 'reconcile.md'), encoding='utf-8') as f:
+    text = f.read()
+for section in re.split(r'^### ', tables, flags=re.M)[1:]:
+    name, body = section.split('\n', 1)
+    start, end = f'<!-- table {name} -->\n', f'<!-- end {name} -->\n'
+    if text.count(start) != 1 or text.count(end) != 1:
+        raise ValueError(f'reconcile.md needs one pair of markers for the table {name}')
+    text = text[:text.index(start) + len(start)] + body.strip() + '\n' + text[text.index(end):]
+with open(os.path.join(D, 'reconcile.md'), 'w', encoding='utf-8', newline='\n') as f:
+    f.write(text)
 print(len(out), 'inventory rows;', len(new_entries), 'measured-only;', len(C), 'contradictions;', len(CORRECTIONS), 'corrections;', len(rank), 'ranked;', len(idle), 'idle;', len(err), 'error;', len(periodic), 'periodic')
