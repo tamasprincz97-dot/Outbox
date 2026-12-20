@@ -8,7 +8,7 @@ public static class NatsOutboxHeaders
     /// minutes by default) and acknowledges a republish as a duplicate; after the window a republish is stored again.
     /// </summary>
     public const string MessageId = "Nats-Msg-Id";
-    /// <summary>The row's type id as invariant text.</summary>
+    /// <summary>The type name of the message's wire format when that has one, else the row's type id as invariant text.</summary>
     public const string Type = "type";
     /// <summary>The content type of the row's stored format (see <see cref="OutboxContentTypes"/>), or the configured override.</summary>
     public const string ContentType = "content-type";

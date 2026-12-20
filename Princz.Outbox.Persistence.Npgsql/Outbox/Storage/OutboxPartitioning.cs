@@ -419,7 +419,9 @@ public sealed record OutboxPartitioning
             }
 
         finish:
-            // 4. Drop what is standalone and still expired, re-attach anything else.
+            // 4. Resolve what is standalone, without another look at its upper bound. The guard table is dropped when it still
+            // holds nothing retention would keep, else re-attached. A records partition is dropped with its state twin or when
+            // that is gone, and re-attached when the twin is attached.
             if (pair.Guard is State.Attached && pair.Other is not State.Standalone) continue;
             if (await FinishAsync(connection, sql, suffix, processedBefore, failedBefore, logger, ct) is { } result)
             {

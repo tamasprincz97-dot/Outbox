@@ -24,7 +24,8 @@ namespace Princz.Outbox.Transport.RabbitMqAmqp10;
 /// where an open that fails gives only text; it gives up the separate credit of each target.
 /// <para>
 /// Each message is durable and carries message-id (the row id), subject and the annotation <c>x-basic-type</c> (the type id),
-/// creation-time (the time in the id), content-type and content-encoding from the row's stored format and encoding,
+/// creation-time (the time in the id, left out when it is past the last <see cref="DateTime"/>), content-type and
+/// content-encoding from the row's stored format and encoding,
 /// correlation-id (only for a row with a stored correlation id) and the application property <c>traceparent</c> (only for a
 /// row enqueued under a recorded Activity). An AMQP 0.9.1 reader sees the properties the AMQP 0.9.1 publisher sends.
 /// </para>
@@ -45,6 +46,13 @@ namespace Princz.Outbox.Transport.RabbitMqAmqp10;
 /// exchange deleted under its link releases one message first. The client can also refuse a send itself, with the old
 /// error of a link the broker detached: that message was not sent, so it is <see cref="OutboxPublishStatus.Interrupted"/>
 /// (<see cref="OutboxPublishStatus.Unavailable"/> when sent alone) and never charged as its own failure.
+/// </para>
+/// <para>
+/// With <c>WireFormats</c>, a registered type is sent in its MassTransit or Wolverine format. The format can replace the
+/// content type and add application properties, and its type name, when it has one, replaces the type id in the subject and
+/// <c>x-basic-type</c>. When the format names the destination, a released message (while the link is open) and a target
+/// recognized as missing, deleted or closed to the user (while the connection is open) are the message's own
+/// <see cref="OutboxPublishStatus.Failed"/>, with the format's <c>RetryMissingDestinationAfter</c>.
 /// </para>
 /// <para>
 /// A send that passed its deadline stays with the client until the broker answers it. With <c>128</c> of them on a link,

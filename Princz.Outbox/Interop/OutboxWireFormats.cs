@@ -238,7 +238,8 @@ internal sealed record OutboxWireRegistration(
         return (new OutboxHeaderWireFormat
         {
             Destination = destination,
-            // Kafka and NATS have no body change: an envelope there is refused above.
+            // Kafka and NATS send the stored body. MassTransitInterop, and on NATS every MassTransit format, is refused above;
+            // the envelope of a plain MassTransit format is for RabbitMQ only, so on Kafka it is left out here.
             TypeName = TypeName,
             Headers = headers,
             RetryMissingDestinationAfter = RetryMissingDestinationAfter,

@@ -70,7 +70,7 @@ builder.Services.AddOutboxProcessorBackgroundService();
 builder.Services.AddOutboxCleanupService();
 ```
 
-There is no default publisher: without one the host fails at startup. Register one `IOutboxSerializer`. A second registration through `AddSystemTextJsonSerializer` or `AddOutboxSerializers` throws; use `AddOutboxSerializers` to give a type its own serializer. The publisher's `Serializer` maps custom stored formats to a content type.
+There is no default publisher. Without one the host fails at startup only when its service provider is validated on build (the default in Development); otherwise it starts, dispatches nothing, and its workers log the error and try again. Register one `IOutboxSerializer`. A second registration through `AddSystemTextJsonSerializer` or `AddOutboxSerializers` throws; use `AddOutboxSerializers` to give a type its own serializer. The publisher's `Serializer` maps custom stored formats to a content type.
 
 Create and bind the receiving queues before dispatch starts: an event published before its queue is bound never reaches it. Size the dispatch connection pool for `ConcurrentBatches` plus one connection for the retry lane. The [orders worker](../samples/Orders.Worker/Program.cs) shows an EF-backed worker, routing per type, disposal and LISTEN/NOTIFY.
 

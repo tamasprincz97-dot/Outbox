@@ -278,8 +278,10 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
     /// </summary>
     /// <remarks>
     /// A channel that closes interrupts every message in flight on it, which the dispatcher republishes alone. The batch
-    /// then replaces the channel and sends the rest on the new one. At the deadline, on an outage, or when the channel
-    /// cannot be kept open, what was not sent yet stays <see cref="OutboxPublishStatus.NotSent"/> and is read again.
+    /// then replaces the channel and sends the rest on the new one. When no replacement can be opened, what was not sent yet
+    /// is an <see cref="OutboxPublishStatus.Outage"/>. At the deadline, on another outage, or when the new channel closes
+    /// before a message was sent on it, what was not sent yet keeps the result the caller set
+    /// (<see cref="OutboxPublishStatus.NotSent"/> from the dispatcher) and is read again.
     /// ponytail: a batch's in-flight messages share one channel, so a message that closes it interrupts up to
     /// <paramref name="maxInFlight"/> others, against about a quarter of that on the per-message path's four channels.
     /// Spread a batch over channels if such messages are common.

@@ -67,7 +67,8 @@ public sealed class MessagePackOutboxSerializer : IOutboxSerializer
         _legacy = legacySerializer;
     }
 
-    /// <summary>Creates the direct RabbitMQ default with pooled MessagePack/LZ4, public POCO support and JSON decoding of rows another serializer wrote.</summary>
+    /// <summary>Creates the direct RabbitMQ default: pooled MessagePack (LZ4 only with <paramref name="useLz4"/>, from
+    /// <paramref name="lz4MinBytes"/> bytes), public POCO support and JSON decoding of rows another serializer wrote.</summary>
     /// <remarks>Supply the original legacy serializer for custom JSON settings. Explicit MessagePack options, including their pool, are preserved.</remarks>
     public static MessagePackOutboxSerializer CreateRabbitMqDefault(bool useLz4 = false,
         IOutboxSerializer? legacySerializer = null, MessagePackSerializerOptions? options = null, int lz4MinBytes = DefaultLz4MinBytes,
@@ -218,7 +219,8 @@ public sealed class MessagePackOutboxSerializer : IOutboxSerializer
 /// <summary>Registration of the MessagePack serializer (Princz.Outbox.Serialization.MessagePack).</summary>
 public static class MessagePackOutboxServiceCollectionExtensions
 {
-    /// <summary>Registers the direct RabbitMQ default: MessagePack/LZ4 for public POCOs, with legacy JSON decoding.</summary>
+    /// <summary>Registers the direct RabbitMQ default: MessagePack for public POCOs (LZ4 only with <paramref name="useLz4"/>,
+    /// from <paramref name="lz4MinBytes"/> bytes), with legacy JSON decoding.</summary>
     /// <remarks>Pass the resolved serializer to the RabbitMQ publisher options as well.</remarks>
     /// <exception cref="InvalidOperationException">Another <see cref="IOutboxSerializer"/> is already registered.</exception>
     public static IServiceCollection AddRabbitMqOutboxSerializer(this IServiceCollection services,

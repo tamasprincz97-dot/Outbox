@@ -8,7 +8,9 @@ namespace Princz.Outbox;
 public enum OutboxContentFormat : short
 {
     Json = 1,
-    /// <summary>MessagePack written with the standard resolver: portable to any MessagePack reader.</summary>
+    /// <summary>MessagePack without the library's native formatters, written with the resolver of the serializer's options:
+    /// the standard one by default, the contractless one in the RabbitMQ default. A reader needs a matching resolver and
+    /// schema.</summary>
     MessagePack = 2,
     MemoryPack = 3,
     Raw = 4,

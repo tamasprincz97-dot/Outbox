@@ -26,7 +26,7 @@ The library is fifteen packages, named by what they do and then by the technolog
 
 A namespace is its package's name. The two exceptions are `Princz.Outbox.Abstractions` and `Princz.Outbox`, which share the namespace `Princz.Outbox`, and the EF migrations, which are in `Princz.Outbox.Persistence.EFCore.Migrations`. A typical host imports `Princz.Outbox` plus one namespace per package it uses, for example `Princz.Outbox.Persistence.Npgsql` and `Princz.Outbox.Transport.RabbitMq`. An assembly that only declares events references `Princz.Outbox.Abstractions` alone.
 
-Register a publisher yourself: the dispatcher has no default one. Call `AddMassTransitOutboxPublisher()`, or register a `RabbitMqOutboxPublisher` or your own `IOutboxPublisher` as a singleton. A host without a publisher fails at startup with an error that names `IOutboxPublisher`.
+Register a publisher yourself: the dispatcher has no default one. Call `AddMassTransitOutboxPublisher()`, or register a `RabbitMqOutboxPublisher` or your own `IOutboxPublisher` as a singleton. Without one, a host whose service provider is validated on build (`ValidateOnBuild`, the default in Development) fails at startup with an error that names `IOutboxPublisher`. Any other host starts, dispatches nothing, and its workers log that error and try again.
 
 ## Projects
 

@@ -66,7 +66,9 @@ public static class OutboxMessageIds
     /// <summary>
     /// Rejects an id whose time is before max(<see cref="MinTimestamp"/>, <paramref name="now"/> - <paramref name="maxAge"/>) or
     /// after <paramref name="now"/> + <paramref name="maxClockSkew"/>. A random (v4) id fails this with probability above 99%.
-    /// Every writer calls it before it stores a message; a storage of your own must do the same.
+    /// Every writer enforces this range before it stores a message; a storage of your own must do the same. Without a maximum
+    /// age a unit of work keeps the upper bound of its last clock reading and calls this only for an id outside the range it
+    /// knows, so after the clock steps backwards it still accepts ids up to the earlier bound.
     /// </summary>
     /// <exception cref="ArgumentException">The id's time is outside that range.</exception>
     public static void EnsureTimeOrdered(Guid id, DateTimeOffset now, TimeSpan maxClockSkew, TimeSpan? maxAge = null)

@@ -31,7 +31,9 @@ namespace Princz.Outbox.Transport.KafkaDekaf;
 /// <para>
 /// A publish completes when the client reports the delivery. A cancellation before that is
 /// <see cref="OutboxPublishStatus.Unavailable"/>: the record may be with the client and may still be delivered, so the
-/// dispatcher can send it again (at least once). A topic that could not be found is remembered: for a second every
+/// dispatcher can send it again (at least once). Canceled earlier, while the producer starts or while an isolated retry
+/// waits for its turn, the message was never sent and is <see cref="OutboxPublishStatus.NotSent"/>. A topic that could not
+/// be found is remembered: for a second every
 /// publish to it reports the same result at once, then one publish asks again.
 /// </para>
 /// <para>
@@ -141,9 +143,10 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
 
     /// <summary>
     /// Builds the producer without connecting. <paramref name="configure"/> sets the bootstrap servers and anything else on
-    /// Dekaf's builder (security, compression, linger, a logger factory); it runs once for each producer the publisher
-    /// builds, two at most, so it must not depend on being called once. Its choices win over the publisher's defaults
-    /// except <c>acks</c> and idempotence.
+    /// Dekaf's builder (security, compression, linger, a logger factory). It runs here and again for the producer of
+    /// <see cref="PublishAloneAsync"/>, which the first isolated retry builds: concurrent first retries can each build one
+    /// (the extra ones are disposed), and a failed build is tried again. So it must not depend on being called once. Its
+    /// choices win over the publisher's defaults except <c>acks</c> and idempotence.
     /// </summary>
     /// <exception cref="ArgumentException">The topic is empty, the content type is blank or the size limit is negative.</exception>
     /// <exception cref="InvalidOperationException">Dekaf rejects the configuration, for one with no bootstrap server or a
@@ -226,7 +229,9 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
 
     /// <summary>
     /// Sends one message and completes with the outcome of its delivery. When <paramref name="ct"/> fires before the
-    /// client has reported, the result is <see cref="OutboxPublishStatus.Unavailable"/> (the message may still arrive).
+    /// client has reported, the result is <see cref="OutboxPublishStatus.Unavailable"/> (the message may still arrive), or
+    /// <see cref="OutboxPublishStatus.NotSent"/> while the message still waited for the producer to start or, on the isolated
+    /// producer, for its turn.
     /// The client has copied the content when this call completes, so nothing reads the message's memory after it.
     /// </summary>
     /// <exception cref="OperationCanceledException"><paramref name="ct"/> was canceled before the call; nothing was sent.</exception>

@@ -29,7 +29,9 @@ public static class OutboxServiceCollectionExtensions
     /// <summary>
     /// Registers dispatch over the application's selected <see cref="IOutboxStore"/> and <see cref="IOutboxPublisher"/>.
     /// Register the publisher yourself, as a singleton: <c>AddMassTransitOutboxPublisher()</c> from Princz.Outbox.Transport.MassTransit,
-    /// a <c>RabbitMqOutboxPublisher</c> from Princz.Outbox.Transport.RabbitMq, or your own. Without one the host fails at startup.
+    /// a <c>RabbitMqOutboxPublisher</c> from Princz.Outbox.Transport.RabbitMq, or your own. Without one the host fails at startup
+    /// only when its service provider is validated on build (the default in Development). Otherwise it starts, nothing is
+    /// dispatched, and the workers log the error and try again.
     /// </summary>
     public static IServiceCollection AddOutboxDispatcher(this IServiceCollection services)
     {
