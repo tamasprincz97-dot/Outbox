@@ -2,6 +2,26 @@
 
 Changes after the `v0.1.1` tag (`aadb59a`).
 
+- Fixed (AMQP 1.0): a row whose id carries the first millisecond after year 9999 threw instead of going out without a
+  creation time, because the limit was computed as a double and rounded up. Tests: `Amqp10MessagesTests`.
+- Fixed (Split startup check): any constraint in the database named `FK_outbox_message_state_outbox_message_records_id`
+  failed the startup. The check now looks for the foreign key from `outbox_message_state` to `outbox_message_records`.
+  Tests: `OutboxPartitioningTests`.
+- Fixed (NATS): a message that failed before its send counted as an outage while the connection was not open yet. When
+  `SubjectForType` or the serializer's content type threw, or the subject was empty or had whitespace, the batch stopped
+  without charging the row. If such rows filled the first window or claim, nothing opened the connection and the rows behind
+  them were never sent. These errors are now `Failed` for their own message, also before the first connect, and an unusable subject is
+  not cached. Behaviour change: `ToSubject` in a wire format throws `ArgumentException` for a subject with whitespace
+  inside it, as the publisher's own `Subject` already did. Tests: `NatsOutboxPublisherPreparationTests`, `NatsDispatchTests`.
+- Fixed (EF Core interceptor): a swallowed nested save whose message had no usable row could lose the outer save's outbox
+  rows. When the nested save's message had an unregistered type, a throwing `CorrelationId` getter or an id that the context
+  already tracks, or failed only its second serialization, the nested save failed after it had ended the outer attempt, and
+  the outer save committed its business rows without their outbox rows, or failed. The nested save now prepares every row,
+  and checks the ids, before it ends the outer attempt, and writes the prepared rows. A message that another flow adds in
+  between waits for the next save. A save that takes over no open attempt does what it did. A limit remains: when an
+  application's `ChangeTracker` handler (`StateChanged`, `Tracking` or `Tracked`) throws while the nested save replaces the
+  rows, and that exception is swallowed, the outer save still loses its outbox rows. Tests:
+  `OutboxInterceptorLifecycleTests`.
 - Fixed (EF Core interceptor): lost outbox messages after nested saves on one context. When a save's `SavingChanges`
   started a second save, whose `SavingChanges` started a third, and the inner two failed on the database and were
   swallowed, the outer save committed its business rows without its outbox rows. Context-bound messages stayed pending
@@ -716,7 +736,7 @@ Local preview only. This preview breaks the dispatch API.
 - Breaking (logging): log categories are full type names, so they changed with the namespaces, for example `Princz.Outbox.Outbox.BackgroundService.OutboxDispatcher` is now `Princz.Outbox.OutboxDispatcher`. Update category filters in logging configuration. The meter and activity source names (`Princz.Outbox`) are unchanged.
 - Breaking (migrations): the two model snapshots name the entities by their new full names. The migration ids and the SQL they generate are unchanged, so an existing database needs nothing.
 - CI: `Outbox.Gates` compiles one harness source against the base commit's library and the head's. It imports the old and the new namespaces, and `BaseCommitNamespaces.cs` declares the old ones as empty, so it builds against a base commit from either side of the rename. Delete that file and the old imports once the base has the new namespaces.
-- Breaking: `AddOutboxDispatcher` (and so `AddOutboxServices<T>` and `AddNpgsqlOutboxServices`) no longer registers `MassTransitOutboxPublisher` when no publisher is registered. A MassTransit host calls the new `AddMassTransitOutboxPublisher()`; a publisher registered before it wins. Without any `IOutboxPublisher` the host fails at startup, when `OutboxDispatcher` is resolved, with an error that names `IOutboxPublisher`.
+- Breaking: `AddOutboxDispatcher` (and so `AddOutboxServices<T>` and `AddNpgsqlOutboxServices`) no longer registers `MassTransitOutboxPublisher` when no publisher is registered. A MassTransit host calls the new `AddMassTransitOutboxPublisher()`; a publisher registered before it wins. Without any `IOutboxPublisher`, resolving `OutboxDispatcher` fails with an error that names `IOutboxPublisher`. That stops the host at startup only when the service provider is validated on build; otherwise the host starts, dispatches nothing, and the workers log the error and try again.
 - Breaking: `IInboxProcessingSession.DbContext` is no longer an interface member, because the contracts do not reference EF Core. New in `Princz.Outbox.Persistence.EFCore`: `IEFCoreInboxProcessingSession : IInboxProcessingSession` with a non-null `DbContext`, and an extension property `DbContext` on `IInboxProcessingSession` that returns it, or null for any other session. A handler that reads `session.DbContext` compiles once it imports that namespace. An own `IInboxProcessingSession` implementation drops the member, or implements the EF interface.
 - Breaking: registration methods moved with their packages. `AddNpgsqlOutboxServices`, `AddOutboxListenNotify`, `AddOutboxWalWatcher`, `AddOutboxCompletion`, `AddOutboxStorageLayout` and `AddOutboxPartitioning` are on `NpgsqlOutboxServiceCollectionExtensions`; `AddNpgsqlInboxServices` is on `NpgsqlInboxServiceCollectionExtensions`; `AddOutboxServices<T>` is on `EFCoreOutboxServiceCollectionExtensions`; both `AddInboxServices` overloads are on `EFCoreInboxServiceCollectionExtensions`; `AddMemoryPackSerializer` is on `MemoryPackOutboxServiceCollectionExtensions`. `InboxServiceCollectionExtensions` no longer exists.
 - New: `OutboxMessageIds.GetUnixMilliseconds(id)` and `OutboxMessageIds.EnsureTimeOrdered(id, now, maxClockSkew, maxAge)` are public, so a storage or publisher outside the library can read an id's time and hold the time-ordered rule the built-in writers hold.

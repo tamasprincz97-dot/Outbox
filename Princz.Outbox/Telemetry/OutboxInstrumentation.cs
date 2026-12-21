@@ -180,7 +180,8 @@ public static class OutboxInstrumentation
             description: "Outbox rows released without a retry because this process does not know their type id.");
 
     /// <summary>
-    /// Number of outbox messages that have permanently failed (max retries exhausted).
+    /// Number of outbox messages that were dead-lettered: their attempts are used up, or the publisher rejected them, on
+    /// whichever attempt. Counted once the save that records it has succeeded.
     /// Instrument name: <c>outbox.messages_failed_permanently</c>.
     /// </summary>
     public static readonly Counter<long> MessagesFailedPermanently =
@@ -200,7 +201,8 @@ public static class OutboxInstrumentation
             description: "Inbox messages suppressed as duplicates by the database dedup marker.");
 
     /// <summary>
-    /// Duration of the inbox message handler execution in milliseconds.
+    /// Duration in milliseconds of the inbox message handler and the commit after it, one sample per attempt that claimed its
+    /// marker, also when the attempt fails. A group of messages is one attempt.
     /// Instrument name: <c>inbox.handler_duration</c>.
     /// </summary>
     public static readonly Histogram<double> InboxHandlerDuration =

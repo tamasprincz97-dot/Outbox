@@ -27,11 +27,12 @@ namespace Princz.Outbox.Transport.RabbitMqAmqp10;
 internal static class Amqp10Messages
 {
     private const string TraceParent = "traceparent";
-    // RabbitMQ turns this annotation into the 0.9.1 `type` property, so both protocols' readers find the type id.
+    // RabbitMQ turns this annotation into the 0.9.1 `type` property, so both protocols' readers find the type.
     private static readonly Symbol BasicType = new("x-basic-type");
     private static readonly Symbol DeliveryTime = new("x-opt-delivery-time");
-    // The last whole millisecond a DateTime holds, counted from the Unix epoch.
-    private static readonly long MaxUnixMilliseconds = (long)(DateTime.MaxValue - DateTime.UnixEpoch).TotalMilliseconds;
+    // The last whole millisecond a DateTime holds, counted from the Unix epoch. In whole numbers: TotalMilliseconds is a
+    // double, which rounds up to the first millisecond that does not fit.
+    private static readonly long MaxUnixMilliseconds = DateTimeOffset.MaxValue.ToUnixTimeMilliseconds();
     private static readonly Header DurableHeader = new() { Durable = true };
     // The annotations of a message with no delivery time, one per type name: the type is all they hold.
     private static readonly ConcurrentDictionary<string, MessageAnnotations> s_annotations = new(StringComparer.Ordinal);

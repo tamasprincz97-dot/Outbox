@@ -163,8 +163,9 @@ public static class NpgsqlOutboxServiceCollectionExtensions
     /// <param name="interval">Partition width. Default 1 day.</param>
     /// <param name="ahead">Intervals kept ready beyond now. Default 7.</param>
     /// <param name="runCleanupService">
-    /// False means another process runs cleanup (and with it partition maintenance) for this database; this process then
-    /// only acknowledges partitioned mode (no Critical log at startup).
+    /// False means another process runs cleanup (and with it partition maintenance) for this database, so this call does not
+    /// add the cleanup service. The startup check then does not log that nothing maintains the partitions; it still logs
+    /// Critical when the newest partition ends less than one interval ahead. Everything else this method sets still applies.
     /// </param>
     public static IServiceCollection AddOutboxPartitioning(this IServiceCollection services, TimeSpan? interval = null, int ahead = 7,
         bool runCleanupService = true)

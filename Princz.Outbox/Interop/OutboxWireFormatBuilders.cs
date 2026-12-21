@@ -112,7 +112,7 @@ public sealed class WolverineWireFormat
     /// <summary>To a Kafka topic.</summary>
     public WolverineWireFormat ToTopic(string topic) => Set(() => _destination.Topic(topic));
 
-    /// <summary>To a NATS subject.</summary>
+    /// <summary>To a NATS subject, which cannot contain whitespace.</summary>
     public WolverineWireFormat ToSubject(string subject) => Set(() => _destination.Subject(subject));
 
     /// <summary>The stored JSON with no type name or extra header, for a listener with <c>DefaultIncomingMessage&lt;T&gt;()</c>.</summary>
@@ -200,6 +200,9 @@ internal sealed class OutboxWireDestinationBuilder
     {
         OnlyOne(_subject, "NATS subject");
         _subject = OutboxWireNameRules.Name(subject, nameof(subject));
+        // The client refuses such a subject on every publish, which would charge every message of the type.
+        if (subject.AsSpan().IndexOfAny(" \t\r\n") >= 0)
+            ThrowHelper.ThrowArgumentException(nameof(subject), $"'{subject}' is not a usable NATS subject: it contains whitespace.");
     }
 
     /// <summary><paramref name="publishExchange"/> replaces the placeholder that Publish() set, once the names are final.</summary>

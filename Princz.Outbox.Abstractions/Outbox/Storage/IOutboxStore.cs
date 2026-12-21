@@ -23,6 +23,11 @@ public interface IOutboxStore
     /// one, or a retry already due; null when there is none; retries still waiting do not count), and the number of dead
     /// letters (null when the store does not count them).
     /// </summary>
+    /// <remarks>
+    /// The built-in stores read the time from message ids, not a stored write time, and look at two rows: the fresh one with
+    /// the lowest id and the retry that has been due longest. An older message among the other due retries is not seen, so
+    /// the reported age can be too low.
+    /// </remarks>
     ValueTask<OutboxBacklog> GetBacklogAsync(CancellationToken ct = default);
 }
 
@@ -92,8 +97,9 @@ public readonly record struct OutboxSavedOutcomes(int Completed, int Retried, in
 /// save (null when none was claimed).</summary>
 public readonly record struct OutboxSavedAndNext(OutboxSavedOutcomes Saved, IOutboxReadBatch? Next);
 /// <summary>A failed publish to record. <paramref name="RetryCount"/> is the row's count as read, before this failure; the store
-/// sets retry_count to it + 1 and stores <paramref name="Error"/>, which the dispatcher has cut to 2,048 characters and
-/// cleared of NUL characters and unpaired surrogates. The store holds no retry policy (the dispatcher decides): a
+/// sets retry_count to it + 1 and stores <paramref name="Error"/>, from which the dispatcher has removed NUL characters,
+/// cut it to 2,048 characters (UTF-16 code units) and replaced each surrogate left without its pair by U+FFFD. The store
+/// holds no retry policy (the dispatcher decides): a
 /// null <paramref name="RetryAfter"/> dead-letters the row, otherwise the row is due that long after the save.</summary>
 [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Auto)]
 public readonly record struct OutboxRetry(Guid Id, int RetryCount, string Error, TimeSpan? RetryAfter)

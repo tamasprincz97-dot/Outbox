@@ -13,7 +13,9 @@ public sealed class NatsOutboxPublisherOptions
     /// <summary>
     /// Optional subject per message type id, called when a message of a type id is first published. Concurrent first
     /// publishes of one type id may each call it; the first result is cached for the publisher's lifetime, so it should be
-    /// deterministic and free of side effects. Null (or no map) means <see cref="Subject"/>.
+    /// deterministic and free of side effects. Null (or no map) means <see cref="Subject"/>. When it throws, or returns an empty
+    /// subject or one with whitespace, the message is <see cref="OutboxPublishStatus.Failed"/>, also before the first connect,
+    /// and the next message of the type asks again. It is not called while the connection is reconnecting or has failed.
     /// </summary>
     public Func<int, string?>? SubjectForType { get; set; }
     /// <summary>Overrides the content type of every message, which otherwise comes from the row's stored format.</summary>
