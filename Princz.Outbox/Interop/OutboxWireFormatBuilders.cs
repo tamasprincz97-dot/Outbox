@@ -101,9 +101,11 @@ public sealed class WolverineWireFormat
     /// then dead-lettered.</summary>
     public WolverineWireFormat Publish(string? prefix = null) => Set(() =>
     {
+        // Checked first, so a refused prefix leaves the builder as it was.
+        var checkedPrefix = prefix is null ? null : OutboxWireNameRules.Name(prefix, nameof(prefix));
         _destination.Exchange("publish", "x");
         _publish = true;
-        _publishPrefix = prefix is null ? null : OutboxWireNameRules.Name(prefix, nameof(prefix));
+        _publishPrefix = checkedPrefix;
     });
 
     /// <summary>To an exchange of your choosing.</summary>
@@ -123,8 +125,8 @@ public sealed class WolverineWireFormat
     /// computed URN list.</summary>
     public WolverineWireFormat MassTransitInterop(params string[] urns) => Set(() =>
     {
-        _interop = true;
         if (urns.Length > 0) _urns = OutboxWireNameRules.Urns(urns);
+        _interop = true;
     });
 
     /// <summary>Wolverine's message type name, in place of the type's full name. Required for a nested, generic or
@@ -186,8 +188,10 @@ internal sealed class OutboxWireDestinationBuilder
     public void Exchange(string exchange, string routingKey)
     {
         OnlyOne(_exchange, "RabbitMQ destination");
-        _exchange = OutboxWireNameRules.Name(exchange, nameof(exchange));
+        // Both are checked before either is set, so a refused call leaves the builder as it was.
+        var name = OutboxWireNameRules.Name(exchange, nameof(exchange));
         _routingKey = routingKey ?? ThrowHelper.ThrowArgumentNullException<string>(nameof(routingKey));
+        _exchange = name;
     }
 
     public void Topic(string topic)
@@ -199,10 +203,12 @@ internal sealed class OutboxWireDestinationBuilder
     public void Subject(string subject)
     {
         OnlyOne(_subject, "NATS subject");
-        _subject = OutboxWireNameRules.Name(subject, nameof(subject));
+        var name = OutboxWireNameRules.Name(subject, nameof(subject));
         // The client refuses such a subject on every publish, which would charge every message of the type.
-        if (subject.AsSpan().IndexOfAny(" \t\r\n") >= 0)
+        if (name.AsSpan().IndexOfAny(" \t\r\n") >= 0)
             ThrowHelper.ThrowArgumentException(nameof(subject), $"'{subject}' is not a usable NATS subject: it contains whitespace.");
+        // Set once checked, so a refused subject leaves the builder as it was.
+        _subject = name;
     }
 
     /// <summary><paramref name="publishExchange"/> replaces the placeholder that Publish() set, once the names are final.</summary>
