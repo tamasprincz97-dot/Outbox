@@ -343,6 +343,129 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture, ITestOutputHelp
         Assert.Equal(1, calls);
     }
 
+    // A pool of one hands the failed attempt's context to the next delivery.
+    [Theory]
+    [InlineData("handler")]
+    [InlineData("canceled")]
+    [InlineData("final save")]
+    [InlineData("commit")]
+    public async Task PooledContextFactory_AfterAFailedOrCanceledAttempt_TheNextLeaseSavesOnlyItsOwnRow(string failure)
+    {
+        var services = new ServiceCollection();
+        var failCommit = new FailNextCommit();
+        services.AddPooledDbContextFactory<FirstMicroserviceDbContext>(
+            o => o.UseNpgsql(TestDbContextFactory.ConnectionString).AddInterceptors(failCommit), poolSize: 1);
+        services.AddInboxServices<FirstMicroserviceDbContext>();
+        await using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+        var id = OutboxMessageIds.New();
+        var abandonedName = $"pooled-abandoned-{id}";
+        var ownName = $"pooled-own-{id}";
+        using var cancellation = new CancellationTokenSource();
+        var existing = new Product { Name = $"pooled-existing-{id}" };
+        await using (var setup = TestDbContextFactory.CreateDbContext())
+        {
+            setup.Products.Add(existing);
+            await setup.SaveChangesAsync();
+        }
+
+        FirstMicroserviceDbContext? firstLease = null;
+        var attempt = DeliverAsync(id, async (context, ct) =>
+        {
+            firstLease = context;
+            Assert.True(context.Database.AutoSavepointsEnabled);
+            // The duplicate key fails the save that the commit runs, after the handler returned.
+            context.Products.Add(new Product { Id = failure == "final save" ? existing.Id : 0, Name = abandonedName });
+            failCommit.Armed = failure == "commit";
+            if (failure == "handler")
+                throw new InvalidOperationException("handler failed");
+            if (failure != "canceled")
+                return;
+            await cancellation.CancelAsync();
+            await Task.Delay(Timeout.Infinite, ct);
+        }, cancellation.Token);
+        if (failure == "canceled")
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => attempt);
+        else if (failure == "final save")
+            await Assert.ThrowsAsync<DbUpdateException>(() => attempt);
+        else
+            Assert.Equal($"{failure} failed", (await Assert.ThrowsAsync<InvalidOperationException>(() => attempt)).Message);
+
+        await DeliverAsync(id, (context, _) =>
+        {
+            AssertCleanLease(context);
+            context.Products.Add(new Product { Name = ownName });
+            return Task.CompletedTask;
+        });
+        // The commit turns automatic savepoints off for its own save: the lease after a commit has them on again.
+        await DeliverAsync(OutboxMessageIds.New(), (context, _) =>
+        {
+            AssertCleanLease(context);
+            return Task.CompletedTask;
+        });
+
+        await using var observer = TestDbContextFactory.CreateDbContext();
+        Assert.False(await observer.Products.AnyAsync(x => x.Name == abandonedName));
+        Assert.Equal(1, await observer.Products.CountAsync(x => x.Name == ownName));
+        Assert.Equal(1, await observer.InboxMessages.CountAsync(x => x.MessageId == id));
+
+        void AssertCleanLease(FirstMicroserviceDbContext context)
+        {
+            Assert.Same(firstLease, context);
+            Assert.Empty(context.ChangeTracker.Entries());
+            Assert.True(context.Database.AutoSavepointsEnabled);
+        }
+
+        async Task DeliverAsync(Guid messageId, Func<FirstMicroserviceDbContext, CancellationToken, Task> handler, CancellationToken ct = default)
+        {
+            await using var scope = provider.CreateAsyncScope();
+            await InboxProcessor.ProcessAsync(scope.ServiceProvider.GetRequiredService<IInboxRepository>(), messageId, 28,
+                static (run, session, token) => new ValueTask(run(Assert.IsType<FirstMicroserviceDbContext>(session.DbContext), token)),
+                handler, NullLogger.Instance, ct);
+        }
+    }
+
+    // EF Core does not reset a field the application added, so every delivery has to set it, also when it has no tenant.
+    [Fact]
+    public async Task PooledContextFactory_KeepsATenantField_UntilTheNextDeliverySetsIt()
+    {
+        var services = new ServiceCollection();
+        services.AddPooledDbContextFactory<TenantDbContext>(o => o.UseNpgsql(TestDbContextFactory.ConnectionString), poolSize: 1);
+        services.AddInboxServices<TenantDbContext>();
+        await using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+        var seen = new List<(string? OnEntry, string? Set)>();
+
+        foreach (var tenant in new[] { "A", null, "B" })
+        {
+            await using var scope = provider.CreateAsyncScope();
+            await InboxProcessor.ProcessAsync(scope.ServiceProvider.GetRequiredService<IInboxRepository>(), OutboxMessageIds.New(), 29,
+                (current, session, _) =>
+                {
+                    var context = Assert.IsType<TenantDbContext>(session.DbContext);
+                    var onEntry = context.Tenant;
+                    context.Tenant = current;
+                    seen.Add((onEntry, context.Tenant));
+                    return ValueTask.CompletedTask;
+                }, tenant, NullLogger.Instance);
+        }
+
+        Assert.Equal([(null, "A"), ("A", null), (null, "B")], seen);
+    }
+
+    // AddDbContextPool pools the scoped context only; the dedicated inbox context needs AddPooledDbContextFactory.
+    [Fact]
+    public async Task AddDbContextPool_DoesNotRegisterTheFactoryTheInboxNeeds()
+    {
+        var services = new ServiceCollection();
+        services.AddDbContextPool<FirstMicroserviceDbContext>(o => o.UseNpgsql(TestDbContextFactory.ConnectionString));
+        services.AddInboxServices<FirstMicroserviceDbContext>();
+        await using var provider = services.BuildServiceProvider();
+        await using var scope = provider.CreateAsyncScope();
+
+        var error = Assert.Throws<InvalidOperationException>(() => scope.ServiceProvider.GetRequiredService<IInboxRepository>());
+
+        Assert.Contains("IDbContextFactory", error.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task ExplicitNpgsqlRegistration_UsesItsPassedDatasource_WhenAnotherIsAlreadyRegistered()
     {
@@ -429,6 +552,26 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture, ITestOutputHelp
 
     private FirstMicroserviceDbContext CreateRetryingContext() => new(new DbContextOptionsBuilder<FirstMicroserviceDbContext>()
         .UseNpgsql(TestDbContextFactory.ConnectionString, npgsql => npgsql.EnableRetryOnFailure()).Options);
+
+    private sealed class TenantDbContext(DbContextOptions<TenantDbContext> options) : FirstMicroserviceDbContext(options)
+    {
+        public string? Tenant { get; set; }
+    }
+
+    private sealed class FailNextCommit : Microsoft.EntityFrameworkCore.Diagnostics.DbTransactionInterceptor
+    {
+        public bool Armed { get; set; }
+
+        public override ValueTask<Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult> TransactionCommittingAsync(
+            System.Data.Common.DbTransaction transaction, Microsoft.EntityFrameworkCore.Diagnostics.TransactionEventData eventData,
+            Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult result, CancellationToken cancellationToken = default)
+        {
+            if (!Armed)
+                return ValueTask.FromResult(result);
+            Armed = false;
+            throw new InvalidOperationException("commit failed");
+        }
+    }
 
     private sealed class SavepointCounter : Microsoft.EntityFrameworkCore.Diagnostics.DbTransactionInterceptor
     {

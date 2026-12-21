@@ -391,6 +391,8 @@ internal static partial class Program
             // The whole process (producers, Npgsql, inbox, consumers, dispatcher) between the same two points, so a change in
             // the publishers alone is diluted by everything else.
             cpu = CpuWindow.Between(afterWarmup, afterDrain, admitted.Length),
+            // The harness's payload check, included in cpu.allocatedBytes: not a cost of the library or the broker client.
+            payloadValidation = workload.ValidationThroughLastAck,
             cpuIncludingVerification = CpuWindow.Between(afterWarmup, afterDatabaseCheck.Snapshot, admitted.Length),
             dispatchTrace = dispatchTrace is null ? null : new
             {
