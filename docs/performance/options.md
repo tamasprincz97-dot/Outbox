@@ -119,6 +119,33 @@ No option. With the Npgsql inbox repository a duplicate delivery returns as soon
 
 Measured on 2026-11-12 and kept: with 0.5 ms added to the database's replies a duplicate takes 1.10 ms against 1.77 ms (ranges apart, 6 of 6 rounds); on localhost there is no gain, because a round trip costs 0.04 ms. In four CI runs it was 33% to 42% ahead of `Wolverine-store`. It costs about 350 B per duplicate ([experiments-2026-11-12-pr10.md](experiments-2026-11-12-pr10.md)).
 
+## Pooled EF inbox context
+
+```csharp
+// Opt-in: the dedicated inbox context comes from a pool instead of being built for every delivery.
+services.AddPooledDbContextFactory<ShippingDbContext>(o => o.UseNpgsql(dataSource));
+services.AddInboxServices<ShippingDbContext>();
+```
+
+`AddInboxServices<TContext>()` takes one context per scope from `IDbContextFactory<TContext>` and disposes it with the scope. With `AddDbContextFactory` that builds a new context for every delivery. With `AddPooledDbContextFactory` the dispose returns the context to a pool and a later delivery reuses it. `AddDbContextPool` alone is not enough: it pools the scoped context but does not register the factory, so resolving `IInboxRepository` throws (checked on EF Core 10.0.8). `AddInboxServices()` without a type argument uses the scope's `OutboxDbContext` and is a separate choice.
+
+**Warning: the dedicated context has its own transaction.** Only writes through the session commit with the inbox marker. A plain MassTransit consumer behind `InboxFilter<T>` does not get the session. When it saves through its own injected context, that save commits separately: if the delivery fails afterwards, the business row stays without a marker, and the redelivery writes it a second time. Changes that it only tracks on its own context are never saved by the inbox. This comes from the dedicated context and not from the pool, so `AddDbContextFactory` has the same property. Choose one of these:
+
+- **`InboxFilter<T>` with a plain consumer:** `AddInboxServices()`, and the consumer injects the same scoped `OutboxDbContext`, or a derived context registered as that instance (`services.AddScoped<OutboxDbContext>(sp => sp.GetRequiredService<ShippingDbContext>())`). This context is not the dedicated one, so the pooled factory above does not apply to it.
+- **`AddInboxServices<TContext>()`:** derive from `InboxConsumer<T>` and write through `session.DbContext`, which is null when the session belongs to another backend. With the Npgsql inbox use `session.Transaction` and its connection.
+
+A pooled context outlives the delivery, so check these points before you enable it:
+
+- **Constructor.** The context needs exactly one public constructor that takes its `DbContextOptions`. Keep it to the options. EF Core 10 also accepts singleton services there, but it resolves them once from the root provider, so a scoped service fails or is shared by every delivery. `OnConfiguring` must not change the options: EF Core throws when pooling is on.
+- **Your own state.** EF Core clears the change tracker and restores its own settings, such as `Database.AutoSavepointsEnabled`, between leases. It does not reset fields you add. The inbox takes the context from the factory itself, so set or clear a tenant id or other per-delivery field on `session.DbContext` at the start of every handler. Do this for a message without a tenant too, or the handler runs with the tenant of an earlier delivery.
+- **Interceptors.** The options are built once, so an interceptor added to them serves every delivery and runs concurrently. It must not hold a scoped dependency or per-delivery state.
+- **Driver and session state.** EF Core does not know what you changed on the `NpgsqlConnection` or in the PostgreSQL session, for example with `SET` or a session-level advisory lock. Restore it in a `finally` block. Npgsql resets the session only when the connection goes back to its pool, and not at all with `No Reset On Close=true`.
+- **Connections.** Balance every `Database.OpenConnectionAsync()` with a `CloseConnectionAsync()` in a `finally` block. EF Core keeps counting an unbalanced open in the next leases too: their connection stays open after the transaction ends, until the context goes back to the pool.
+
+The inbox tests run an attempt that fails in the handler, in the final save or at the commit, and a canceled one, on a pool of one. The next delivery got the same instance, wrote only its own row and found automatic savepoints on. Another test shows that a tenant field keeps its value until the next delivery sets it.
+
+Measured on 2026-12-18 with the end-to-end harness on RabbitMQ (8 KiB JSON, 2,000 messages/s offered, eight consumers, one tracked business row per delivery): 74,907 B per admitted message with `AddDbContextFactory` (`--inbox ef`) and 31,146 B with `AddPooledDbContextFactory` (`--inbox ef-pooled`), 58% less. This is one run of each on a shared host, and the bytes cover the whole process, including the producer, the dispatcher and the harness's own payload check. Both runs failed the 100 ms durable screen and their backlogs differed, so the result says nothing about the sustainable rate or latency. Handlers without tracked rows were not measured. Details: [Allocation summary](allocation-summary-2026-12-18.md#ef-inbox-pooling).
+
 ## Default publish parallelism
 
 `PublishParallelism` defaults to 16 (was 4). In experiment E3 ([write-up](experiments-2026-11-08.md#e3-publish-parallelism)), 16 published 2.0x the messages per second of 4 (median 10,897 against 5,436; the ranges do not overlap), with confirm p99 0.85 -> 1.21 ms on localhost. The cost is the stall: a broker stall after a confirmed publish charges a retry to every message still in flight, so duplicates grow with parallelism: up to `PublishParallelism` per stall, or twice it when the batch had a confirmed publish and retries were charged. E3's medians (2026-11-08, one Windows workstation) were 16 at 16 and 8 at 4. On the default per-message path, leads from a shared 4-vCPU VM at 16, two repetitions per build, gave 16 and 32 on `main` and 32 twice on `7c14bc2` ([decision-gates-2026-11-12.md](decision-gates-2026-11-12.md)). Run #6 there measured the batch path only (see [Batch publish path](#batch-publish-path)). Above 32 the gain is small and the p99.9 tail grows about 10x. E3 ran one host with a local broker and 4 channels in every arm; set 4 if a stall's duplicates matter more than throughput.

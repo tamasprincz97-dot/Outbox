@@ -1,4 +1,4 @@
-"""Run against disposable PostgreSQL and RabbitMQ services. See README.md."""
+"""Run against disposable PostgreSQL and RabbitMQ services. CounterTests needs neither. See README.md."""
 import json
 import os
 from pathlib import Path
@@ -10,11 +10,20 @@ import unittest
 DLL = Path(__file__).resolve().parent / "bin/Release/net10.0/Outbox.EndToEnd.dll"
 
 
+def setUpModule():
+    if not DLL.is_file():
+        raise RuntimeError("Build Outbox.EndToEnd in Release first")
+
+
+class CounterTests(unittest.TestCase):
+    def test_counters_stop_at_the_last_settlement(self):
+        result = subprocess.run(["dotnet", str(DLL), "--check-counters"], timeout=90, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr[-1000:])
+
+
 class ReportTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        if not DLL.is_file():
-            raise RuntimeError("Build Outbox.EndToEnd in Release first")
         if not all(os.getenv(key) for key in ("OUTBOX_COMPARISON_CONNECTION", "OUTBOX_COMPARISON_AMQP")):
             raise RuntimeError("Explicitly select disposable PostgreSQL and AMQP services")
 
@@ -47,6 +56,12 @@ class ReportTests(unittest.TestCase):
         self.assertIn("verification", scopes)
         self.assertEqual(report["cpu"]["allocatedBytes"],
                          scopes["load"]["allocatedBytes"] + scopes["drain"]["allocatedBytes"])
+        validation = report["payloadValidation"]
+        self.assertEqual(validation["calls"], 16 + validation["repeats"])
+        self.assertEqual(validation["decodedBodyBytes"], validation["calls"] * report["encodedBodyBytes"])
+        # Decoding allocates at least the message text, and the process total contains it.
+        self.assertGreater(validation["allocatedBytes"], validation["decodedBodyBytes"])
+        self.assertLess(validation["allocatedBytes"], report["cpu"]["allocatedBytes"])
         self.assertTrue(report["scheduledToBusinessCommitMs"])
         self.assertTrue(report["scheduledToSettlementMs"])
         self.assertEqual(report["durableScreenStatus"], "evaluated")
