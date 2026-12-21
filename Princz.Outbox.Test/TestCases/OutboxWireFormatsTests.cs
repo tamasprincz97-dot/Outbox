@@ -387,6 +387,42 @@ namespace Princz.Outbox.Test.TestCases
             Assert.Throws<ArgumentOutOfRangeException>(() => new OutboxWireFormats().Wolverine<OrderPlaced>(w => w.RetryMissingDestinationAfter(TimeSpan.Zero)));
         }
 
+        // A refused name leaves the builder as it was, so a callback that catches the error can leave it out or try another.
+        [Fact]
+        public void RefusedDestination_IsNotKept()
+        {
+            var skipped = new OutboxWireFormats().Wolverine<PlainMessage>(w =>
+            {
+                try { w.ToSubject("orders placed"); } catch (ArgumentException) { }
+            });
+            Assert.True(new OutboxWireCache<string?>(skipped, OutboxWireTransport.Nats, format => format.Destination).TryGet(Row("[1]") with { TypeId = 9702 }, out var none, out _));
+            Assert.Null(none);
+
+            var replaced = new OutboxWireFormats().Wolverine<PlainMessage>(w =>
+            {
+                try { w.ToSubject("orders placed"); } catch (ArgumentException) { }
+                w.ToSubject("orders.placed");
+            });
+            Assert.True(new OutboxWireCache<string?>(replaced, OutboxWireTransport.Nats, format => format.Destination).TryGet(Row("[1]") with { TypeId = 9702 }, out var subject, out _));
+            Assert.Equal("orders.placed", subject);
+
+            new OutboxWireFormats().Wolverine<PlainMessage>(w =>
+            {
+                try { w.ToExchange("orders", null!); } catch (ArgumentNullException) { }
+                w.ToExchange("orders", "placed");
+            });
+            new OutboxWireFormats().Wolverine<PlainMessage>(w =>
+            {
+                try { w.Publish(" app"); } catch (ArgumentException) { }
+                w.ToExchange("orders", "placed");
+            });
+            new OutboxWireFormats().Wolverine<PlainMessage>(w =>
+            {
+                try { w.MassTransitInterop("urn:message:a;b"); } catch (ArgumentException) { }
+                w.RawJson();
+            });
+        }
+
         private static readonly DateTimeOffset RowTime = new(2026, 11, 17, 10, 0, 0, 123, TimeSpan.Zero);
 
         private static OutboxStoredMessage Row(string json, Guid? correlationId = null, OutboxContentFormat format = OutboxContentFormat.Json,
