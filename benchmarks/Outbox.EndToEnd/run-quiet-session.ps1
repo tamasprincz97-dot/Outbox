@@ -13,7 +13,7 @@ Phases, in the order they run:
   Preflight Once the services are up: preflight.txt with the facts that decide whether the numbers can be trusted (OS,
             WSL, CPUs, memory, clock source, pressure, Docker engine, file system, pg_test_fsync). Every probe is best
             effort; a failed probe writes one line and the session goes on.
-  Smoke    run-matrix.ps1 -Profile Smoke: every broker route and inbox mode once. A failure stops the session.
+  Smoke    run-matrix.ps1 -Profile Smoke: every broker route and four inbox modes once. A failure stops the session.
   Ladder    The control topology (8 inbox workers, groups of up to 4, 4 dispatcher batches, 5 events per business
             transaction, 8 KiB JSON, RabbitMQ) at 1,500 to 3,500 offered events per second.
   Dispatch  The control with 1, 2 or 4 dispatcher batches at 1,500 and 3,000 events/s, for the default of

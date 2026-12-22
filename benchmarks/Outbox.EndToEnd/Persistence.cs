@@ -23,9 +23,12 @@ internal static partial class Program
                 return;
             case "ef":
             case "ef-raw":
+            case "ef-empty":
                 services.AddDbContextFactory<BenchmarkInboxDbContext>(options => options.UseNpgsql(source));
                 break;
             case "ef-pooled":
+            case "ef-pooled-raw":
+            case "ef-pooled-empty":
                 services.AddPooledDbContextFactory<BenchmarkInboxDbContext>(options => options.UseNpgsql(source));
                 break;
             default:
@@ -36,9 +39,10 @@ internal static partial class Program
     }
 
     private static async ValueTask WriteInboxBusinessAsync(IInboxProcessingSession session, BenchmarkEvent message,
-        string inboxMode, CancellationToken ct)
+        Settings settings, CancellationToken ct)
     {
-        if (inboxMode is "ef" or "ef-pooled")
+        if (settings.EmptyHandler) return;
+        if (settings.Inbox is "ef" or "ef-pooled")
         {
             // The EF inbox session saves the tracked writes when it commits the claimed markers.
             var context = ((IEFCoreInboxProcessingSession)session).DbContext;
