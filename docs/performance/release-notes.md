@@ -2,6 +2,11 @@
 
 Changes after the `v0.1.1` tag (`aadb59a`).
 
+- Changed (inbox): a claim with a lock-wait timeout takes one round trip instead of up to four. The limit, the insert and
+  the restore of `lock_timeout` run as one batch, and the claim no longer reads the `pg_settings` view. Measured on one WSL
+  host over loopback: p50 1,754 to 497 µs and 5,524 to 1,236 B per claim. Claims without a timeout run the same code
+  as before. The transaction-local setting `outbox.claim_previous_lock_timeout` holds the previous value during the claim. See
+  [the measurement](inbox-lock-wait-2026-12-22.md). Tests: `InboxLockWaitTests`.
 - Fixed (AMQP 1.0): a row whose id carries the first millisecond after year 9999 threw instead of going out without a
   creation time, because the limit was computed as a double and rounded up. Tests: `Amqp10MessagesTests`.
 - Fixed (Split startup check): any constraint in the database named `FK_outbox_message_state_outbox_message_records_id`

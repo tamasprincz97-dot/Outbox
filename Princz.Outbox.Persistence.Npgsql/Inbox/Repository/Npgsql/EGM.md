@@ -11,6 +11,9 @@ session. `NpgsqlInboxInsert` (one message) and `NpgsqlInboxInsertMany` (a group)
 somebody else owns. The public `NpgsqlInbox` class in the Inbox directory and the EF Core package use these same two
 classes, so a change to the SQL or to the lock-wait handling affects all three entry points.
 
+With a lock-wait limit, both classes run their insert through `NpgsqlLockLimitedInsert<TKey>`, one batch that sets the
+limit, inserts and restores the previous setting.
+
 ## Interface
 
 All types are internal. Applications reach them through `AddNpgsqlInboxServices` or `NpgsqlInbox` in the Inbox directory.
@@ -29,6 +32,9 @@ All types are internal. Applications reach them through `AddNpgsqlInboxServices`
   true when it inserted the marker and false when the marker already exists. [NpgsqlInboxInsert.cs:TryInsertAsync]
 - `NpgsqlInboxInsertMany.InsertAsync(connection, transaction, messageIds, consumerId, [lockWaitMilliseconds], ct)` returns
   the ids whose marker this call inserted. [NpgsqlInboxInsert.cs:InsertAsync]
+- `NpgsqlLockLimitedInsert<TKey>.ExecuteAsync(connection, transaction, key, consumerId, lockWaitMilliseconds, ct)` sends the
+  batch and returns its reader, which stands on the result of the limit statement. The insert's result comes next. The
+  caller reads to the last result and disposes the reader. [NpgsqlLockLimitedInsert.cs:ExecuteAsync]
 - `NpgsqlInboxInsert.ValidateLockWaitTimeout(timeout)` converts an optional timeout to whole milliseconds. The Npgsql and
   EF Core registrations both use it. [NpgsqlInboxInsert.cs:ValidateLockWaitTimeout]
 
@@ -54,17 +60,29 @@ All types are internal. Applications reach them through `AddNpgsqlInboxServices`
   [NpgsqlInboxRepository.cs:EndDuplicateAsync]
 - A lock-wait timeout must be between 1 ms and 2,147,483,647 ms, otherwise `ArgumentOutOfRangeException` is thrown.
   Fractions round up, and null applies no limit. [NpgsqlInboxInsert.cs:ValidateLockWaitTimeout]
-- The claim only tightens `lock_timeout`: it changes the setting when the current value is 0 (no limit) or above the
-  configured limit. [NpgsqlInboxInsert.cs:changed]
+- The claim only tightens `lock_timeout`: it lowers the setting when the current value is 0 (no limit) or above the
+  configured limit, and otherwise sets the value it already has. [NpgsqlLockLimitedInsert.cs:LimitSql]
+- The limit statement casts the current value to `interval`, because PostgreSQL shows it with a unit (`3s`, `2min`).
+  [NpgsqlLockLimitedInsert.cs:LimitSql]
 - After a successful claim the previous `lock_timeout` is restored, so the handler's SQL runs with the caller's setting.
-  After a failed claim it is not restored; the setting is local to the transaction, which must be rolled back.
-  [NpgsqlInboxInsert.cs:SetLockWaitAsync]
+  After a failed claim it is not restored; the setting is local to the transaction, which must be rolled back, or rolled
+  back to a savepoint from before the claim. [NpgsqlLockLimitedInsert.cs:RestoreSql]
 - With a configured limit, a lock-wait failure becomes `InboxClaimTimeoutException`. Without one, the `PostgresException`
-  reaches the caller unchanged. [NpgsqlInboxInsert.cs:InboxClaimTimeoutException]
+  reaches the caller unchanged. [NpgsqlInboxInsert.cs:ClaimTimedOut]
+- `NpgsqlLockLimitedInsert<TKey>` must not prepare its batch. Preparing parses the insert, which takes the table's lock, in a
+  round trip before the limit is set; on a new connection that wait would have no limit.
+  [NpgsqlLockLimitedInsert.cs:ExecuteReaderAsync]
+- `NpgsqlLockLimitedInsert<TKey>` goes back to its pool only when its last send succeeded. With automatic preparation on, a
+  failed send leaves the batch unusable (Npgsql 10.0.3), and the pool serves every data source.
+  [NpgsqlLockLimitedInsert.cs:_sent]
+- With automatic preparation on, a claim that fails while its statement is planned, for example behind an `ALTER INDEX`, can
+  leave that connection with a half-prepared statement (an Npgsql 10.0.3 defect). The next use of the statement then fails once
+  and closes the connection. [NpgsqlLockLimitedInsert.cs:ExecuteReaderAsync]
 - A pooled command is returned only after its round trip has ended, so that no value is cleared while Npgsql still writes
   it. The group insert also clears its reference to the caller's id array.
   [NpgsqlInboxInsert.cs:Return]
-- `RecordsAffected` is read only after the reader is disposed, when the count is complete.
+- `RecordsAffected` is read only when the count is complete: after the reader is disposed or, with a lock-wait limit, after
+  the last result was read.
   [NpgsqlInboxInsert.cs:RecordsAffected]
 - The repository does not check for `Guid.Empty`. The database CHECK `CK_inbox_messages_message_id_not_empty` rejects an
   empty id; `NpgsqlInbox` checks it before any SQL runs. [NpgsqlInboxRepository.cs:messageIds]
@@ -74,19 +92,19 @@ All types are internal. Applications reach them through `AddNpgsqlInboxServices`
 - A claim inserts into `outbox.inbox_messages`. `processed_on_utc` is not written and takes the column default.
   [NpgsqlInboxInsert.cs:inbox_messages]
 - A new marker makes concurrent claims of the same key wait until its transaction ends. [NpgsqlInboxInsert.cs:transaction]
-- With a configured lock wait, the claim first reads `lock_timeout` from `pg_settings`. When the value has to change, it
-  sends `set_config` before the insert, and again after an insert that did not fail.
-  [NpgsqlInboxInsert.cs:WithLockWaitAsync]
+- With a configured lock wait, the claim sends three statements in one round trip: set the limit, insert, restore. The
+  previous value waits in the transaction-local custom setting `outbox.claim_previous_lock_timeout`. After the transaction
+  that name stays defined on the session with an empty value. [NpgsqlLockLimitedInsert.cs:LimitSql]
 - Each repository claim opens a connection from the data source and begins a transaction.
   [NpgsqlInboxRepository.cs:OpenConnectionAsync]
 - Each duplicate message, and each group without a new id, starts one background rollback that nothing tracks.
   [NpgsqlInboxRepository.cs:EndDuplicateAsync]
-- Two process-wide static command pools, one per insert class, serve every data source. The commands are prepared on
-  whichever connection they are bound to. [NpgsqlInboxInsert.cs:Pool]
+- Four process-wide static pools, two per insert class (with and without a limit), serve every data source. The commands
+  without a limit are prepared on whichever connection they are bound to. [NpgsqlInboxInsert.cs:Pool]
 
 ## Verification
 
 Both commands run from the repository root and need Docker (Testcontainers).
 
 - Run: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release`
-- Narrowed: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~InboxProcessingTests|FullyQualifiedName~InboxDuplicateRollbackTests|FullyQualifiedName~InboxCallerTransactionTests"`
+- Narrowed: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~InboxProcessingTests|FullyQualifiedName~InboxDuplicateRollbackTests|FullyQualifiedName~InboxCallerTransactionTests|FullyQualifiedName~InboxLockWaitTests"`

@@ -72,7 +72,7 @@ commits and rolls back for each delivery.
   holds the same key. The SQL is in the Npgsql project. [EFCoreInbox.cs:TryClaimAsync]
 - With a lock-wait timeout, the claim can lower `lock_timeout` for the transaction, and restores it when the insert
   statement completes, for a duplicate as well. Expiry surfaces as `InboxClaimTimeoutException`.
-  [Princz.Outbox.Persistence.Npgsql/Inbox/Repository/Npgsql/NpgsqlInboxInsert.cs:WithLockWaitAsync]
+  [Princz.Outbox.Persistence.Npgsql/Inbox/Repository/Npgsql/NpgsqlLockLimitedInsert.cs:RestoreSql]
 - `ProcessInboxInTransactionAsync` runs the caller's handler inside the open transaction. [EFCoreInbox.cs:handler]
 - `AddInboxServices` adds the scoped repository and a singleton marker, `InboxRepositoryRegistration`, to the service
   collection. [EFCoreInboxServiceCollectionExtensions.cs:InboxRepositoryRegistration]
