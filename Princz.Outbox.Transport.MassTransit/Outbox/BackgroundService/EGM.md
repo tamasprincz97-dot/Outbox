@@ -1,0 +1,71 @@
+# MassTransit outbox publisher
+
+## Overview
+This directory connects the outbox dispatcher to MassTransit. `MassTransitOutboxPublisher` deserializes a stored row
+back into its message type and publishes the object through a MassTransit publish endpoint, so consumers receive a
+normal MassTransit message. `AddMassTransitOutboxPublisher` registers that publisher in the host's service collection.
+
+Unlike the direct broker publishers, this class handles one message per call and does not classify transport errors. It
+returns `Published` or `UnknownType`; every other outcome is an exception that the dispatcher interprets. Both types are
+in the namespace `Princz.Outbox.Transport.MassTransit`.
+
+## Interface
+- `MassTransitOutboxPublisher` is a public sealed class that implements `IOutboxPublisher`. Its constructor takes an
+  `IPublishEndpoint` and an `IOutboxSerializer`. [MassTransitOutboxPublisher.cs:MassTransitOutboxPublisher]
+- `PublishAsync(OutboxStoredMessage, CancellationToken)` publishes one message and returns
+  `OutboxPublishResult.Published` or `OutboxPublishResult.UnknownType`. [MassTransitOutboxPublisher.cs:PublishAsync]
+- `AddMassTransitOutboxPublisher(this IServiceCollection)` is an extension method on the public static class
+  `MassTransitOutboxServiceCollectionExtensions`. It registers the publisher as the singleton `IOutboxPublisher`, over
+  the container's `IBus` and `IOutboxSerializer`, and returns the same collection.
+  [MassTransitOutboxServiceCollectionExtensions.cs:AddMassTransitOutboxPublisher]
+
+## Invariants
+- A row whose type id is not registered returns `UnknownType` before anything is deserialized or published.
+  [MassTransitOutboxPublisher.cs:TryGetTypeFromId]
+- Content that deserializes to null throws `InvalidOperationException`, and nothing is published.
+  [MassTransitOutboxPublisher.cs:ThrowInvalidOperationException]
+- The MassTransit message id is always the outbox row id, so the transport, the outbox and the inbox carry the same id.
+  [MassTransitOutboxPublisher.cs:MessageId]
+- This class sets the MassTransit correlation id only when the row has one.
+  [MassTransitOutboxPublisher.cs:CorrelationId]
+- `Published` is returned only after the awaited `Publish` call completes. The class catches no exceptions, and the
+  caller's token is passed to the call. [MassTransitOutboxPublisher.cs:Publish]
+- While the broker is down, the bus retries the send itself, so a publish waits until the token ends it with
+  `OperationCanceledException`. The dispatcher counts that as `Unavailable`. This is documented behaviour of the bus and
+  the dispatcher. [MassTransitOutboxPublisher.cs:OperationCanceledException]
+- As a result, a fresh batch in which nothing was published spends no retry. On the retry lane, or when another message
+  of the batch was published, each such message is charged a retry, so a broker outage longer than the remaining retry
+  delays dead-letters it. [MassTransitOutboxPublisher.cs:Unavailable]
+- When `OutboxOptions.ChargeUnavailableAfter` is set and fresh batches have published nothing for at least that long,
+  their `Unavailable` messages are charged too. This publisher never returns `Outage`, so a real broker outage is
+  charged as well. [Princz.Outbox/Outbox/BackgroundService/OutboxDispatcher.cs:FreshOutageExpired]
+- The stored traceparent is forwarded only when it parses. A malformed one is left out, and the message is still
+  published. [MassTransitOutboxPublisher.cs:TryParse]
+- The traceparent must be copied to a string before the publish, because the row's memory belongs to its batch and the
+  pipe may run after an `await`. [MassTransitOutboxPublisher.cs:traceParent]
+- A valid trace must be passed both as the `MT-Activity-Id` header and as the current activity. MassTransit sends the
+  header when nothing listens to its activity source, and replaces it with its own send activity when something does.
+  [MassTransitOutboxPublisher.cs:MT-Activity-Id]
+- The `outbox.publish` activity has no source, so no exporter sees it. MassTransit's send span therefore names a parent
+  span that no backend has, although the trace id is correct. [MassTransitOutboxPublisher.cs:outbox.publish]
+- A publisher that was registered earlier wins, and `AddMassTransitOutboxPublisher` then adds nothing.
+  [MassTransitOutboxServiceCollectionExtensions.cs:TryAddSingleton]
+- The call may come before or after the outbox registrations. A missing `IBus` or `IOutboxSerializer` fails when the
+  publisher is first resolved, not at registration. [MassTransitOutboxServiceCollectionExtensions.cs:GetRequiredService]
+
+## Side Effects
+- Each call publishes one message through MassTransit. Exchange and topic names are not set in this directory.
+  [MassTransitOutboxPublisher.cs:Publish]
+- The publish context receives the message id, and when present the correlation id and the `MT-Activity-Id` header.
+  [MassTransitOutboxPublisher.cs:MessageIdPipe]
+- When the row has a valid trace, the current activity changes for the duration of the publish and is restored
+  afterwards, also when the publish throws. [MassTransitOutboxPublisher.cs:Activity]
+- The registration adds one singleton `IOutboxPublisher` to the service collection when none is present.
+  [MassTransitOutboxServiceCollectionExtensions.cs:IOutboxPublisher]
+
+## Verification
+- Run: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release` from the repository root. It needs Docker
+  (Testcontainers).
+- Narrowed run:
+  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~MassTransitOutboxPublisherTests|FullyQualifiedName~PackageBoundaryTests"`.
+  The registration method is tested in `PackageBoundaryTests`.

@@ -1,0 +1,224 @@
+# Storage
+
+## Overview
+
+This directory is the dispatcher's view of PostgreSQL. A store claims a batch of messages by locking their rows, and the
+read batch holds that connection, transaction and set of locks while the dispatcher publishes. Saving the outcomes and
+committing ends the batch. If the process dies in between, PostgreSQL releases the locks and another dispatcher reads the
+same messages, so delivery is at least once.
+
+Messages are read through two lanes: Fresh for messages that wait for no retry (never tried, released without an outcome,
+or replayed), and Due for retries whose time has come.
+`NpgsqlOutboxStore` contains the shared behaviour. `NpgsqlPooledOutboxStore` takes a connection from the Npgsql pool for
+each batch, and `NpgsqlLaneOutboxStore` keeps a few connections open. Every statement that depends on the table layout is
+in `OutboxLayoutSql`, which has one instance for the SingleTable layout and one for the Split layout. The remaining files
+cover retention, optional range partitioning by id, the schema parts that EF Core cannot express, and a schema check at
+startup.
+
+## Interface
+
+Stores:
+
+- `NpgsqlOutboxStore` (public, abstract) implements `IOutboxStore` and `IOutboxRetention`. Its constructors are
+  `private protected`, so other assemblies cannot derive from it. [NpgsqlOutboxStore.cs:NpgsqlOutboxStore]
+- `ReadBatchAsync(batchSize, lane, ct)` locks and reads up to `batchSize` messages of one lane.
+  [NpgsqlOutboxStore.cs:ReadBatchAsync]
+- `GetDeadLettersAsync(limit, ct)`, `ReplayAsync(id, ct)` and `GetBacklogAsync(ct)` are the administrative calls. Replay
+  returns the number of rows it reset. [NpgsqlOutboxStore.cs:ReplayAsync]
+- `PurgeAsync(processedBefore, failedBefore, inboxBefore, batchSize, ct)` deletes old outbox and inbox rows, and maintains
+  partitions on partitioned tables. [NpgsqlOutboxStore.cs:PurgeAsync]
+- The init-only properties `Completion`, `Layout`, `Partitioning`, `TimeProvider` and `Logger` configure a store that is
+  built by hand. The registrations set the same values through the internal `Configure`, which also sets
+  `StrictContentLeases` from `OutboxOptions`. A store built by hand cannot turn that check on.
+  [NpgsqlOutboxStore.cs:Configure]
+- `NpgsqlPooledOutboxStore(dataSource)` (public) is the default store. [NpgsqlPooledOutboxStore.cs:NpgsqlPooledOutboxStore]
+- `NpgsqlLaneOutboxStore(dataSource, lanes)` (public) keeps up to `lanes` idle connections open with prepared commands.
+  [NpgsqlLaneOutboxStore.cs:NpgsqlLaneOutboxStore]
+- Internal constructors of both stores take a factory for an unopened template connection instead of a data source. The EF
+  Core package uses them. [NpgsqlPooledOutboxStore.cs:createTemplate]
+- `NpgsqlOutboxReadBatch` (internal) is the `IOutboxReadBatch` the stores return. `SaveAsync` saves the outcomes and
+  commits; `SaveAndReadNextAsync` also claims the next fresh batch in the same round trip.
+  [NpgsqlOutboxReadBatch.cs:SaveAndReadNextAsync]
+- A read that finds no rows returns the shared `EmptyOutboxReadBatch` (internal) instead. It holds no connection, its save
+  does nothing, and it rejects every outcome. [NpgsqlOutboxReadBatch.cs:EmptyOutboxReadBatch]
+- `NpgsqlOutboxReadCommand` and `NpgsqlOutboxSaveCommand` (internal) are the pooled commands of a batch. An
+  `IOutboxDispatchSession` lends them and takes the connection back. [NpgsqlOutboxCommands.cs:NpgsqlOutboxSaveCommand]
+
+Configuration:
+
+- `OutboxStorageLayout` (public enum): `SingleTable` (the default) or `Split`. [OutboxStorageLayout.cs:OutboxStorageLayout]
+- `OutboxCompletion` (public enum): `MarkProcessed` (the default), `DeleteMessage`, or `DeleteInline`, which deletes
+  rows with a stored payload of at most 2,000 bytes and marks larger ones. [OutboxStorageLayout.cs:OutboxCompletion]
+- `OutboxDispatchConnections` (public enum): `Pooled`, or `Lanes`, which is marked obsolete.
+  [OutboxDispatchConnections.cs:OutboxDispatchConnections]
+- `UseOutboxDispatchSettings(builder, concurrentBatches, connections)` (public) sets the connection string options of a data
+  source that only the dispatcher uses. [NpgsqlOutboxDataSourceExtensions.cs:UseOutboxDispatchSettings]
+
+Schema and partitioning:
+
+- `OutboxSchema.PostCreateSql(layout)` (public) returns the statements that complete a schema created by EF Core.
+  [OutboxSchema.cs:PostCreateSql]
+- `OutboxSchema.ChurnFillFactorSql(layout, fillFactor)` (public) returns an optional statement that sets the heap fillfactor;
+  `PostCreateSql` does not include it. The extra space can help updates, including retries, but not rows deleted on
+  completion. [OutboxSchema.cs:ChurnFillFactorSql]
+- `OutboxSchema.FreshFilter` and `OutboxSchema.ChurnStorageParameters` (public) are the partial-index predicate and the
+  autovacuum settings that the EF Core model also uses. [OutboxSchema.cs:ChurnStorageParameters]
+- `OutboxPartitioning` (public record) holds `Interval` (1 day), `Ahead` (7), `MaxPartitions` (48) and `DetachTimeout`
+  (2 minutes). The registrations raise `DetachTimeout` when the dispatch timeouts need more.
+  [OutboxPartitioning.cs:WithDetachTimeout]
+- `OutboxPartitioning.EnableSql(layout, interval, ahead)` (public) returns the script that converts empty outbox tables into
+  partitioned ones. [OutboxPartitioning.cs:EnableSql]
+- `OutboxPartitioning.FunctionsSql` (public) creates or replaces the SQL functions that maintenance calls. `EnableSql`
+  includes it. A package upgrade does not change the functions already installed in a database; running this script does.
+  [OutboxPartitioning.cs:FunctionsSql]
+- `OutboxLayoutSql` (internal) holds the SQL text. `For(layout)` returns the shared instance. The stores, the writers and the
+  write-ahead log watcher use it. [OutboxStorageLayout.cs:OutboxLayoutSql]
+- `OutboxSchemaCheck` (internal hosted service) compares the store's configuration with the database at startup.
+  [OutboxSchemaCheck.cs:OutboxSchemaCheck]
+
+## Invariants
+
+Claiming and saving:
+
+- Outcomes can be saved only on the connection and transaction that read the batch. The row locks last until that
+  transaction ends, so nothing may reconnect or commit in between. [NpgsqlOutboxReadBatch.cs:SaveAsync]
+- A claim locks with `FOR NO KEY UPDATE SKIP LOCKED`, so concurrent dispatchers take different rows. Under Split only state
+  rows are locked, and the records are read without a lock. [OutboxStorageLayout.cs:FreshRead]
+- The Fresh lane is ordered by id and the Due lane by `next_retry_at`, id. The order relies on time-ordered ids (ULID or
+  UUIDv7), which the writers check. [OutboxStorageLayout.cs:DueRead]
+- A batch accepts one save. A second save, or a save after a failed or rejected one, throws `InvalidOperationException`; a
+  save after disposal throws `ObjectDisposedException`. [NpgsqlOutboxReadBatch.cs:BeginSave]
+- Each outcome must belong to the batch, and a message has at most one outcome. The check runs before any SQL is sent.
+  Messages without an outcome are only counted; the commit leaves them for a later read.
+  [NpgsqlOutboxReadBatch.cs:RequireOwned]
+- Each outcome statement must change exactly the rows it names. On a mismatch its guard divides by zero (SQLSTATE 22012), the
+  `COMMIT` in the same batch does not run, and the save throws `InvalidOperationException`. A change to these statements must
+  keep the guard. [OutboxStorageLayout.cs:Complete]
+- A save without outcomes sends `SELECT 1` before `COMMIT`, so that an aborted transaction is reported instead of being
+  rolled back silently. [NpgsqlOutboxCommands.cs:ProbeSql]
+- In a chained save the order is: outcomes, `COMMIT`, `BEGIN`, a marker row, the next claim. Once the reader has reached the
+  marker the save counts as committed, so a later failure is not reported as a failed save.
+  [NpgsqlOutboxReadBatch.cs:committed]
+- A chained read happens only for the Fresh lane and only with at least one outcome. When it returns messages, the next batch
+  takes over the connection and the transaction. [NpgsqlOutboxReadBatch.cs:_handedOver]
+- After disposal a batch reports zero messages, and its indexer throws, because its pooled buffers may already belong to
+  another batch. [NpgsqlOutboxReadBatch.cs:Count]
+- A failure's `RetryCount` must not be negative, `Error` must not be null and `RetryAfter` must not be negative. A null
+  `RetryAfter` dead-letters the message. [NpgsqlOutboxCommands.cs:RetryAfter]
+- A save batch that moves to another connection must have its command texts assigned again, for the reason described in
+  [Utils](../../Utils/EGM.md). Only the lane store keeps the connection reference that makes this unnecessary.
+  [NpgsqlOutboxCommands.cs:_preparedOn]
+
+Store lifetime:
+
+- `Layout`, `Completion` and `Partitioning` are set once, before the first use. `Layout` and `Partitioning` must match the
+  schema. [NpgsqlOutboxStore.cs:Layout]
+- `PurgeAsync` throws `InvalidOperationException` when `Partitioning` is set on plain tables. Partitioned tables without
+  `Partitioning` are maintained with the default values, and one warning is logged. [NpgsqlOutboxStore.cs:Maintenance]
+- `PurgeAsync` detects once per store whether the tables are partitioned and keeps the result. After running
+  `EnableSql`, restart every process that runs cleanup, because a store that has already purged the plain tables creates
+  no partitions. `PurgeAsync` also throws when only some of the outbox tables are partitioned.
+  [NpgsqlOutboxStore.cs:ModeAsync]
+- The caller owns the data source. Disposing the store releases its commands, buffers and idle connections, and later calls
+  throw `ObjectDisposedException`. [NpgsqlOutboxStore.cs:ThrowIfDisposed]
+- The lane count should be `ConcurrentBatches` + 1, the extra one for the retry lane. A connection returned above that limit
+  is given back to the Npgsql pool. [NpgsqlLaneOutboxStore.cs:CreateIdle]
+- When a batch ends on a lane whose connection broke, the lane store clears the data source's whole pool and drops every idle
+  lane. Use a data source that nothing else shares. An idle lane found broken by the next read is only dropped.
+  [NpgsqlLaneOutboxStore.cs:ClearPool]
+- `UseOutboxDispatchSettings` sets `No Reset On Close`, turns off enlistment in an ambient `TransactionScope`, and sets
+  a maximum pool size of `concurrentBatches` + 3. Use it only for a data source that the dispatcher owns.
+  [NpgsqlOutboxDataSourceExtensions.cs:NoResetOnClose]
+- It also sets the minimum pool size (`concurrentBatches` + 1 for Pooled, 0 for Lanes), turns pooling on and
+  multiplexing off, and sets a keepalive of 30 seconds. These overwrite existing values. The application name
+  `outbox-dispatcher` is set only when none is set. [NpgsqlOutboxDataSourceExtensions.cs:MinPoolSize]
+
+SQL text and schema:
+
+- The Single and Split instances of `OutboxLayoutSql` must keep the same parameter positions and the same ten read columns.
+  The readers and writers use positions, so a difference is not caught at compile time.
+  [OutboxStorageLayout.cs:OutboxLayoutSql]
+- Under Split, a writer inserts the record and its state row in one transaction, and a delete removes the state row first and
+  then the record. The claim skips a state row without a record, and nothing in the database prevents that state.
+  [OutboxStorageLayout.cs:Split]
+- The outbox purge walks by id. Each batch must pass the largest id it deleted as the next start, otherwise the purge scans
+  the rows it keeps again for every batch. [OutboxStorageLayout.cs:PurgeProcessed]
+- A database created with `EnsureCreated` must run `PostCreateSql` once. Without it a Split schema keeps EF's foreign key and
+  lacks the fresh index, and the startup check rejects it. The script can be repeated. [OutboxSchema.cs:PostCreateSql]
+- `ReplayAsync` commits with `synchronous_commit = on` even when the data source turns it off, because a lost replay would
+  leave the message dead-lettered without a trace. [NpgsqlOutboxStore.cs:synchronous_commit]
+- The dead-letter count in the backlog stops at 10,001. [OutboxStorageLayout.cs:DeadLetterCountCap]
+- The startup check throws, and so stops the host, for half-partitioned tables, a DEFAULT partition, an incomplete Split
+  schema, or partitioning configured on plain tables. An unreachable database only logs a warning.
+  [NpgsqlOutboxStore.cs:CheckSchemaAsync]
+- The Split check resolves `outbox."IX_outbox_message_state_fresh"` by name. It rejects a constraint named
+  `FK_outbox_message_state_outbox_message_records_id` only if it is a foreign key from `outbox.outbox_message_state`
+  to `outbox.outbox_message_records`. A matching name alone does not stop startup.
+  [NpgsqlOutboxStore.cs:CheckSplitSchemaAsync]
+
+Partitioning:
+
+- `EnableSql` creates the first partitions, and after that only cleanup creates them. If no instance runs cleanup for
+  `Interval` * `Ahead`, inserts fail with SQLSTATE 23514. [OutboxPartitioning.cs:Ahead]
+- There must be no DEFAULT partition. The application role must own the outbox tables and have `CREATE` on schema `outbox`.
+  [OutboxPartitioning.cs:DEFAULT]
+- `EnableSql` works only on empty tables. It raises SQLSTATE 55000 when a row exists, and leaves tables that are already
+  partitioned unchanged. [OutboxPartitioning.cs:EnableSql]
+- An attached partition of `outbox_messages`, or of the Split state table, is detached only when its upper bound is not
+  later than the cutoff for processed messages and `outbox.partition_guard` finds no row that retention would keep. The
+  guard runs again after the detach, and the partition is attached again if it fails.
+  [OutboxPartitioning.cs:partition_guard]
+- A detach that timed out or was cancelled is finalized first in the next cleanup, without a check, and the partition is
+  then judged like any other detached one. [OutboxPartitioning.cs:MaintainAsync]
+- A partition that is already detached is judged by the guard alone, without the check of its upper bound. Do not detach
+  a partition by hand to keep its rows. Under Split, a detached records partition is attached again when its state twin
+  is attached or is attached again by the guard, and is dropped without a guard when the twin is gone.
+  [OutboxPartitioning.cs:finish_partition]
+- On partitioned tables the row purge deletes only inside partitions that are past the cutoff for processed messages and
+  had to stay. [OutboxPartitioning.cs:PurgeBound]
+- Each maintenance transaction sets `lock_timeout` to 2 seconds, takes the advisory lock without waiting, and then locks the
+  parent tables, records before state. `DETACH ... CONCURRENTLY` must run outside any transaction.
+  [OutboxPartitioning.cs:InPrologueAsync]
+- Under Split the state partition is detached first. The records partition follows without a guard of its own: when its
+  state twin is standalone, or when the twin is gone and the upper bound of the records partition is past the cutoff. In
+  the second case it is dropped without any guard. [OutboxPartitioning.cs:MaintainAsync]
+- A maintenance step is skipped when another instance holds the advisory lock, on the SQLSTATEs listed in `Tolerated`, or on
+  a client timeout. The next cleanup repeats it. Other errors of a step propagate. [OutboxPartitioning.cs:Tolerated]
+- `OutboxOptions` validation fails when the interval, retention, id age, clock skew and timeouts do not fit the partitioning.
+  The exact rules are in `Validate`. [OutboxPartitioning.cs:Validate]
+- `MaxPartitions` is checked at validation from an estimate. At run time, exceeding it only logs an error.
+  [OutboxPartitioning.cs:MaxPartitions]
+
+## Side Effects
+
+- A read opens a READ COMMITTED transaction and locks rows in `outbox.outbox_messages`, or in `outbox.outbox_message_state`
+  under Split. [NpgsqlOutboxStore.cs:ReadBatchAsync]
+- A save updates or deletes the batch's rows and commits, in one round trip plus preparation when needed. With partitioning
+  it first sets `plan_cache_mode` for the transaction. [NpgsqlOutboxCommands.cs:CustomPlansSql]
+- `PurgeAsync` deletes from the outbox tables and from `outbox.inbox_messages`, in batches and without a surrounding
+  transaction. [NpgsqlOutboxStore.cs:InboxPurgeSql]
+- Partition maintenance creates, detaches and drops tables in schema `outbox`. Their names are the table name, `_p` and the
+  14 digits of the UTC start time (`yyyyMMddHHmmss`). It takes the transaction-scoped advisory lock `0x4F7574626F785054`.
+  [OutboxPartitioning.cs:PartitionLockKey]
+- The pooled store rolls back an empty read in a background task and does not log its errors.
+  [NpgsqlOutboxReadBatch.cs:EndInBackgroundAsync]
+- The lane store holds open connections for its whole life, and they count against the data source's pool.
+  [NpgsqlLaneOutboxStore.cs:_idle]
+- Each store keeps a pool of message buffers, and the pooled store also keeps pools of commands.
+  [NpgsqlPooledOutboxStore.cs:_saves]
+- Maintenance writes a process-wide value that backs the `outbox.partition.headroom` gauge.
+  [OutboxPartitioning.cs:PartitionHeadroomSeconds]
+- Logs cover only the schema check and partition maintenance. Low headroom is logged at Critical by the startup check
+  and at Error by maintenance. [NpgsqlOutboxStore.cs:LogPartitionHeadroomCritical]
+- The startup check also logs at Critical when the tables are partitioned and the process registers neither the cleanup
+  service nor `AddOutboxPartitioning`. [NpgsqlOutboxStore.cs:LogPartitionsNotMaintained]
+- The SQL returned by `PostCreateSql` and `EnableSql` has no effect until the caller executes it. `EnableSql` then takes
+  ACCESS EXCLUSIVE locks and recreates the outbox tables. [OutboxPartitioning.cs:EXCLUSIVE]
+
+## Verification
+
+All commands run from the repository root and need Docker (Testcontainers).
+
+- Run: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release`
+- Narrowed, stores and batches: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~OutboxStoreContractTests|FullyQualifiedName~OutboxChainedReadTests|FullyQualifiedName~OutboxRowLockOwnershipTests|FullyQualifiedName~OutboxDispatchDataSourceTests"`
+- Narrowed, SQL, schema and retention: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~OutboxLayout|FullyQualifiedName~OutboxPhysicalSchemaTests|FullyQualifiedName~RetentionTests|FullyQualifiedName~OutboxPartitioningTests"`

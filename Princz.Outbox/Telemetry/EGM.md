@@ -1,0 +1,91 @@
+# Outbox Telemetry
+
+## Overview
+This directory defines every metric and the tracing source of the library in one static class, `OutboxInstrumentation`.
+Other directories and the persistence packages record into these instruments, so the names, units and tags below are
+what an operator sees. `TraceParentUtf8` parses the W3C traceparent that is stored with a message as UTF-8 bytes,
+without creating a string.
+
+`OutboxInstrumentation` and its instruments are public. Its `Meter`, its `ActivitySource` and the methods that set the
+cached gauge values are internal, and so is `TraceParentUtf8`.
+
+## Interface
+- `OutboxInstrumentation.MeterName` and `ActivitySourceName` are both `Princz.Outbox`. Pass them to OpenTelemetry to
+  collect the metrics and spans. [OutboxInstrumentation.cs:MeterName] [OutboxInstrumentation.cs:ActivitySourceName]
+- Message counters: `outbox.messages_enqueued`, `outbox.messages_acquired`, `outbox.messages_published`,
+  `outbox.messages_retried` and `outbox.messages_failed_permanently`. [OutboxInstrumentation.cs:MessagesEnqueued]
+  Permanent failures count dead letters only after a successful save, whether attempts ran out or the publisher
+  rejected the message outright. [OutboxInstrumentation.cs:MessagesFailedPermanently]
+  [Princz.Outbox/Outbox/BackgroundService/OutboxDispatcher.cs:MessagesFailedPermanently]
+- `outbox.publisher_outages` counts batches in which at least one message was released without a charge because the
+  broker was unavailable. Other messages of that batch can still have spent a retry. It is counted before the save, so a
+  batch whose save fails counts too. [OutboxInstrumentation.cs:PublisherOutages]
+  [Princz.Outbox/Outbox/BackgroundService/OutboxDispatcher.cs:PublisherOutages]
+- `outbox.unknown_type`, with the tag `outbox.type_id`, counts rows that were released because this process does not
+  know their type. It can rise for a short time in a rolling deploy; alert when it keeps rising.
+  [OutboxInstrumentation.cs:UnknownTypes]
+- `outbox.messages_purged`, with the tag `kind` (`processed`, `failed` or `inbox`), counts rows that cleanup removed.
+  [OutboxInstrumentation.cs:MessagesPurged]
+- `inbox.duplicates_detected` counts suppressed duplicates, and `inbox.handler_duration` measures an inbox handler and
+  its commit in milliseconds. Each attempt that claims a marker contributes one sample, even on failure. A group is
+  one attempt, not one sample per message. [OutboxInstrumentation.cs:InboxDuplicatesDetected]
+  [OutboxInstrumentation.cs:InboxHandlerDuration] [Princz.Outbox/Inbox/InboxProcessor.cs:InboxHandlerDuration]
+- The histograms `outbox.read_duration`, `outbox.publish_duration`, `outbox.save_duration`, `outbox.rollback_duration`
+  and `outbox.transaction_duration` measure the phases of a batch in milliseconds. The last one runs from the dispatch
+  of a batch to its disposal, so it includes the wait for a connection. An empty read records no `transaction_duration`.
+  [OutboxInstrumentation.cs:OutboxTransactionDuration]
+  [Princz.Outbox/Outbox/BackgroundService/OutboxDispatcher.cs:OutboxTransactionDuration]
+- With `ClaimWithSave`, the claim of a chained batch is counted in the `save_duration` of the batch before it. The
+  chained batch records no `read_duration`, and its `transaction_duration` starts at its dispatch, after its rows were
+  locked. [Princz.Outbox/Outbox/BackgroundService/OutboxDispatcher.cs:OutboxReadDuration]
+- `outbox.message_age_at_publish` measures the time from enqueue to the saved completion in seconds.
+  [OutboxInstrumentation.cs:MessageAgeAtPublish]
+- The gauges `outbox.oldest_pending_age` (seconds) and `outbox.dead_letters` show the backlog. With the built-in stores
+  the dead-letter gauge stops at 10001, so read that value as 10001 or more. [OutboxInstrumentation.cs:OldestPendingAge]
+  [OutboxInstrumentation.cs:DeadLetters]
+- The gauge `outbox.partition.headroom` shows how many seconds remain until inserts run past the newest partition. Alert
+  when it falls below one partition interval. [OutboxInstrumentation.cs:PartitionHeadroom]
+- Internal: `RecordOldestPending`, `RecordDeadLetterCount` and `PartitionHeadroomSeconds` set the values behind the
+  gauges. The fresh worker and the partition maintenance call them. [OutboxInstrumentation.cs:RecordOldestPending]
+  [OutboxInstrumentation.cs:PartitionHeadroomSeconds]
+- Internal: `TraceParentUtf8.TryParse(ReadOnlySpan<byte> utf8, out ActivityContext context)` parses a stored
+  traceparent. [TraceParentUtf8.cs:TryParse]
+
+## Invariants
+- Units differ: phase and handler durations are in milliseconds, while message age, pending age and partition headroom
+  are in seconds. [OutboxInstrumentation.cs:OutboxPublishDuration]
+- Reading a gauge never queries the database. The worker refreshes the pending age and the dead-letter count at most
+  every 5 seconds. The partition headroom comes from the last partition maintenance of this process and does not shrink
+  between two passes. [OutboxInstrumentation.cs:OldestPendingAgeSeconds] [OutboxInstrumentation.cs:PartitionHeadroom]
+- The pending age is computed at read time from a cached timestamp, so it keeps growing when the dispatcher is stuck. It
+  is never negative. It is 0 when nothing is pending, and also in a process that has not read the backlog yet or runs no
+  worker, so a 0 from such a process says nothing. [OutboxInstrumentation.cs:OldestPendingAgeSeconds]
+- The built-in stores estimate pending age from the ids of the first fresh row and the longest-due retry. Retries
+  not yet due are excluded, and another due retry can be older than the estimate.
+  [Princz.Outbox.Abstractions/Outbox/Storage/IOutboxStore.cs:GetBacklogAsync]
+- `outbox.dead_letters` emits no sample while the count is unavailable, and `outbox.partition.headroom` none in a
+  process that has not maintained partitions. Do not read a missing sample as zero.
+  [OutboxInstrumentation.cs:UnknownDeadLetterCount] [OutboxInstrumentation.cs:ReadPartitionHeadroom]
+- The EF interceptor counts `outbox.messages_enqueued` at `SaveChanges`. A later rollback of an enclosing transaction is
+  not subtracted. [OutboxInstrumentation.cs:MessagesEnqueued]
+- `outbox.message_age_at_publish` uses the time in the message id, so it includes the clock offset of the producer.
+  [OutboxInstrumentation.cs:MessageAgeAtPublish]
+- `TryParse` returns false for anything that is not a valid traceparent of exactly 55 bytes with lowercase hex fields,
+  and never throws. A malformed value then costs only the trace link and not the batch.
+  [TraceParentUtf8.cs:Version00Length]
+- `TryParse` rejects the version `ff` and ids that are all zeros. It does not check the three separator bytes.
+  [TraceParentUtf8.cs:IsAllZeros]
+
+## Side Effects
+- The class creates one `Meter` and one `ActivitySource` for the process and never disposes them.
+  [OutboxInstrumentation.cs:Meter] [OutboxInstrumentation.cs:ActivitySource]
+- The cached gauge values are static. When several workers run in one process, the last writer wins.
+  [OutboxInstrumentation.cs:s_oldestPending] [OutboxInstrumentation.cs:s_deadLetters]
+  [OutboxInstrumentation.cs:s_partitionHeadroomSeconds]
+
+## Verification
+- Run: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release` from the repository root. The test project
+  needs Docker, because it uses Testcontainers.
+- Run:
+  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~TraceParentUtf8Tests|FullyQualifiedName~OutboxOldestPendingAgeTests|FullyQualifiedName~OutboxIntegrationBundleTests"`
+  from the repository root, for the tests that cover this directory.

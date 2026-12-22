@@ -1,0 +1,169 @@
+# RabbitMQ publisher (AMQP 0.9.1)
+
+## Overview
+This directory holds the direct RabbitMQ publisher of the outbox. The dispatcher in `Princz.Outbox` reads stored rows and
+hands them to `RabbitMqOutboxPublisher`, which sends the stored bytes unchanged, or wrapped in a MassTransit envelope when a
+wire format asks for one. It reports one `OutboxPublishResult` per message, based on the broker's confirm. The namespace is
+`Princz.Outbox.Transport.RabbitMq`.
+
+The work is split over three files. `RabbitMqOutboxPublisher.cs` spreads sends over a fixed set of channels, replaces closed
+channels and classifies failures. `RabbitMqConfirmedChannel.cs` wraps one channel and tracks confirms itself, with reusable
+waiters in place of the client's per-message tracking. `RabbitMqWireFormat.cs` holds the resolved MassTransit or Wolverine
+format of one message type. A message that closes a channel also interrupts the others in flight on it, so the dispatcher
+republishes each interrupted message alone to find out which one is at fault.
+
+## Interface
+Public types:
+- `RabbitMqOutboxPublisherOptions` holds the destination (`Exchange` and `RoutingKey`, both empty by default, and the
+  optional `RoutingKeyForType`), the content type settings (`ContentType`, `Serializer`), `ChannelCount` (default 4),
+  `MissingExchangeRetryDelay` (default 5 seconds) and the optional `WireFormats` registry.
+  [RabbitMqOutboxPublisher.cs:RabbitMqOutboxPublisherOptions]
+- `RabbitMqOutboxPublisherOptions.ZeroCopyBody` is marked `[Obsolete]` and is off by default. It sends each body from the
+  batch's own memory when the message carries a `ContentLease`, and copies it otherwise.
+  [RabbitMqOutboxPublisher.cs:ZeroCopyBody]
+- `RabbitMqOutboxPublisher` is sealed and implements `IOutboxBatchPublisher`, `IAsyncDisposable` and
+  `IOutboxWireFormatsPublisher`. [RabbitMqOutboxPublisher.cs:RabbitMqOutboxPublisher]
+- `CreateAsync(IConnection, RabbitMqOutboxPublisherOptions, CancellationToken)` is the only way to get a publisher. It
+  validates the options and opens all channels. [RabbitMqOutboxPublisher.cs:CreateAsync]
+- `PublishAsync(OutboxStoredMessage, CancellationToken)` sends one message and completes with its outcome.
+  [RabbitMqOutboxPublisher.cs:PublishAsync]
+- `PublishBatchAsync(IReadOnlyList<OutboxStoredMessage>, Memory<OutboxPublishResult>, int maxInFlight, CancellationToken)`
+  sends a batch and writes each result at the index of its message. [RabbitMqOutboxPublisher.cs:PublishBatchAsync]
+- `PublishAloneAsync(OutboxStoredMessage, CancellationToken)` sends one message while every other send of the publisher is
+  held back. [RabbitMqOutboxPublisher.cs:PublishAloneAsync]
+- `DisposeAsync()` waits for the sends in flight and then closes the publisher's channels.
+  [RabbitMqOutboxPublisher.cs:DisposeAsync]
+
+Internal types, visible only to this assembly and its friend assemblies:
+- `RabbitMqConfirmedChannel` is one channel with its own confirm tracking. A batch uses `SendLock`, `Arm`, `PublishAsync` and
+  `Disarm`; a single send uses `TrySend` or `SendAsync`. [RabbitMqConfirmedChannel.cs:RabbitMqConfirmedChannel]
+- `RabbitMqConfirmedChannel.ConfirmWaiter` is the reusable object that a sender awaits for one confirm.
+  [RabbitMqConfirmedChannel.cs:ConfirmWaiter]
+- `RabbitMqWireFormat` holds the exchange, routing key, type name, content type, envelope, headers and retry delay of one
+  formatted type. It does not change after construction. [RabbitMqWireFormat.cs:RabbitMqWireFormat]
+- `RabbitMqFormatDestinationException` reports a channel closed by a 404 while a message for a format's exchange was in
+  flight. `OwnMessage` is true when that was the only message in flight.
+  [RabbitMqWireFormat.cs:RabbitMqFormatDestinationException]
+
+## Invariants
+Creation and ownership:
+- The caller owns the connection and the topology. The publisher never closes the connection and declares no exchange, queue
+  or binding. [RabbitMqOutboxPublisher.cs:CreateAsync]
+- `ChannelCount` must be between 1 and 64. [RabbitMqOutboxPublisher.cs:MaxChannelCount]
+- `Exchange` and `RoutingKey` must not be null, `ContentType` must not be blank when set, and `MissingExchangeRetryDelay`
+  must be positive. A violation throws before any channel is opened, and so does a wire format registry that this transport
+  cannot send. [RabbitMqOutboxPublisher.cs:CreateAsync]
+- Every type must be registered in the `WireFormats` registry before the publisher is created. Creation freezes the registry,
+  and a later registration throws `InvalidOperationException`. [Princz.Outbox/Interop/OutboxWireFormats.cs:Validate]
+- If a channel fails to open during creation, the channels that were already opened are disposed and the error is thrown.
+  [RabbitMqOutboxPublisher.cs:CreateAsync]
+- `RoutingKeyForType` must always return the same key for the same type id. It can be called more than once when publishes
+  race, and the result is cached for the publisher's lifetime. This is documented and not enforced.
+  [RabbitMqOutboxPublisher.cs:RoutingKeyForType]
+- A routing key over 255 UTF-8 bytes fails every publish of its type. The options do not check the length.
+  [RabbitMqOutboxPublisher.cs:RoutingKeyForType]
+
+Outcomes:
+- A cancellation is never classified. A single publish throws `OperationCanceledException`, while a batch reports
+  `Unavailable` for each message whose send or confirm wait was cancelled. [RabbitMqOutboxPublisher.cs:TryClassify]
+- Any other failure while the connection is not open is `Outage`, so that no message is charged for it.
+  [RabbitMqOutboxPublisher.cs:TryClassify]
+- On an open connection, a channel closed with 404 or 403 is `Outage`, because the publisher's own exchange is fixed and no
+  message can be sent. Any other channel close is `Interrupted`. A 403 is `Outage` also when the refused exchange is one that
+  a wire format chose; the rules below cover a 404 with wire formats. [RabbitMqOutboxPublisher.cs:AccessRefused]
+- A broker nack is `Failed`. An unroutable message is `Unavailable`, unless a wire format chose its destination.
+  [RabbitMqOutboxPublisher.cs:PublishReturnException]
+- A destination that a wire format chose and that does not exist, or that has nothing bound to it, is the message's own
+  failure. It is `Failed`, with the format's retry delay if it has one, when the broker returned the message, or when a 404
+  closed the channel while this message was the only one in flight or was sent alone. [RabbitMqWireFormat.cs:Missing]
+- When other messages were in flight during such a 404, each of them is `Interrupted` and must be republished alone.
+  [RabbitMqOutboxPublisher.cs:RabbitMqFormatDestinationException]
+- With a wire format registry, a send on a channel that a 404 has already closed is `Interrupted` when the close has not been
+  handled yet, or when a message for a format's exchange was in flight at the close. Otherwise it is `Outage`.
+  [RabbitMqConfirmedChannel.cs:_closedByFormat]
+- With a wire format registry, a row whose type id is not registered in `MessageTypeHelper` is `UnknownType`. A row of a
+  formatted type is `Rejected` when it is not stored as JSON without an encoding, or when the format uses the MassTransit
+  envelope and the JSON is not an object. None of these rows is sent. [RabbitMqOutboxPublisher.cs:TryWire]
+- A format's exchange that was found missing stays marked for `MissingExchangeRetryDelay`. Until then its messages are
+  `Failed` without a send. A confirmed send to that exchange clears the mark. [RabbitMqOutboxPublisher.cs:_missingUntil]
+- A failure that the publisher cannot classify on an open connection is thrown by a single publish and reported as `Failed`
+  by a batch. [RabbitMqOutboxPublisher.cs:TryClassify]
+
+Batches:
+- `results` must be at least as long as `messages`, and `maxInFlight` must be positive. Violations throw, and so does a token
+  that is already cancelled. [RabbitMqOutboxPublisher.cs:PublishBatchAsync]
+- A batch uses one channel at a time and keeps at most `maxInFlight` messages unconfirmed.
+  [RabbitMqOutboxPublisher.cs:SendBatchAsync]
+- A closed channel is replaced only after everything sent on it has been settled. A second closed channel with no message
+  sent in between ends the batch, which prevents an endless replacement loop. [RabbitMqOutboxPublisher.cs:replacedAt]
+- Messages that were not sent keep the result that the caller put into `results`, so the caller must fill it with a
+  meaningful initial value; the dispatcher uses `NotSent`. There are two exceptions. A replacement channel that cannot be
+  opened and a disposed publisher both write `Outage`, and a message that its wire format keeps from being sent gets
+  `UnknownType`, `Rejected` or `Failed`. [RabbitMqOutboxPublisher.cs:SendRunAsync]
+
+Isolation and disposal:
+- `PublishAloneAsync` is exclusive for the whole publisher. It waits for all sends in flight, and new sends wait until it
+  ends. [RabbitMqOutboxPublisher.cs:_isolation]
+- A single message that is held back by an isolation until its token fires is `NotSent`. A batch leaves its results
+  untouched in that case. [RabbitMqOutboxPublisher.cs:WaitHeldBackAsync]
+- A sender increments `_active` and then reads `_gated`; whoever closes the gate sets `_gated` and then reads `_active`. Both
+  steps must stay full fences, or a send could be missed by an isolation or by disposal.
+  [RabbitMqOutboxPublisher.cs:_gated]
+- Every successful `TryEnter` must be matched by exactly one `Leave`. [RabbitMqOutboxPublisher.cs:TryEnter]
+- Disposal is idempotent. After it nothing is sent and publishes return `Outage`. With a wire format registry, a single
+  or isolated publish of a message that its format keeps from being sent still returns `UnknownType`, `Rejected` or
+  `Failed`. A token that is already cancelled still cancels the call. Errors from closing the channels are thrown
+  together as one aggregate. [RabbitMqOutboxPublisher.cs:DisposeCoreAsync]
+
+Confirm tracking:
+- The sequence number must be read and the message published under one hold of the channel's send lock. Every path that takes
+  the lock must release it exactly once. [RabbitMqConfirmedChannel.cs:_send]
+- An armed waiter must be awaited exactly once or, when the send failed, passed to `Disarm`. This is documented and not
+  enforced. [RabbitMqConfirmedChannel.cs:Disarm]
+- Callers must await the value returned by `PublishAsync` exactly once, because that returns the waiter to its pool.
+  [RabbitMqOutboxPublisher.cs:PublishAsync]
+- A waiter is reused only when the sender, the channel and any running completion have all released their share. Otherwise a
+  late confirm could reach a new message. [RabbitMqConfirmedChannel.cs:WaiterAndChannel]
+- A waiter's result is decided once, and the first caller wins. [RabbitMqConfirmedChannel.cs:TrySet]
+- A channel that has shut down never counts as open again, even when connection recovery reopens it, because its sequence
+  numbers then restart from 1. [RabbitMqConfirmedChannel.cs:IsOpen]
+- A multiple ack or nack settles every pending sequence number up to its tag. [RabbitMqConfirmedChannel.cs:Settle]
+- The broker must send `basic.return` before the ack of the same message, because the return looks for a waiter that is still
+  pending. [RabbitMqConfirmedChannel.cs:OnReturnAsync]
+
+Message shape and memory:
+- Every message is persistent and mandatory. It carries the row id in `D` format as message id, `type`, `content-type`,
+  and the time from the row id in seconds. `type` is the type id as text, unless the wire format names a type.
+  `content-encoding`, the correlation id and the `traceparent` header are set only when the row has them. A wire format
+  can set its own content type and adds its headers. [RabbitMqConfirmedChannel.cs:Properties]
+- With zero-copy on, the client owns the retained lease from the publish call on, even when that call throws. The lease must
+  therefore be taken last. A MassTransit envelope is always copied. [RabbitMqConfirmedChannel.cs:ContentLease]
+
+## Side Effects
+- Creation opens `ChannelCount` channels on the caller's connection, with publisher confirmations on.
+  [RabbitMqOutboxPublisher.cs:CreateChannelAsync]
+- Each send calls `BasicPublishAsync` on the broker. [RabbitMqConfirmedChannel.cs:BasicPublishAsync]
+- A closed channel is aborted and a new one is opened, by one caller at a time for each slot. If that fails, the slot stays
+  empty and the next send tries again. [RabbitMqOutboxPublisher.cs:ReplaceClosedChannelAsync]
+- Each channel wrapper subscribes to the ack, nack, return and shutdown events of its channel and never unsubscribes.
+  [RabbitMqConfirmedChannel.cs:ChannelShutdownAsync]
+- Each settled waiter is queued to the thread pool, and the awaiting code may continue on that thread.
+  [RabbitMqConfirmedChannel.cs:UnsafeQueueUserWorkItem]
+- Each channel holds a lock over its pending ring and free stack, and a send semaphore that is deliberately never disposed.
+  [RabbitMqConfirmedChannel.cs:_gate]
+- Each channel keeps its waiters, with their properties and envelope buffers, for reuse. The pending ring and the envelope
+  buffers grow and never shrink. [RabbitMqConfirmedChannel.cs:_free]
+- A batch rents its waiter array from the shared array pool and returns it cleared. [RabbitMqOutboxPublisher.cs:ArrayPool]
+- With `RoutingKeyForType` set, the publisher caches one routing key per type id for its lifetime.
+  [RabbitMqOutboxPublisher.cs:_routingKeys]
+- Creation with a `WireFormats` registry freezes that registry. [Princz.Outbox/Interop/OutboxWireFormats.cs:Validate]
+- This directory runs no SQL and writes no logs or metrics. Failures are visible only in the returned results and in
+  exceptions. [RabbitMqOutboxPublisher.cs:OutboxErrorText]
+
+## Verification
+The library has one test project, and it needs Docker (Testcontainers). Run from the repository root:
+- Run: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release`
+- Publisher tests only:
+  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~RabbitMqOutboxPublisherTests|FullyQualifiedName~RabbitMqBatchPublishTests|FullyQualifiedName~RabbitMqPublisherFastPathTests"`
+- Wire format and zero-copy tests only:
+  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~RabbitMqWireFormat|FullyQualifiedName~RabbitMqZeroCopy"`
