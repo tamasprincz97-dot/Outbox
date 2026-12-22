@@ -32,6 +32,24 @@ messages the context claimed and which rows it added. Nested saves can replace a
   [OutboxSaveChangesInterceptor.cs:TransactionCommittedAsync]
 
 ## Invariants
+
+### Supported usage
+These are caller obligations, not runtime checks. The interceptor takes a snapshot of pending events before building
+outbox rows. EF can still write business changes made later without their events.
+[OutboxSaveChangesInterceptor.cs:AddPendingMessages]
+
+1. Enqueue all events for a save before `OutboxSaveChangesInterceptor.SavingChanges` or `SavingChangesAsync` runs.
+   [OutboxSaveChangesInterceptor.cs:SavingChangesAsync]
+2. Register domain-event interceptors before the outbox interceptor. `UseOutbox` adds the latter at the point of
+   the call. [OutboxWriterServiceCollectionExtensions.cs:AddInterceptors]
+3. Keep serializers and event property getters side-effect-free, including `OutboxMessageId` and `CorrelationId`.
+   [OutboxSaveChangesInterceptor.cs:ValidateMessage] [OutboxSaveChangesInterceptor.cs:CreateRow]
+4. Never start a nested `SaveChanges` or `SaveChangesAsync` from outbox serialization or change-tracking callbacks.
+   [OutboxSaveChangesInterceptor.cs:ChangeTracker]
+5. Never swallow a nested save failure. Propagate it so the enclosing operation cannot commit incomplete work.
+   [OutboxSaveChangesInterceptor.cs:EnclosingSaves]
+
+### Buffering and save lifecycle
 - Each writing context needs `UseOutbox` or `AddInterceptors`. A context without the interceptor does not write its
   pending messages and reports no error. [OutboxWriterServiceCollectionExtensions.cs:UseOutbox]
 - The context must implement `IOutboxDbContext`. A context-bound add throws `ArgumentException` otherwise, and the
@@ -101,15 +119,14 @@ messages the context claimed and which rows it added. Nested saves can replace a
   [OutboxSaveChangesInterceptor.cs:ResetForLease]
 
 ### Save-time callbacks and nested save limits
-- Do not swallow a nested failure if the nested code also added business entities. The outer save can write those
-  entities without their events, particularly when it had no outbox attempt of its own to replace.
+- If a nested failure is swallowed, the outer save can write business entities added by the nested code without
+  their events, particularly when there was no outer outbox attempt to replace.
   [OutboxSaveChangesInterceptor.cs:AddPendingMessages]
 - A `ChangeTracker` handler can still throw during detachment (`StateChanged`) or tracking (`Tracking`, `Tracked`),
   after the outer attempt has ended. Swallowing that exception can lose the outer rows.
   [OutboxSaveChangesInterceptor.cs:ChangeTracker]
-- Do not enqueue business changes and their events from a serializer or correlation getter. A save takes its snapshot
-  before it builds rows. A later bound event can be lost on disposal, and an ambient addition inside an async callback
-  may disappear when the caller's async flow is restored. [OutboxSaveChangesInterceptor.cs:SaveAttempt]
+- A bound event added after the snapshot can be lost on disposal. An ambient addition inside an async callback
+  can disappear when the caller's async flow is restored. [OutboxSaveChangesInterceptor.cs:SaveAttempt]
 - With `acceptAllChangesOnSuccess: false`, saving again from `SavedChanges` can reinsert the rows EF left `Added`
   and fail with SQLSTATE 23505. A later suppressor that reports enough saved entities can also look like a real write.
   [OutboxSaveChangesInterceptor.cs:EndSave]

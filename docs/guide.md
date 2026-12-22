@@ -111,6 +111,7 @@ ids (through `MessageTypeHelper`, at once, so a conflicting id throws at startup
 configuration error, and the interceptor validates the ID limits when first resolved. `options.UseOutbox(serviceProvider)`
 on a `DbContextOptionsBuilder` attaches the interceptor. A context built
 without the interceptor drops its pending messages silently, so give every factory of an outbox context the same call.
+If another interceptor generates domain events, [register it before `UseOutbox`](#ef-core-save-rules).
 
 **The interceptor under a retrying execution strategy.** `OutboxSaveChangesInterceptor` works with
 `EnableRetryOnFailure()` when each attempt creates a fresh context, adds its messages again and saves and commits
@@ -257,17 +258,32 @@ results exactly once. `GetDeadLettersAsync` and `ReplayAsync` support terminal f
 replay preserves identity/content while resetting retry state.
 
 Npgsql producer units of work signal the worker after successful commit. Periodic
-polling recovers missed notifications and externally written rows. The EF interceptor
-does not signal from `SavedChanges`: an outer transaction may still be uncommitted.
-Prefer `AddPendingMessage(dbContext, message)` for explicit context ownership. The
-compatible ambient overload consumes its successful snapshot once. A caller retrying
-a rolled-back outer transaction must reconstruct its unit of work and events.
-Register `OutboxSaveChangesInterceptor` after any SaveChanges interceptor that throws in `SavingChanges`; an interceptor
-that suppresses the save (`SuppressWithResult`, any count) may sit on either side, and its messages stay pending.
-EF calls nothing back for a throw in `SavingChanges` or `DetectChanges`, so the outbox save attempt stays open until the
-context's next save ends it and retries its messages. The interceptor marks messages saved only when EF wrote their rows
-(the outbox entities are `Unchanged` after the save), so nested saves from another interceptor's `SavingChanges` or
-`SavedChanges` write each message once. Limits:
+polling recovers missed notifications and externally written rows. The EF interceptor signals after a save that EF
+commits itself, or when the context commits its explicit transaction through EF.
+
+### EF Core save rules
+
+For a typical operation, make the business changes, call `AddPendingMessage(dbContext, message)` for each event,
+then call `SaveChangesAsync` once. The outbox interceptor takes a snapshot of pending events when its save callback
+runs. EF can still write business changes made after that snapshot without their events.
+
+1. **Enqueue every event for this save before the outbox interceptor's `SavingChanges` or `SavingChangesAsync` runs.**
+2. **Register the outbox interceptor after interceptors that generate domain events.** For example, use
+   `options.AddInterceptors(domainEventInterceptor).UseOutbox(serviceProvider)`.
+3. **Keep serializers and event property getters side-effect-free.** They must not change tracked entities or enqueue
+   more events. This includes the `OutboxMessageId` and `CorrelationId` getters.
+4. **Do not call `SaveChanges` or `SaveChangesAsync` recursively** from outbox serialization or change-tracking callbacks.
+5. **Propagate nested save failures.** Do not catch a failure and let the enclosing save continue. Roll back any
+   transaction you own before retrying the operation.
+
+These are application responsibilities. Violations need not throw. For example, if a nested save adds an entity and
+an event and then fails, swallowing the failure can let the outer save commit the entity without its outbox row.
+
+**Failure and retry limits.** Register the outbox interceptor after any interceptor that can throw in `SavingChanges`.
+EF provides no failure callback for a throw in `SavingChanges` or `DetectChanges`, so an open attempt can survive until
+the next save on the same context. An interceptor that suppresses the save can run on either side of the outbox
+interceptor, subject to the `acceptAllChangesOnSuccess: false` limits below.
+
 - A context discarded after a throw before EF's `try`, without another save, keeps its ambient messages claimed, and no
   other context writes them; context-bound messages end with their context, as on any discard. The same holds after one
   more save on that context that fails inside EF's `try` (the failed retry keeps its claims for the next save), after
@@ -275,10 +291,6 @@ context's next save ends it and retries its messages. The interceptor marks mess
   save throws in its `SavingChanges`, the save around it swallows that and then fails itself. The last case includes a
   failure of a save nested one level deeper that the middle save does not swallow. The context's next save ends the
   attempt and retries the messages; save again on the same context instead of retrying on a new one.
-- If the outer save has no outbox message of its own, and a nested save in its `SavingChanges` adds an entity and a
-  message, fails and is swallowed, the outer save commits that entity without its outbox row. A context-bound message
-  stays pending for that context's next save and is lost if the context is disposed first. Let the nested failure
-  propagate, or save again on the same context.
 - Add ambient messages (`AddPendingMessage(message)`) from application code, not from inside an `async` interceptor or
   event handler: an `async` method restores the caller's `AsyncLocal` value when it returns, so the message is dropped.
   Use the context-bound overload there.
