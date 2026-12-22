@@ -208,7 +208,7 @@ The console and `session-summary.txt` add one line per cap, marked as this sessi
 | `workers4-cap16-linger10` | The same, and a worker waits up to 10 ms to fill its group | Is that wait worth the commits it saves? |
 | `order-lines` | The payload is `order-lines.txt`, 8,000 B of order lines that PostgreSQL stores in 3,030 B with pglz and 3,274 B with lz4 | How much of the disk load is the incompressible fixture? |
 
-Judge the arms on `writeTransactions` per entry, `meanInboxGroupSize` and `walSyncsPerSecond`, with p99 as a guard: on 2026-12-07 the time per sync varied about twofold between runs, so p99 over five rounds may not separate two arms.
+Judge an arm against the control in three steps. The option worked if `writeTransactions` per delivered entry is at least 25% lower at the median. It helped if `producerTransactionMeanMs` is lower in at least 4 of 5 rounds and in total no more offers are dropped. It did no harm if p99 is under 100 ms in at least as many rounds. Do not count raw `writeTransactions`, which also fall when offers are dropped, and do not judge by p99 alone: on 2026-12-07 the time per sync varied about twofold between runs. If one of the first two steps fails, the result is no advice; if the third fails, the option is rejected. Five rounds on that disk find a gain of 1 ms in the mean producer transaction in 48 to 87% of cases and one of 0.2 ms in 24 to 33% (`benchmarks/Experiments/e23-rule-check`), so "no advice" does not mean "no gain".
 
 ### The Readiness phase
 

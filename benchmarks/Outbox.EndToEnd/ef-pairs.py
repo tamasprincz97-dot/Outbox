@@ -28,6 +28,7 @@ def run(args, number, rate, mode):
                "--messages", str(args.seconds * rate), "--offered-rate", str(rate),
                "--warmup", "2000", "--consumers", "8", "--producers", str(args.producers), "--bytes", "8192", "--codec", "json",
                "--producer-batch", str(args.producer_batch), "--inbox-batch", str(args.inbox_batch),
+               "--inbox-linger-ms", str(args.inbox_linger_ms),
                "--durable-p99-budget-ms", "100", "--run-timeout-seconds", "400",
                "--drain-timeout-seconds", "120", "--output", str(output)]
     with output.with_suffix(".log").open("w") as log:
@@ -52,6 +53,7 @@ def main():
     parser.add_argument("--producer-batch", type=int, default=100)
     parser.add_argument("--producers", type=int, default=1)
     parser.add_argument("--inbox-batch", type=int, default=1)
+    parser.add_argument("--inbox-linger-ms", type=int, default=0)
     parser.add_argument("--rates", type=int, nargs="+", default=[500, 2000])
     parser.add_argument("--handlers", nargs="+", choices=HANDLERS, default=list(HANDLERS))
     args = parser.parse_args()
