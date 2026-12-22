@@ -116,6 +116,9 @@ transaction, and producer groups of 100 put p99 at 73 to 86 ms by themselves.
 
 ## New ideas, ranked
 
+Each idea is described in full in [performance-ideas-2026-12-22.md](performance-ideas-2026-12-22.md), with its risks and
+the rule that decides it.
+
 | Rank | Idea | Expected effect | Needs |
 |---:|---|---|---|
 | 1 | Larger inbox groups at a steady rate, by fewer workers or a short wait | Fewer durable commits per event, the limit on disk | Run A |
@@ -132,7 +135,7 @@ transaction, and producer groups of 100 put p99 at 73 to 86 ms by themselves.
 
 Two more, from the client reviews. With interop wire formats the AMQP 1.0 client underestimates the message by 3 to 62
 B and allocates a second buffer of twice the size: about 25.5 KB instead of 8.5 KB for an 8 KB body, by a model of its
-encoders that no run has confirmed yet. And production uses Server GC, while every end-to-end run so far used
+encoders that no run has confirmed yet. And production uses Server GC, while the paced end-to-end runs on Linux used
 workstation GC; one pair with `DOTNET_gcServer=1` closes that gap.
 
 Two leads from the in-memory runs still wait for a balanced repetition: a separate RabbitMQ connection for the
