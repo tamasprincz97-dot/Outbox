@@ -1,0 +1,108 @@
+# Outbox Storage Contracts
+
+## Overview
+This directory defines what a storage implementation gives to the dispatcher, to the cleanup service and to
+administrators. A store hands out messages in batches. Each batch owns one database transaction, one connection and the
+pooled memory of its payloads, and it stays open while the messages are published. Saving the batch records the outcomes
+and commits. Disposing it without a save rolls back, so the messages become readable again. This gives at-least-once
+delivery.
+
+Messages are read from two lanes: `Fresh` for rows that wait for no retry, and `Due` for rows whose retry time has come.
+
+All types are public and are in the namespace `Princz.Outbox`. The built-in implementations are
+`NpgsqlPooledOutboxStore` and `NpgsqlLaneOutboxStore` in Princz.Outbox.Persistence.Npgsql. Their abstract base class
+`NpgsqlOutboxStore` implements both `IOutboxStore` and `IOutboxRetention`. The rules below are documented obligations
+unless they say that the code enforces them.
+
+## Interface
+-
+  `IOutboxStore.ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default)`
+  claims up to `batchSize` eligible messages of one lane. [IOutboxStore.cs:ReadBatchAsync]
+- `OutboxReadLane` has the values `Fresh` (the default) and `Due`. The built-in stores claim `Fresh` rows by id, and
+  `Due` rows by `next_retry_at` and then id. Neither implies commit order. [IOutboxStore.cs:OutboxReadLane]
+  [Princz.Outbox.Persistence.Npgsql/Outbox/Storage/OutboxStorageLayout.cs:DueRead]
+- `IOutboxStore.GetDeadLettersAsync(int limit, ...)` lists dead-lettered rows, and `ReplayAsync(Guid id, ...)` puts one
+  back with no retries spent. `ReplayAsync` returns the number of rows put back. The built-in stores return 0, and do
+  not throw, when the id is not a dead letter. [IOutboxStore.cs:ReplayAsync]
+- `IOutboxStore.GetBacklogAsync` returns an `OutboxBacklog`, which the worker exports as gauges.
+  [IOutboxStore.cs:GetBacklogAsync]
+- `IOutboxReadBatch` is an `IAsyncDisposable` with the `Messages` of one claimed batch.
+  [IOutboxStore.cs:IOutboxReadBatch]
+- `IOutboxReadBatch.SaveAsync(confirmed, failures, ct)` saves the outcomes, commits and returns the durable counts as
+  `OutboxSavedOutcomes`. [IOutboxStore.cs:SaveAsync]
+- `IOutboxReadBatch.SaveAndReadNextAsync(confirmed, failures, batchSize, ct)` saves and, where the store supports it,
+  claims the next batch of the same lane in the same round trip. It returns both as `OutboxSavedAndNext(Saved, Next)`.
+  The default implementation calls `SaveAsync` and returns no next batch. [IOutboxStore.cs:SaveAndReadNextAsync]
+- `OutboxStoredMessage` is one stored row: id, type id, content, retry count, format, encoding, traceparent, correlation
+  id and content lease. [IOutboxStore.cs:OutboxStoredMessage]
+- `OutboxRetry(Id, RetryCount, Error, RetryAfter)` is one failed publish to record. [IOutboxStore.cs:OutboxRetry]
+- `OutboxDeadLetter` is one dead-lettered row as an administrator sees it. [IOutboxStore.cs:OutboxDeadLetter]
+- `IOutboxContentLease.Retain()` keeps the payload memory of a batch valid after the batch has ended, and returns the
+  owner to dispose. [IOutboxContentLease.cs:Retain]
+- `IOutboxRetention.PurgeAsync(processedBefore, failedBefore, inboxBefore, batchSize, ct)` deletes old outbox and inbox
+  rows and returns the counts as `OutboxPurged`. [IOutboxRetention.cs:PurgeAsync]
+- With partitioned tables the built-in store also maintains the partitions. `PartitionsCreated` counts tables, so a new
+  Split pair counts as two. `PartitionsDropped` counts time ranges, so a dropped Split pair counts as one. Both are 0
+  otherwise. [IOutboxRetention.cs:PartitionsDropped]
+  [Princz.Outbox.Persistence.Npgsql/Outbox/Storage/OutboxPartitioning.cs:MaintainAsync]
+
+## Invariants
+- Nothing is durable until the save returns. Disposing a batch without a successful save rolls it back.
+  [IOutboxStore.cs:IOutboxReadBatch]
+- A claimed message belongs to its batch until the batch is saved or disposed, and a concurrent reader skips it. Dispose
+  the batch when publishing has finished, and not before. [IOutboxStore.cs:ReadBatchAsync]
+- Call exactly one of `SaveAsync` and `SaveAndReadNextAsync`, once per batch. After a failure, dispose the batch and
+  read again. Never retry on another connection, because a failed reply does not prove that the commit failed.
+  [IOutboxStore.cs:SaveAsync]
+- Each id passed to a save must belong to the batch and appear once. The store throws `InvalidOperationException`
+  otherwise, and also when an id did not update its row. [IOutboxStore.cs:InvalidOperationException]
+- A message that is in neither list stays unchanged and is released when the transaction ends. This is how a message is
+  released without spending a retry. [IOutboxStore.cs:SaveAsync]
+- `Content` and `TraceParent` point to pooled memory that is valid only until the batch is disposed. Every publisher
+  must finish first, or hold a content lease. [IOutboxStore.cs:Messages]
+- A null `ContentLease` means that the store cannot keep the content past the batch. The publisher must then finish
+  reading the content before its call returns. [IOutboxStore.cs:ContentLease]
+- Call `Retain` before the publish call returns, while the original batch is live. A late call throws
+  `ObjectDisposedException` when the lease serves no batch. A pooled lease can already serve a later batch, and the call
+  then succeeds without keeping the original payload. [IOutboxContentLease.cs:Retain]
+- Dispose the owner that `Retain` returns exactly once, when nothing reads the content any more. A second dispose can
+  free memory that another hold still reads. With `OutboxOptions.StrictContentLeases` the second dispose does nothing
+  and a late `Retain` always throws. [IOutboxContentLease.cs:StrictContentLeases]
+- A cancellation token is valid only for the call that it is passed to. The dispatcher reuses it, so a store or batch
+  that keeps it can see a later time limit. [IOutboxStore.cs:ReadBatchAsync]
+- In `SaveAndReadNextAsync` the save never depends on the claim. When the claim fails after the commit, the result still
+  carries the saved counts, with no next batch. [IOutboxStore.cs:SaveAndReadNextAsync]
+- A null `Next` means that nothing was claimed and the caller reads as usual. A `Next` without messages means that the
+  lane had no eligible row. The caller owns `Next` and disposes it. [IOutboxStore.cs:Next]
+- Await the `ValueTask` of `SaveAndReadNextAsync` exactly once, because the default body uses a pooled async method
+  builder. [IOutboxStore.cs:PoolingAsyncValueTaskMethodBuilder]
+- The store holds no retry policy. A null `OutboxRetry.RetryAfter` dead-letters the row; otherwise the row is due that
+  long after the save. [IOutboxStore.cs:RetryAfter]
+- `OutboxRetry.RetryCount` is the count as it was read, before this failure. The store writes that value plus 1.
+  [IOutboxStore.cs:RetryCount]
+- The dispatcher has already removed NUL characters from `OutboxRetry.Error`, cut it to 2,048 characters and replaced
+  unpaired surrogates with U+FFFD. The struct does not check this, so another caller of `SaveAsync` must do the same.
+  [IOutboxStore.cs:Error]
+- `OutboxSavedOutcomes.Retried` counts every failure saved, the dead-lettered ones included. The dispatcher subtracts
+  the dead letters for its metric. [IOutboxStore.cs:OutboxSavedOutcomes]
+- `OutboxBacklog.OldestPending` covers only messages that could be dispatched now, and is null when there is none. A
+  retry that is still waiting does not count. [IOutboxStore.cs:GetBacklogAsync]
+- The built-in stores read `OldestPending` from two rows: the fresh message with the lowest id and the retry that has
+  been due longest. An older message among the other due retries is not seen, so the age can be too low.
+  [Princz.Outbox.Persistence.Npgsql/Outbox/Storage/OutboxStorageLayout.cs:OldestPending]
+- `OutboxBacklog.DeadLetters` is null when the store does not count dead letters. The built-in stores count at most
+  10001, so the gauge stops there. [IOutboxStore.cs:OutboxBacklog]
+- A replayed dead letter rejoins the `Fresh` lane. [IOutboxStore.cs:ReplayAsync]
+- `PurgeAsync` deletes in batches bounded by `batchSize` until a batch comes back short, and must be safe to run on
+  several instances at once. [IOutboxRetention.cs:IOutboxRetention]
+- `OutboxPurged` does not count the rows of a dropped partition. [IOutboxRetention.cs:OutboxPurged]
+
+## Side Effects
+- None
+
+## Verification
+- Run: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release` from the repository root. The test project
+  needs Docker, because it uses Testcontainers.
+- Run:
+  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~OutboxStoreContractTests|FullyQualifiedName~OutboxChainedReadTests|FullyQualifiedName~OutboxRetryTests|FullyQualifiedName~RetentionTests|FullyQualifiedName~OutboxMessageBatchTests|FullyQualifiedName~OutboxPartitioningTests"`
+  from the repository root, for the tests that cover this directory.
