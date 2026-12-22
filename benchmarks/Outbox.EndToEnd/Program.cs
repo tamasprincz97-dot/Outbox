@@ -361,14 +361,17 @@ internal static partial class Program
         return null;
     }
 
-    private sealed record PgCounters(Dictionary<string, double> Io, long Commits, long OtherClients, long OtherDatabaseWrites);
+    private sealed record PgCounters(Dictionary<string, double> Io, long Commits, long NextXid, long OtherClients, long OtherDatabaseWrites);
 
     // Names and units match the session's result columns: times in milliseconds, rates and the ratio against the wall time
     // from the measured start until the host stopped. WalSyncTimeRatio is the cluster's cumulative WAL sync time over that
     // wall time. Concurrent backends overlap their syncs, so it is a ratio, not a share, and can exceed 1 (review finding 4).
+    // Commits includes transactions that wrote nothing: Npgsql's session reset on every reuse of a pooled connection is one.
+    // WriteTransactions counts the transaction ids assigned on the server, so only transactions that wrote or locked rows.
     // The last five say whether something outside the run shared the server during its window.
     private sealed record PostgresDisk(double WalSyncs, double WalSyncMs, double WalWrites, double WalWriteMs, double WalBytes,
-        long Commits, double WalSyncsPerSecond, double? MsPerWalSync, double? CommitsPerWalSync, double WalSyncTimeRatio,
+        long Commits, long WriteTransactions, double WalSyncsPerSecond, double? MsPerWalSync, double? CommitsPerWalSync,
+        double? WriteTransactionsPerWalSync, double WalSyncTimeRatio,
         string TrackWalIoTiming, long CheckpointsInWindow, long OtherClients, long OtherDatabaseWrites, bool Disturbed,
         string? DisturbedReason);
 
@@ -379,6 +382,7 @@ internal static partial class Program
         // carries the run's database name as its application name.
         await using var command = source.CreateCommand("""
             SELECT (SELECT xact_commit FROM pg_stat_database WHERE datname = current_database()),
+                   pg_snapshot_xmax(pg_current_snapshot())::text::bigint,
                    (SELECT count(*) FROM pg_stat_activity
                     WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()
                       AND datname IS DISTINCT FROM current_database() AND application_name IS DISTINCT FROM current_database()),
@@ -387,7 +391,7 @@ internal static partial class Program
             """);
         await using var reader = await command.ExecuteReaderAsync(ct);
         await reader.ReadAsync(ct);
-        return new PgCounters(io, reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2));
+        return new PgCounters(io, reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2), reader.GetInt64(3));
     }
 
     private static async Task<PostgresDisk> MeasureDiskAsync(BenchmarkDatabase database, PgCounters before, double loadSeconds,
@@ -411,6 +415,7 @@ internal static partial class Program
         var syncs = Delta("wal:wal_sync");
         var syncMs = Delta("wal:wal_sync_time");
         var commits = after.Commits - before.Commits;
+        var writes = after.NextXid - before.NextXid;
         // The run's own CREATE DATABASE comes before the first snapshot and its DROP DATABASE after the second, so in a
         // quiet run no checkpoint, other client or other database's write falls inside the window.
         var checkpoints = (long)(Delta("checkpointer:num_timed") + Delta("checkpointer:num_requested"));
@@ -421,8 +426,8 @@ internal static partial class Program
         if (otherClients > 0) reasons.Add($"{otherClients} other client(s)");
         if (otherWrites > 0) reasons.Add($"{otherWrites} row writes in other databases");
         return new PostgresDisk(syncs, syncMs, Delta("wal:wal_write"), Delta("wal:wal_write_time"), Delta("wal:wal_bytes"), commits,
-            syncs / loadSeconds, syncs > 0 ? syncMs / syncs : null, syncs > 0 ? commits / syncs : null, syncMs / 1000 / loadSeconds,
-            timing, checkpoints, otherClients, otherWrites, reasons.Count > 0, reasons.Count > 0 ? string.Join("; ", reasons) : null);
+            writes, syncs / loadSeconds, syncs > 0 ? syncMs / syncs : null, syncs > 0 ? commits / syncs : null,
+            syncs > 0 ? writes / syncs : null, syncMs / 1000 / loadSeconds, timing, checkpoints, otherClients, otherWrites, reasons.Count > 0, reasons.Count > 0 ? string.Join("; ", reasons) : null);
     }
 
     private static async Task WaitOrThrowAsync(Task producer, Task receiver, CancellationTokenSource stop)
@@ -667,28 +672,31 @@ internal static partial class Program
                 Interlocked.CompareExchange(ref row.BusinessCommitAt, Stopwatch.GetTimestamp(), 0);
         }
 
-        private async Task ProcessBatchAsync(IInboxRepository inbox, IReadOnlyList<Observation> group, CancellationToken ct)
+        private async Task ProcessBatchAsync(IInboxRepository inbox, IReadOnlyList<Observation> deliveries, CancellationToken ct)
         {
             IReadOnlySet<Guid>? handled = null;
-            await InboxProcessor.ProcessBatchAsync(inbox, [.. group.Select(static row => row.Message.OutboxMessageId)], ConsumerId,
+            await InboxProcessor.ProcessBatchAsync(inbox, [.. deliveries.Select(static row => row.Message.OutboxMessageId)], ConsumerId,
                 async (rows, session, token) =>
                 {
                     handled = session.NewMessageIds;
                     var remaining = handled.Count < rows.Count ? new HashSet<Guid>(handled) : null;
+                    var group = _settings.OneInboxWritePerGroup ? new List<BenchmarkEvent>(handled.Count) : null;
                     foreach (var row in rows)
                     {
                         var id = row.Message.OutboxMessageId;
                         if (remaining is null ? !handled.Contains(id) : !remaining.Remove(id))
                             continue;
                         row.EnterHandler();
-                        await WriteInboxBusinessAsync(session, row.Message, _settings, token);
+                        if (group is null) await WriteInboxBusinessAsync(session, row.Message, _settings, token);
+                        else group.Add(row.Message);
                     }
-                }, group, ct);
+                    if (group is not null) await WriteInboxBusinessGroupAsync(session, group, token);
+                }, deliveries, ct);
             if (handled is null)
                 return;
 
             var committed = Stopwatch.GetTimestamp();
-            foreach (var row in group)
+            foreach (var row in deliveries)
             {
                 if (handled.Contains(row.Message.OutboxMessageId))
                     Interlocked.CompareExchange(ref row.BusinessCommitAt, committed, 0);

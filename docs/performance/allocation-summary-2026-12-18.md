@@ -79,7 +79,7 @@ investigation. Estimates come from the static trace.
 | Rank | Opportunity and location at `22891ae` | Allocation observed or estimated | Basis | Next step |
 |---:|---|---|---|---|
 | 1 | EF inbox context, `EFCoreInboxServiceCollectionExtensions.cs:44` | 74,907 to 31,146 B per admitted message for the whole process in the paired run | Measured | Use a pooled factory for a dedicated context that is safe to reuse. |
-| 2 | AMQP 1.0 encode buffer, `RabbitMqAmqp10OutboxPublisher.cs:570` | 904 B at 512 B and 8,584 B at 8,192 B per encode | Measured | Investigate upstream buffer pooling and prove buffer lifetime across send outcomes. |
+| 2 | AMQP 1.0 encode buffer, `RabbitMqAmqp10OutboxPublisher.cs:570` | 904 B at 512 B and 8,584 B at 8,192 B per encode | Measured | The array belongs to AMQPNetLite, and RabbitMQ.AMQP.Client has no hook to replace it (checked 1.4.1 to 1.6.0), so a fix has to be made upstream. |
 | 3 | Confluent payload copy, `KafkaDelivery.cs:201` | 1,020 B for lengths from 900 to 1,100 B, 1,217 B for rotating lengths and 8,396 B for large varying lengths in N24. Equal lengths cost 0 B in that test. | Measured | Evaluate a client API accepting a slice, or evaluate Dekaf for that workload. |
 | 5 | Npgsql inbox claim boxes, `NpgsqlInboxInsert.cs:46` | 368 to 627 B per consumed message at inbox batch 1 | Sampled | Measure grouped claims through `InboxBatchConsumer<T>` where the transport supports it. |
 | 6 | Inbox pooled-box misses, `InboxProcessor.cs:99` and other pooled inbox methods | 72 to 139 B per consumed message on RabbitMQ and AMQP 1.0 and 737 to 752 B on Kafka and Dekaf in this harness | Sampled | Instrument box creations and misses before changing the internal builders. |

@@ -124,8 +124,9 @@ Every run reads `pg_stat_wal`, `pg_stat_io`, the checkpointer and background wri
 | --- | --- |
 | `walSyncs`, `walSyncMs` | WAL flushes to disk and the time they took. Server-wide, so they include the dispatcher, the inbox and background processes. |
 | `walWrites`, `walWriteMs`, `walBytes` | WAL buffer writes, their time, and the WAL volume. |
-| `commits` | Committed transactions of the run's database, read-only ones included. |
-| `walSyncsPerSecond`, `msPerWalSync`, `commitsPerWalSync` | Derived over the loaded wall time, from the first snapshot until the host stopped. Commits per sync shows how much group commit there is. |
+| `commits` | Committed transactions of the run's database (`xact_commit`), including those that wrote nothing. Npgsql's session reset is one of these on every reuse of a pooled connection, so this is about twice the number of writing transactions. |
+| `writeTransactions` | Transaction ids assigned on the server during the window: the producer, dispatcher and inbox transactions. A transaction that neither wrote nor locked a row gets no id. One that rolled back counts, and so does each savepoint that wrote. |
+| `walSyncsPerSecond`, `msPerWalSync`, `commitsPerWalSync`, `writeTransactionsPerWalSync` | Derived over the loaded wall time, from the first snapshot until the host stopped. Write transactions per sync shows how much group commit there is; commits per sync overstates it. |
 | `walSyncTimeRatio` | Cumulative cluster WAL sync time over the same wall time. Concurrent syncs overlap, so this is a ratio, not a share, and can exceed 1. Reports before December 2026 called it `walSyncTimeShare`. |
 | `trackWalIoTiming` | The server's `track_wal_io_timing`. When it is `off`, the time columns are zero. |
 | `checkpointsInWindow`, `otherClients`, `otherDatabaseWrites`, `disturbed`, `disturbedReason` | Whether something else shared the server during the window. |
@@ -194,6 +195,20 @@ After DispatchCheck the script writes `dispatchcheck-pairs.csv` in the run folde
 | `cb2Dropped`, `cb2Screen` | Dropped offers and `sustainableScreen` of the 2-batch run. |
 
 The console and `session-summary.txt` add one line per cap, marked as this session only: the number of clean pairs, and in how many of them 2 batches had the lower `firstHandlerP99Ms` (a tie is not a win).
+
+### The InboxGroups phase
+
+`InboxGroups` is not in the default list. It runs the Ladder's arm at 3,000 events/s (`-InMemoryRate` under `-InMemory`) in six arms per round, shuffled: about 50 minutes for the default 5 rounds of 60 s. All arms except `row-inserts` use `--inbox-business-mode per-group`.
+
+| Arm | Difference from `control` (8 workers, groups of up to 4) | Question |
+| --- | --- | --- |
+| `row-inserts` | One business insert per message | How much of the grouped result was the harness's own round trips? |
+| `cap16` | Groups of up to 16 | Does a higher limit alone make larger groups? |
+| `workers4-cap16` | 4 workers, groups of up to 16 | Do fewer workers fill larger groups and save durable commits? |
+| `workers4-cap16-linger10` | The same, and a worker waits up to 10 ms to fill its group | Is that wait worth the commits it saves? |
+| `order-lines` | The payload is `order-lines.txt`, 8,000 B of order lines that PostgreSQL stores in 3,030 B with pglz and 3,274 B with lz4 | How much of the disk load is the incompressible fixture? |
+
+Judge the arms on `writeTransactions` per entry, `meanInboxGroupSize` and `walSyncsPerSecond`, with p99 as a guard: on 2026-12-07 the time per sync varied about twofold between runs, so p99 over five rounds may not separate two arms.
 
 ### The Readiness phase
 
@@ -270,6 +285,7 @@ dotnet run -c Release --project benchmarks/Outbox.EndToEnd -- --broker rabbitmq 
 | `--inbox npgsql\|ef\|ef-pooled\|ef-raw\|ef-pooled-raw\|ef-empty\|ef-pooled-empty` | Direct Npgsql raw SQL or an EF scope per delivery group. EF variants use tracked, SQL or no business writes; see [paired EF inbox measurements](#paired-ef-inbox-measurements). |
 | `--inbox-lock-timeout-ms N`, `--inbox-batch N`, `--consumers N` | Inbox claim timeout, transaction cap, and worker count. Kafka worker count also bounds poll-group width. |
 | `--inbox-linger-ms N` | RabbitMQ and JetStream: after its first delivery, an inbox worker waits up to N ms for more until it has `--inbox-batch`. The default 0 takes only what is queued at that instant, so group size, and with it commits per message, follows runtime timing. Kafka groups by poll. |
+| `--inbox-business-mode per-message\|per-group` | How an inbox group with a SQL handler writes its business rows. `per-message`, the default, sends one insert per message, so a group of N makes N + 2 round trips. `per-group` sends one set-based insert, 3 round trips for any N. EF with tracked rows always saves a group in one batch. Compare grouped arms only within one mode. |
 | `--outbox-layout single\|split`, `--outbox-writer array\|batch\|copy` | Producer and dispatcher PostgreSQL controls. Every writer runs the same business insert in its unit of work. The `RabbitBatching` profile accepts arrays of the same options through `-OutboxLayout` and `-OutboxWriter`. |
 | `--outbox-completion mark-processed\|delete-message\|delete-inline` | Retain processed rows, delete completed rows, or delete rows whose stored payload is at most 2,000 bytes. The `RabbitBatching` profile can cross all three with `-OutboxCompletion`. The report records the selected mode and reconciles the final outbox outcome. |
 | `--codec json\|messagepack`, `--bytes N` | Exact encoded event length with fixed-seed payload text, measured before transport headers. Supported range is 512 B through 16 KiB. |

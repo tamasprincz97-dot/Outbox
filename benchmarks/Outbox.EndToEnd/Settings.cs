@@ -27,6 +27,7 @@ internal static partial class Program
               --async-commit 0|1  (diagnostic only: synchronous_commit=off for producer, dispatcher and inbox)
               --wake-mode in-process|poll|listen-notify|wal --poll-ms 5000
               --consumers 1 --inbox-batch 1 --prefetch N
+              --inbox-business-mode per-message|per-group  (per-group: one set-based business insert per inbox transaction)
               --inbox-linger-ms 0  (RabbitMQ and JetStream: after the first delivery, wait up to N ms for --inbox-batch)
               --rabbit-queue classic|quorum --channels 4 --separate-connection 0|1
               --kafka-partitions 1 --kafka-replicas 1 --kafka-ordered 0|1 --kafka-linger-ms 0
@@ -51,6 +52,8 @@ internal static partial class Program
             _ => OutboxCompletion.MarkProcessed
         };
         public required string ProducerBusinessMode { get; init; }
+        public required string InboxBusinessMode { get; init; }
+        public bool OneInboxWritePerGroup => InboxBusinessMode == "per-group";
         public required string DispatchDataSource { get; init; }
         public required string WakeMode { get; init; }
         public bool OneBusinessWritePerTransaction => ProducerBusinessMode == "per-operation";
@@ -159,6 +162,7 @@ internal static partial class Program
                 Warmup = Number("--warmup", 100, 0, 10_000),
                 ProducerBatch = Number("--producer-batch", 100, 1, 1000),
                 ProducerBusinessMode = Choice("--producer-business-mode", "per-message", "per-message", "per-operation"),
+                InboxBusinessMode = Choice("--inbox-business-mode", "per-message", "per-message", "per-group"),
                 DispatchDataSource = Choice("--dispatch-data-source", "shared", "shared", "dedicated"),
                 WakeMode = Choice("--wake-mode", "in-process", "in-process", "poll", "listen-notify", "wal"),
                 Producers = Number("--producers", 1, 1, 256),
@@ -221,6 +225,9 @@ internal static partial class Program
                 throw new ArgumentException("--dispatch-no-reset 1 and --async-dispatch-commit 1 require --dispatch-data-source dedicated.");
             if (settings.CommitWithInsert && settings.OutboxWriter == OutboxWriterMode.Copy)
                 throw new ArgumentException("--commit-with-insert 1 requires --outbox-writer array or batch.");
+            // EF saves tracked rows in one batch already, and an empty handler writes none.
+            if (settings.OneInboxWritePerGroup && settings.Inbox is not ("npgsql" or "ef-raw" or "ef-pooled-raw"))
+                throw new ArgumentException("--inbox-business-mode per-group requires --inbox npgsql, ef-raw or ef-pooled-raw.");
             return settings;
         }
     }

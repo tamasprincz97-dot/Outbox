@@ -146,6 +146,12 @@ The inbox tests run an attempt that fails in the handler, in the final save or a
 
 Measured on 2026-12-18 with the end-to-end harness on RabbitMQ (8 KiB JSON, 2,000 messages/s offered, eight consumers, one tracked business row per delivery): 74,907 B per admitted message with `AddDbContextFactory` (`--inbox ef`) and 31,146 B with `AddPooledDbContextFactory` (`--inbox ef-pooled`), 58% less. This is one run of each on a shared host, and the bytes cover the whole process, including the producer, the dispatcher and the harness's own payload check. Both runs failed the 100 ms durable screen and their backlogs differed, so the result says nothing about the sustainable rate or latency. Details: [Allocation summary](allocation-summary-2026-12-18.md#ef-inbox-pooling). On 2026-12-22 four alternating 70-second pairs of the same workload repeated it (74,945 to 31,051 B, medians), again without passing the latency screen. Six-second pairs measured 42 to 45 KB less per message with the pooled factory, for handlers that tracked a row, ran SQL or wrote nothing: [EF save interceptor and inbox allocation](ef-2026-12-22.md#inbox-factory-comparison).
 
+## Pooled EF producer context
+
+The registration in the README, `AddDbContextFactory`, builds a new context for every producer operation. `AddPooledDbContextFactory` reuses contexts. In the save benchmark, one business row and one 512 B event per context, a new context per save allocated 64.7 KB and a pooled one 22 to 24 KB, about 42 KB less. The time of the save itself did not change; the benchmark does not time the construction. Details: [EF save interceptor and inbox allocation](ef-2026-12-22.md#new-context-per-producer-save).
+
+It is an opt-in for the application, because the points above apply here too: options-only constructor, no per-request state left in the context, no scoped dependency in an interceptor. `UseOutbox(sp)` can stay in the options of a pooled factory. Messages that were added to a context and never saved are dropped when it goes back to the pool; the next user of the instance does not send them.
+
 ## Default publish parallelism
 
 `PublishParallelism` defaults to 16 (was 4). In experiment E3 ([write-up](experiments-2026-11-08.md#e3-publish-parallelism)), 16 published 2.0x the messages per second of 4 (median 10,897 against 5,436; the ranges do not overlap), with confirm p99 0.85 -> 1.21 ms on localhost. The cost is the stall: a broker stall after a confirmed publish charges a retry to every message still in flight, so duplicates grow with parallelism: up to `PublishParallelism` per stall, or twice it when the batch had a confirmed publish and retries were charged. E3's medians (2026-11-08, one Windows workstation) were 16 at 16 and 8 at 4. On the default per-message path, leads from a shared 4-vCPU VM at 16, two repetitions per build, gave 16 and 32 on `main` and 32 twice on `7c14bc2` ([decision-gates-2026-11-12.md](decision-gates-2026-11-12.md)). Run #6 there measured the batch path only (see [Batch publish path](#batch-publish-path)). Above 32 the gain is small and the p99.9 tail grows about 10x. E3 ran one host with a local broker and 4 channels in every arm; set 4 if a stall's duplicates matter more than throughput.
@@ -193,6 +199,33 @@ services.AddOutboxStorageLayout(OutboxStorageLayout.Split);
 `SingleTable` (default) keeps every column in `outbox.outbox_messages`. `Split` writes the immutable columns (id, type, format, encoding, traceparent, correlation id, content) once into `outbox_message_records` and the mutable ones into a narrow `outbox_message_state`, so completions, retries and dead-lettering rewrite only the state row. The cost is a second row per message on insert and a primary-key probe of records per claimed message. The layout is fixed when the database is created (`outbox.sql` or `outbox-split.sql`, or the matching migration set); there is no conversion. A store built by hand takes `Layout = OutboxStorageLayout.Split`. Bring-your-own EF contexts call `modelBuilder.AddOutboxEntities(OutboxStorageLayout.Split)`.
 
 Which layout to pick per payload size and completion mode is E12's question (`benchmarks/Experiments/e12-split-layout`). Its core run ([write-up](experiments-2026-11-10-e12.md); the owner stopped it after 99 of 126 runs, so most Split cells have two runs) recommends Split for payloads of 1 to 4 KiB with MarkProcessed or retries: 32% to 36% less WAL per message than the better SingleTable arm. At 256 B (10% less) and 64 KiB (about 0%) SingleTable stays the choice, and without a need for history SingleTable with DeleteMessage is the cheapest below 64 KiB. **SingleTable stays the default**: at profile M Split writes about 22% less WAL, where the rule to switch the default needs 25%. Still open: the third repetition of most cells, a per-record WAL breakdown (missing in that run), and checkpoint intervals longer than its 30 seconds ([experiments-2026-11-12-pr10.md](experiments-2026-11-12-pr10.md) calls them a worst case for arms that touch pages late). (Corrected 2026-12-02: this said E12's results were pending and recommended no size band.) See [storage-layouts.md](../storage-layouts.md#choosing-a-layout) for the fixed decision rules and the expected trade-off.
+
+## Payload column compression
+
+PostgreSQL compresses a payload when the row is larger than about 2 KB. Its default method, `pglz`, is slow: for JSON it takes most of the time of the outbox insert, which the producer waits for. `lz4` needs far less and stores the payload slightly larger.
+
+```sql
+-- SingleTable. Under Split the column is outbox.outbox_message_records.content.
+ALTER TABLE outbox.outbox_messages ALTER COLUMN content SET COMPRESSION lz4;
+```
+
+The statement changes new rows only and rewrites nothing; old rows stay readable. It takes an `ACCESS EXCLUSIVE` lock for a moment, so set `lock_timeout` on a busy table. The server must be built with lz4, or the statement fails with an error. `default_toast_compression = lz4` does the same for every table of the server.
+
+Measured on 2026-12-22 with E20 (`benchmarks/Experiments/e20-toast-compression/run.sh`): PostgreSQL 17.11, data directory in memory, one session, 4,000 rows per statement, medians of three rounds after a warm-up round. A second run of the script gave the same insert times within about 3%.
+
+| Payload | Method | Insert, µs per row | Read, µs per row | WAL, B per row |
+|---|---|---:|---:|---:|
+| JSON, 3,072 B | pglz | 28.9 | 2.4 | 1,646 |
+| | lz4 | 15.2 | 0.4 | 1,673 |
+| | none (`EXTERNAL`) | 26.6 | 10.7 | 3,612 |
+| JSON, 8,192 B | pglz | 84.6 | 17.2 | 3,987 |
+| | lz4 | 32.0 | 11.7 | 4,114 |
+| | none (`EXTERNAL`) | 35.2 | 11.7 | 9,153 |
+| JSON, 16,384 B | pglz | 159.7 | 35.7 | 7,539 |
+| | lz4 | 44.2 | 24.7 | 7,681 |
+| | none (`EXTERNAL`) | 49.5 | 13.0 | 17,906 |
+
+At 512 B nothing is compressed and the methods do not differ. Random text of 8,192 B, which does not compress, cost 40.6 µs with pglz and 36.1 µs with lz4. The JSON is synthetic order lines; real events compress differently. No end-to-end run has measured this yet: the harness sends random text by default, on which the method makes little difference. The `order-lines` arm of the `InboxGroups` phase sends text that compresses.
 
 ## Retention
 

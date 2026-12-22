@@ -27,7 +27,7 @@ class ReportTests(unittest.TestCase):
         if not all(os.getenv(key) for key in ("OUTBOX_COMPARISON_CONNECTION", "OUTBOX_COMPARISON_AMQP")):
             raise RuntimeError("Explicitly select disposable PostgreSQL and AMQP services")
 
-    def run_case(self, messages=16, asynchronous=False, unavailable=False, inbox="npgsql"):
+    def run_case(self, messages=16, asynchronous=False, unavailable=False, inbox="npgsql", extra=()):
         env = dict(os.environ, OUTBOX_BENCHMARK_SOURCE_COMMIT="smoke")
         if unavailable:
             env["OUTBOX_COMPARISON_AMQP"] = "amqp://127.0.0.1:1/"
@@ -37,7 +37,7 @@ class ReportTests(unittest.TestCase):
             command = ["dotnet", str(DLL), "--broker", "rabbitmq-amqp10", "--messages", str(messages),
                        "--warmup", "8", "--producer-batch", "8", "--inbox-batch", "8", "--consumers", "1",
                        "--inbox-linger-ms", "10000", "--drain-timeout-seconds", "4", "--offered-rate", "50",
-                       "--p99-budget-ms", "100", "--async-commit", str(int(asynchronous)), "--output", str(output)]
+                       "--p99-budget-ms", "100", "--async-commit", str(int(asynchronous)), "--output", str(output), *extra]
             if inbox != "npgsql":
                 command.extend(["--inbox", inbox, "--probe-inbox-replay", "1"])
             result = subprocess.run(command, cwd=directory, env=env, timeout=90, capture_output=True, text=True)
@@ -68,6 +68,16 @@ class ReportTests(unittest.TestCase):
         self.assertTrue(report["scheduledToSettlementMs"])
         self.assertEqual(report["durableScreenStatus"], "evaluated")
         self.assertIs(report["durableScreen"], not report["durableScreenReasons"])
+
+    def test_one_business_write_per_inbox_group(self):
+        # The harness fails the run itself unless every admitted message left exactly one business row.
+        report = self.run_case(extra=("--inbox-business-mode", "per-group"))
+        self.assertEqual(report["inboxBusinessMode"], "per-group")
+        self.assertEqual(report["businessCommitted"], 16)
+        # Two producer transactions, two inbox groups and at least one dispatcher batch. Session resets are commits only.
+        disk = report["postgresDisk"]
+        self.assertGreaterEqual(disk["writeTransactions"], 5)
+        self.assertGreater(disk["commits"], disk["writeTransactions"])
 
     def test_ef_controls_and_same_group_replay(self):
         for mode in ("ef", "ef-pooled", "ef-raw", "ef-pooled-raw", "ef-empty", "ef-pooled-empty"):

@@ -232,6 +232,7 @@ internal static partial class Program
             outboxWriter = settings.OutboxWriter.ToString(),
             includedProducerBusinessWrite = true,
             producerBusinessMode = settings.ProducerBusinessMode,
+            inboxBusinessMode = settings.InboxBusinessMode,
             producerTransactions,
             producerTransactionMs = Summarize(producerTransactionSamples),
             producerTransactionMeanMs = producerTransactionSamples.Average(),
@@ -291,8 +292,10 @@ internal static partial class Program
             // The cluster-wide counters behind postgresDisk span more than the process scopes: they are read before the measured
             // start and again after the host stopped, the pools closed and a 1.5 s pause; rates divide by start to host stop.
             postgresDiskScope = "load+drain+verification+host stop (cluster-wide; read after pool close)",
-            // Database commits in the measured window per admitted message: producer, dispatcher and inbox transactions.
+            // Per admitted message. The first includes transactions that wrote nothing, such as the session reset of every rented
+            // pooled connection. The second is the producer, dispatcher and inbox transactions.
             commitsPerMessage = admitted.Length == 0 ? (double?)null : (double)postgresDisk.Commits / admitted.Length,
+            writeTransactionsPerMessage = admitted.Length == 0 ? (double?)null : (double)postgresDisk.WriteTransactions / admitted.Length,
             statementsNote,
             sourceCommit = Environment.GetEnvironmentVariable("OUTBOX_BENCHMARK_SOURCE_COMMIT"),
             producerRollbackProbePassed = settings.ProbeProducerRollback,
