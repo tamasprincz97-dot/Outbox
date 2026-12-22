@@ -39,7 +39,7 @@ param(
     # Match OutboxOptions.MaxConcurrentBatches, also enforced by the benchmark binary.
     [ValidateRange(1, 16)]
     [int[]] $DispatcherBatches,
-    [ValidateSet('npgsql', 'ef', 'ef-pooled', 'ef-raw')]
+    [ValidateSet('npgsql', 'ef', 'ef-pooled', 'ef-raw', 'ef-pooled-raw', 'ef-empty', 'ef-pooled-empty')]
     [string[]] $Inbox,
     [ValidateSet(1, 3, 5, 10)]
     [int[]] $ProducerBatch,

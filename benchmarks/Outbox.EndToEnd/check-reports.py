@@ -27,7 +27,7 @@ class ReportTests(unittest.TestCase):
         if not all(os.getenv(key) for key in ("OUTBOX_COMPARISON_CONNECTION", "OUTBOX_COMPARISON_AMQP")):
             raise RuntimeError("Explicitly select disposable PostgreSQL and AMQP services")
 
-    def run_case(self, messages=16, asynchronous=False, unavailable=False):
+    def run_case(self, messages=16, asynchronous=False, unavailable=False, inbox="npgsql"):
         env = dict(os.environ, OUTBOX_BENCHMARK_SOURCE_COMMIT="smoke")
         if unavailable:
             env["OUTBOX_COMPARISON_AMQP"] = "amqp://127.0.0.1:1/"
@@ -38,6 +38,8 @@ class ReportTests(unittest.TestCase):
                        "--warmup", "8", "--producer-batch", "8", "--inbox-batch", "8", "--consumers", "1",
                        "--inbox-linger-ms", "10000", "--drain-timeout-seconds", "4", "--offered-rate", "50",
                        "--p99-budget-ms", "100", "--async-commit", str(int(asynchronous)), "--output", str(output)]
+            if inbox != "npgsql":
+                command.extend(["--inbox", inbox, "--probe-inbox-replay", "1"])
             result = subprocess.run(command, cwd=directory, env=env, timeout=90, capture_output=True, text=True)
             partial = unavailable or messages == 17
             self.assertEqual(result.returncode != 0, partial, result.stderr[-1000:])
@@ -66,6 +68,16 @@ class ReportTests(unittest.TestCase):
         self.assertTrue(report["scheduledToSettlementMs"])
         self.assertEqual(report["durableScreenStatus"], "evaluated")
         self.assertIs(report["durableScreen"], not report["durableScreenReasons"])
+
+    def test_ef_controls_and_same_group_replay(self):
+        for mode in ("ef", "ef-pooled", "ef-raw", "ef-pooled-raw", "ef-empty", "ef-pooled-empty"):
+            with self.subTest(mode=mode):
+                report = self.run_case(inbox=mode)
+                self.assertEqual(report["inbox"], mode)
+                self.assertIs(report["includedInboxBusinessWrite"], not mode.endswith("-empty"))
+                self.assertTrue(report["inboxReplayProbePassed"])
+                self.assertEqual(report["businessCommitted"], 16)
+                self.assertEqual(report["handlerAttempts"], 16)
 
     def test_asynchronous_commit(self):
         report = self.run_case(asynchronous=True)

@@ -216,7 +216,7 @@ internal static partial class Program
     }
 
     private static async Task ProbeInboxReplayAsync(NpgsqlDataSource source, IServiceProvider services, Workload workload,
-        CancellationToken ct)
+        Settings settings, CancellationToken ct)
     {
         var row = workload.Measured.First(static row => row.ProducerCommitAt != 0);
         var attempts = row.HandlerAttempts;
@@ -233,11 +233,12 @@ internal static partial class Program
         await using var cleanup = source.CreateCommand("""
             WITH business AS (DELETE FROM bench_business WHERE message_id = $1 RETURNING 1),
                  inbox AS (DELETE FROM outbox.inbox_messages WHERE message_id = $1 RETURNING 1)
-            SELECT (SELECT count(*) FROM business) + (SELECT count(*) FROM inbox)
+            SELECT (SELECT count(*) FROM business) = $2 AND (SELECT count(*) FROM inbox) = 1
             """);
         cleanup.Parameters.Add(new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = duplicate.Message.OutboxMessageId });
-        if (await cleanup.ExecuteScalarAsync(ct) is not 2L)
-            throw new InvalidOperationException("The same-group replay probe did not leave exactly one business row and one inbox marker.");
+        cleanup.Parameters.AddWithValue(settings.EmptyHandler ? 0 : 1);
+        if (await cleanup.ExecuteScalarAsync(ct) is not true)
+            throw new InvalidOperationException("The same-group replay probe left unexpected business rows or inbox markers.");
     }
 }
 

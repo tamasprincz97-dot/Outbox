@@ -276,7 +276,7 @@ internal static partial class Program
             // The window's end before the scopes were split, kept for the reports' ...IncludingVerification values.
             afterDatabaseCheck = ScopeBoundary.Take();
             if (settings.ProbeInboxReplay)
-                await ProbeInboxReplayAsync(source, host.Services, workload, stop.Token);
+                await ProbeInboxReplayAsync(source, host.Services, workload, settings, stop.Token);
             if (settings.ProbeBrokerRedelivery)
                 workload.VerifyBrokerReplay();
             verificationEnd = ScopeBoundary.Take();
@@ -468,12 +468,15 @@ internal static partial class Program
             _ when split => $"{marked} AND EXISTS (SELECT 1 FROM {records} r WHERE r.id = b.message_id)",
             _ => marked
         };
+        // The empty-handler control still has to reconcile every producer ID, inbox marker and outbox outcome.
+        var businessJoin = settings.EmptyHandler ? "" :
+            "JOIN bench_business c ON c.message_id = b.message_id AND c.payload_length = b.payload_length";
         await using var check = source.CreateCommand($"""
             SELECT (SELECT count(*) FROM bench_producer),
                    (SELECT count(*) FROM bench_business),
                    (SELECT count(*) FROM outbox.inbox_messages WHERE consumer_id = $2),
-                   (SELECT count(*) FROM bench_business b
-                    JOIN ({producerEvents}) p ON p.message_id = b.message_id AND p.payload_length = b.payload_length
+                   (SELECT count(*) FROM ({producerEvents}) b
+                    {businessJoin}
                     JOIN outbox.inbox_messages i ON i.message_id = b.message_id AND i.consumer_id = $2
                     WHERE b.message_id = ANY($1) AND ({completion}))
             """);
@@ -486,7 +489,7 @@ internal static partial class Program
             await using (var reader = await check.ExecuteReaderAsync(ct))
             {
                 if (!await reader.ReadAsync(ct) || reader.GetInt64(0) != expectedProducerRows
-                    || reader.GetInt64(1) != rows.Length || reader.GetInt64(2) != rows.Length)
+                    || reader.GetInt64(1) != (settings.EmptyHandler ? 0 : rows.Length) || reader.GetInt64(2) != rows.Length)
                     throw new InvalidOperationException("The producer, inbox and business row counts did not match the committed cohort.");
                 if (reader.GetInt64(3) == rows.Length)
                     return;
@@ -658,7 +661,7 @@ internal static partial class Program
                 {
                     observation.EnterHandler();
                     handled = true;
-                    return WriteInboxBusinessAsync(session, observation.Message, _settings.Inbox, token);
+                    return WriteInboxBusinessAsync(session, observation.Message, _settings, token);
                 }, row, NullLogger.Instance, ct);
             if (handled)
                 Interlocked.CompareExchange(ref row.BusinessCommitAt, Stopwatch.GetTimestamp(), 0);
@@ -678,7 +681,7 @@ internal static partial class Program
                         if (remaining is null ? !handled.Contains(id) : !remaining.Remove(id))
                             continue;
                         row.EnterHandler();
-                        await WriteInboxBusinessAsync(session, row.Message, _settings.Inbox, token);
+                        await WriteInboxBusinessAsync(session, row.Message, _settings, token);
                     }
                 }, group, ct);
             if (handled is null)

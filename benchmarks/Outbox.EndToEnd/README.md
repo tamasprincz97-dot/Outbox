@@ -11,6 +11,30 @@ The [runtime study results](../../docs/performance/pr40-benchmark-evidence.md) e
 
 Build with `dotnet build -c Release benchmarks/Outbox.EndToEnd`. Point `OUTBOX_COMPARISON_CONNECTION` and `OUTBOX_COMPARISON_AMQP` at disposable PostgreSQL and RabbitMQ services with AMQP 1.0 enabled. Run `python3 benchmarks/Outbox.EndToEnd/check-reports.py` from the repository root. The check creates test databases and queues. It exercises a complete run, asynchronous commit, a partial drain and an unreachable broker. `CounterTests` in the same file needs no services: `python3 benchmarks/Outbox.EndToEnd/check-reports.py CounterTests`. The partial drain and the unreachable broker intentionally expect the harness to exit with an error and write an incomplete report.
 
+## Paired EF inbox measurements
+
+Use the Release build and explicit disposable services above. The RabbitMQ 0-9-1 pairs use ordinary and
+pooled EF factories, alternately first in each round. Each process runs one workload on a new database
+with 2,000 warm-up deliveries, 8 consumers, one message per inbox transaction and 8 KiB JSON. The
+full-size comparison repeats the [2026-12-18 workload](../../docs/performance/allocation-summary-2026-12-18.md#ef-inbox-pooling)
+(140,000 offers at 2,000/s) and adds a lower rate.
+
+```bash
+python3 benchmarks/Outbox.EndToEnd/ef-pairs.py artifacts/ef-full --rounds 6 --seconds 70 --rates 500 2000
+# Only the 2026-12-18 pair: tracked rows at 2,000/s.
+python3 benchmarks/Outbox.EndToEnd/ef-pairs.py artifacts/ef-tracked --rounds 4 --seconds 70 --rates 2000 --handlers tracked
+# Smaller bursts for a separate low-rate control. Do not mix with the batch-100 pairs.
+python3 benchmarks/Outbox.EndToEnd/ef-pairs.py artifacts/ef-low --rounds 6 --seconds 70 --rates 250 --producer-batch 10
+```
+
+Use a new directory each time. The runner retains the per-process reports and logs, including failed
+latency screens, and writes selected report fields to `pairs.jsonl` in execution order. Compare like
+handlers within a round. `ef` and `ef-pooled` track a business row; `-raw` inserts it with SQL in the
+inbox transaction. `-empty` is the exception to the business write described above: the benchmark
+still validates the payload and commits the inbox marker, but asserts **zero** receiver business rows.
+`businessCommitted` and the commit latency in this control refer to that marker-only commit.
+See [EF experiment results](../../docs/performance/ef-2026-12-22.md) for the 70-second pairs, the pilot and the save benchmark.
+
 ## Run locally
 
 Use PowerShell 7.2 or newer and disposable benchmark services. The matrix runner starts the required Compose services on the repository's fixed loopback ports, builds once, records the source commit and worktree state, and writes the plan, per-arm raw JSON and logs, and a summary CSV. A failed arm makes the runner exit with a failure status.
@@ -243,7 +267,7 @@ dotnet run -c Release --project benchmarks/Outbox.EndToEnd -- --broker rabbitmq 
 | `--kafka-partitions N`, `--kafka-replicas N`, `--kafka-ordered 0\|1`, `--kafka-linger-ms N`, `--kafka-flush 0\|1` | Kafka producer and consumer settings. Ordered mode processes one partition's deliveries serially across inbox transactions. The harness directly assigns the isolated topic's partitions. |
 | `--kafka-commit-every N`, `--kafka-commit-ms N` | With a positive count, commit the safe offset frontier when the count is met or its oldest durable inbox commit reaches the age threshold. A poll can advance only after its inbox work succeeds. The age threshold governs when to send the commit, and broker confirmation can take longer. The default count of zero commits each successful polled group. |
 | `--jetstream-replicas N` | Number of file-stream replicas. Use a cluster with enough JetStream servers for values above one. |
-| `--inbox npgsql\|ef\|ef-pooled\|ef-raw` | Direct Npgsql raw SQL, a factory EF scope, a pooled EF scope, or a factory EF scope with the same raw business SQL as direct Npgsql. EF uses a separate scope per delivery group. |
+| `--inbox npgsql\|ef\|ef-pooled\|ef-raw\|ef-pooled-raw\|ef-empty\|ef-pooled-empty` | Direct Npgsql raw SQL or an EF scope per delivery group. EF variants use tracked, SQL or no business writes; see [paired EF inbox measurements](#paired-ef-inbox-measurements). |
 | `--inbox-lock-timeout-ms N`, `--inbox-batch N`, `--consumers N` | Inbox claim timeout, transaction cap, and worker count. Kafka worker count also bounds poll-group width. |
 | `--inbox-linger-ms N` | RabbitMQ and JetStream: after its first delivery, an inbox worker waits up to N ms for more until it has `--inbox-batch`. The default 0 takes only what is queued at that instant, so group size, and with it commits per message, follows runtime timing. Kafka groups by poll. |
 | `--outbox-layout single\|split`, `--outbox-writer array\|batch\|copy` | Producer and dispatcher PostgreSQL controls. Every writer runs the same business insert in its unit of work. The `RabbitBatching` profile accepts arrays of the same options through `-OutboxLayout` and `-OutboxWriter`. |

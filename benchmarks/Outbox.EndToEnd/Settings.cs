@@ -11,7 +11,7 @@ internal static partial class Program
         public const string Help = """
             Outbox.EndToEnd
               --broker rabbitmq|rabbitmq-amqp10|kafka|kafka-dekaf|jetstream
-              --inbox npgsql|ef|ef-pooled|ef-raw --inbox-lock-timeout-ms N
+              --inbox npgsql|ef|ef-pooled|ef-raw|ef-pooled-raw|ef-empty|ef-pooled-empty --inbox-lock-timeout-ms N
               --codec json|messagepack [--bytes 512..16384 | --payload-file path] --messages 1000 --warmup 100
               --producer-batch 100 --producer-business-mode per-message|per-operation
               --producers 1 --offered-rate 0 --producer-queue 256 | --producer-queue-ms N
@@ -40,6 +40,7 @@ internal static partial class Program
         public required string Broker { get; init; }
         public required string Codec { get; init; }
         public required string Inbox { get; init; }
+        public bool EmptyHandler => Inbox is "ef-empty" or "ef-pooled-empty";
         public required string RabbitQueue { get; init; }
         public required string OutboxLayout { get; init; }
         public required string OutboxCompletionMode { get; init; }
@@ -147,7 +148,7 @@ internal static partial class Program
             {
                 Broker = broker,
                 Codec = Choice("--codec", kafka ? "messagepack" : "json", "json", "messagepack"),
-                Inbox = Choice("--inbox", "npgsql", "npgsql", "ef", "ef-pooled", "ef-raw"),
+                Inbox = Choice("--inbox", "npgsql", "npgsql", "ef", "ef-pooled", "ef-raw", "ef-pooled-raw", "ef-empty", "ef-pooled-empty"),
                 RabbitQueue = Choice("--rabbit-queue", "classic", "classic", "quorum"),
                 OutboxLayout = Choice("--outbox-layout", "single", "single", "split"),
                 OutboxCompletionMode = Choice("--outbox-completion", "mark-processed", "mark-processed", "delete-message", "delete-inline"),

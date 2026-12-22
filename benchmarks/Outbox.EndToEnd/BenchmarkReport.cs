@@ -182,7 +182,7 @@ internal static partial class Program
         // The durable capacity screen (review finding 2): the handler-entry screen stops at handler entry, so a run can pass it
         // while producer commits lag the schedule by a second. This one ends at the inbox's durable business commit and at
         // the transport settlement. BusinessCommitAt is taken when the inbox processor has returned after the transaction
-        // holding the business row and the inbox marker committed (and its session was disposed). AcknowledgedAt is taken
+        // holding the optional business row and the inbox marker committed (and its session was disposed). AcknowledgedAt is taken
         // when the transport's settlement for that delivery returned: RabbitMQ ack submission, JetStream ack reply, or the
         // Kafka offset commit that covers it.
         var scheduledToBusinessCommit = paced
@@ -226,6 +226,7 @@ internal static partial class Program
             broker = settings.Broker,
             codec = settings.Codec,
             inbox = settings.Inbox,
+            includedInboxBusinessWrite = !settings.EmptyHandler,
             outboxLayout = settings.OutboxLayout,
             outboxCompletion = settings.OutboxCompletionMode,
             outboxWriter = settings.OutboxWriter.ToString(),
