@@ -140,6 +140,11 @@ await strategy.ExecuteAsync(async ct =>
 }, ct);
 ```
 
+Inside a transaction that you began, EF Core puts a savepoint around `SaveChangesAsync`, which costs two more round trips.
+Here a failed save ends the whole transaction, so nothing uses that savepoint. Set `db.Database.AutoSavepointsEnabled = false`
+after you create the context to save them. Leave it on when your code catches a failed save and goes on in the same
+transaction: without the savepoint PostgreSQL rejects every later command of that transaction.
+
 When a transaction rolls back, the next attempt creates a new entity and adds the message again on its own context.
 An ambient message (`AddPendingMessage(message)`) added outside the lambda is consumed by the first successful save,
 even if that transaction later rolls back. If the connection drops during commit, the execution strategy retries the
@@ -326,8 +331,8 @@ dispose that transaction/context themselves. Unrelated connections and external 
 require their own idempotency. `AddInboxServices()` (no type argument) shares the scope's
 `OutboxDbContext` with the handler, and a failed attempt clears its change tracker; use
 `AddInboxServices<TContext>()` for a dedicated context. That context comes from `IDbContextFactory<TContext>`;
-registering it with `AddPooledDbContextFactory<TContext>` is an opt-in that reuses context instances. It reduced whole-process
-allocation per admitted message in one measured workload. [Pooled EF inbox context](performance/options.md#pooled-ef-inbox-context)
+registering it with `AddPooledDbContextFactory<TContext>` is an opt-in that reuses context instances. It allocated 42 to 45 KB
+less per message in every measured pair. [Pooled EF inbox context](performance/options.md#pooled-ef-inbox-context)
 has the measurement, the conditions, and which handlers join the dedicated context's transaction.
 
 The dedup key is the message's outbox id (uuid) plus the consumer's `ConsumerId`, a stable
@@ -468,6 +473,8 @@ await InboxProcessor.ProcessBatchAsync(inbox, ids, InboxConsumerId.Of(typeof(Shi
 `session.NewMessageIds` holds the ids the group claimed. The handler does not run when none is new. The group is atomic:
 when the handler or the commit throws, every marker and write rolls back, so acknowledge nothing and either let the
 broker redeliver the group or process its deliveries one at a time with `ProcessAsync` to get past the failing one.
+Write the group's business rows with one statement, or one `SaveChangesAsync`, where you can: a handler that sends one
+statement per delivery, as this example does, gives back most of the round trips that the group saves.
 Markers are claimed in id order, so overlapping groups wait for each other and do not deadlock. A group holds its
 markers until it commits: keep it small enough to commit quickly, 8 to 32 deliveries is a good start.
 

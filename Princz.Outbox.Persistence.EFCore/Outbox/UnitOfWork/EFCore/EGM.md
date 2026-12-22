@@ -40,6 +40,10 @@ registration for the provider, so the application constructs or registers it its
 - The context must not use a retrying execution strategy such as `EnableRetryOnFailure`. EF does not allow a save in a
   transaction that the unit began itself, so `CommitAsync` throws `InvalidOperationException` and saves nothing.
   [Princz.Outbox.Test/TestCases/OutboxWriterPerformanceContractTests.cs:EFProvider_RetryingStrategy_RejectsTheCommitAndSavesNothing]
+- `CommitAsync` turns off the context's automatic savepoints for its own save and then restores the setting. A failed
+  save ends the unit, so a savepoint would only add two round trips. Saves that the caller makes keep the context's
+  setting. A save that an interceptor starts inside the unit's save has no savepoint, so its database error fails the
+  unit even when it is swallowed. [EFCoreOutboxUnitOfWork.cs:AutoSavepointsEnabled]
 - The metric and the notifier signal come only after the database commit has returned.
   [EFCoreOutboxUnitOfWork.cs:Committed]
 - The unit owns the context and the transaction, even when the caller created them. Disposal waits for a running

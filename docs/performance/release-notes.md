@@ -2,6 +2,14 @@
 
 Changes after the `v0.1.1` tag (`aadb59a`).
 
+- Changed (EF Core unit of work): `EFCoreOutboxUnitOfWork.CommitAsync` turns off EF Core's automatic savepoint for its own
+  save, as the EF inbox already does. The savepoint took two of the commit's round trips and protected nothing, because a
+  failed save ends the unit and rolls its transaction back. Measured on one WSL host over loopback with one 512 B event: p50
+  1,966 to 1,484 µs and 2.3 to 3.1 KB less allocated per unit. The context's own setting comes back after the save, also
+  after a failed one, and still applies to saves that the caller makes. Behaviour change: a save that an interceptor starts
+  inside the unit's own save has no savepoint either, so when it fails on the database, the unit's commit fails too, even if
+  the interceptor swallows the error. See
+  [the measurement](ef-2026-12-22.md#unit-of-work-commit). Tests: `OutboxWriterPerformanceContractTests`.
 - Changed (inbox): a claim with a lock-wait timeout takes one round trip instead of up to four. The limit, the insert and
   the restore of `lock_timeout` run as one batch, and the claim no longer reads the `pg_settings` view. Measured on one WSL
   host over loopback: p50 1,754 to 497 µs and 5,524 to 1,236 B per claim. Claims without a timeout run the same code

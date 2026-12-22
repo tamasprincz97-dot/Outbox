@@ -7,9 +7,9 @@ using Npgsql;
 using Princz.Outbox;
 using Princz.Outbox.Persistence.EFCore;
 
-if (args.Length != 4 || !int.TryParse(args[0], out var round) || round < 1 ||
+if (args.Length is not (4 or 5) || !int.TryParse(args[0], out var round) || round < 1 ||
     !int.TryParse(args[1], out var saves) || saves < 1 || !int.TryParse(args[2], out var bytes) || bytes < 128)
-    throw new ArgumentException("Expected: round saves encodedBytes interceptorRevision");
+    throw new ArgumentException("Expected: round saves encodedBytes revision [arm,arm,...]");
 
 const int warmup = 500;
 MessageTypeHelper.Add(1, typeof(Message));
@@ -31,7 +31,10 @@ try
 {
     target.Database = database;
     await using var source = NpgsqlDataSource.Create(target.ConnectionString);
-    string[] arms = ["plain", "idle", "one", "two", "nested"];
+    // "unpooled" is "one" on a new context per save. "unit" is "one" through the explicit unit of work and its transaction.
+    string[] all = ["plain", "idle", "one", "two", "nested", "unpooled", "unit"];
+    var arms = args.Length == 5 ? args[4].Split(',') : all;
+    if (arms.Except(all).Any()) throw new ArgumentException($"Unknown arm. Expected some of: {string.Join(", ", all)}");
     if (round % 2 == 0) Array.Reverse(arms);
     foreach (var arm in arms) await MeasureAsync(source, arm);
 }
@@ -43,7 +46,7 @@ finally
 
 async Task MeasureAsync(NpgsqlDataSource source, string arm)
 {
-    var events = arm switch { "plain" or "idle" => 0, "one" => 1, _ => 2 };
+    var events = arm switch { "plain" or "idle" => 0, "one" or "unpooled" or "unit" => 1, _ => 2 };
     var options = new DbContextOptionsBuilder<BusinessContext>().UseNpgsql(source);
     if (arm != "plain") options.AddInterceptors(new OutboxSaveChangesInterceptor(serializer, TimeProvider.System));
     var nested = new NestedSave();
@@ -62,8 +65,18 @@ async Task MeasureAsync(NpgsqlDataSource source, string arm)
     for (var i = 0; i < warmup + saves; i++)
     {
         if (i == warmup) before = GC.GetTotalAllocatedBytes(precise: true);
-        await using var context = factory.CreateDbContext();
+        await using var context = arm == "unpooled" ? new BusinessContext(options.Options) : factory.CreateDbContext();
         context.Add(new BusinessRow(i + 1));
+        if (arm == "unit")
+        {
+            await using var unit = new EFCoreOutboxUnitOfWork<BusinessContext>(context,
+                await context.Database.BeginTransactionAsync(), serializer, TimeProvider.System);
+            unit.AddOutboxMessage(messages[i]);
+            var unitStart = Stopwatch.GetTimestamp();
+            await unit.CommitAsync();
+            if (i >= warmup) elapsed[i - warmup] = Stopwatch.GetTimestamp() - unitStart;
+            continue;
+        }
         if (events > 0) OutboxSaveChangesInterceptor.AddPendingMessage(context, messages[i * events]);
         if (arm == "nested") nested.Next = messages[i * events + 1];
         else if (events == 2) OutboxSaveChangesInterceptor.AddPendingMessage(context, messages[i * events + 1]);
