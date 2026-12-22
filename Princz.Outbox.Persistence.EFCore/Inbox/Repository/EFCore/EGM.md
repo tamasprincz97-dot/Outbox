@@ -81,7 +81,7 @@ back and the message can be claimed again on redelivery.
   waiting insert succeed, and a commit makes it a duplicate. [EFCoreInboxRepository.cs:BeginProcessingAsync]
 - With a lock-wait limit, the claim can lower the transaction's `lock_timeout`, and restores it when the insert
   statement completes, for a duplicate as well. Expiry surfaces as `InboxClaimTimeoutException`.
-  [Princz.Outbox.Persistence.Npgsql/Inbox/Repository/Npgsql/NpgsqlInboxInsert.cs:WithLockWaitAsync]
+  [Princz.Outbox.Persistence.Npgsql/Inbox/Repository/Npgsql/NpgsqlLockLimitedInsert.cs:RestoreSql]
 - `CommitAsync` writes every change tracked by the context, not only those of the handler.
   [EFCoreInboxRepository.cs:SaveChangesAsync]
 - The insert helpers take prepared commands from process-wide pools in the Npgsql project. This directory declares no

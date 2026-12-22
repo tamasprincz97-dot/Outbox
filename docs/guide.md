@@ -501,8 +501,8 @@ Concurrent deliveries of the same key can each occupy a connection while they wa
 Opt in with `AddNpgsqlInboxServices(dataSource, lockWaitTimeout: TimeSpan.FromSeconds(2))` or
 `AddInboxServices<TContext>(lockWaitTimeout: TimeSpan.FromSeconds(2))`. The caller-owned EF helper also accepts
 `lockWaitTimeout` per invocation. The option only limits the marker's PostgreSQL lock wait, preserves a stricter
-database setting and restores the original setting after a successful claim. When the option is omitted, the
-database's settings apply without additional queries.
+database setting and restores the original setting after a successful claim. The claim still takes one round trip.
+When the option is omitted, the database's settings apply without additional statements.
 
 A timed-out claim throws `InboxClaimTimeoutException` before the handler runs. The repository rolls back and
 disposes its transaction. With a caller-owned transaction, roll it back yourself. Treat the delivery as failed
