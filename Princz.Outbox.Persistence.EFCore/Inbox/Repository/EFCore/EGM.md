@@ -37,16 +37,23 @@ back and the message can be claimed again on redelivery.
 - `CommitAsync` succeeds at most once per session. A second call after a successful commit throws
   `InvalidOperationException`, and a call after disposal throws `ObjectDisposedException`.
   [EFCoreInboxRepository.cs:_committed]
-- Disposing a session that did not commit rolls back and then clears the change tracker of the context, even if the
-  disposal of the transaction throws. Without this, a later delivery or retry on the same context would replay the
-  rolled-back writes. [EFCoreInboxRepository.cs:ChangeTracker]
-- With a shared context, that clearing also discards changes that other code tracked in it.
-  [EFCoreInboxRepository.cs:ChangeTracker]
+- Disposing an uncommitted session disposes the transaction to roll it back. The `finally` block clears the context's
+  entire change tracker, even on a disposal error. This discards tracked business changes, including unrelated changes
+  on a shared context. [EFCoreInboxRepository.cs:ChangeTracker]
+- Clearing the tracker does **not** remove events buffered by `AddPendingMessage(context, ...)`. They stay pending
+  until a successful save consumes them or the interceptor resets the context for a new pooled lease.
+  [Princz.Outbox.Persistence.EFCore/EFCore/OutboxSaveChangesInterceptor.cs:ResetForLease]
+- If an attempt fails before that save, `ExecuteProcessingAsync` can replay the handler on the same context and
+  lease. Enqueuing the event again with a fresh id writes two rows; reusing the id makes EF throw
+  `InvalidOperationException` when it tracks the second row. The inbox marker deduplicates incoming deliveries,
+  not outgoing events. See the [interceptor contract](../../../EFCore/EGM.md).
+  [EFCoreInboxRepository.cs:ExecuteProcessingAsync]
+  [Princz.Outbox.Persistence.EFCore/EFCore/OutboxSaveChangesInterceptor.cs:FinishSave]
 - When the context uses a retrying execution strategy, begin, handler and commit must all run inside
   `ExecuteProcessingAsync`, because such a strategy rejects a save inside a transaction that was opened outside it.
   The begin methods do not check this. [EFCoreInboxRepository.cs:ExecuteProcessingAsync]
-- The attempt delegate can run more than once when the strategy has `RetriesOnFailure`. Otherwise it runs once. After
-  a commit with an unknown outcome, the retried insert finds the marker and reports a duplicate.
+- The attempt delegate can run more than once when the strategy has `RetriesOnFailure`. Otherwise it runs once. If
+  a commit succeeded but its acknowledgement was lost, the retried insert finds the marker and reports a duplicate.
   [EFCoreInboxRepository.cs:RetriesOnFailure]
 - Automatic savepoints are switched off only for the save inside `CommitAsync` and are then restored. Saves that the
   handler makes keep the context's own policy. [EFCoreInboxRepository.cs:AutoSavepointsEnabled]

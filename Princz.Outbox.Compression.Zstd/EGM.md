@@ -41,8 +41,8 @@ All of these types are public. The directory has no internal types, only a priva
   change it. [ZstdDictionaryOutboxSerializer.cs:AddZstdDictionaryOutboxSerializer]
 
 ## Invariants
-- Every dictionary that still has rows or messages in flight must stay registered as a previous dictionary. A frame with an
-  unregistered id fails with `InvalidDataException` when it is read.
+- Register a new dictionary on every reader before any writer makes it current. Keep previous dictionaries while
+  stored rows or messages in flight still use them. Reading a frame with an unknown id throws `InvalidDataException`.
   [ZstdDictionaryOutboxSerializer.cs:previousDictionaries]
 - Every registered dictionary must be a trained one with a nonzero id. A raw content dictionary throws `ArgumentException`.
   [ZstdDictionaryOutboxSerializer.cs:IdOf]

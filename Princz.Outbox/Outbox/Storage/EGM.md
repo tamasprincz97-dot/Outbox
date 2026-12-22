@@ -35,8 +35,12 @@ PostgreSQL store and the transport packages. The contracts behind the batch are 
   [OutboxWireText.cs:OutboxWireText]
 
 ## Invariants
-- A batch can be read only while it is live. After it has ended, the indexer, `GetId`, `CopyIdsTo` and `Retain` throw
-  `ObjectDisposedException`. [OutboxMessageBatch.cs:_released]
+- Between the end of a batch and its next `Lease`, the indexer, `GetId`, `CopyIdsTo` and `Retain` throw
+  `ObjectDisposedException`. Reuse makes the same object live again: stale references can read the next batch,
+  and a late default `Retain` can hold the wrong slab. A store that reuses batches must expose a separate owner
+  per batch, as `NpgsqlOutboxReadBatch` does, not the reusable object itself.
+  [OutboxMessageBatch.cs:_released] [OutboxMessageBatch.cs:Lease]
+  [Princz.Outbox.Persistence.Npgsql/Outbox/Storage/NpgsqlOutboxReadBatch.cs:NpgsqlOutboxReadBatch]
 - When a batch ends while a hold is outstanding, the slab moves to the hold and the batch continues with a new one. The
   batch may reuse its slab only when nobody else holds it. [OutboxMessageBatch.cs:EndPayload]
   [OutboxPayloadHold.cs:IsIdle]
@@ -44,8 +48,8 @@ PostgreSQL store and the transport packages. The contracts behind the batch are 
   batch gives up its own share, so whoever reaches zero finds it. [OutboxPayloadHold.cs:EndWith]
 - A default hold has no guard: dispose it exactly once. A second dispose can return memory to the pool that another send
   still reads. [OutboxPayloadHold.cs:Dispose]
-- With strict leases, each hold releases at most once, and a `Retain` after the batch ended throws, even when the object
-  already serves a later batch. [OutboxMessageBatch.cs:StrictLease]
+- With strict leases, each hold releases at most once. A late `Retain` through the original message's `ContentLease`
+  throws even when the object already serves a later batch. [OutboxMessageBatch.cs:StrictLease]
 - The order in the strict lease must stay as it is. The end of a batch marks the lease before it reads the hold count,
   and `Retain` checks the mark again after it has taken the hold. [OutboxMessageBatch.cs:TryRetain]
 - `Add` raises `Count` only after the payload is in the slab, so a failed read never exposes part of a message. Reserve
@@ -66,8 +70,10 @@ PostgreSQL store and the transport packages. The contracts behind the batch are 
   [OutboxErrorText.cs:Cap]
 - The content type of a message is the publisher's fixed value, then the name of the stored format, then the
   serializer's name for a custom format, then `application/octet-stream`. [OutboxWireText.cs:ContentType]
-- The formats in the switch of `ContentTypeUtf8` must match those in `OutboxContentTypes.ContentType`. Change both when
-  a format is added. [OutboxWireText.cs:ContentTypeUtf8]
+- Keep `ContentTypeUtf8` and `ContentEncodingUtf8` in sync with `OutboxContentTypes.ContentType` and
+  `OutboxContentTypes.ContentEncoding`. A missing format falls back to a text lookup. A missing encoding returns
+  null, so both Kafka publishers would send the encoded payload without its `content-encoding` header.
+  [OutboxWireText.cs:ContentTypeUtf8] [OutboxWireText.cs:ContentEncodingUtf8]
 - The byte arrays that `OutboxWireText` returns are shared. Never write to them. [OutboxWireText.cs:s_textBytes]
 
 ## Side Effects

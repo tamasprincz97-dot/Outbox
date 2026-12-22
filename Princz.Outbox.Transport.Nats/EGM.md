@@ -44,4 +44,4 @@ The project root contains only `Global.cs`, which holds assembly attributes. All
 - Run: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release` from the repository root. It needs Docker
   (Testcontainers).
 - Narrowed run:
-  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~NatsOutboxPublisherTests|FullyQualifiedName~NatsOutboxPublisherPreparationTests|FullyQualifiedName~NatsBatchPublishTests|FullyQualifiedName~NatsDispatchTests|FullyQualifiedName~PackageBoundaryTests"`
+  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~NatsOutboxPublisherTests|FullyQualifiedName~NatsOutboxPublisherPreparationTests|FullyQualifiedName~NatsBatchPublishTests|FullyQualifiedName~NatsDispatchTests|FullyQualifiedName~PackageBoundaryTests|FullyQualifiedName~NatsOutboxPublisherInFlightTests|FullyQualifiedName~NatsWireFormatTests"`

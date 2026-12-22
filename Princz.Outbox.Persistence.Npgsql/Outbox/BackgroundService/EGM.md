@@ -133,4 +133,4 @@ Write-ahead log watcher:
 Both commands run from the repository root and need Docker (Testcontainers).
 
 - Run: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release`
-- Narrowed: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~OutboxWalWatcherTests|FullyQualifiedName~OutboxWriterPerformanceContractTests|FullyQualifiedName~OutboxRegistrationCompatibilityTests|FullyQualifiedName~OutboxDispatchDataSourceTests"`
+- Narrowed: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~OutboxWalWatcherTests|FullyQualifiedName~OutboxWriterPerformanceContractTests|FullyQualifiedName~OutboxRegistrationCompatibilityTests|FullyQualifiedName~OutboxDispatchDataSourceTests|FullyQualifiedName~OutboxPartitioningTests|FullyQualifiedName~OutboxOptionsValidatorTests"`

@@ -30,6 +30,10 @@ in the namespace `Princz.Outbox.Transport.MassTransit`.
   [MassTransitOutboxPublisher.cs:CorrelationId]
 - `Published` is returned only after the awaited `Publish` call completes. The class catches no exceptions, and the
   caller's token is passed to the call. [MassTransitOutboxPublisher.cs:Publish]
+- This publisher never reports `Interrupted` and uses the default `PublishAloneAsync`. If one message closes a
+  shared bus channel, each affected in-flight publish that throws a non-cancellation exception is charged as
+  `Failed`, including messages that did not cause the failure. [MassTransitOutboxPublisher.cs:PublishAsync]
+  [Princz.Outbox/Outbox/BackgroundService/OutboxDispatcher.cs:Threw]
 - While the broker is down, the bus retries the send itself, so a publish waits until the token ends it with
   `OperationCanceledException`. The dispatcher counts that as `Unavailable`. This is documented behaviour of the bus and
   the dispatcher. [MassTransitOutboxPublisher.cs:OperationCanceledException]
@@ -56,6 +60,10 @@ in the namespace `Princz.Outbox.Transport.MassTransit`.
 ## Side Effects
 - Each call publishes one message through MassTransit. Exchange and topic names are not set in this directory.
   [MassTransitOutboxPublisher.cs:Publish]
+- MassTransit's RabbitMQ topology declares an exchange for each implemented interface and binds implementing event
+  exchanges to it. Configure `cfg.Publish<IOutboxEvent>(p => p.Exclude = true)` and the same for `IOutboxCorrelated`
+  when implemented. `AddMassTransitOutboxPublisher` neither configures nor checks these exclusions.
+  [docs/guide.md:Exclude = true] [MassTransitOutboxServiceCollectionExtensions.cs:AddMassTransitOutboxPublisher]
 - The publish context receives the message id, and when present the correlation id and the `MT-Activity-Id` header.
   [MassTransitOutboxPublisher.cs:MessageIdPipe]
 - When the row has a valid trace, the current activity changes for the duration of the publish and is restored

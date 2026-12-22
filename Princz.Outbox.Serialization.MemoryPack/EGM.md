@@ -53,4 +53,4 @@ All types in this directory are public.
 The library has one test project, and it needs Docker (Testcontainers). Run from the repository root:
 - Run: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release`
 - Serializer tests only:
-  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~.SerializationTests|FullyQualifiedName~PayloadFormatTests"`
+  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~.SerializationTests|FullyQualifiedName~PayloadFormatTests|FullyQualifiedName~MessagePackOutboxTests"`

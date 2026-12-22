@@ -138,13 +138,19 @@ SQL text and schema:
 - The Single and Split instances of `OutboxLayoutSql` must keep the same parameter positions and the same ten read columns.
   The readers and writers use positions, so a difference is not caught at compile time.
   [OutboxStorageLayout.cs:OutboxLayoutSql]
-- Under Split, a writer inserts the record and its state row in one transaction, and a delete removes the state row first and
-  then the record. The claim skips a state row without a record, and nothing in the database prevents that state.
-  [OutboxStorageLayout.cs:Split]
+- Under Split, insert the record and state together in one transaction, record first. Delete state first, then the
+  record. No foreign key enforces the pair. Both lanes lock and limit state rows **before** joining records. A pending
+  state row without a record consumes a slot on every read but yields no message to complete and has no retention
+  timestamp to purge. A full batch of such rows at the head of a lane can return an empty result and stall that lane.
+  [OutboxStorageLayout.cs:Split] [OutboxStorageLayout.cs:CROSS JOIN LATERAL]
 - The outbox purge walks by id. Each batch must pass the largest id it deleted as the next start, otherwise the purge scans
   the rows it keeps again for every batch. [OutboxStorageLayout.cs:PurgeProcessed]
-- A database created with `EnsureCreated` must run `PostCreateSql` once. Without it a Split schema keeps EF's foreign key and
-  lacks the fresh index, and the startup check rejects it. The script can be repeated. [OutboxSchema.cs:PostCreateSql]
+- After `EnsureCreated`, run `PostCreateSql` on plain tables **before** `EnableSql` copies their indexes. Otherwise
+  Split retains EF's linking foreign key and lacks the fresh index, and startup rejects the incomplete schema.
+  [OutboxSchema.cs:PostCreateSql] [OutboxPartitioning.cs:EnableSql]
+- Repeat `PostCreateSql` only while the tables are plain. PostgreSQL rejects its storage parameters on partitioned
+  indexes and, for Split, on the partitioned state table. `ChurnFillFactorSql` likewise fails on a partitioned parent.
+  [OutboxSchema.cs:ALTER INDEX] [OutboxSchema.cs:ChurnFillFactorSql]
 - `ReplayAsync` commits with `synchronous_commit = on` even when the data source turns it off, because a lost replay would
   leave the message dead-lettered without a trace. [NpgsqlOutboxStore.cs:synchronous_commit]
 - The dead-letter count in the backlog stops at 10,001. [OutboxStorageLayout.cs:DeadLetterCountCap]

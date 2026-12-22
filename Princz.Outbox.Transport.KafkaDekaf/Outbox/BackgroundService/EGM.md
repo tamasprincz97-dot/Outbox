@@ -36,8 +36,10 @@ partly filled batch for tens of milliseconds. All types are in the namespace `Pr
   (1000 and above) to a content type. [KafkaDekafOutboxPublisherOptions.cs:Serializer]
 - The option `KeyByCorrelationId` (off by default) sends the correlation id as the Kafka key.
   [KafkaDekafOutboxPublisherOptions.cs:KeyByCorrelationId]
-- The option `MaxMessageBytes` limits the content size. The default is the public constant `DefaultMaxMessageBytes`,
-  1,032,192 bytes, and null means no limit. [KafkaDekafOutboxPublisherOptions.cs:DefaultMaxMessageBytes]
+- `MaxMessageBytes` is a local content limit. `DefaultMaxMessageBytes` is 1,032,192 bytes, leaving 16 KiB for the
+  key, headers and framing under Dekaf 1.29.0's 1 MiB request limit. Null disables only the local check. Raising
+  or removing it cannot raise the client's limit. Use the Confluent publisher for larger requests.
+  [KafkaDekafOutboxPublisherOptions.cs:DefaultMaxMessageBytes]
 - `KafkaDekafOutboxHeaders` is a public static class with the header names for consumers: `message-id`, `type`,
   `content-type`, `content-encoding`, `correlation-id` and `traceparent`.
   [KafkaDekafOutboxPublisherOptions.cs:KafkaDekafOutboxHeaders]
@@ -110,8 +112,10 @@ Publishing:
 
 Outcomes:
 
-- Content larger than `MaxMessageBytes` is `Rejected` without being sent, so the row is dead-lettered.
-  [KafkaDekafOutboxPublisher.cs:_maxMessageBytes]
+- Content above `MaxMessageBytes` is `Rejected` without a send. If the check lets an oversized value
+  through, Dekaf's `ArgumentOutOfRangeException` maps to `Failed` and spends retries. This is different from the
+  broker's `MessageTooLarge` report. [KafkaDekafOutboxPublisher.cs:_maxMessageBytes]
+  [KafkaDekafOutboxPublisherOptions.cs:ArgumentOutOfRangeException] [KafkaDekafOutboxPublisher.cs:Classify]
 - `InvalidRecord`, `CorruptMessage` and `RecordListTooLarge` apply to a whole record batch. They give `Interrupted` on
   the shared producer and `Rejected` on the isolated one. `MessageTooLarge` is always `Rejected`.
   [KafkaDekafOutboxPublisher.cs:RecordListTooLarge]
@@ -139,8 +143,9 @@ Internal rules for changes to this code:
   outcome could reach a new message. [KafkaDekafDelivery.cs:WaiterAndClient]
 - `WaitAsync` must be awaited exactly once, and the delivery handler must not block, because it runs on a thread of the
   client. [KafkaDekafDelivery.cs:OnReport]
-- Only the first report of a record counts. The record is counted out of flight before its result becomes visible.
-  [KafkaDekafDelivery.cs:Settle]
+- Only the first delivery report counts. It removes the record from the in-flight count before exposing its result.
+  Canceling the wait can return `Unavailable` while the record is still counted. Waiting for the report can delay
+  disposal and the next isolated send. [KafkaDekafDelivery.cs:Settle] [KafkaDekafDelivery.cs:Canceled]
 - The header arrays may be written again only after a delivered record, because the client may still read them after any
   other end. A waiter whose record failed gets new arrays, and a single publish that failed or was canceled drops its
   set. A canceled wait alone does not replace a waiter's arrays, because the waiter is not reused before the client has

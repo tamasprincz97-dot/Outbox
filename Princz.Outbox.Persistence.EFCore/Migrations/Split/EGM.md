@@ -77,6 +77,6 @@ this set, for deployments that do not run EF migrations.
 
 ## Verification
 - Run:
-  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~OutboxSchemaScriptTests|FullyQualifiedName~OutboxPhysicalSchemaTests"`
+  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~OutboxSchemaScriptTests|FullyQualifiedName~OutboxPhysicalSchemaTests|FullyQualifiedName~OutboxStorageRegressionTests"`
 - Full suite: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release`
 - Run both from the repository root. They need Docker (Testcontainers).

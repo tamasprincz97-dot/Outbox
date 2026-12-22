@@ -21,8 +21,9 @@ package wraps the processor in consumer base classes and a consume filter.
   of deliveries with one claim, one handler run and one commit. It takes no logger.
   [InboxProcessor.cs:ProcessBatchAsync]
 - `InboxConsumerId.Of(Type consumerType)` returns the default consumer id of a type. [InboxConsumerId.cs:Of]
-- Internal: `InboxConsumerId.StableName` and `Hash` are the uncached name and hash, used by the tests and benchmarks.
-  [InboxConsumerId.cs:StableName]
+- Internal: `InboxConsumerId.Hash(Type)` computes the id cached by `Of(Type)`. Tests and benchmarks use
+  `StableName(Type)` to build the equivalent name and `Of(string)` to hash a name directly.
+  [InboxConsumerId.cs:Hash] [InboxConsumerId.cs:StableName]
 - Internal: `InboxRepositoryRegistration.Add(services, provider, dataSource, lockWaitMilliseconds, descriptor)`
   registers the `IInboxRepository` for the Npgsql and EF Core packages. [InboxRepositoryRegistration.cs:Add]
 

@@ -63,7 +63,8 @@ step with the [migrations](../../Migrations/EGM.md) and with the SQL of the Npgs
   [OutboxMessageEntity.cs:TypeId]
 - Under `Split`, the model alone gives an incomplete schema. `OutboxSchema.PostCreateSql` must run after it to remove
   EF's linking foreign key, create the fresh index and set the autovacuum parameters. The shipped migrations do this.
-  `EnsureCreated` does not. [OutboxMessageEntity.cs:PostCreateSql]
+  `EnsureCreated` does not. For either layout, run post-create SQL before partitioning, not on partitioned parents.
+  [OutboxMessageEntity.cs:PostCreateSql] [Princz.Outbox.Persistence.Npgsql/Outbox/Storage/OutboxSchema.cs:ALTER INDEX]
 - Under `SingleTable`, the model omits only the functions `outbox.message_time` and `outbox.id_upper_bound` and
   fillfactor 100 on the primary key. The store works without them. Run `PostCreateSql` once to match the migrations.
   [Princz.Outbox.Persistence.Npgsql/Outbox/Storage/OutboxSchema.cs:SingleSql]
@@ -83,6 +84,6 @@ step with the [migrations](../../Migrations/EGM.md) and with the SQL of the Npgs
 
 ## Verification
 - Run:
-  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~BringYourOwnDbContextTests|FullyQualifiedName~OutboxPhysicalSchemaTests"`
+  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~BringYourOwnDbContextTests|FullyQualifiedName~OutboxPhysicalSchemaTests|FullyQualifiedName~OutboxStorageRegressionTests|FullyQualifiedName~OutboxInterceptorLifecycleTests"`
 - Full suite: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release`
 - Run both from the repository root. They need Docker (Testcontainers).

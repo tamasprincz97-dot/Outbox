@@ -104,5 +104,5 @@ unless they say that the code enforces them.
 - Run: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release` from the repository root. The test project
   needs Docker, because it uses Testcontainers.
 - Run:
-  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~OutboxStoreContractTests|FullyQualifiedName~OutboxChainedReadTests|FullyQualifiedName~OutboxRetryTests|FullyQualifiedName~RetentionTests"`
+  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~OutboxStoreContractTests|FullyQualifiedName~OutboxChainedReadTests|FullyQualifiedName~OutboxRetryTests|FullyQualifiedName~RetentionTests|FullyQualifiedName~OutboxMessageBatchTests|FullyQualifiedName~OutboxPartitioningTests"`
   from the repository root, for the tests that cover this directory.

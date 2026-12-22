@@ -24,11 +24,19 @@ Public types are `OutboxWireFormats`, `MassTransitWireFormat`, `WolverineWireFor
   the message with `RawJson`, `Urns`, `EntityName` and `RetryMissingDestinationAfter`.
   [OutboxWireFormatBuilders.cs:MassTransitWireFormat]
 - On RabbitMQ the MassTransit body is the envelope, or with `RawJson` the stored JSON with an `MT-MessageType` header.
+  Both RabbitMQ forms carry `MT-Activity-Id` when the row has a traceparent.
   On Kafka it is always the stored JSON with the header `MessageId`, and with `CorrelationId` and `MT-Activity-Id` when
   the row has them; `RawJson` and `Urns` do not change it. [OutboxWireFormatBuilders.cs:RawJson]
+  [OutboxWireFormatBuilders.cs:MT-Activity-Id]
 - `WolverineWireFormat` chooses a destination with `SendToQueue`, `Publish`, `ToExchange`, `ToTopic` or `ToSubject`, and
   adjusts the message with `RawJson`, `MassTransitInterop`, `TypeName` and `RetryMissingDestinationAfter`.
   [OutboxWireFormatBuilders.cs:WolverineWireFormat]
+- Wolverine normally sends the stored JSON. RabbitMQ carries the type name as `type` and the traceparent as
+  `parent-id`. Kafka and NATS use `message-type` for the type name, `id` for the row id and `parent-id` for the
+  traceparent. Omit `parent-id` when there is no traceparent. [OutboxWireFormatBuilders.cs:parent-id]
+- Wolverine `RawJson` adds neither a type name nor these headers. `MassTransitInterop` sends the MassTransit envelope
+  on RabbitMQ with the Wolverine type name and, when present, the traceparent as `MT-Activity-Id`.
+  [OutboxWireFormatBuilders.cs:MassTransitInterop]
 - Internal: `OutboxWireCache<TWire>.TryGet(in OutboxStoredMessage, out TWire?, out OutboxPublishResult)` gives a
   publisher its format for a row. True with a null format means the publisher's own format. False means that the row
   must not be sent, and the result says why. [OutboxWireCache.cs:TryGet]
@@ -42,7 +50,7 @@ Public types are `OutboxWireFormats`, `MassTransitWireFormat`, `WolverineWireFor
   [OutboxWireNames.cs:OutboxWireNames]
 
 ## Invariants
-- Register every type before the first publisher is created. The registry freezes on its first read, and a later
+- Finish all format registrations before creating a publisher. The registry freezes on its first read, and a later
   registration throws `InvalidOperationException`. [OutboxWireFormats.cs:ByType]
 - Every format needs rows stored as JSON with no encoding. The MassTransit envelope also needs the content to be a JSON
   object without a byte order mark. Any other row is rejected, which dead-letters it.

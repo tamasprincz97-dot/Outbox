@@ -12,10 +12,16 @@ cached gauge values are internal, and so is `TraceParentUtf8`.
 ## Interface
 - `OutboxInstrumentation.MeterName` and `ActivitySourceName` are both `Princz.Outbox`. Pass them to OpenTelemetry to
   collect the metrics and spans. [OutboxInstrumentation.cs:MeterName] [OutboxInstrumentation.cs:ActivitySourceName]
-- Message counters: `outbox.messages_enqueued`, `outbox.messages_acquired`, `outbox.messages_published`,
-  `outbox.messages_retried` and `outbox.messages_failed_permanently`. [OutboxInstrumentation.cs:MessagesEnqueued]
-  Permanent failures count dead letters only after a successful save, whether attempts ran out or the publisher
-  rejected the message outright. [OutboxInstrumentation.cs:MessagesFailedPermanently]
+- `outbox.messages_enqueued` counts messages saved by writers. The dispatcher counts `outbox.messages_acquired`
+  and `outbox.messages_published` before saving outcomes. If that save fails, reading and sending those messages
+  again counts them again. Published messages are not a count of durable completions.
+  [OutboxInstrumentation.cs:MessagesEnqueued]
+  [Princz.Outbox/Outbox/BackgroundService/OutboxDispatcher.cs:MessagesAcquired]
+  [Princz.Outbox/Outbox/BackgroundService/OutboxDispatcher.cs:MessagesPublished]
+- Only after a successful save does the dispatcher count `outbox.messages_retried` (rows waiting for another
+  attempt) and `outbox.messages_failed_permanently` (dead letters, whether attempts ran out or the publisher
+  rejected the message outright). [OutboxInstrumentation.cs:MessagesFailedPermanently]
+  [Princz.Outbox/Outbox/BackgroundService/OutboxDispatcher.cs:MessagesRetried]
   [Princz.Outbox/Outbox/BackgroundService/OutboxDispatcher.cs:MessagesFailedPermanently]
 - `outbox.publisher_outages` counts batches in which at least one message was released without a charge because the
   broker was unavailable. Other messages of that batch can still have spent a retry. It is counted before the save, so a
@@ -24,8 +30,10 @@ cached gauge values are internal, and so is `TraceParentUtf8`.
 - `outbox.unknown_type`, with the tag `outbox.type_id`, counts rows that were released because this process does not
   know their type. It can rise for a short time in a rolling deploy; alert when it keeps rising.
   [OutboxInstrumentation.cs:UnknownTypes]
-- `outbox.messages_purged`, with the tag `kind` (`processed`, `failed` or `inbox`), counts rows that cleanup removed.
+- `outbox.messages_purged`, tagged by `kind` (`processed`, `failed` or `inbox`), counts individual row deletions.
+  It excludes rows removed by dropping a partition. A flat counter alone does not mean cleanup has stalled.
   [OutboxInstrumentation.cs:MessagesPurged]
+  [Princz.Outbox.Abstractions/Outbox/Storage/IOutboxRetention.cs:PartitionsDropped]
 - `inbox.duplicates_detected` counts suppressed duplicates, and `inbox.handler_duration` measures an inbox handler and
   its commit in milliseconds. Each attempt that claims a marker contributes one sample, even on failure. A group is
   one attempt, not one sample per message. [OutboxInstrumentation.cs:InboxDuplicatesDetected]
@@ -87,5 +95,5 @@ cached gauge values are internal, and so is `TraceParentUtf8`.
 - Run: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release` from the repository root. The test project
   needs Docker, because it uses Testcontainers.
 - Run:
-  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~TraceParentUtf8Tests|FullyQualifiedName~OutboxOldestPendingAgeTests|FullyQualifiedName~OutboxIntegrationBundleTests"`
+  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~TraceParentUtf8Tests|FullyQualifiedName~OutboxOldestPendingAgeTests|FullyQualifiedName~OutboxIntegrationBundleTests|FullyQualifiedName~OutboxDrainAndMetricsTests|FullyQualifiedName~OutboxDispatcherDetailTests|FullyQualifiedName~InboxProcessingTests|FullyQualifiedName~OutboxContentColumnsTests"`
   from the repository root, for the tests that cover this directory.

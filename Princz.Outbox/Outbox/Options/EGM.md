@@ -67,9 +67,12 @@ The following rules are documented here, and this validator does not check them.
 
 - N retry intervals allow N attempts, the first one included, so the last interval is never waited. One entry means no
   retry. [OutboxOptions.cs:MaxAttempts]
-- The dispatch connection pool needs at least `ConcurrentBatches` connections, and the retry lane uses one more beside
-  them. One pipeline can have `ConcurrentBatches` times `PublishParallelism` fresh publishes in flight, and nothing caps
-  the total over several instances. [OutboxOptions.cs:ConcurrentBatches] [OutboxOptions.cs:RetryPollInterval]
+- Budget `ConcurrentBatches` connections for fresh lanes and one more for retries. Backlog queries, dead-letter reads
+  and replays each open their own connection. `UseOutboxDispatchSettings` sets the pool maximum to `ConcurrentBatches + 3`
+  to leave room for these calls. [OutboxOptions.cs:RetryPollInterval]
+  [Princz.Outbox.Persistence.Npgsql/Outbox/Storage/NpgsqlOutboxDataSourceExtensions.cs:ConnectionsBesideFreshLanes]
+- One pipeline can have `ConcurrentBatches` times `PublishParallelism` fresh publishes in flight. Nothing caps the
+  total across instances. [OutboxOptions.cs:ConcurrentBatches]
 - The PostgreSQL setting `idle_in_transaction_session_timeout` must be above `PublishBatchTimeout`. Otherwise the server
   ends the transaction and the messages are sent again. [OutboxOptions.cs:idle_in_transaction_session_timeout]
 - Keep `ChargeUnavailableAfter` well above the longest broker stall to ride out, because a longer stall then spends

@@ -55,4 +55,4 @@ The two sides can be used separately: a service that only consumes needs only th
 - Run: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release` from the repository root. It needs Docker
   (Testcontainers).
 - Narrowed run:
-  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~MassTransitOutboxPublisherTests|FullyQualifiedName~InboxFilterTests|FullyQualifiedName~InboxConsumerIdTests|FullyQualifiedName~InboxEndToEndTests|FullyQualifiedName~PackageBoundaryTests"`
+  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~MassTransitOutboxPublisherTests|FullyQualifiedName~InboxFilterTests|FullyQualifiedName~InboxConsumerIdTests|FullyQualifiedName~InboxEndToEndTests|FullyQualifiedName~PackageBoundaryTests|FullyQualifiedName~InboxProcessingTests|FullyQualifiedName~InboxIdempotencyTests"`

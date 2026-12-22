@@ -36,8 +36,9 @@ Public types:
   [RabbitMqAmqp10OutboxPublisherOptions.cs:WireFormats]
 - `DeliveryDelayForType` sets a delivery delay per type id, and `QueueFullRetryDelay` sets the retry delay of a message that
   a full queue refused. [RabbitMqAmqp10OutboxPublisherOptions.cs:QueueFullRetryDelay]
-- `MaxMessageBytes` limits the content size. Its default, `DefaultMaxMessageBytes`, is 16 MiB minus 64 KiB, and null means no
-  limit. [RabbitMqAmqp10OutboxPublisherOptions.cs:DefaultMaxMessageBytes]
+- `MaxMessageBytes` limits content locally. Its default, `DefaultMaxMessageBytes`, is 16 MiB minus 64 KiB. Null
+  disables only this check. Keep it below the broker's `max_message_size` to leave space for message properties.
+  [RabbitMqAmqp10OutboxPublisherOptions.cs:DefaultMaxMessageBytes]
 - The `IdFormat` option, of type `RabbitMqAmqp10IdFormat`, selects how ids are sent. `Text` is the default and sends the `D`
   text; `Uuid` sends an AMQP 1.0 UUID, which an AMQP 0.9.1 reader sees as `urn:uuid:` followed by the id.
   [RabbitMqAmqp10OutboxPublisherOptions.cs:RabbitMqAmqp10IdFormat]
@@ -59,8 +60,10 @@ Creation and ownership:
 - `Exchange` and `RoutingKey` must not be null and must not both be empty. `ContentType` must not be blank when set.
   `MaxMessageBytes` and `QueueFullRetryDelay` must not be negative. Violations throw before anything is connected, and so
   does a wire format registry that this transport cannot send. [RabbitMqAmqp10OutboxPublisher.cs:CreateAsync]
-- Every type must be registered in the `WireFormats` registry before the publisher is created. Creation freezes the registry,
-  and a later registration throws `InvalidOperationException`. [Princz.Outbox/Interop/OutboxWireFormats.cs:Validate]
+- Finish `WireFormats` registrations before creating the publisher. Creation freezes the registry; later registrations
+  throw `InvalidOperationException`. A type without an entry uses the publisher's own format. With a registry, even
+  those type ids must be registered in `MessageTypeHelper`. [Princz.Outbox/Interop/OutboxWireFormats.cs:Validate]
+  [Princz.Outbox/Interop/OutboxWireCache.cs:TryGet]
 - If the first link cannot be opened, the connection is closed and the error is thrown.
   [RabbitMqAmqp10OutboxPublisher.cs:RefusedAfterAttachAsync]
 - `RoutingKeyForType` and `DeliveryDelayForType` must always give the same answer for the same type id. They can be called
@@ -78,6 +81,10 @@ Links and connection:
 - Only one caller opens a given link at a time. A failed open is remembered for one second, and sends in that time get the
   same result without another attempt, unless the connection is replaced first.
   [RabbitMqAmqp10OutboxPublisher.cs:RetryOpenAfter]
+- RabbitMQ 4.4 ends the session shared by all links when a message exceeds the broker's size limit.
+  RabbitMQ.AMQP.Client 1.4.1 cannot open a new link on that connection. The first send and the isolated retry
+  can each end a session, requiring two connection replacements. Publishes during replacement report `Outage`.
+  [RabbitMqAmqp10OutboxPublisherOptions.cs:MaxMessageBytes]
 - A connection is replaced by one caller at a time and at most once per second. This happens when the client reports it
   closed, or when a link open fails on an open connection without naming a fault of the link or its target.
   [RabbitMqAmqp10OutboxPublisher.cs:ReplaceConnectionAsync]

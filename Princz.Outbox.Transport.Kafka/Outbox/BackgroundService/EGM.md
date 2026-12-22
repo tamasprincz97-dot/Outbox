@@ -139,8 +139,9 @@ Internal rules for changes to this code:
 - There must be no `await` between `KafkaMessageScratch.Fill` and `Produce`, because the same thread can fill the object
   again. librdkafka copies the content inside `Produce`, so the row's memory is not read after that call.
   [KafkaDelivery.cs:Fill]
-- A message leaves the in-flight list before its result becomes visible, so a caller that holds a result never finds
-  that message still in flight. [KafkaDelivery.cs:Report]
+- A delivery report removes the message from the in-flight list before exposing its result. Canceling the wait
+  can expose `Unavailable` first, without removing the message. Until the report arrives, it can delay disposal
+  and prevent replacement of a failed producer. [KafkaDelivery.cs:Report] [KafkaDelivery.cs:Canceled]
 - `_gate` guards the current producer, the in-flight list, the waiter slots and the disposed flag. Never dispose a
   producer while holding it: disposal waits for the poll thread, which may need the lock.
   [KafkaOutboxPublisher.cs:_gate]

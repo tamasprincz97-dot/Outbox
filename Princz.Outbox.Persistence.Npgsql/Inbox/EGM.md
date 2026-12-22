@@ -4,7 +4,7 @@
 
 The inbox makes message handling idempotent. Before a consumer processes a message, it claims the pair of message id and
 consumer id by inserting a marker row in the transaction that also carries its business writes. A second delivery of the
-same message finds the marker and is skipped.
+same message is skipped while the committed marker exists.
 
 There are two ways to use it. `NpgsqlInbox` claims on a connection and a transaction that the caller already owns, for
 handlers with their own unit of work. `AddNpgsqlInboxServices` registers an `IInboxRepository` that opens the connection and
@@ -29,11 +29,21 @@ the transaction itself. Both run the same SQL, which is in the [Npgsql repositor
 - Process a message only when its claim succeeded, and do so in the same transaction. The marker then commits together with
   the business writes, and a rollback removes it so that a redelivery can claim the message again. This is documented and
   not enforced. [NpgsqlInbox.cs:transaction]
+- Keep markers for every possible redelivery, including dead-letter replay. After cleanup deletes a marker, the same
+  message can be processed again. `OutboxOptions.InboxRetentionDuration` defaults to 30 days.
+  [Princz.Outbox/Outbox/Options/OutboxOptions.cs:InboxRetentionDuration]
+- `AddNpgsqlInboxServices` registers neither retention nor cleanup. Even a consumer-only database needs a process
+  with an outbox store providing `IOutboxRetention` and `AddOutboxCleanupService` for automatic deletion. The
+  [store](../Outbox/Storage/EGM.md) deletes markers in `PurgeAsync`.
+  [NpgsqlInboxServiceCollectionExtensions.cs:AddNpgsqlInboxServices]
+  [Princz.Outbox.Persistence.Npgsql/Outbox/Storage/OutboxStorageLayout.cs:InboxPurgeSql]
 - The caller commits or rolls back. The claim methods do neither. [NpgsqlInbox.cs:TryClaimAsync]
 - Acknowledge the delivery to the broker, or store its offset, only after the commit. Otherwise a crash between the two
   loses the message. [NpgsqlInbox.cs:Acknowledge]
-- A message id must not be `Guid.Empty`. The claim throws `ArgumentException` before any SQL runs, because deduplicating on
-  an unset id would drop every later message. [NpgsqlInbox.cs:Empty]
+- `NpgsqlInbox` and `InboxProcessor` reject `Guid.Empty` with `ArgumentException` before issuing SQL. The registered
+  `IInboxRepository` does not validate ids. A direct call with an empty id fails at the database check constraint.
+  [NpgsqlInbox.cs:Empty] [Princz.Outbox/Inbox/InboxProcessor.cs:ProcessAsync]
+  [Princz.Outbox.Persistence.Npgsql/Inbox/Repository/Npgsql/NpgsqlInboxRepository.cs:BeginProcessingAsync]
 - `transaction.Connection` must be the supplied connection, otherwise `ArgumentException` is thrown. Npgsql runs a command
   on the connection's active transaction and does not check the pair itself. [NpgsqlInbox.cs:ReferenceEquals]
 - `consumerId` must stay the same for a consumer across restarts and deployments, for example
@@ -44,7 +54,10 @@ the transaction itself. Both run the same SQL, which is in the [Npgsql repositor
   [NpgsqlInbox.cs:retrying]
 - After a handler fails within a group, roll back and process the group one message at a time to find the failing message.
   [NpgsqlInbox.cs:TryClaimManyAsync]
-- An empty group returns an empty set without a database call, after the argument checks. [NpgsqlInbox.cs:FrozenSet]
+- After argument checks, `NpgsqlInbox.TryClaimManyAsync` returns an empty set for an empty group without issuing SQL.
+  Calling `IInboxRepository.BeginBatchProcessingAsync` directly instead runs the insert and returns null for that group.
+  [NpgsqlInbox.cs:FrozenSet]
+  [Princz.Outbox.Persistence.Npgsql/Inbox/Repository/Npgsql/NpgsqlInboxRepository.cs:BeginBatchProcessingAsync]
 - Only one non-keyed `IInboxRepository` may be registered. Repeating the call with the same data source and timeout changes
   nothing; any other existing registration throws `InvalidOperationException`.
   [NpgsqlInboxServiceCollectionExtensions.cs:InboxRepositoryRegistration]

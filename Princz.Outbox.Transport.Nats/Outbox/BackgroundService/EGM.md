@@ -95,8 +95,10 @@ Outcomes:
   can continue. Cancellation requested by the caller follows the cancellation rules above. [NatsOutboxPublisher.cs:SendAsync]
 - For a send exception, the publisher checks the payload size first. Any other send failure while the connection is
   not open is `Outage`, so it does not charge the message. [NatsOutboxPublisher.cs:NatsPayloadTooLargeException]
-- On an open connection, no reply in time is `Unavailable`, an authentication error is `Outage`, and an unknown
-  exception is `Failed`. [NatsOutboxPublisher.cs:NatsNoReplyException]
+- On an open connection, a missing reply or blocked writer is `Unavailable`. `NatsConnectionFailedException`,
+  `ObjectDisposedException` and server authentication errors are `Outage` even while the state reads `Open`.
+  Unrecognized send exceptions are `Failed`. [NatsOutboxPublisher.cs:NatsConnectionFailedException]
+  [NatsOutboxPublisher.cs:NatsTimeoutException]
 - A subject that no stream captures is `Unavailable`. When a wire format named the subject, it is `Failed` with the
   format's `RetryMissingDestinationAfter` delay. [NatsWireFormat.cs:Missing]
 - The publisher never reports `Interrupted`, because an error belongs to its own message. It therefore keeps the default

@@ -51,6 +51,11 @@ Publishing:
 
 - Nothing is sent before the check has passed or after `StoppingAsync`. `PublishAsync` then returns `Outage`.
   [WolverineOutboxPublisher.cs:NotReady]
+- `Published` means RabbitMQ confirmed the send, not that a queue received it. The guard checks Wolverine's
+  configuration, not the broker's queues or bindings. Wolverine sends without `mandatory` in the accepted modes,
+  so RabbitMQ can confirm and drop an unroutable message and the dispatcher will complete the row. Provision the
+  topology first. If returns must be reported, use the direct RabbitMQ publisher with a Wolverine wire format.
+  [Princz.Outbox.Test/TestCases/WolverineOutboxPublisherTests.cs:OutsideServerlessWithOutbox_AMissingQueueCanBeConfirmedAndDropped]
 - A type id that is not registered, or a type without a route, returns `UnknownType`. A type's own route takes
   precedence over the default. [WolverineOutboxPublisher.cs:UnknownType]
 - Only plain JSON is sent. A row with another format, or with any content encoding, is `Rejected`.

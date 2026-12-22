@@ -8,8 +8,8 @@ The work is split into layers:
 
 - `OutboxDispatcher` handles one batch: read, publish, save, dispose. It applies the retry policy and decides which
   failures are charged to a message.
-- `OutboxPipeline` overlaps up to `OutboxOptions.ConcurrentBatches` batches. Its drain keeps each lane reading while
-  batches come back full.
+- `OutboxPipeline` overlaps up to `OutboxOptions.ConcurrentBatches` batches. Its drain can read again after releasing
+  rows or after making progress on a full batch.
 - `OutboxBackgroundService` is the hosted worker of the fresh lane. It wakes on a signal, at startup and on a poll, then
   drains until nothing is left.
 - `OutboxRetryService` is the hosted worker of the due lane. It dispatches messages whose retry time has come, one batch
@@ -78,13 +78,20 @@ Public types are `OutboxServiceCollectionExtensions`, `OutboxDispatcher`, `Outbo
   [OutboxServiceCollectionExtensions.cs:AddSerializer]
 
 ### One batch
-- The phases run in the order read, publish, save, dispose, and each has a limit: `BatchReadTimeout` for the read,
-  `PublishBatchTimeout` for the publish and a constant 30 seconds for the save. A read or save that passes its limit
-  surfaces as `TimeoutException`. [OutboxDispatcher.cs:SaveTimeout]
+- The phases run in order: read, publish, save, dispose. The first three use cancellation tokens with deadlines of
+  `BatchReadTimeout`, `PublishBatchTimeout` and 30 seconds respectively. A store or publisher that ignores cancellation
+  can exceed its deadline. A read or save canceled by its deadline surfaces as `TimeoutException`. The dispatcher
+  sets no deadline for disposal, which rolls back an unsaved batch.
+  [OutboxDispatcher.cs:SaveTimeout] [OutboxDispatcher.cs:DisposeAsync]
 - A host stop leaves a running save 5 more seconds, because an outcome that is not recorded makes the message be sent
   again. [OutboxDispatcher.cs:OutcomeGracePeriod]
-- The batch is disposed only after every publish in flight has finished, also after an error, because publishers still
-  read its payload memory. [OutboxDispatcher.cs:PublishInWindowAsync]
+- For individual publishes, the dispatcher waits for all started calls before disposing the batch, even on error.
+  A batch publisher must itself finish all access to unretained payloads before `PublishBatchAsync` returns or
+  throws. [OutboxDispatcher.cs:PublishInWindowAsync] [OutboxDispatcher.cs:PublishBatchAsync]
+- If `PublishBatchAsync` throws `OperationCanceledException` at the deadline or host stop, the dispatcher classifies
+  reported outcomes and treats unwritten entries as `NotSent`. Any other exception fails the dispatch.
+  No outcomes are saved and no retries charged, so already sent messages can be sent again.
+  [OutboxDispatcher.cs:PublishBatchAsync]
 - At most `PublishParallelism` publishes of a batch are unfinished at once. The batch publisher path is used only when
   `BatchPublish` is on, the publisher implements `IOutboxBatchPublisher`, the batch has more than one message and
   `PublishParallelism` is not 1. [OutboxDispatcher.cs:_batchPublisher]
@@ -141,8 +148,12 @@ Public types are `OutboxServiceCollectionExtensions`, `OutboxDispatcher`, `Outbo
   [OutboxPipeline.cs:ClaimWithSave]
 - With one lane, the first batch of a drain is saved without a claim, so the second batch is read separately and its
   save is the first that can claim. [OutboxPipeline.cs:RunWaveAsync]
-- With more than one lane, a full read starts lanes in the free slots before its own batch is published. A wake during a
-  drain waits up to 50 milliseconds for a running lane before a free slot serves it. [OutboxPipeline.cs:WakeGrace]
+- In a multi-lane worker drain with a wake relay, a full read can start free lanes before publishing its batch.
+  After a full batch without progress, suppress this fan-out until a batch acknowledges or retries a message.
+  Otherwise unknown types can trigger a read loop. Check the flag and request lanes under the same lock. Reset
+  the flag for each new drain, since another process may have taken those rows. [OutboxPipeline.cs:_fullWithoutProgress]
+- A wake during a drain waits up to 50 milliseconds for a running lane before a free slot serves it.
+  [OutboxPipeline.cs:WakeGrace]
 - `IOutboxWakeSink.OnWake` runs under the relay's lock. It takes only the drain's lock and must not block or call the
   relay; the reverse lock order would deadlock. [OutboxWakeRelay.cs:OnWake]
 - The channel of `OutboxNotifier` holds one wake and allows one reader. The pending flag is cleared after the read and
@@ -171,11 +182,12 @@ Public types are `OutboxServiceCollectionExtensions`, `OutboxDispatcher`, `Outbo
 - With a listener on the activity source, each batch that is not empty creates one `outbox.dispatch` span that links the
   stored traceparents. Each wake creates an `outbox.worker.wake` span. [OutboxDispatcher.cs:StartBatchActivity]
   [OutboxDispatchTracing.cs:RecordWorkerWake]
-- The fresh worker logs its start, its stop and each drain, and both workers log errors, outages and recovery. The
-  dispatcher logs each publish that threw, except a cancellation at the publish limit or at a host stop, each one that
-  was reported as `Failed` or `Rejected`, and each unknown type id once per process. It does not log single
-  `Unavailable` or `Outage` results. [OutboxBackgroundService.cs:OutboxLogger] [OutboxRetryService.cs:OutboxLogger]
-  [OutboxDispatcher.cs:OutboxLogger]
+- The fresh worker logs its start, stop and drains. Both workers log errors, outages and recovery. A thrown batch
+  publisher error reaches the worker as a dispatch error, not as individual publish failures.
+  [OutboxBackgroundService.cs:OutboxLogger] [OutboxRetryService.cs:OutboxLogger]
+- The dispatcher logs individual publish exceptions except for cancellation at the deadline or host stop. It logs
+  `Failed` and `Rejected` reports and each unknown type id once per process, but not individual `Unavailable` or
+  `Outage` results. [OutboxDispatcher.cs:Threw] [OutboxDispatcher.cs:LogPublishReported]
 - Shared arrays come from `ArrayPool`. Arrays that hold error text are cleared before they go back.
   [OutboxDispatcher.cs:ArrayPool]
 - Type ids already logged as unknown stay in a static dictionary for the life of the process.
@@ -187,5 +199,5 @@ Public types are `OutboxServiceCollectionExtensions`, `OutboxDispatcher`, `Outbo
 - Run: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release` from the repository root. The test project
   needs Docker, because it uses Testcontainers.
 - Run:
-  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~OutboxDispatcherContractTests|FullyQualifiedName~OutboxDispatcherDetailTests|FullyQualifiedName~OutboxDispatcherWindowTests|FullyQualifiedName~OutboxDispatcherDeadlineTests|FullyQualifiedName~OutboxDispatcherBatchPublisherTests|FullyQualifiedName~OutboxDrainAndMetricsTests|FullyQualifiedName~OutboxWorkerRegressionTests|FullyQualifiedName~OutboxPhaseDeadlineTests|FullyQualifiedName~OutboxDispatchStateTests|FullyQualifiedName~OutboxNotifierTests"`
+  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~OutboxDispatcherContractTests|FullyQualifiedName~OutboxDispatcherDetailTests|FullyQualifiedName~OutboxDispatcherWindowTests|FullyQualifiedName~OutboxDispatcherDeadlineTests|FullyQualifiedName~OutboxDispatcherBatchPublisherTests|FullyQualifiedName~OutboxDrainAndMetricsTests|FullyQualifiedName~OutboxWorkerRegressionTests|FullyQualifiedName~OutboxPhaseDeadlineTests|FullyQualifiedName~OutboxDispatchStateTests|FullyQualifiedName~OutboxNotifierTests|FullyQualifiedName~OutboxChainedReadTests|FullyQualifiedName~OutboxRegistrationCompatibilityTests|FullyQualifiedName~OutboxOldestPendingAgeTests"`
   from the repository root, for the tests that cover this directory.

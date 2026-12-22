@@ -53,8 +53,10 @@ Creation and ownership:
 - `Exchange` and `RoutingKey` must not be null, `ContentType` must not be blank when set, and `MissingExchangeRetryDelay`
   must be positive. A violation throws before any channel is opened, and so does a wire format registry that this transport
   cannot send. [RabbitMqOutboxPublisher.cs:CreateAsync]
-- Every type must be registered in the `WireFormats` registry before the publisher is created. Creation freezes the registry,
-  and a later registration throws `InvalidOperationException`. [Princz.Outbox/Interop/OutboxWireFormats.cs:Validate]
+- Finish `WireFormats` registrations before creating the publisher. Creation freezes the registry; later registrations
+  throw `InvalidOperationException`. A type without an entry uses the publisher's own format. With a registry, even
+  those type ids must be registered in `MessageTypeHelper`. [Princz.Outbox/Interop/OutboxWireFormats.cs:Validate]
+  [Princz.Outbox/Interop/OutboxWireCache.cs:TryGet]
 - If a channel fails to open during creation, the channels that were already opened are disposed and the error is thrown.
   [RabbitMqOutboxPublisher.cs:CreateAsync]
 - `RoutingKeyForType` must always return the same key for the same type id. It can be called more than once when publishes
@@ -84,8 +86,10 @@ Outcomes:
 - With a wire format registry, a row whose type id is not registered in `MessageTypeHelper` is `UnknownType`. A row of a
   formatted type is `Rejected` when it is not stored as JSON without an encoding, or when the format uses the MassTransit
   envelope and the JSON is not an object. None of these rows is sent. [RabbitMqOutboxPublisher.cs:TryWire]
-- A format's exchange that was found missing stays marked for `MissingExchangeRetryDelay`. Until then its messages are
-  `Failed` without a send. A confirmed send to that exchange clears the mark. [RabbitMqOutboxPublisher.cs:_missingUntil]
+- While a format's exchange is marked missing, a publish returns `Failed` without a send and still spends an attempt.
+  Match `MissingExchangeRetryDelay` to the first `OutboxOptions.RetryIntervals` entry (both default to 5 seconds) so
+  the retry probes the exchange rather than failing from the cached mark. This is not enforced. A confirmed send
+  clears the mark. [RabbitMqOutboxPublisher.cs:_missingUntil] [RabbitMqOutboxPublisher.cs:MissingExchangeRetryDelay]
 - A failure that the publisher cannot classify on an open connection is thrown by a single publish and reported as `Failed`
   by a batch. [RabbitMqOutboxPublisher.cs:TryClassify]
 
@@ -128,8 +132,10 @@ Confirm tracking:
 - A channel that has shut down never counts as open again, even when connection recovery reopens it, because its sequence
   numbers then restart from 1. [RabbitMqConfirmedChannel.cs:IsOpen]
 - A multiple ack or nack settles every pending sequence number up to its tag. [RabbitMqConfirmedChannel.cs:Settle]
-- The broker must send `basic.return` before the ack of the same message, because the return looks for a waiter that is still
-  pending. [RabbitMqConfirmedChannel.cs:OnReturnAsync]
+- `basic.return` must arrive before the ack. The return handler parses `message-id` as a `Guid` and matches it to a
+  pending waiter's row id. Preserve that id in every wire format. A malformed or unmatched id silently loses the
+  return, so the subsequent ack can report an unroutable message as `Published`.
+  [RabbitMqConfirmedChannel.cs:OnReturnAsync]
 
 Message shape and memory:
 - Every message is persistent and mandatory. It carries the row id in `D` format as message id, `type`, `content-type`,
@@ -164,6 +170,6 @@ Message shape and memory:
 The library has one test project, and it needs Docker (Testcontainers). Run from the repository root:
 - Run: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release`
 - Publisher tests only:
-  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~RabbitMqOutboxPublisherTests|FullyQualifiedName~RabbitMqBatchPublishTests|FullyQualifiedName~RabbitMqPublisherFastPathTests"`
+  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~RabbitMqOutboxPublisherTests|FullyQualifiedName~RabbitMqBatchPublishTests|FullyQualifiedName~RabbitMqPublisherFastPathTests|FullyQualifiedName~SharedChannelDispatchTests|FullyQualifiedName~BrokerOutageTests"`
 - Wire format and zero-copy tests only:
-  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~RabbitMqWireFormat|FullyQualifiedName~RabbitMqZeroCopy"`
+  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~RabbitMqWireFormat|FullyQualifiedName~RabbitMqZeroCopy|FullyQualifiedName~RabbitMqClientBodyOwnerTests"`
