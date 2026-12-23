@@ -2,6 +2,19 @@
 
 Changes after the `v0.1.1` tag (`aadb59a`).
 
+- Changed (EF Core unit of work, behaviour): `EFCoreOutboxUnitOfWork` writes its outbox rows with the Npgsql array insert instead
+  of tracked entities. Per commit, with 150-byte events and one business row on a pooled context, it allocates about 11 KB at 1
+  to 100 messages, against 21 KB at 1, 115 KB at 10 and 1.08 MB at 100 before
+  ([script](../../benchmarks/Experiments/e26-ef-unit)). No timing is claimed. Tests: `OutboxWriterPerformanceContractTests`.
+  - `CommitAsync` inserts the outbox rows, saves the context, then commits. With both business changes and messages that is three
+    round trips instead of two; with messages only it stays at two.
+  - The messages are no longer in the change tracker or in `OutboxMessages.Local`, and a `SaveChanges` during the unit does not
+    write them. A message added to the unit is sent if the unit commits, also after a rollback to a savepoint or
+    `ChangeTracker.Clear()`. To drop it, dispose the unit without a commit.
+  - Two messages with the same id fail at the commit, with a unique violation inside `DbUpdateException`, instead of at the second
+    add. The exception's `Entries` list is empty, and EF command interceptors and logging do not see the insert.
+  - The context's data source must not use multiplexing, because the insert is prepared explicitly, and the unit's transaction must
+    expose its `NpgsqlTransaction`, as EF's own do.
 - Changed (EF Core unit of work): `EFCoreOutboxUnitOfWork.CommitAsync` turns off EF Core's automatic savepoint for its own
   save, as the EF inbox already does. The savepoint took two of the commit's round trips and protected nothing, because a
   failed save ends the unit and rolls its transaction back. Measured on one WSL host over loopback with one 512 B event: p50

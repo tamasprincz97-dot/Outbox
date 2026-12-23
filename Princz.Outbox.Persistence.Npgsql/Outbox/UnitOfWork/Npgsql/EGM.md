@@ -99,7 +99,8 @@ coordinates commit and dispose, and the EF Core writer shares it.
 - After a commit with messages it calls `IOutboxNotifier.SignalNewMessages()`. [OutboxWriterLifetime.cs:SignalNewMessages]
 - `AddOutboxMessage` reads the ambient `Activity` and stores its W3C traceparent when the activity is recorded.
   [NpgsqlOutboxUnitOfWork.cs:CurrentTraceParent]
-- Each provider keeps two buffer pools of at most twice the processor count each.
+- Each provider keeps two buffer pools of at most twice the processor count each. `ArrayBufferPool` is internal, so the
+  EF Core unit of work builds its static Array pools, one per layout and context type, the same way.
   [NpgsqlOutboxUnitOfWorkProvider.cs:WriteBuffersRetained]
 - The Batch and Copy writer rents row metadata and payload memory from the process-wide array pools.
   [NpgsqlOutboxUnitOfWork.cs:ArrayPool]
