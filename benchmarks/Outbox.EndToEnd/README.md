@@ -1,5 +1,7 @@
 # Outbox to inbox benchmark
 
+[Performance handover and next steps](../../docs/performance/next-steps-2026-12-23.md): setup, evidence checks, experiment commands, decision rules and integration notes.
+
 The producer writes a business row and an outbox event in one PostgreSQL transaction. The receiver deduplicates the delivery, enters the business handler, and commits its business row before settling the delivery. Each run reconciles the producer row, processed outbox row, inbox marker, and business effect by ID.
 
 See the [overnight matrix results](../../docs/performance/e2e-matrix-results-2026-12-04.md) and [fixed-rate batching follow-up](../../docs/performance/e2e-paced-batching-follow-up-2026-12-04.md) for the RabbitMQ comparisons and completed Kafka retry.
