@@ -225,7 +225,7 @@ Measured on 2026-12-22 with E20 (`benchmarks/Experiments/e20-toast-compression/r
 | | lz4 | 44.2 | 24.7 | 7,681 |
 | | none (`EXTERNAL`) | 49.5 | 13.0 | 17,906 |
 
-At 512 B nothing is compressed and the methods do not differ. Random text of 8,192 B, which does not compress, cost 40.6 µs with pglz and 36.1 µs with lz4. The JSON is synthetic order lines; real events compress differently. No end-to-end run has measured this yet: the harness sends random text by default, on which the method makes little difference. The `order-lines` arm of the `InboxGroups` phase sends text that compresses.
+At 512 B nothing is compressed and the methods do not differ. Random text of 8,192 B, which does not compress, cost 40.6 µs with pglz and 36.1 µs with lz4. The JSON is synthetic order lines; real events compress differently. In a model of the producer's transaction with 1.08 ms per WAL sync, five 8 KB JSON rows took 0.1 ms less with lz4 in 5 of 5 rounds (E21, `run.sh lz4`). No end-to-end run has measured this yet: the harness sends random text by default, on which the method makes little difference. The `order-lines` arm of the `InboxGroups` phase sends text that compresses.
 
 ## Retention
 

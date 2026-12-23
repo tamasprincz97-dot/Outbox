@@ -97,6 +97,7 @@ These trackers exist only on unmerged branches; copies are in [docs/archive](../
 | K8: inline `OutboxThrowHelper` | backlog plan K | `Princz.Outbox/Utils/OutboxThrowHelper.cs` still exists | Check first why `977238d` restored it |
 | MassTransit raw-JSON interop (`UseRawJsonDeserializer`) documented as the plain-JSON receiver | [2026-11-23-dropped-items.md](../archive/2026-11-23-dropped-items.md) | `OutboxWireFormatBuilders.cs:33` and two tests cover it; no guide section | A guide line, if the owner wants one |
 | Zstd dictionary: each pooled `Compressor` loads its own copy of the dictionary | open-changes item 15 | `ZstdDictionaryOutboxSerializer.cs:53` | An allocation and memory measurement with a large dictionary |
+| A positional `NpgsqlBatch` for `CommitWithInsert` instead of one command with seven named parameters | [performance-ideas-2026-12-22.md](performance-ideas-2026-12-22.md#closed) | Npgsql parses the named parameters again whenever the command moves to another connection, about 770 B by an estimate. The option is off by default | `InsertOutboxMessagesInBusinessTransactionBenchmark` first; change the code only if it saves at least 500 B per operation |
 | Lead 1: RabbitMQ batch path, settle parked waiters inline | `docs/handover-2026-11-22-review-round3.md:180` on `origin/feat/health-checks` | Not done | Re-evaluate after D1 (`2edf8ba`) lands on `main` |
 
 Rulings still open from [2026-11-25-round3-open-items.md](../archive/2026-11-25-round3-open-items.md) (each has a recommendation; the owner decides):

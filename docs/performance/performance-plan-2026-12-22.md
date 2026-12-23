@@ -12,9 +12,11 @@ rule below is met.
 
 ## In short
 
-- **On disk the limit is the number of durable commits, and most of them belong to the inbox.** Of the commits that
-  write WAL, the inbox makes about 60 to 70%, the dispatcher 2 to 14% and the producer the rest. So larger inbox
-  groups come before more dispatcher concurrency.
+- **On disk the limit is the time of a WAL sync.** Of the commits that write WAL, the inbox makes about 60 to 70%, the
+  dispatcher 2 to 14% and the producer the rest. A model of these commits shows that the inbox hardly slows the
+  producers: at most 0.3 ms per transaction, and 0.04 ms at 2 ms per sync
+  ([model](performance-ideas-2026-12-22.md#what-a-model-of-the-commits-shows)). So larger inbox groups are a matter of the
+  consumer's capacity, not of the producers.
 - **Earlier commit counts were about double the real number.** `xact_commit` also counts Npgsql's session reset on every reuse
   of a pooled connection. The reset writes nothing. The harness now reports `writeTransactions` without it.
 - **The default compression of PostgreSQL is a producer cost that had not been measured.** For 8 KB JSON the outbox insert takes
@@ -38,7 +40,7 @@ rule below is met.
 
 | New | Was | Item | State | What it still needs |
 |---:|---:|---|---|---|
-| 1 | 7 | Npgsql inbox batching | Shipped. A claim of 100 ids allocates 4.6 KB, a claim of one id 1.1 KB. Unknown: which group size and worker count the disk target needs. The read buffer was measured on 2026-11-27: 64 KiB allocated less in three of six runs and more in three, so the default stays | Run A |
+| 1 | 7 | Npgsql inbox batching | Shipped. A claim of 100 ids allocates 4.6 KB, a claim of one id 1.1 KB. The group size hardly matters for the producers on disk. The read buffer was measured on 2026-11-27: 64 KiB allocated less in three of six runs and more in three, so the default stays | Nothing. Run A cannot see the expected effect |
 | 2 | 2 | Pooled against ordinary EF inbox | Allocation is settled: 74,945 to 31,051 B, 58.6% less, with all requested controls. Missing: a rate that both factories sustain | Run C |
 | 3 | 3 | Dispatch and concurrency on disk | Open. The defaults will probably stay (below) | A decision on the registered gate; run B |
 | 4 | 1 | EF Core save interceptor | Answered in #62 and #63: the correctness fix costs an ordinary save nothing. The gaps, the unit of work and unpooled producer contexts, are measured now | Nothing |
@@ -66,7 +68,13 @@ services themselves. Run C needs `OUTBOX_COMPARISON_CONNECTION` and `OUTBOX_COMP
 
 ### Run A: what fills an inbox group (about 50 minutes)
 
+**Do not start it now** (2026-12-23). The model expects at most 0.1 ms for the producers at the sync time of the recorded
+runs, and five rounds on this disk find 0.2 ms in at most 33% of cases and 1 ms in 48 to 87%
+([check](performance-ideas-2026-12-22.md#3-rules-that-can-decide)). The description stays for the case that the
+consumer's capacity becomes the question.
+
 ```powershell
+$env:DOTNET_gcServer = '1'   # production uses Server GC
 ./benchmarks/Outbox.EndToEnd/run-quiet-session.ps1 -Phase Preflight,InboxGroups -Seed 20261222
 ```
 
@@ -77,26 +85,34 @@ up to 16, the same with a 10 ms wait to fill the group, and the control with the
 The control against `cap16` is the comparison of cap 4 and cap 16 at a fixed worker count that was planned on
 2026-12-15.
 
-- **Prefer 4 workers with groups of 16** if `writeTransactions` in `session-arms.csv` is lower than the control in
-  every round (each arm offers the same 180,000 events) and p99 is not higher in more than one round. Do the same
-  comparison for the 10 ms wait against 4 workers without it.
+- **Advise 4 workers with groups of 16** if all of this holds against the control. The rule was tightened on 2026-12-23,
+  before any run; the [reason](performance-ideas-2026-12-22.md#3-rules-that-can-decide) is in the ideas page.
+  1. The option worked: `writeTransactions` per delivered event is at least 25% lower at the median.
+  2. It helped: `producerTransactionMeanMs` is lower in at least 4 of 5 rounds, and in total no more offers are dropped.
+  3. It did no harm: p99 is under 100 ms in at least as many rounds.
+
+  If step 1 or 2 fails, the result is "no advice"; if step 3 fails, the option is rejected. Compare the 10 ms wait with
+  4 workers without it in the same way.
 - **Change the harness default payload** only if the compressible payload changes a verdict. Otherwise report it as a
   second payload.
 - Do not judge by p99 alone. On this disk the time per sync varied about twofold between runs.
+- The payload arm does not test `lz4`, because both of its sides use `pglz`.
 
 ### Run B: `ClaimWithSave`, as registered on 2026-12-07 (about 35 minutes)
 
 ```powershell
+$env:DOTNET_gcServer = '1'   # production uses Server GC
 ./benchmarks/Outbox.EndToEnd/run-matrix.ps1 -Profile RabbitBatching -OfferedRate 3000 -InboxWorkers 8 -InboxCap 4 -DispatcherBatches 4 -ProducerBatch 5 -CompareOption claim-with-save -Rounds 10 -WindowSeconds 60 -P99BudgetMs 100 -Seed 20261222
 ```
 
 Ten rounds against its control at 3,000/s, with the rule fixed then: adopt it if it meets the screen more often in a
 one-sided Fisher's exact test at p < 0.05. The rule is unchanged. The expected value is low for the reason above, so
-run it after A and C.
+run it after C.
 
 ### Run C: EF inbox pooling at a rate that both sustain (about 8 minutes for the pilot, 20 for the runs)
 
 ```bash
+export DOTNET_gcServer=1   # production uses Server GC
 # Pilot: find the highest rate at which both factories pass.
 python3 benchmarks/Outbox.EndToEnd/ef-pairs.py artifacts/ef-pilot --rounds 2 --seconds 20 --rates 500 1000 1500 --producer-batch 5 --producers 4 --handlers tracked
 # Then the pairs. Replace 1000 with the rate from the pilot.
@@ -114,44 +130,8 @@ transaction, and producer groups of 100 put p99 at 73 to 86 ms by themselves.
   screen measures from the scheduled offer.
 - The registration stays the application's choice either way, because a pooled context has conditions.
 
-## New ideas, ranked
+## Ideas
 
-Each idea is described in full in [performance-ideas-2026-12-22.md](performance-ideas-2026-12-22.md), with its risks and
-the rule that decides it.
-
-| Rank | Idea | Expected effect | Needs |
-|---:|---|---|---|
-| 1 | Larger inbox groups at a steady rate, by fewer workers or a short wait | Fewer durable commits per event, the limit on disk | Run A |
-| 2 | `lz4` for the payload column | 53 µs less per 8 KB JSON row in the producer's insert, 3% more WAL | A decision whether new databases get it by default. It needs a server built with lz4 |
-| 3 | Pooled context for EF producers | About 42 KB less per save | Documented as an opt-in. The sample could use it |
-| 4 | EF inbox with groups | The context is paid once per group instead of once per message | `ef-pairs.py --inbox-batch 16`; allocation counts on any host |
-| 5 | `commit_delay` | Fewer syncs for the same commits | Two arms on disk. It acts only while at least `commit_siblings` (5) other transactions are open, so include a lower value |
-| 6 | One-statement inbox handlers: marker and business insert in one CTE | One round trip instead of three | A guide recipe, after a test with a concurrent duplicate |
-| 7 | Max Auto Prepare for EF and handler SQL | Less parse and plan time, no fewer round trips | A switch in the EF insert benchmark |
-| 8 | Shared pooled builder in the MassTransit and Wolverine publishers | About 220 to 280 B per message, estimated | An allocation check first; the same change saved 127 to 291 B in three other publishers |
-| 9 | `InboxBatchConsumer` passes the original array when nothing is a duplicate | Under 1 KB per group of 16, estimated | A small change with a test |
-| 10 | No Reset On Close for a data source used only by the inbox | About 16 µs of server time per message; no WAL | Safe only if no handler leaves session state |
-| 11 | Dispatcher batch size of 250 or 500 | Small; the fixed round trips are about 5% of a batch | Only if 6,000/s becomes a goal |
-
-Two more, from the client reviews. With interop wire formats the AMQP 1.0 client underestimates the message by 3 to 62
-B and allocates a second buffer of twice the size: about 25.5 KB instead of 8.5 KB for an 8 KB body, by a model of its
-encoders that no run has confirmed yet. And production uses Server GC, while the paced end-to-end runs on Linux used
-workstation GC; one pair with `DOTNET_gcServer=1` closes that gap.
-
-Two leads from the in-memory runs still wait for a balanced repetition: a separate RabbitMQ connection for the
-publisher, and `PublishParallelism` 64. The producer's transaction takes about 5 ms while one sync takes about 1 ms.
-Sampling `pg_stat_activity` wait events during a run would show where the rest goes, and is worth adding before any
-producer change.
-
-## Checked and rejected
-
-- **An API that sends the caller's `NpgsqlBatch` together with the inbox marker.** With error barriers in that batch,
-  each part becomes its own transaction. The marker can then commit while the business write fails, and the redelivery
-  is skipped: a lost message.
-- **Sending the last business statement with the outbox insert.** A conditional update that matches no row would still
-  commit its event.
-- **Turning savepoints off inside `InboxFilter`.** Consumer-level retries depend on a transaction that survives a
-  failed save.
-- **Returning from an EF duplicate before its rollback.** The scoped context can be used again while the rollback
-  still runs, and the gain exists only for duplicates over a network.
-- **Asynchronous commits for the dispatcher.** It makes only 2 to 14% of the writing commits.
+All open, closed and rejected ideas, their order and the rules that decide them are in
+[performance-ideas-2026-12-22.md](performance-ideas-2026-12-22.md). It also lists the decisions that only the owner can
+make.
