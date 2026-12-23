@@ -20,8 +20,9 @@ reruns the tests that cover that line. If some test fails, the mutant is
 notice that behaviour change. Coverage tells you a line ran; mutation testing
 tells you a test would fail if the line were wrong.
 
-**Mutation score = killed / (killed + survived + timeout-as-killed + no-coverage)**
-(tools differ on whether timeouts and no-coverage count; read the tool's legend).
+**Mutation score = detected / (detected + survived + no coverage)**, where detected = killed + timeout.
+Mutants that did not compile or were ignored are in neither part (tools differ on whether timeouts and
+no-coverage count; read the tool's legend).
 
 ## Statuses and what each one asks of you
 

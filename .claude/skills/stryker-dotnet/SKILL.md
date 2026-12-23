@@ -21,29 +21,32 @@ cd <test project dir>
 dotnet tool run dotnet-stryker -- -f <config.json> --skip-version-check
 ```
 
-Pass Stryker's own arguments after `--`; without it `dotnet tool run` swallows
-`--help` and similar flags and prints its own help.
+Pass Stryker's own arguments after `--`; without it `dotnet tool run` answers
+`--help` with its own help.
 
-**No output without a terminal.** Stryker's console (Spectre) prints nothing when
-stdout is not a TTY: an agent shell or CI step sees an empty result and exit 0.
-Run it under a pseudo-terminal and read the log, and rely on file reporters:
+**Without a terminal.** Version 5.1.0 writes its whole log to a redirected stdout, writes
+the report files and returns exit code 2 when the score is below `break`, so an agent shell
+or CI step needs no pseudo-terminal:
 
 ```bash
-TERM=dumb script -qec "stty cols 200 rows 50; dotnet tool run dotnet-stryker -- -f cfg.json" run.log >/dev/null
-tr -d '\033' < run.log | tail -40
+code=0; dotnet tool run dotnet-stryker -- -f cfg.json > run.log 2>&1 || code=$?; tail -40 run.log; echo "exit $code"; (exit $code)
 ```
 
-Leave `progress` out of `reporters` there. Under a pseudo-terminal with no width
-the progress bar throws `ArgumentOutOfRangeException ... ShellProgressBar.ProgressBar.UpdateProgress`
-after every mutant is tested, and the HTML/JSON reports are never written.
-Setting `stty cols` is not a tested fix on its own; drop the reporter.
+The last part passes the exit code on to the CI step. A pipe such as `| tee run.log` hides it unless `pipefail` is set.
+
+The `progress` reporter works with redirected output too. It crashes in a pseudo-terminal that
+is at most 10 columns wide, size 0x0 included (`ArgumentOutOfRangeException ...
+ShellProgressBar.ProgressBar.UpdateProgress`, exit 134, no report files); `stty cols 200 rows 50` inside
+that terminal prevents it.
 
 Reports land in `<output>/reports/mutation-report.{html,json,md}`; logs in
 `<output>/logs/` with `-L` or `--diag`.
 
 ## Config skeleton (stryker-config.json)
 
-Paths are relative to the **working directory**, not to the config file.
+Paths are relative to the **working directory**, not to the config file. `mutate` patterns are the
+exception: they are compared with the full path and with the path relative to the folder of the
+mutated project, so start them with `**/`.
 
 ```json
 {
@@ -55,7 +58,6 @@ Paths are relative to the **working directory**, not to the config file.
     "mutation-level": "Standard",
     "coverage-analysis": "perTest",
     "concurrency": 2,
-    "additional-timeout": 5000,
     "reporters": [ "cleartext", "html", "json", "markdown" ],
     "thresholds": { "high": 80, "low": 60, "break": 0 }
   }
@@ -69,7 +71,7 @@ Paths are relative to the **working directory**, not to the config file.
 | `mutate` / `-m` | Globs; `!` excludes; `{start..end}` limits to text spans |
 | `mutation-level` | Basic < Standard < Advanced < Complete |
 | `coverage-analysis` | `perTest` (default, fastest), `all`, `off` |
-| `since` / `--since:main` | Mutate only files changed versus a commit |
+| `since` / `--since:main` | Test only the mutants in source files that differ from the tip of the target, uncommitted and untracked files included, and the mutants covered by tests in a changed C# test file. The target is the first branch whose name or upstream name contains the text, else the first such tag, else a full 40-character commit id; `HEAD~1` and short ids are rejected. A changed file that is not C# below the test project selects all mutants |
 | `break-at` / `-b` | Non-zero exit below this score (CI gate) |
 | `--break-on-initial-test-failure` | Stop when the unmutated tests fail instead of going on |
 | `-O` | Output folder |
@@ -101,7 +103,8 @@ comment saying why. `--diag` shows which projects were analysed.
 3. One source project per run. For several, run once per project with its own
    config and output folder.
 4. On shared or noisy machines keep `concurrency` at 2-3 and raise
-   `additional-timeout`, or CPU starvation shows up as false timeouts.
+   `additional-timeout` (default 10,000 ms) or `timeout-ratio` (default 2), or CPU
+   starvation shows up as false timeouts.
 
 ## Ignoring equivalent mutants in code
 
@@ -115,8 +118,9 @@ for (var i = 0; i < n; i++) { ... }
 ```
 
 Mutator names: Arithmetic, Equality, Boolean, Logical, Assignment, Unary,
-Update, Checked, Linq, String, Statement, Block, Bitwise, Initializer,
-Conditional, Regex, NullCoalescing, Math, Collection.
+Update, Checked, Linq, String, StringMethod, Statement, Block, Bitwise, Initializer,
+Conditional, Regex, NullCoalescing, Math, CollectionExpression. An unknown name only logs an
+error and is treated as Statement, so the mutant you meant is still tested.
 
 ## Reading the report
 
@@ -134,9 +138,9 @@ jq -r '.files | to_entries[] | .key as $f | .value.mutants[]
 
 | Mistake | Fix |
 |---|---|
-| Crash in `ShellProgressBar` at the end, no report | Remove the `progress` reporter in non-interactive runs |
-| `dotnet stryker --help` prints nothing | Use a pty (`script`), and `dotnet tool run dotnet-stryker -- ...` |
-| Paths in config resolved wrong | They are relative to the cwd, run from the test project dir |
+| Crash in `ShellProgressBar` at the end, no report | The pseudo-terminal is at most 10 columns wide, size 0x0 included: redirect the output instead, or set `stty cols 200 rows 50` |
+| `dotnet tool run dotnet-stryker --help` shows the help of `dotnet` | Put `--` before Stryker's arguments |
+| Paths in config resolved wrong | They are relative to the cwd, run from the test project dir; `mutate` patterns are not, start them with `**/` |
 | "No project found" | Add a direct ProjectReference to the mutated project |
 | Run takes hours | Filter tests, narrow `mutate`, use `--since` |
 | Initial test run fails | Fix or filter the failing tests first; mutants are meaningless on a red suite |
