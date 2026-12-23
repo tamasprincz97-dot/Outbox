@@ -7,6 +7,8 @@ its evidence are pinned to PR #57's final revision.
 [Full report](https://github.com/tamasprincz97-dot/Outbox/blob/7cd6b260a8216ce670b8be1bfb27be5163f91a18/docs/performance/allocation-trace-2026-12-18.md) ·
 [Raw evidence](https://github.com/tamasprincz97-dot/Outbox/tree/7cd6b260a8216ce670b8be1bfb27be5163f91a18/docs/performance/data/alloc-trace-2026-12-18)
 
+[2026-12-22 follow-up](ef-2026-12-22.md): save interceptor and alternating EF inbox pairs with tracked, SQL and empty handlers.
+
 ## Limits
 
 - Whole-process totals come from runtime counters. Allocation ticks attribute

@@ -216,7 +216,7 @@ internal static partial class Program
     }
 
     private static async Task ProbeInboxReplayAsync(NpgsqlDataSource source, IServiceProvider services, Workload workload,
-        CancellationToken ct)
+        Settings settings, CancellationToken ct)
     {
         var row = workload.Measured.First(static row => row.ProducerCommitAt != 0);
         var attempts = row.HandlerAttempts;
@@ -225,19 +225,47 @@ internal static partial class Program
         if (attempts == 0 || businessCommit == 0 || row.HandlerAttempts != attempts || row.BusinessCommitAt != businessCommit)
             throw new InvalidOperationException("An already committed inbox delivery re-entered the business handler.");
 
+        // A conflict on the second business row must not leave the first row or either marker committed.
+        if (settings.OneInboxWritePerGroup)
+        {
+            var first = new Observation(new BenchmarkEvent(OutboxMessageIds.New(), row.Message.Text), measured: false);
+            var second = new Observation(new BenchmarkEvent(OutboxMessageIds.New(), row.Message.Text), measured: false);
+            await using var conflict = source.CreateCommand("INSERT INTO bench_business VALUES ($1, -1)");
+            conflict.Parameters.AddWithValue(second.Message.OutboxMessageId);
+            await conflict.ExecuteNonQueryAsync(ct);
+            try
+            {
+                await workload.ProbeGroupAsync(services, [first, second], ct);
+                throw new InvalidOperationException("The grouped inbox accepted a conflicting business key.");
+            }
+            catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.UniqueViolation && ex.TableName == "bench_business") { }
+
+            await using var check = source.CreateCommand("""
+                WITH original AS (DELETE FROM bench_business WHERE message_id = $2 AND payload_length = -1 RETURNING 1)
+                SELECT (SELECT count(*) FROM original) = 1
+                   AND NOT EXISTS (SELECT FROM bench_business WHERE message_id = $1)
+                   AND NOT EXISTS (SELECT FROM outbox.inbox_messages WHERE message_id IN ($1, $2))
+                """);
+            check.Parameters.AddWithValue(first.Message.OutboxMessageId);
+            check.Parameters.AddWithValue(second.Message.OutboxMessageId);
+            if (await check.ExecuteScalarAsync(ct) is not true)
+                throw new InvalidOperationException("An aborted inbox group left a business write or marker visible.");
+        }
+
         var duplicate = new Observation(new BenchmarkEvent(OutboxMessageIds.New(), row.Message.Text), measured: false);
-        await workload.ProbeDuplicateGroupAsync(services, duplicate, ct);
+        await workload.ProbeGroupAsync(services, [duplicate, duplicate], ct);
         if (duplicate.HandlerAttempts != 1 || duplicate.BusinessCommitAt == 0)
             throw new InvalidOperationException("Two occurrences of a fresh inbox ID in one group did not produce exactly one handler entry.");
 
         await using var cleanup = source.CreateCommand("""
             WITH business AS (DELETE FROM bench_business WHERE message_id = $1 RETURNING 1),
                  inbox AS (DELETE FROM outbox.inbox_messages WHERE message_id = $1 RETURNING 1)
-            SELECT (SELECT count(*) FROM business) + (SELECT count(*) FROM inbox)
+            SELECT (SELECT count(*) FROM business) = $2 AND (SELECT count(*) FROM inbox) = 1
             """);
         cleanup.Parameters.Add(new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = duplicate.Message.OutboxMessageId });
-        if (await cleanup.ExecuteScalarAsync(ct) is not 2L)
-            throw new InvalidOperationException("The same-group replay probe did not leave exactly one business row and one inbox marker.");
+        cleanup.Parameters.AddWithValue(settings.EmptyHandler ? 0 : 1);
+        if (await cleanup.ExecuteScalarAsync(ct) is not true)
+            throw new InvalidOperationException("The same-group replay probe left unexpected business rows or inbox markers.");
     }
 }
 

@@ -276,7 +276,7 @@ internal static partial class Program
             // The window's end before the scopes were split, kept for the reports' ...IncludingVerification values.
             afterDatabaseCheck = ScopeBoundary.Take();
             if (settings.ProbeInboxReplay)
-                await ProbeInboxReplayAsync(source, host.Services, workload, stop.Token);
+                await ProbeInboxReplayAsync(source, host.Services, workload, settings, stop.Token);
             if (settings.ProbeBrokerRedelivery)
                 workload.VerifyBrokerReplay();
             verificationEnd = ScopeBoundary.Take();
@@ -468,12 +468,15 @@ internal static partial class Program
             _ when split => $"{marked} AND EXISTS (SELECT 1 FROM {records} r WHERE r.id = b.message_id)",
             _ => marked
         };
+        // The empty-handler control still has to reconcile every producer ID, inbox marker and outbox outcome.
+        var businessJoin = settings.EmptyHandler ? "" :
+            "JOIN bench_business c ON c.message_id = b.message_id AND c.payload_length = b.payload_length";
         await using var check = source.CreateCommand($"""
             SELECT (SELECT count(*) FROM bench_producer),
                    (SELECT count(*) FROM bench_business),
                    (SELECT count(*) FROM outbox.inbox_messages WHERE consumer_id = $2),
-                   (SELECT count(*) FROM bench_business b
-                    JOIN ({producerEvents}) p ON p.message_id = b.message_id AND p.payload_length = b.payload_length
+                   (SELECT count(*) FROM ({producerEvents}) b
+                    {businessJoin}
                     JOIN outbox.inbox_messages i ON i.message_id = b.message_id AND i.consumer_id = $2
                     WHERE b.message_id = ANY($1) AND ({completion}))
             """);
@@ -486,7 +489,7 @@ internal static partial class Program
             await using (var reader = await check.ExecuteReaderAsync(ct))
             {
                 if (!await reader.ReadAsync(ct) || reader.GetInt64(0) != expectedProducerRows
-                    || reader.GetInt64(1) != rows.Length || reader.GetInt64(2) != rows.Length)
+                    || reader.GetInt64(1) != (settings.EmptyHandler ? 0 : rows.Length) || reader.GetInt64(2) != rows.Length)
                     throw new InvalidOperationException("The producer, inbox and business row counts did not match the committed cohort.");
                 if (reader.GetInt64(3) == rows.Length)
                     return;
@@ -512,6 +515,7 @@ internal static partial class Program
         public Guid ProducerOperationId;
         public long BrokerReceivedAt;
         public long DecodeFinishedAt;
+        public long WorkerDequeuedAt;
         public long FirstHandlerAt;
         public long BusinessCommitAt;
         public long AcknowledgedAt;
@@ -635,10 +639,10 @@ internal static partial class Program
                 ? HandleGroupAsync(services.GetRequiredService<IInboxRepository>(), [row], ct)
                 : HandleScopedAsync(services, [row], ct);
 
-        public async Task ProbeDuplicateGroupAsync(IServiceProvider services, Observation row, CancellationToken ct)
+        public async Task ProbeGroupAsync(IServiceProvider services, IReadOnlyList<Observation> rows, CancellationToken ct)
         {
             await using var scope = services.CreateAsyncScope();
-            await ProcessBatchAsync(scope.ServiceProvider.GetRequiredService<IInboxRepository>(), [row, row], ct);
+            await ProcessBatchAsync(scope.ServiceProvider.GetRequiredService<IInboxRepository>(), rows, ct);
         }
 
         private async Task HandleScopedAsync(IServiceProvider services, IReadOnlyList<Observation> group, CancellationToken ct)
@@ -658,34 +662,37 @@ internal static partial class Program
                 {
                     observation.EnterHandler();
                     handled = true;
-                    return WriteInboxBusinessAsync(session, observation.Message, _settings.Inbox, token);
+                    return WriteInboxBusinessAsync(session, observation.Message, _settings, token);
                 }, row, NullLogger.Instance, ct);
             if (handled)
                 Interlocked.CompareExchange(ref row.BusinessCommitAt, Stopwatch.GetTimestamp(), 0);
         }
 
-        private async Task ProcessBatchAsync(IInboxRepository inbox, IReadOnlyList<Observation> group, CancellationToken ct)
+        private async Task ProcessBatchAsync(IInboxRepository inbox, IReadOnlyList<Observation> deliveries, CancellationToken ct)
         {
             IReadOnlySet<Guid>? handled = null;
-            await InboxProcessor.ProcessBatchAsync(inbox, [.. group.Select(static row => row.Message.OutboxMessageId)], ConsumerId,
+            await InboxProcessor.ProcessBatchAsync(inbox, [.. deliveries.Select(static row => row.Message.OutboxMessageId)], ConsumerId,
                 async (rows, session, token) =>
                 {
                     handled = session.NewMessageIds;
                     var remaining = handled.Count < rows.Count ? new HashSet<Guid>(handled) : null;
+                    var group = _settings.OneInboxWritePerGroup ? new List<BenchmarkEvent>(handled.Count) : null;
                     foreach (var row in rows)
                     {
                         var id = row.Message.OutboxMessageId;
                         if (remaining is null ? !handled.Contains(id) : !remaining.Remove(id))
                             continue;
                         row.EnterHandler();
-                        await WriteInboxBusinessAsync(session, row.Message, _settings.Inbox, token);
+                        if (group is null) await WriteInboxBusinessAsync(session, row.Message, _settings, token);
+                        else group.Add(row.Message);
                     }
-                }, group, ct);
+                    if (group is not null) await WriteInboxBusinessGroupAsync(session, group, token);
+                }, deliveries, ct);
             if (handled is null)
                 return;
 
             var committed = Stopwatch.GetTimestamp();
-            foreach (var row in group)
+            foreach (var row in deliveries)
             {
                 if (handled.Contains(row.Message.OutboxMessageId))
                     Interlocked.CompareExchange(ref row.BusinessCommitAt, committed, 0);

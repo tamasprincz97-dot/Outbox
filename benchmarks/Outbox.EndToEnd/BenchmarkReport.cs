@@ -104,9 +104,11 @@ internal static partial class Program
             producerOperationId = row.ProducerOperationId == Guid.Empty ? (Guid?)null : row.ProducerOperationId,
             scheduledAtMs = row.ScheduledAt == 0 ? (double?)null : Elapsed(startedAt, row.ScheduledAt),
             offeredAtMs = row.OfferedAt == 0 ? (double?)null : Elapsed(startedAt, row.OfferedAt),
+            producerStartedAtMs = Elapsed(startedAt, row.InsertStartedAt),
             producerCommitAtMs = Elapsed(startedAt, row.ProducerCommitAt),
             brokerReceivedAtMs = Elapsed(startedAt, row.BrokerReceivedAt),
             decodeFinishedAtMs = Elapsed(startedAt, row.DecodeFinishedAt),
+            workerDequeuedAtMs = row.WorkerDequeuedAt == 0 ? (double?)null : Elapsed(startedAt, row.WorkerDequeuedAt),
             firstHandlerAtMs = Elapsed(startedAt, row.FirstHandlerAt),
             businessCommitAtMs = Elapsed(startedAt, row.BusinessCommitAt),
             acknowledgedAtMs = Elapsed(startedAt, row.AcknowledgedAt),
@@ -182,7 +184,7 @@ internal static partial class Program
         // The durable capacity screen (review finding 2): the handler-entry screen stops at handler entry, so a run can pass it
         // while producer commits lag the schedule by a second. This one ends at the inbox's durable business commit and at
         // the transport settlement. BusinessCommitAt is taken when the inbox processor has returned after the transaction
-        // holding the business row and the inbox marker committed (and its session was disposed). AcknowledgedAt is taken
+        // holding the optional business row and the inbox marker committed (and its session was disposed). AcknowledgedAt is taken
         // when the transport's settlement for that delivery returned: RabbitMQ ack submission, JetStream ack reply, or the
         // Kafka offset commit that covers it.
         var scheduledToBusinessCommit = paced
@@ -226,6 +228,7 @@ internal static partial class Program
             broker = settings.Broker,
             codec = settings.Codec,
             inbox = settings.Inbox,
+            includedInboxBusinessWrite = !settings.EmptyHandler,
             outboxLayout = settings.OutboxLayout,
             outboxCompletion = settings.OutboxCompletionMode,
             outboxWriter = settings.OutboxWriter.ToString(),
@@ -247,6 +250,7 @@ internal static partial class Program
             publishParallelism = settings.PublishParallelism,
             consumers = settings.Consumers,
             inboxBatch = settings.InboxBatch,
+            inboxBusinessMode = settings.InboxBusinessMode,
             inboxGroupHistogram = workload.InboxGroupSizes.Select((count, size) => new { size, count }).Where(static group => group.count > 0),
             inboxMeanGroup,
             inboxLingerMs = settings.InboxLingerMilliseconds,

@@ -23,9 +23,12 @@ internal static partial class Program
                 return;
             case "ef":
             case "ef-raw":
+            case "ef-empty":
                 services.AddDbContextFactory<BenchmarkInboxDbContext>(options => options.UseNpgsql(source));
                 break;
             case "ef-pooled":
+            case "ef-pooled-raw":
+            case "ef-pooled-empty":
                 services.AddPooledDbContextFactory<BenchmarkInboxDbContext>(options => options.UseNpgsql(source));
                 break;
             default:
@@ -36,9 +39,10 @@ internal static partial class Program
     }
 
     private static async ValueTask WriteInboxBusinessAsync(IInboxProcessingSession session, BenchmarkEvent message,
-        string inboxMode, CancellationToken ct)
+        Settings settings, CancellationToken ct)
     {
-        if (inboxMode is "ef" or "ef-pooled")
+        if (settings.EmptyHandler) return;
+        if (settings.Inbox is "ef" or "ef-pooled")
         {
             // The EF inbox session saves the tracked writes when it commits the claimed markers.
             var context = ((IEFCoreInboxProcessingSession)session).DbContext;
@@ -51,6 +55,24 @@ internal static partial class Program
             "INSERT INTO bench_business (message_id, payload_length) VALUES ($1, $2)", transaction.Connection, transaction);
         insert.Parameters.Add(new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = message.OutboxMessageId });
         insert.Parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = message.Text.Length });
+        await insert.ExecuteNonQueryAsync(ct);
+    }
+
+    /// <summary>One statement for the group's new messages, as a set-based consumer writes them.</summary>
+    private static async ValueTask WriteInboxBusinessGroupAsync(IInboxProcessingSession session, List<BenchmarkEvent> messages,
+        CancellationToken ct)
+    {
+        var transaction = (NpgsqlTransaction)session.Transaction;
+        await using var insert = new NpgsqlCommand(
+            "INSERT INTO bench_business (message_id, payload_length) SELECT * FROM unnest($1, $2)", transaction.Connection, transaction);
+        insert.Parameters.Add(new NpgsqlParameter<Guid[]>
+        {
+            NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid, TypedValue = [.. messages.Select(static message => message.OutboxMessageId)]
+        });
+        insert.Parameters.Add(new NpgsqlParameter<int[]>
+        {
+            NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Integer, TypedValue = [.. messages.Select(static message => message.Text.Length)]
+        });
         await insert.ExecuteNonQueryAsync(ct);
     }
 
