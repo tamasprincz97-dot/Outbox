@@ -38,7 +38,7 @@ class ReportTests(unittest.TestCase):
                        "--warmup", "8", "--producer-batch", "8", "--inbox-batch", "8", "--consumers", "1",
                        "--inbox-linger-ms", "10000", "--drain-timeout-seconds", "4", "--offered-rate", "50",
                        "--p99-budget-ms", "100", "--async-commit", str(int(asynchronous)), "--output", str(output), *extra]
-            if inbox != "npgsql":
+            if inbox != "npgsql" or "per-group" in extra:
                 command.extend(["--inbox", inbox, "--probe-inbox-replay", "1"])
             result = subprocess.run(command, cwd=directory, env=env, timeout=90, capture_output=True, text=True)
             partial = unavailable or messages == 17
@@ -47,9 +47,23 @@ class ReportTests(unittest.TestCase):
                 self.assertFalse(output.exists())
                 output = Path(str(output) + ".incomplete.json")
             self.assertTrue(output.exists(), result.stderr[-1000:])
-            report = json.loads(output.read_text(encoding="utf-8"))["report"]
+            data = json.loads(output.read_text(encoding="utf-8"))
+            report = data["report"]
+            if not partial:
+                for row in data["results"]:
+                    self.assertLessEqual(row["offeredAtMs"], row["producerStartedAtMs"])
+                    self.assertLessEqual(row["decodeFinishedAtMs"], row["workerDequeuedAtMs"])
+                    self.assertLessEqual(row["workerDequeuedAtMs"], row["firstHandlerAtMs"])
             self.assertEqual(report["sourceCommit"], "smoke")
             return report
+
+    def test_grouped_sql_replay_and_rollback(self):
+        for mode in ("npgsql", "ef-raw", "ef-pooled-raw"):
+            with self.subTest(mode=mode):
+                report = self.run_case(inbox=mode, extra=("--inbox-business-mode", "per-group"))
+                self.assertEqual(report["inboxBusinessMode"], "per-group")
+                self.assertTrue(report["inboxReplayProbePassed"])
+                self.assertEqual(report["inboxGroupHistogram"], [{"size": 8, "count": 2}])
 
     def test_completed(self):
         report = self.run_case()

@@ -1,0 +1,9 @@
+run,operations,producerWaitP99,workerWaitP99,serviceP99,maxQueueAtBinEnd,commitsAfterWindow,waitingMs,waitingFullMs,highPendingMs,highWorkerQueueMs,onsets,burstOnsets,medianBeforeOnset,quietSamples,burstQuiet,medianQuiet,drops,mode,businessP99,settlementP99,durable,groups,sizeHistogram,disturbed
+r1-per-group,9000,0.1324,3.1702,5.1713,0,3,197,0,0,0,0,0,,14900,3452,60.0,0,per-group,31.2579,31.2741,True,21594,11160:3048:1800:5586,False
+r1-per-message,9000,6.963,13.5959,9.0426,5,4,542,283,0,0,0,0,,14900,4625,60.0,0,per-message,93.0035,93.0055,True,19229,8447:2551:1473:6758,False
+r2-per-group,9000,0.1454,3.0477,5.1276,0,2,347,4,0,0,0,0,,14900,3474,60.0,0,per-group,28.3986,28.4154,True,21864,11451:3145:1813:5455,False
+r2-per-message,9000,0.1477,2.8837,6.1859,2,2,219,0,0,0,0,0,,14900,3189,60.0,0,per-message,27.5042,27.511,True,21534,10988:3167:1838:5541,False
+r3-per-group,9000,0.1302,3.0407,5.0504,0,3,162,3,0,0,0,0,,14900,3616,60.0,0,per-group,26.8519,26.8537,True,21983,11634:3126:1778:5445,False
+r3-per-message,9000,0.1633,3.1915,6.8413,2,4,170,1,0,0,0,0,,14900,3389,60.0,0,per-message,31.2591,31.2695,True,20845,10310:2856:1738:5941,False
+r4-per-group,9000,0.143,3.0523,5.0779,0,3,188,0,0,0,0,0,,14900,3350,60.0,0,per-group,25.985,25.9969,True,22136,11796:3156:1844:5340,False
+r4-per-message,9000,0.1683,3.0756,6.4383,0,3,180,0,0,0,0,0,,14900,3275,60.0,0,per-message,31.4699,31.4829,True,20993,10356:3082:1740:5815,False

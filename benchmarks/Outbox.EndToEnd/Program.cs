@@ -520,6 +520,7 @@ internal static partial class Program
         public Guid ProducerOperationId;
         public long BrokerReceivedAt;
         public long DecodeFinishedAt;
+        public long WorkerDequeuedAt;
         public long FirstHandlerAt;
         public long BusinessCommitAt;
         public long AcknowledgedAt;
@@ -643,10 +644,10 @@ internal static partial class Program
                 ? HandleGroupAsync(services.GetRequiredService<IInboxRepository>(), [row], ct)
                 : HandleScopedAsync(services, [row], ct);
 
-        public async Task ProbeDuplicateGroupAsync(IServiceProvider services, Observation row, CancellationToken ct)
+        public async Task ProbeGroupAsync(IServiceProvider services, IReadOnlyList<Observation> rows, CancellationToken ct)
         {
             await using var scope = services.CreateAsyncScope();
-            await ProcessBatchAsync(scope.ServiceProvider.GetRequiredService<IInboxRepository>(), [row, row], ct);
+            await ProcessBatchAsync(scope.ServiceProvider.GetRequiredService<IInboxRepository>(), rows, ct);
         }
 
         private async Task HandleScopedAsync(IServiceProvider services, IReadOnlyList<Observation> group, CancellationToken ct)

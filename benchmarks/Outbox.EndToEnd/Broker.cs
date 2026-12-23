@@ -185,6 +185,7 @@ internal static partial class Program
                 {
                     while (group.Count < settings.InboxBatch && pending.TryRead(out var item))
                     {
+                        Interlocked.CompareExchange(ref item.Row.WorkerDequeuedAt, Stopwatch.GetTimestamp(), 0);
                         group.Add(item.Row);
                         deliveries.Add(item.Delivery);
                     }

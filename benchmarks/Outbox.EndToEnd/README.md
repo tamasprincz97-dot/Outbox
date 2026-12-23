@@ -1,5 +1,7 @@
 # Outbox to inbox benchmark
 
+[Performance handover and next steps](../../docs/performance/next-steps-2026-12-23.md): setup, evidence checks, experiment commands, decision rules and integration notes.
+
 The producer writes a business row and an outbox event in one PostgreSQL transaction. The receiver deduplicates the delivery, enters the business handler, and commits its business row before settling the delivery. Each run reconciles the producer row, processed outbox row, inbox marker, and business effect by ID.
 
 See the [overnight matrix results](../../docs/performance/e2e-matrix-results-2026-12-04.md) and [fixed-rate batching follow-up](../../docs/performance/e2e-paced-batching-follow-up-2026-12-04.md) for the RabbitMQ comparisons and completed Kafka retry.
@@ -10,6 +12,27 @@ The [runtime study results](../../docs/performance/pr40-benchmark-evidence.md) e
 ## Check the report format
 
 Build with `dotnet build -c Release benchmarks/Outbox.EndToEnd`. Point `OUTBOX_COMPARISON_CONNECTION` and `OUTBOX_COMPARISON_AMQP` at disposable PostgreSQL and RabbitMQ services with AMQP 1.0 enabled. Run `python3 benchmarks/Outbox.EndToEnd/check-reports.py` from the repository root. The check creates test databases and queues. It exercises a complete run, asynchronous commit, a partial drain and an unreachable broker. `CounterTests` in the same file needs no services: `python3 benchmarks/Outbox.EndToEnd/check-reports.py CounterTests`. The partial drain and the unreachable broker intentionally expect the harness to exit with an error and write an incomplete report.
+
+## Consumer SQL and queue diagnostics (ideas 23–25)
+
+`--inbox-business-mode per-message` is the default. `per-group` inserts the newly claimed IDs with one
+`unnest` inside the inbox transaction for `npgsql`, `ef-raw` or `ef-pooled-raw`. It does not change the
+claim limit. Tracked EF writes and empty handlers reject this option. With `--probe-inbox-replay 1`, the
+grouped variant also checks rollback on a conflicting second business ID. Compare worker dequeue to
+business commit, **not** handler entry: the latter moves when the first row no longer waits for SQL.
+
+Use the Release build and explicit disposable services above. Four pairs, Server GC, 3,000/s, 60 s
+per run (pass `15` as the second shell argument for the [short pilot](../../docs/performance/pilots-2026-12-23.md)).
+Leave both output directory names unused. The Python tool also accepts the four historical December 7
+producer variants. It validates complete cohorts, emits per-run summaries and 100 ms bins, and does
+not require live services. It is specific to the stated workload, not a general report parser.
+
+```bash
+cd benchmarks/Outbox.EndToEnd
+bash inbox-sql-pairs.sh sql-runs
+python3 queue_timeline.py sql-analysis sql-runs/r*.json
+python3 -m unittest test_queue_timeline
+```
 
 ## Paired EF inbox measurements
 
