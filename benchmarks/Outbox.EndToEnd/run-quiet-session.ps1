@@ -67,9 +67,9 @@ pwsh -File benchmarks/Outbox.EndToEnd/run-quiet-session.ps1 -Phase Smoke,Ladder,
 [CmdletBinding()]
 param(
     # Tests, Preflight, Smoke, Ladder, Dispatch, Producer, Topology, Tuning, Kafka, DiskProof, MemoryLadder,
-    # DispatchCheck, Readiness. Default: all of them except MemoryLadder, DispatchCheck and Readiness.
+    # DispatchCheck, Readiness, InboxGroups. Default: all of them except MemoryLadder, DispatchCheck, Readiness and InboxGroups.
     [string[]] $Phase = @('Tests', 'Preflight', 'Smoke', 'Ladder', 'Dispatch', 'Producer', 'Topology', 'Tuning', 'Kafka', 'DiskProof'),
-    # Rounds of the phases that carry a verdict (Ladder, Dispatch, Producer, DispatchCheck, Readiness), and of DiskProof
+    # Rounds of the phases that carry a verdict (Ladder, Dispatch, Producer, DispatchCheck, Readiness, InboxGroups), and of DiskProof
     # and MemoryLadder.
     [ValidateRange(1, 20)]
     [int] $Rounds = 5,
@@ -101,8 +101,8 @@ param(
 $ErrorActionPreference = 'Stop'
 # pwsh -File passes "Ladder,Kafka" as one string.
 $Phase = @($Phase -split ',' | ForEach-Object Trim | Where-Object { $_ })
-$unknown = @($Phase | Where-Object { $_ -notin 'Tests', 'Preflight', 'Smoke', 'Ladder', 'Dispatch', 'Producer', 'Topology', 'Tuning', 'Kafka', 'DiskProof', 'MemoryLadder', 'DispatchCheck', 'Readiness' })
-if ($unknown.Count) { throw "Unknown phase: $($unknown -join ', '). Use Tests, Preflight, Smoke, Ladder, Dispatch, Producer, Topology, Tuning, Kafka, DiskProof, MemoryLadder, DispatchCheck or Readiness." }
+$unknown = @($Phase | Where-Object { $_ -notin 'Tests', 'Preflight', 'Smoke', 'Ladder', 'Dispatch', 'Producer', 'Topology', 'Tuning', 'Kafka', 'DiskProof', 'MemoryLadder', 'DispatchCheck', 'Readiness', 'InboxGroups' })
+if ($unknown.Count) { throw "Unknown phase: $($unknown -join ', '). Use Tests, Preflight, Smoke, Ladder, Dispatch, Producer, Topology, Tuning, Kafka, DiskProof, MemoryLadder, DispatchCheck, Readiness or InboxGroups." }
 if ($Pilot) {
     if (-not $InMemory -or $SharedServer) { throw '-Pilot requires -InMemory with fresh servers.' }
     if (-not $PSBoundParameters.ContainsKey('Phase')) { $Phase = 'Preflight', 'Dispatch', 'Kafka' }
@@ -157,9 +157,9 @@ if ($InMemory -and $SharedServer) { $memoryEnv.PG_MAX_WAL_SIZE = '4GB' }
 $previousMemoryEnv = @{}
 $kafkaStopped = $false
 # The PostgreSQL counters of a run's loaded window (report.postgresDisk); run-matrix.ps1 copies the same names into summary.csv.
-$diskColumns = 'walSyncs', 'walSyncMs', 'walWrites', 'walWriteMs', 'walBytes', 'commits', 'walSyncsPerSecond', 'msPerWalSync',
-    'commitsPerWalSync', 'walSyncTimeRatio', 'trackWalIoTiming', 'checkpointsInWindow', 'otherClients', 'otherDatabaseWrites',
-    'disturbed', 'disturbedReason'
+$diskColumns = 'walSyncs', 'walSyncMs', 'walWrites', 'walWriteMs', 'walBytes', 'commits', 'writeTransactions',
+    'walSyncsPerSecond', 'msPerWalSync', 'commitsPerWalSync', 'writeTransactionsPerWalSync', 'walSyncTimeRatio',
+    'trackWalIoTiming', 'checkpointsInWindow', 'otherClients', 'otherDatabaseWrites', 'disturbed', 'disturbedReason'
 
 function Add-Failure([string] $what, [string] $why) {
     $failures.Add("$what : $why")
@@ -804,7 +804,7 @@ function Format-Arms($selected) {
             'runs with drops' = $(if ($passed.Count) { "$runsWithDrops/$($passed.Count)" } else { '-' })
             'syncs/s' = '{0:N0}' -f (Get-Quantile $passed.walSyncsPerSecond .5)
             'ms/sync' = '{0:G3}' -f (Get-Quantile $passed.msPerWalSync .5)
-            'commits/sync' = '{0:N1}' -f (Get-Quantile $passed.commitsPerWalSync .5)
+            'write tx/sync' = '{0:N1}' -f (Get-Quantile $passed.writeTransactionsPerWalSync .5)
         }
     }
 }
@@ -825,7 +825,7 @@ function Write-Summary {
         '* At least one included run dropped offers. Latency only covers admitted messages.'
         'half p99 med/max summarize the worse half-window p99 per run. dropped med is the median number of dropped offers per run.'
         'met screen: runs with no dropped offer, no growing backlog and both half-window p99 values within 100 ms.'
-        'syncs/s, ms/sync and commits/sync are medians of the WAL counters over the loaded part of each run.'
+        'syncs/s, ms/sync and write tx/sync are medians of the WAL counters over the loaded part of each run.'
         'disturbed: runs during which another client, a checkpoint or another database shared the server; the medians leave them out.'
         # Format-Table shows only the first ten columns of an object unless told to show them all.
         ($table | Format-Table -Property * -AutoSize | Out-String -Width 250)
@@ -851,7 +851,8 @@ function Write-Summary {
 $ladderRates = 3000, 4000, 5000, 6000, 8000
 $pacedArms = 5 * $Rounds * ('Ladder' -in $Phase) + 6 * $Rounds * ('Dispatch' -in $Phase) + 9 * $Rounds * ('Producer' -in $Phase) + 8 * $ScreenRounds * ('Topology' -in $Phase) +
     16 * $ScreenRounds * ('Tuning' -in $Phase) + 4 * $ScreenRounds * ('Kafka' -in $Phase) + 4 * $Rounds * ('DiskProof' -in $Phase) +
-    $ladderRates.Count * $Rounds * ('MemoryLadder' -in $Phase) + 4 * $Rounds * ('DispatchCheck' -in $Phase) + 1 * $Rounds * ('Readiness' -in $Phase)
+    $ladderRates.Count * $Rounds * ('MemoryLadder' -in $Phase) + 4 * $Rounds * ('DispatchCheck' -in $Phase) + 1 * $Rounds * ('Readiness' -in $Phase) +
+    6 * $Rounds * ('InboxGroups' -in $Phase)
 $burstArms = (20 * $ScreenRounds + 6) * ('Kafka' -in $Phase)
 if ($Pilot) {
     $pacedArms = [int] ('Dispatch' -in $Phase)
@@ -860,7 +861,7 @@ if ($Pilot) {
 # DiskProof recreates PostgreSQL three times a round; MemoryLadder before every run and once more at the end, and RabbitMQ
 # twice in all; -InMemory the same per phase with -SharedServer, else only at the end. About 30 seconds each: shutdown
 # checkpoint, initdb on tmpfs, start. Without -SharedServer every run of the other phases gets its own, about 20 s each.
-$inMemoryPhases = if ($InMemory) { @($Phase | Where-Object { $_ -in 'Dispatch', 'Producer', 'Topology', 'Tuning', 'Kafka' }).Count } else { 0 }
+$inMemoryPhases = if ($InMemory) { @($Phase | Where-Object { $_ -in 'Dispatch', 'Producer', 'Topology', 'Tuning', 'Kafka', 'InboxGroups' }).Count } else { 0 }
 $recreates = 3 * $Rounds * ('DiskProof' -in $Phase) + ($ladderRates.Count * $Rounds + 1) * ('MemoryLadder' -in $Phase) +
     ($inMemoryPhases * [bool] $SharedServer + 1) * [bool] $inMemoryPhases
 $ownServerArms = 4 * $Rounds * ('DiskProof' -in $Phase) + $ladderRates.Count * $Rounds * ('MemoryLadder' -in $Phase)
@@ -1012,6 +1013,28 @@ try {
         foreach ($round in 1..$Rounds) {
             foreach ($name in @($variants.Keys) | Sort-Object { $random.Next() }) {
                 Invoke-Arm 'producer' $name $round (Merge-Options $rabbit, $variants[$name])
+            }
+        }
+    }
+
+    # What sets the size of an inbox group, and with it the number of durable commits per event. The handler writes one
+    # business row per message with one statement per group, so the arms compare the inbox and not the handler's round trips.
+    if ('InboxGroups' -in $Phase) {
+        Start-InMemoryPhase 'inboxgroups'
+        $grouped = Merge-Options $rabbit, @{ 'inbox-business-mode' = 'per-group' }
+        $fixture = Merge-Options $grouped, @{ 'payload-file' = (Join-Path $PSScriptRoot 'order-lines.txt') }
+        $fixture.Remove('bytes')
+        $variants = [ordered] @{
+            'control' = $grouped
+            'row-inserts' = Merge-Options $grouped, @{ 'inbox-business-mode' = 'per-message' }
+            'cap16' = Merge-Options $grouped, @{ 'inbox-batch' = 16 }
+            'workers4-cap16' = Merge-Options $grouped, @{ consumers = 4; 'inbox-batch' = 16 }
+            'workers4-cap16-linger10' = Merge-Options $grouped, @{ consumers = 4; 'inbox-batch' = 16; 'inbox-linger-ms' = 10 }
+            'order-lines' = $fixture
+        }
+        foreach ($round in 1..$Rounds) {
+            foreach ($name in @($variants.Keys) | Sort-Object { $random.Next() }) {
+                Invoke-Arm 'inboxgroups' $name $round $variants[$name]
             }
         }
     }

@@ -573,7 +573,7 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture, ITestOutputHelp
         }
     }
 
-    private sealed class SavepointCounter : Microsoft.EntityFrameworkCore.Diagnostics.DbTransactionInterceptor
+    internal sealed class SavepointCounter : Microsoft.EntityFrameworkCore.Diagnostics.DbTransactionInterceptor
     {
         public int Count;
 

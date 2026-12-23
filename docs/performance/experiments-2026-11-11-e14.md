@@ -95,7 +95,8 @@ Desktop on WSL2, `shared_buffers=128MB`, `default_toast_compression=pglz`.
 - **One noisy host.** Slow periods of tens of seconds hit single runs, as in E13. Three rounds are not enough to average
   them out, which is why the rates are reported with their range and not interpreted.
 - **Compression CPU was not isolated.** The saving `EXTERNAL` should bring for already compressed payloads is server CPU,
-  and nothing here measures it apart from throughput.
+  and nothing here measures it apart from throughput. Measured on 2026-12-22 in
+  [E20](options.md#payload-column-compression): for JSON of 3 KB and more, pglz takes most of the insert statement's time.
 - **Synthetic payloads.** Real JSON compresses differently; the 2 kB threshold does not move, the ratio does.
 - **SingleTable only.**
 

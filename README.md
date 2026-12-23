@@ -402,7 +402,7 @@ LZ4 pays off only for compressible bodies: on random or already compressed data 
 
 A direct RabbitMQ consumer must understand the `x-msgpack-lz4blockarray` or `x-zstd-dictionary` content encoding. Through `MassTransitOutboxPublisher` the dispatcher decodes the row and the bus sends its usual envelope, so consumers need nothing. A wire format (`.MassTransit<T>()`) needs JSON rows, so it cannot use either.
 
-On the PostgreSQL side, `SET COMPRESSION lz4` did no better than pglz (1.90x against 2.06x at 16 KB), and is not recommended. `SET STORAGE EXTERNAL` (no server compression) cut the dispatch WAL of 3 KB JSON under `MarkProcessed` from 3,555 to 418 B per message, but doubled the table and the insert WAL. It helps only rows whose compressed size is 2-4 KB; larger rows are out of line already.
+On the PostgreSQL side, `SET COMPRESSION lz4` stores JSON slightly larger than the default pglz (1.90x against 2.06x at 16 KB) but compresses it much faster: for 8 KB JSON one insert statement took 32 instead of 85 µs per row. See [payload column compression](docs/performance/options.md#payload-column-compression). `SET STORAGE EXTERNAL` (no server compression) cut the dispatch WAL of 3 KB JSON under `MarkProcessed` from 3,555 to 418 B per message, but doubled the table and the insert WAL. It helps only rows whose compressed size is 2-4 KB; larger rows are out of line already.
 
 ```csharp
 // MessagePack with LZ4 for bodies from 1 KB (Princz.Outbox.Serialization.MessagePack)

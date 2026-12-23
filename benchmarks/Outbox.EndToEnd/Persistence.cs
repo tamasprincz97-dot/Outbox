@@ -58,6 +58,24 @@ internal static partial class Program
         await insert.ExecuteNonQueryAsync(ct);
     }
 
+    /// <summary>One statement for the group's new messages, as a set-based consumer writes them.</summary>
+    private static async ValueTask WriteInboxBusinessGroupAsync(IInboxProcessingSession session, List<BenchmarkEvent> messages,
+        CancellationToken ct)
+    {
+        var transaction = (NpgsqlTransaction)session.Transaction;
+        await using var insert = new NpgsqlCommand(
+            "INSERT INTO bench_business (message_id, payload_length) SELECT * FROM unnest($1, $2)", transaction.Connection, transaction);
+        insert.Parameters.Add(new NpgsqlParameter<Guid[]>
+        {
+            NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid, TypedValue = [.. messages.Select(static message => message.OutboxMessageId)]
+        });
+        insert.Parameters.Add(new NpgsqlParameter<int[]>
+        {
+            NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Integer, TypedValue = [.. messages.Select(static message => message.Text.Length)]
+        });
+        await insert.ExecuteNonQueryAsync(ct);
+    }
+
     private static async ValueTask WriteProducerBusinessAsync(IOutboxUnitOfWork unit, BenchmarkEvent[] messages,
         bool oneBusinessWritePerTransaction, CancellationToken ct)
     {

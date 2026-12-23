@@ -27,6 +27,7 @@ internal static partial class Program
               --async-commit 0|1  (diagnostic only: synchronous_commit=off for producer, dispatcher and inbox)
               --wake-mode in-process|poll|listen-notify|wal --poll-ms 5000
               --consumers 1 --inbox-batch 1 --prefetch N
+              --inbox-business-mode per-message|per-group  (per-group: one set-based business insert per inbox transaction)
               --inbox-linger-ms 0  (RabbitMQ and JetStream: after the first delivery, wait up to N ms for --inbox-batch)
               --rabbit-queue classic|quorum --channels 4 --separate-connection 0|1
               --kafka-partitions 1 --kafka-replicas 1 --kafka-ordered 0|1 --kafka-linger-ms 0
@@ -34,6 +35,8 @@ internal static partial class Program
               --jetstream-replicas 1 --probe-producer-rollback 0|1 --probe-inbox-replay 0|1
               --probe-broker-redelivery 0|1
               --dispatch-trace-every N  (0 disables dispatch phase sampling)
+              --producer-diagnostics 0|1  (paced runs with --output: producer stage times and a 10 ms PostgreSQL wait sampler,
+                written to <output>.producer-ops.csv, .producer-samples.csv and .producer-waits.csv)
               --output path
             """;
 
@@ -51,6 +54,8 @@ internal static partial class Program
             _ => OutboxCompletion.MarkProcessed
         };
         public required string ProducerBusinessMode { get; init; }
+        public required string InboxBusinessMode { get; init; }
+        public bool OneInboxWritePerGroup => InboxBusinessMode == "per-group";
         public required string DispatchDataSource { get; init; }
         public required string WakeMode { get; init; }
         public bool OneBusinessWritePerTransaction => ProducerBusinessMode == "per-operation";
@@ -104,6 +109,7 @@ internal static partial class Program
         public bool ProbeProducerRollback { get; init; }
         public bool ProbeInboxReplay { get; init; }
         public bool ProbeBrokerRedelivery { get; init; }
+        public bool ProducerDiagnostics { get; init; }
         public string? Output { get; init; }
 
         public static Settings Parse(string[] args)
@@ -159,6 +165,7 @@ internal static partial class Program
                 Warmup = Number("--warmup", 100, 0, 10_000),
                 ProducerBatch = Number("--producer-batch", 100, 1, 1000),
                 ProducerBusinessMode = Choice("--producer-business-mode", "per-message", "per-message", "per-operation"),
+                InboxBusinessMode = Choice("--inbox-business-mode", "per-message", "per-message", "per-group"),
                 DispatchDataSource = Choice("--dispatch-data-source", "shared", "shared", "dedicated"),
                 WakeMode = Choice("--wake-mode", "in-process", "in-process", "poll", "listen-notify", "wal"),
                 Producers = Number("--producers", 1, 1, 256),
@@ -199,6 +206,7 @@ internal static partial class Program
                 ProbeProducerRollback = Number("--probe-producer-rollback", 0, 0, 1) == 1,
                 ProbeInboxReplay = Number("--probe-inbox-replay", 0, 0, 1) == 1,
                 ProbeBrokerRedelivery = Number("--probe-broker-redelivery", 0, 0, 1) == 1,
+                ProducerDiagnostics = Number("--producer-diagnostics", 0, 0, 1) == 1,
                 Output = values.Remove("--output", out var path) ? path : null
             };
 
@@ -215,12 +223,17 @@ internal static partial class Program
 
             if (settings.OfferedRate > 0 && (double)settings.Messages / settings.OfferedRate >= settings.RunTimeoutSeconds)
                 throw new ArgumentException("The paced measurement window must fit inside the run timeout.");
+            if (settings.ProducerDiagnostics && (settings.OfferedRate == 0 || settings.Output is null))
+                throw new ArgumentException("--producer-diagnostics 1 requires a paced run (--offered-rate) and --output.");
             if (settings.P99BudgetMilliseconds > 0 && settings.OfferedRate == 0)
                 throw new ArgumentException("A p99 budget requires a paced run.");
             if ((settings.DispatchNoReset || settings.AsyncDispatchCommit) && settings.DispatchDataSource != "dedicated")
                 throw new ArgumentException("--dispatch-no-reset 1 and --async-dispatch-commit 1 require --dispatch-data-source dedicated.");
             if (settings.CommitWithInsert && settings.OutboxWriter == OutboxWriterMode.Copy)
                 throw new ArgumentException("--commit-with-insert 1 requires --outbox-writer array or batch.");
+            // EF saves tracked rows in one batch already, and an empty handler writes none.
+            if (settings.OneInboxWritePerGroup && settings.Inbox is not ("npgsql" or "ef-raw" or "ef-pooled-raw"))
+                throw new ArgumentException("--inbox-business-mode per-group requires --inbox npgsql, ef-raw or ef-pooled-raw.");
             return settings;
         }
     }

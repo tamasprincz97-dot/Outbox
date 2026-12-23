@@ -876,6 +876,44 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         Assert.False(await context.OutboxMessages.AnyAsync());
     }
 
+    // A failed save ends the unit and rolls its transaction back, so EF Core's savepoint around that save would protect
+    // nothing and cost two round trips.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task EFUnitOfWork_Commit_SavesWithoutASavepoint(bool saveFails)
+    {
+        await ResetAsync();
+        var name = $"no-savepoint-{OutboxMessageIds.New()}";
+        var existing = new Product { Name = $"{name}-existing" };
+        await using (var setup = TestDbContextFactory.CreateDbContext())
+        {
+            setup.Products.Add(existing);
+            await setup.SaveChangesAsync();
+        }
+        var savepoints = new InboxProcessingTests.SavepointCounter();
+        var context = TestDbContextFactory.CreateDbContext(options => options.AddInterceptors(savepoints));
+        await using (var unit = new EFCoreOutboxUnitOfWork<FirstMicroserviceDbContext>(context,
+            await context.Database.BeginTransactionAsync(), TestDataFactory.JsonOutboxSerializer, TimeProvider.System))
+        {
+            // The duplicate key fails the save.
+            context.Products.Add(new Product { Id = saveFails ? existing.Id : 0, Name = name });
+            unit.AddOutboxMessage(Message(1));
+
+            if (saveFails)
+                await Assert.ThrowsAsync<DbUpdateException>(() => unit.CommitAsync().AsTask());
+            else
+                await unit.CommitAsync();
+
+            Assert.Equal(0, savepoints.Count);
+            Assert.True(context.Database.AutoSavepointsEnabled);
+        }
+
+        await using var observer = TestDbContextFactory.CreateDbContext();
+        Assert.Equal(saveFails ? 0 : 1, await observer.OutboxMessages.CountAsync());
+        Assert.Equal(saveFails ? 0 : 1, await observer.Products.CountAsync(x => x.Name == name));
+    }
+
     [Fact]
     public async Task V1_SeparateDataSources_DoNotReuseAnotherConnectorsPreparedStatement()
     {

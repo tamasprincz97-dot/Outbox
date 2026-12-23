@@ -65,7 +65,13 @@ public sealed class EFCoreOutboxUnitOfWork<T>(
         _lifetime.BeginCommit();
         try
         {
-            await _context.SaveChangesAsync(ct);
+            // A failed save ends this unit and rolls the transaction back, so EF Core's savepoint around the save would
+            // protect nothing and cost two round trips. Saves that the caller makes keep the context's own policy.
+            var database = _context.Database;
+            var savepoints = database.AutoSavepointsEnabled;
+            database.AutoSavepointsEnabled = false;
+            try { await _context.SaveChangesAsync(ct); }
+            finally { database.AutoSavepointsEnabled = savepoints; }
             await _dbTransaction.CommitAsync(ct);
             _lifetime.Committed(_notifier, _messages);
         }

@@ -151,9 +151,9 @@ function New-TuningPair($Lane, $Option, $Control, $Candidate, $Shared = @{}) {
 $brokers = 'rabbitmq', 'rabbitmq-amqp10', 'kafka', 'kafka-dekaf', 'jetstream'
 # The PostgreSQL counters of a run's loaded window (report.postgresDisk), copied by name into summary.csv.
 # run-quiet-session.ps1 reads the same names.
-$diskColumns = 'walSyncs', 'walSyncMs', 'walWrites', 'walWriteMs', 'walBytes', 'commits', 'walSyncsPerSecond', 'msPerWalSync',
-    'commitsPerWalSync', 'walSyncTimeRatio', 'trackWalIoTiming', 'checkpointsInWindow', 'otherClients', 'otherDatabaseWrites',
-    'disturbed', 'disturbedReason'
+$diskColumns = 'walSyncs', 'walSyncMs', 'walWrites', 'walWriteMs', 'walBytes', 'commits', 'writeTransactions',
+    'walSyncsPerSecond', 'msPerWalSync', 'commitsPerWalSync', 'writeTransactionsPerWalSync', 'walSyncTimeRatio',
+    'trackWalIoTiming', 'checkpointsInWindow', 'otherClients', 'otherDatabaseWrites', 'disturbed', 'disturbedReason'
 $rabbitControl = @{
     broker = 'rabbitmq'; codec = 'json'; bytes = 8192; consumers = 8; prefetch = 256
     producers = 4; 'publish-parallelism' = 16; 'batch-size' = 100
@@ -532,7 +532,7 @@ function Read-Result($Case) {
         codec = 'codec'; bytes = 'encodedBodyBytes'; consumers = 'consumers'; prefetch = 'prefetch'
         'inbox-batch' = 'inboxBatch'; 'concurrent-batches' = 'concurrentBatches'
         'producer-batch' = 'producerBatch'; producers = 'producers'; 'publish-parallelism' = 'publishParallelism'
-        'producer-business-mode' = 'producerBusinessMode'
+        'producer-business-mode' = 'producerBusinessMode'; 'inbox-business-mode' = 'inboxBusinessMode'
         'batch-size' = 'batchSize'; channels = 'channels'; 'offered-rate' = 'offeredMessagesPerSecond'
         'rabbit-queue' = 'rabbitQueue'; 'separate-connection' = 'separateConnection'
         'kafka-partitions' = 'kafkaPartitions'; 'kafka-replicas' = 'kafkaReplicas'; 'kafka-ordered' = 'kafkaOrdered'
@@ -741,7 +741,8 @@ $rows = @(
             businessP95Ms = $null; businessP99Ms = $null
             settlementP99Ms = $null
             walSyncs = $null; walSyncMs = $null; walWrites = $null; walWriteMs = $null; walBytes = $null; commits = $null
-            walSyncsPerSecond = $null; msPerWalSync = $null; commitsPerWalSync = $null; walSyncTimeRatio = $null
+            writeTransactions = $null; walSyncsPerSecond = $null; msPerWalSync = $null; commitsPerWalSync = $null
+            writeTransactionsPerWalSync = $null; walSyncTimeRatio = $null
             trackWalIoTiming = $null; checkpointsInWindow = $null; otherClients = $null; otherDatabaseWrites = $null
             disturbed = $null; disturbedReason = $null
             duplicates = $null; ackBoundary = $null; runtime = $null; raw = $case.raw; incompleteReport = $null

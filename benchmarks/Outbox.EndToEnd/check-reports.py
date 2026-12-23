@@ -1,4 +1,5 @@
 """Run against disposable PostgreSQL and RabbitMQ services. CounterTests needs neither. See README.md."""
+import csv
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,14 @@ import unittest
 
 
 DLL = Path(__file__).resolve().parent / "bin/Release/net10.0/Outbox.EndToEnd.dll"
+# The header of each file --producer-diagnostics 1 writes beside result.json.
+DIAGNOSTICS = {
+    ".producer-ops.csv": ["operationId", "scheduledMs", "offeredMs", "startedMs", "acquiredMs", "preparedMs", "businessMs",
+                          "committedMs", "releasedMs"],
+    ".producer-samples.csv": ["sample", "beforeMs", "afterMs", "serverEpochMs", "insertLsn", "flushLsn", "walSyncs",
+                              "walSyncMs", "gcPauseMs", "pendingWorkItems", "threadPoolThreads"],
+    ".producer-waits.csv": ["sample", "role", "statement", "state", "wait", "old", "backends"],
+}
 
 
 def setUpModule():
@@ -27,7 +36,8 @@ class ReportTests(unittest.TestCase):
         if not all(os.getenv(key) for key in ("OUTBOX_COMPARISON_CONNECTION", "OUTBOX_COMPARISON_AMQP")):
             raise RuntimeError("Explicitly select disposable PostgreSQL and AMQP services")
 
-    def run_case(self, messages=16, asynchronous=False, unavailable=False, inbox="npgsql"):
+    def run_case(self, messages=16, asynchronous=False, unavailable=False, inbox="npgsql", extra=(), files=None):
+        """files, when given, receives each producer diagnostics file's rows (header first), or None when it is missing."""
         env = dict(os.environ, OUTBOX_BENCHMARK_SOURCE_COMMIT="smoke")
         if unavailable:
             env["OUTBOX_COMPARISON_AMQP"] = "amqp://127.0.0.1:1/"
@@ -37,8 +47,8 @@ class ReportTests(unittest.TestCase):
             command = ["dotnet", str(DLL), "--broker", "rabbitmq-amqp10", "--messages", str(messages),
                        "--warmup", "8", "--producer-batch", "8", "--inbox-batch", "8", "--consumers", "1",
                        "--inbox-linger-ms", "10000", "--drain-timeout-seconds", "4", "--offered-rate", "50",
-                       "--p99-budget-ms", "100", "--async-commit", str(int(asynchronous)), "--output", str(output)]
-            if inbox != "npgsql":
+                       "--p99-budget-ms", "100", "--async-commit", str(int(asynchronous)), "--output", str(output), *extra]
+            if inbox != "npgsql" or "per-group" in extra:
                 command.extend(["--inbox", inbox, "--probe-inbox-replay", "1"])
             result = subprocess.run(command, cwd=directory, env=env, timeout=90, capture_output=True, text=True)
             partial = unavailable or messages == 17
@@ -47,9 +57,50 @@ class ReportTests(unittest.TestCase):
                 self.assertFalse(output.exists())
                 output = Path(str(output) + ".incomplete.json")
             self.assertTrue(output.exists(), result.stderr[-1000:])
-            report = json.loads(output.read_text(encoding="utf-8"))["report"]
+            data = json.loads(output.read_text(encoding="utf-8"))
+            report = data["report"]
+            if not partial:
+                for row in data["results"]:
+                    self.assertLessEqual(row["offeredAtMs"], row["producerStartedAtMs"])
+                    self.assertLessEqual(row["decodeFinishedAtMs"], row["workerDequeuedAtMs"])
+                    self.assertLessEqual(row["workerDequeuedAtMs"], row["firstHandlerAtMs"])
             self.assertEqual(report["sourceCommit"], "smoke")
+            if files is not None:
+                for suffix in DIAGNOSTICS:
+                    path = output.with_name("result" + suffix)
+                    files[suffix] = list(csv.reader(path.read_text(encoding="utf-8").splitlines())) if path.exists() else None
             return report
+
+    def test_producer_diagnostics(self):
+        files = {}
+        report = self.run_case(extra=("--producer-diagnostics", "1"), files=files)
+        for suffix, header in DIAGNOSTICS.items():
+            self.assertIsNotNone(files[suffix], suffix)
+            self.assertEqual(files[suffix][0], header)
+        summary = report["producerDiagnostics"]
+        operations = files[".producer-ops.csv"][1:]
+        # Per-message mode leaves producerOperationId empty in the JSON; the file still names the first event.
+        self.assertEqual(len(operations), report["producerTransactions"])
+        self.assertEqual(len(operations), summary["operations"])
+        for row in operations:
+            stages = [float(value) for value in row[3:]]
+            self.assertEqual(stages, sorted(stages), row)
+        self.assertGreater(summary["samples"], 0)
+        self.assertEqual(len(files[".producer-samples.csv"]) - 1, summary["samples"])
+        self.assertIsNone(summary["error"])
+
+        files = {}
+        report = self.run_case(files=files)
+        self.assertEqual(files, dict.fromkeys(DIAGNOSTICS))
+        self.assertIsNone(report["producerDiagnostics"])
+
+    def test_grouped_sql_replay_and_rollback(self):
+        for mode in ("npgsql", "ef-raw", "ef-pooled-raw"):
+            with self.subTest(mode=mode):
+                report = self.run_case(inbox=mode, extra=("--inbox-business-mode", "per-group"))
+                self.assertEqual(report["inboxBusinessMode"], "per-group")
+                self.assertTrue(report["inboxReplayProbePassed"])
+                self.assertEqual(report["inboxGroupHistogram"], [{"size": 8, "count": 2}])
 
     def test_completed(self):
         report = self.run_case()
@@ -68,6 +119,16 @@ class ReportTests(unittest.TestCase):
         self.assertTrue(report["scheduledToSettlementMs"])
         self.assertEqual(report["durableScreenStatus"], "evaluated")
         self.assertIs(report["durableScreen"], not report["durableScreenReasons"])
+
+    def test_one_business_write_per_inbox_group(self):
+        # The harness fails the run itself unless every admitted message left exactly one business row.
+        report = self.run_case(extra=("--inbox-business-mode", "per-group"))
+        self.assertEqual(report["inboxBusinessMode"], "per-group")
+        self.assertEqual(report["businessCommitted"], 16)
+        # Two producer transactions, two inbox groups and at least one dispatcher batch. Session resets are commits only.
+        disk = report["postgresDisk"]
+        self.assertGreaterEqual(disk["writeTransactions"], 5)
+        self.assertGreater(disk["commits"], disk["writeTransactions"])
 
     def test_ef_controls_and_same_group_replay(self):
         for mode in ("ef", "ef-pooled", "ef-raw", "ef-pooled-raw", "ef-empty", "ef-pooled-empty"):

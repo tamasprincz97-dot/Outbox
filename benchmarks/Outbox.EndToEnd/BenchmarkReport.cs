@@ -87,7 +87,8 @@ internal static partial class Program
     private static async Task WriteReportAsync(Workload workload, Settings settings, string resourceName, long startedAt,
         ProducerRun producerRun, string dispatchSynchronousCommit, DispatchCapture? dispatchTrace, PostgresDisk postgresDisk,
         ScopeBoundary start, ScopeBoundary afterDatabaseCheck, ScopeBoundary verificationEnd,
-        DispatchBatchSizeCapture dispatchBatchSizes, string? statementsNote, CancellationToken ct)
+        DispatchBatchSizeCapture dispatchBatchSizes, string? statementsNote, ProducerDiagnosticsSummary? producerDiagnostics,
+        CancellationToken ct)
     {
         // The headline cpu, gc and boxPools figures cover load and drain only (measurementScope). Older reports have no
         // measurementScope and ended after the database check; the ...IncludingVerification values reproduce that window.
@@ -104,9 +105,11 @@ internal static partial class Program
             producerOperationId = row.ProducerOperationId == Guid.Empty ? (Guid?)null : row.ProducerOperationId,
             scheduledAtMs = row.ScheduledAt == 0 ? (double?)null : Elapsed(startedAt, row.ScheduledAt),
             offeredAtMs = row.OfferedAt == 0 ? (double?)null : Elapsed(startedAt, row.OfferedAt),
+            producerStartedAtMs = Elapsed(startedAt, row.InsertStartedAt),
             producerCommitAtMs = Elapsed(startedAt, row.ProducerCommitAt),
             brokerReceivedAtMs = Elapsed(startedAt, row.BrokerReceivedAt),
             decodeFinishedAtMs = Elapsed(startedAt, row.DecodeFinishedAt),
+            workerDequeuedAtMs = row.WorkerDequeuedAt == 0 ? (double?)null : Elapsed(startedAt, row.WorkerDequeuedAt),
             firstHandlerAtMs = Elapsed(startedAt, row.FirstHandlerAt),
             businessCommitAtMs = Elapsed(startedAt, row.BusinessCommitAt),
             acknowledgedAtMs = Elapsed(startedAt, row.AcknowledgedAt),
@@ -232,6 +235,7 @@ internal static partial class Program
             outboxWriter = settings.OutboxWriter.ToString(),
             includedProducerBusinessWrite = true,
             producerBusinessMode = settings.ProducerBusinessMode,
+            inboxBusinessMode = settings.InboxBusinessMode,
             producerTransactions,
             producerTransactionMs = Summarize(producerTransactionSamples),
             producerTransactionMeanMs = producerTransactionSamples.Average(),
@@ -291,9 +295,13 @@ internal static partial class Program
             // The cluster-wide counters behind postgresDisk span more than the process scopes: they are read before the measured
             // start and again after the host stopped, the pools closed and a 1.5 s pause; rates divide by start to host stop.
             postgresDiskScope = "load+drain+verification+host stop (cluster-wide; read after pool close)",
-            // Database commits in the measured window per admitted message: producer, dispatcher and inbox transactions.
+            // Per admitted message. The first includes transactions that wrote nothing, such as the session reset of every rented
+            // pooled connection. The second is the producer, dispatcher and inbox transactions.
             commitsPerMessage = admitted.Length == 0 ? (double?)null : (double)postgresDisk.Commits / admitted.Length,
+            writeTransactionsPerMessage = admitted.Length == 0 ? (double?)null : (double)postgresDisk.WriteTransactions / admitted.Length,
             statementsNote,
+            // Null without --producer-diagnostics 1. The committed stage in its files is the outbox insert and COMMIT combined.
+            producerDiagnostics,
             sourceCommit = Environment.GetEnvironmentVariable("OUTBOX_BENCHMARK_SOURCE_COMMIT"),
             producerRollbackProbePassed = settings.ProbeProducerRollback,
             inboxReplayProbePassed = settings.ProbeInboxReplay,

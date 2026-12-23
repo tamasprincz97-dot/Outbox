@@ -53,7 +53,7 @@ internal static partial class Program
         CancellationToken ct) =>
         Parallel.ForEachAsync(rows.Chunk(settings.ProducerBatch),
             new ParallelOptions { MaxDegreeOfParallelism = settings.Producers, CancellationToken = ct },
-            async (group, token) => await CommitGroupAsync(provider, group, settings.OneBusinessWritePerTransaction, token));
+            async (group, token) => await CommitGroupAsync(provider, group, settings.OneBusinessWritePerTransaction, false, token));
 
     private static async Task<int> ProducePacedAsync(IOutboxUnitOfWorkProvider provider, Workload workload, Settings settings,
         long startedAt, CancellationToken ct)
@@ -75,7 +75,8 @@ internal static partial class Program
             try
             {
                 await foreach (var group in queue.Reader.ReadAllAsync(phase.Token))
-                    await CommitGroupAsync(provider, group, settings.OneBusinessWritePerTransaction, phase.Token);
+                    await CommitGroupAsync(provider, group, settings.OneBusinessWritePerTransaction, settings.ProducerDiagnostics,
+                        phase.Token);
             }
             catch
             {
@@ -131,28 +132,40 @@ internal static partial class Program
     }
 
     private static async Task CommitGroupAsync(IOutboxUnitOfWorkProvider provider, Observation[] group,
-        bool oneBusinessWritePerTransaction, CancellationToken ct)
+        bool oneBusinessWritePerTransaction, bool recordStages, CancellationToken ct)
     {
         var started = Stopwatch.GetTimestamp();
-        await using var unit = await provider.CreateUnitOfWorkAsync(ct);
-        var events = new BenchmarkEvent[group.Length];
-        var operationId = oneBusinessWritePerTransaction ? group[0].Message.OutboxMessageId : Guid.Empty;
-        for (var index = 0; index < group.Length; index++)
+        var stages = recordStages ? new ProducerStages() : null;
+        await using (var unit = await provider.CreateUnitOfWorkAsync(ct))
         {
-            var row = group[index];
-            row.InsertStartedAt = started;
-            row.ProducerOperationId = operationId;
-            if (row.ProducerAdmittedAt == 0)
-                row.ProducerAdmittedAt = started;
-            events[index] = row.Message;
-            unit.AddOutboxMessage(row.Message);
+            if (stages is not null) stages.Acquired = Stopwatch.GetTimestamp();
+            var events = new BenchmarkEvent[group.Length];
+            var operationId = oneBusinessWritePerTransaction ? group[0].Message.OutboxMessageId : Guid.Empty;
+            for (var index = 0; index < group.Length; index++)
+            {
+                var row = group[index];
+                row.InsertStartedAt = started;
+                row.ProducerOperationId = operationId;
+                if (row.ProducerAdmittedAt == 0)
+                    row.ProducerAdmittedAt = started;
+                events[index] = row.Message;
+                unit.AddOutboxMessage(row.Message);
+            }
+
+            if (stages is not null) stages.Prepared = Stopwatch.GetTimestamp();
+            await WriteProducerBusinessAsync(unit, events, oneBusinessWritePerTransaction, ct);
+            if (stages is not null) stages.Business = Stopwatch.GetTimestamp();
+            await unit.CommitAsync(ct);
+            var committed = Stopwatch.GetTimestamp();
+            foreach (var row in group)
+                row.ProducerCommitAt = committed;
         }
 
-        await WriteProducerBusinessAsync(unit, events, oneBusinessWritePerTransaction, ct);
-        await unit.CommitAsync(ct);
-        var committed = Stopwatch.GetTimestamp();
-        foreach (var row in group)
-            row.ProducerCommitAt = committed;
+        if (stages is not null)
+        {
+            stages.Released = Stopwatch.GetTimestamp();
+            group[0].Stages = stages;
+        }
     }
 
     private static async Task DrainAsync(Task completion, Observation[] rows, Settings settings, CancellationToken ct)
@@ -225,8 +238,35 @@ internal static partial class Program
         if (attempts == 0 || businessCommit == 0 || row.HandlerAttempts != attempts || row.BusinessCommitAt != businessCommit)
             throw new InvalidOperationException("An already committed inbox delivery re-entered the business handler.");
 
+        // A conflict on the second business row must not leave the first row or either marker committed.
+        if (settings.OneInboxWritePerGroup)
+        {
+            var first = new Observation(new BenchmarkEvent(OutboxMessageIds.New(), row.Message.Text), measured: false);
+            var second = new Observation(new BenchmarkEvent(OutboxMessageIds.New(), row.Message.Text), measured: false);
+            await using var conflict = source.CreateCommand("INSERT INTO bench_business VALUES ($1, -1)");
+            conflict.Parameters.AddWithValue(second.Message.OutboxMessageId);
+            await conflict.ExecuteNonQueryAsync(ct);
+            try
+            {
+                await workload.ProbeGroupAsync(services, [first, second], ct);
+                throw new InvalidOperationException("The grouped inbox accepted a conflicting business key.");
+            }
+            catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.UniqueViolation && ex.TableName == "bench_business") { }
+
+            await using var check = source.CreateCommand("""
+                WITH original AS (DELETE FROM bench_business WHERE message_id = $2 AND payload_length = -1 RETURNING 1)
+                SELECT (SELECT count(*) FROM original) = 1
+                   AND NOT EXISTS (SELECT FROM bench_business WHERE message_id = $1)
+                   AND NOT EXISTS (SELECT FROM outbox.inbox_messages WHERE message_id IN ($1, $2))
+                """);
+            check.Parameters.AddWithValue(first.Message.OutboxMessageId);
+            check.Parameters.AddWithValue(second.Message.OutboxMessageId);
+            if (await check.ExecuteScalarAsync(ct) is not true)
+                throw new InvalidOperationException("An aborted inbox group left a business write or marker visible.");
+        }
+
         var duplicate = new Observation(new BenchmarkEvent(OutboxMessageIds.New(), row.Message.Text), measured: false);
-        await workload.ProbeDuplicateGroupAsync(services, duplicate, ct);
+        await workload.ProbeGroupAsync(services, [duplicate, duplicate], ct);
         if (duplicate.HandlerAttempts != 1 || duplicate.BusinessCommitAt == 0)
             throw new InvalidOperationException("Two occurrences of a fresh inbox ID in one group did not produce exactly one handler entry.");
 

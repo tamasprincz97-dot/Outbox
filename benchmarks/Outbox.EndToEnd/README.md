@@ -1,5 +1,7 @@
 # Outbox to inbox benchmark
 
+[Performance handover and next steps](../../docs/performance/next-steps-2026-12-23.md): setup, evidence checks, experiment commands, decision rules and integration notes.
+
 The producer writes a business row and an outbox event in one PostgreSQL transaction. The receiver deduplicates the delivery, enters the business handler, and commits its business row before settling the delivery. Each run reconciles the producer row, processed outbox row, inbox marker, and business effect by ID.
 
 See the [overnight matrix results](../../docs/performance/e2e-matrix-results-2026-12-04.md) and [fixed-rate batching follow-up](../../docs/performance/e2e-paced-batching-follow-up-2026-12-04.md) for the RabbitMQ comparisons and completed Kafka retry.
@@ -10,6 +12,70 @@ The [runtime study results](../../docs/performance/pr40-benchmark-evidence.md) e
 ## Check the report format
 
 Build with `dotnet build -c Release benchmarks/Outbox.EndToEnd`. Point `OUTBOX_COMPARISON_CONNECTION` and `OUTBOX_COMPARISON_AMQP` at disposable PostgreSQL and RabbitMQ services with AMQP 1.0 enabled. Run `python3 benchmarks/Outbox.EndToEnd/check-reports.py` from the repository root. The check creates test databases and queues. It exercises a complete run, asynchronous commit, a partial drain and an unreachable broker. `CounterTests` in the same file needs no services: `python3 benchmarks/Outbox.EndToEnd/check-reports.py CounterTests`. The partial drain and the unreachable broker intentionally expect the harness to exit with an error and write an incomplete report.
+
+## Consumer SQL and queue diagnostics (ideas 23–25)
+
+`--inbox-business-mode per-message` is the default. `per-group` inserts the newly claimed IDs with one
+`unnest` inside the inbox transaction for `npgsql`, `ef-raw` or `ef-pooled-raw`. It does not change the
+claim limit. Tracked EF writes and empty handlers reject this option. With `--probe-inbox-replay 1`, the
+grouped variant also checks rollback on a conflicting second business ID. Compare worker dequeue to
+business commit, **not** handler entry: the latter moves when the first row no longer waits for SQL.
+
+Use the Release build and explicit disposable services above. Four pairs, Server GC, 3,000/s, 60 s
+per run (pass `15` as the second shell argument for the [short pilot](../../docs/performance/pilots-2026-12-23.md)).
+Leave both output directory names unused. The Python tool also accepts the four historical December 7
+producer variants. It validates complete cohorts, emits per-run summaries and 100 ms bins, and does
+not require live services. It is specific to the stated workload, not a general report parser.
+
+```bash
+cd benchmarks/Outbox.EndToEnd
+bash inbox-sql-pairs.sh sql-runs
+python3 queue_timeline.py sql-analysis sql-runs/r*.json
+python3 -m unittest test_queue_timeline
+```
+
+## Producer stage diagnostics (idea 2)
+
+`--producer-diagnostics 1` shows what a busy producer waits for. It needs a paced run and `--output`, and writes three
+files beside the report. All times are milliseconds since the measured start.
+
+| File | One row per | Content |
+| --- | --- | --- |
+| `*.producer-ops.csv` | Committed producer transaction | `scheduledMs`, `offeredMs`, `startedMs` (a producer took it), `acquiredMs` (unit of work open, connection leased), `preparedMs` (events serialized), `businessMs` (business insert returned), `committedMs` and `releasedMs` (unit disposed, the producer is free) |
+| `*.producer-samples.csv` | Sampler tick, about every 10 ms | Client time before and after the query, server time, WAL insert and flush positions, WAL sync counters, GC pause total and thread pool state |
+| `*.producer-waits.csv` | Tick and group of backends | Role, `commit` or `other` statement, state, wait event, whether the transaction is older than 50 ms, and the number of backends |
+
+Read them with these limits in mind:
+
+- `businessMs` to `committedMs` is **one** span: the outbox insert and `COMMIT` are one library call. The waits show how much
+  of it is the commit. No file holds a flush time per transaction.
+- `preparedMs` to `businessMs` is one round trip too. It holds the pooled connection's session reset, `BEGIN` and the
+  business insert, so it is not the cost of the insert alone.
+- The role comes from the tables a backend has locked: `bench_producer`, `outbox.inbox_messages`, or another outbox table for
+  the dispatcher. Locks are held until the commit record is flushed. A client backend without such a lock is `other`,
+  and so is one whose transaction began while the sampler's query ran. Background processes such as `walwriter` appear
+  under their own type.
+- Servers publish the WAL sync counters about once per second. Use the flush position for anything shorter.
+  They are empty on PostgreSQL 18, which moved them to `pg_stat_io`.
+- The sampler raises `commits` but not `writeTransactions`, and its queries appear in the statements file. Use a
+  separate diagnostic run, and compare it with a run without the option before trusting its times.
+
+```bash
+cd benchmarks/Outbox.EndToEnd
+bash producer-stages.sh stage-runs
+python3 producer_stages.py stage-analysis stage-runs/r*.json
+python3 -m unittest test_producer_stages
+```
+
+`producer-stages.sh` runs four alternating pairs with the option off and on, 60 s each, with the
+[control](../../docs/performance/performance-ideas-2026-12-22.md) of 4 producers. `producer-stages.sh NEW_DIR 60 8` takes 8
+producers, as `inbox-sql-pairs.sh` does. `producer_stages.py` checks that the operations add up to the report and writes
+`stages.csv`, `windows.csv` (100 ms), `waits.csv`, `runs.csv` and `overhead.csv`. Each window of the offer time is `growing`
+(more operations admitted than started), `backlog` (not growing, but more operations queued than there are producers) or
+`steady`. A full queue drops offers and cannot grow, so read the first two together. Windows after the last offer are
+`drain`; the shares and waits leave them out. `overhead.csv` compares the two arms. Only a pair with a similar
+`msPerWalSync` says anything about the cost of the option; otherwise the difference is the disk's. Start PostgreSQL with
+`PG_TRACK_WAL_IO_TIMING=on`, or that value is 0.
 
 ## Paired EF inbox measurements
 
@@ -124,8 +190,9 @@ Every run reads `pg_stat_wal`, `pg_stat_io`, the checkpointer and background wri
 | --- | --- |
 | `walSyncs`, `walSyncMs` | WAL flushes to disk and the time they took. Server-wide, so they include the dispatcher, the inbox and background processes. |
 | `walWrites`, `walWriteMs`, `walBytes` | WAL buffer writes, their time, and the WAL volume. |
-| `commits` | Committed transactions of the run's database, read-only ones included. |
-| `walSyncsPerSecond`, `msPerWalSync`, `commitsPerWalSync` | Derived over the loaded wall time, from the first snapshot until the host stopped. Commits per sync shows how much group commit there is. |
+| `commits` | Committed transactions of the run's database (`xact_commit`), including those that wrote nothing. Npgsql's session reset is one of these on every reuse of a pooled connection, so this is about twice the number of writing transactions. |
+| `writeTransactions` | Transaction ids assigned on the server during the window: the producer, dispatcher and inbox transactions. A transaction that neither wrote nor locked a row gets no id. One that rolled back counts, and so does each savepoint that wrote. |
+| `walSyncsPerSecond`, `msPerWalSync`, `commitsPerWalSync`, `writeTransactionsPerWalSync` | Derived over the loaded wall time, from the first snapshot until the host stopped. Write transactions per sync shows how much group commit there is; commits per sync overstates it. |
 | `walSyncTimeRatio` | Cumulative cluster WAL sync time over the same wall time. Concurrent syncs overlap, so this is a ratio, not a share, and can exceed 1. Reports before December 2026 called it `walSyncTimeShare`. |
 | `trackWalIoTiming` | The server's `track_wal_io_timing`. When it is `off`, the time columns are zero. |
 | `checkpointsInWindow`, `otherClients`, `otherDatabaseWrites`, `disturbed`, `disturbedReason` | Whether something else shared the server during the window. |
@@ -194,6 +261,20 @@ After DispatchCheck the script writes `dispatchcheck-pairs.csv` in the run folde
 | `cb2Dropped`, `cb2Screen` | Dropped offers and `sustainableScreen` of the 2-batch run. |
 
 The console and `session-summary.txt` add one line per cap, marked as this session only: the number of clean pairs, and in how many of them 2 batches had the lower `firstHandlerP99Ms` (a tie is not a win).
+
+### The InboxGroups phase
+
+`InboxGroups` is not in the default list. It runs the Ladder's arm at 3,000 events/s (`-InMemoryRate` under `-InMemory`) in six arms per round, shuffled: about 50 minutes for the default 5 rounds of 60 s. All arms except `row-inserts` use `--inbox-business-mode per-group`.
+
+| Arm | Difference from `control` (8 workers, groups of up to 4) | Question |
+| --- | --- | --- |
+| `row-inserts` | One business insert per message | How much of the grouped result was the harness's own round trips? |
+| `cap16` | Groups of up to 16 | Does a higher limit alone make larger groups? |
+| `workers4-cap16` | 4 workers, groups of up to 16 | Do fewer workers fill larger groups and save durable commits? |
+| `workers4-cap16-linger10` | The same, and a worker waits up to 10 ms to fill its group | Is that wait worth the commits it saves? |
+| `order-lines` | The payload is `order-lines.txt`, 8,000 B of order lines that PostgreSQL stores in 3,030 B with pglz and 3,274 B with lz4 | How much of the disk load is the incompressible fixture? |
+
+Judge an arm against the control in three steps. The option worked if `writeTransactions` per delivered entry is at least 25% lower at the median. It helped if `producerTransactionMeanMs` is lower in at least 4 of 5 rounds and in total no more offers are dropped. It did no harm if p99 is under 100 ms in at least as many rounds. Do not count raw `writeTransactions`, which also fall when offers are dropped, and do not judge by p99 alone: on 2026-12-07 the time per sync varied about twofold between runs. If one of the first two steps fails, the result is no advice; if the third fails, the option is rejected. Five rounds on that disk find a gain of 1 ms in the mean producer transaction in 48 to 87% of cases and one of 0.2 ms in 24 to 33% (`benchmarks/Experiments/e23-rule-check`), so "no advice" does not mean "no gain".
 
 ### The Readiness phase
 
@@ -270,6 +351,7 @@ dotnet run -c Release --project benchmarks/Outbox.EndToEnd -- --broker rabbitmq 
 | `--inbox npgsql\|ef\|ef-pooled\|ef-raw\|ef-pooled-raw\|ef-empty\|ef-pooled-empty` | Direct Npgsql raw SQL or an EF scope per delivery group. EF variants use tracked, SQL or no business writes; see [paired EF inbox measurements](#paired-ef-inbox-measurements). |
 | `--inbox-lock-timeout-ms N`, `--inbox-batch N`, `--consumers N` | Inbox claim timeout, transaction cap, and worker count. Kafka worker count also bounds poll-group width. |
 | `--inbox-linger-ms N` | RabbitMQ and JetStream: after its first delivery, an inbox worker waits up to N ms for more until it has `--inbox-batch`. The default 0 takes only what is queued at that instant, so group size, and with it commits per message, follows runtime timing. Kafka groups by poll. |
+| `--inbox-business-mode per-message\|per-group` | How an inbox group with a SQL handler writes its business rows. `per-message`, the default, sends one insert per message, so a group of N makes N + 2 round trips. `per-group` sends one set-based insert, 3 round trips for any N. EF with tracked rows always saves a group in one batch. Compare grouped arms only within one mode. |
 | `--outbox-layout single\|split`, `--outbox-writer array\|batch\|copy` | Producer and dispatcher PostgreSQL controls. Every writer runs the same business insert in its unit of work. The `RabbitBatching` profile accepts arrays of the same options through `-OutboxLayout` and `-OutboxWriter`. |
 | `--outbox-completion mark-processed\|delete-message\|delete-inline` | Retain processed rows, delete completed rows, or delete rows whose stored payload is at most 2,000 bytes. The `RabbitBatching` profile can cross all three with `-OutboxCompletion`. The report records the selected mode and reconciles the final outbox outcome. |
 | `--codec json\|messagepack`, `--bytes N` | Exact encoded event length with fixed-seed payload text, measured before transport headers. Supported range is 512 B through 16 KiB. |
@@ -282,6 +364,7 @@ dotnet run -c Release --project benchmarks/Outbox.EndToEnd -- --broker rabbitmq 
 | `--commit-with-insert 0\|1` | Combine the producer outbox insert and commit on the Array or Batch writer. COPY is incompatible. |
 | `--wake-mode in-process\|poll\|listen-notify\|wal`, `--poll-ms N` | Default `in-process` and 5,000 ms fallback. The LISTEN/NOTIFY producer and dispatcher use separate notifiers. WAL and poll modes leave the writer without a notifier. WAL requires a disposable PostgreSQL instance running with `wal_level=logical`, configured senders and slots, and a role with replication permission. |
 | `--dispatch-trace-every N` | Sample dispatcher wakeups and batch phases using the existing activity source. Zero disables tracing. Positive values capture the first event and every Nth event in each stream, with at most 512 samples per stream. Use a separate diagnostic run. |
+| `--producer-diagnostics 0\|1` | Producer stage times and a PostgreSQL wait sampler in three CSV files beside the report. Off by default. See [producer stage diagnostics](#producer-stage-diagnostics-idea-2). |
 | `--p99-budget-ms N`, `--drain-timeout-seconds N`, `--run-timeout-seconds N` | Optional paced screen budget and bounded run and settlement drain. |
 | `--stall-p99-ms N` | The scheduled-to-producer-commit p99 above which a paced run's `stallFlag` is set. Default 25. |
 | `--durable-p99-budget-ms N` | The scheduled-to-business-commit and scheduled-to-settlement p99 budget of a paced run's `durableScreen`. Default 100. Set 0 to disable the screen. |
