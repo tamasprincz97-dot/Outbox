@@ -87,7 +87,8 @@ internal static partial class Program
     private static async Task WriteReportAsync(Workload workload, Settings settings, string resourceName, long startedAt,
         ProducerRun producerRun, string dispatchSynchronousCommit, DispatchCapture? dispatchTrace, PostgresDisk postgresDisk,
         ScopeBoundary start, ScopeBoundary afterDatabaseCheck, ScopeBoundary verificationEnd,
-        DispatchBatchSizeCapture dispatchBatchSizes, string? statementsNote, CancellationToken ct)
+        DispatchBatchSizeCapture dispatchBatchSizes, string? statementsNote, ProducerDiagnosticsSummary? producerDiagnostics,
+        CancellationToken ct)
     {
         // The headline cpu, gc and boxPools figures cover load and drain only (measurementScope). Older reports have no
         // measurementScope and ended after the database check; the ...IncludingVerification values reproduce that window.
@@ -299,6 +300,8 @@ internal static partial class Program
             commitsPerMessage = admitted.Length == 0 ? (double?)null : (double)postgresDisk.Commits / admitted.Length,
             writeTransactionsPerMessage = admitted.Length == 0 ? (double?)null : (double)postgresDisk.WriteTransactions / admitted.Length,
             statementsNote,
+            // Null without --producer-diagnostics 1. The committed stage in its files is the outbox insert and COMMIT combined.
+            producerDiagnostics,
             sourceCommit = Environment.GetEnvironmentVariable("OUTBOX_BENCHMARK_SOURCE_COMMIT"),
             producerRollbackProbePassed = settings.ProbeProducerRollback,
             inboxReplayProbePassed = settings.ProbeInboxReplay,

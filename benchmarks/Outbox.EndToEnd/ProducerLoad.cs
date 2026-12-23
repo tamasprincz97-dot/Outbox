@@ -53,7 +53,7 @@ internal static partial class Program
         CancellationToken ct) =>
         Parallel.ForEachAsync(rows.Chunk(settings.ProducerBatch),
             new ParallelOptions { MaxDegreeOfParallelism = settings.Producers, CancellationToken = ct },
-            async (group, token) => await CommitGroupAsync(provider, group, settings.OneBusinessWritePerTransaction, token));
+            async (group, token) => await CommitGroupAsync(provider, group, settings.OneBusinessWritePerTransaction, false, token));
 
     private static async Task<int> ProducePacedAsync(IOutboxUnitOfWorkProvider provider, Workload workload, Settings settings,
         long startedAt, CancellationToken ct)
@@ -75,7 +75,8 @@ internal static partial class Program
             try
             {
                 await foreach (var group in queue.Reader.ReadAllAsync(phase.Token))
-                    await CommitGroupAsync(provider, group, settings.OneBusinessWritePerTransaction, phase.Token);
+                    await CommitGroupAsync(provider, group, settings.OneBusinessWritePerTransaction, settings.ProducerDiagnostics,
+                        phase.Token);
             }
             catch
             {
@@ -131,28 +132,40 @@ internal static partial class Program
     }
 
     private static async Task CommitGroupAsync(IOutboxUnitOfWorkProvider provider, Observation[] group,
-        bool oneBusinessWritePerTransaction, CancellationToken ct)
+        bool oneBusinessWritePerTransaction, bool recordStages, CancellationToken ct)
     {
         var started = Stopwatch.GetTimestamp();
-        await using var unit = await provider.CreateUnitOfWorkAsync(ct);
-        var events = new BenchmarkEvent[group.Length];
-        var operationId = oneBusinessWritePerTransaction ? group[0].Message.OutboxMessageId : Guid.Empty;
-        for (var index = 0; index < group.Length; index++)
+        var stages = recordStages ? new ProducerStages() : null;
+        await using (var unit = await provider.CreateUnitOfWorkAsync(ct))
         {
-            var row = group[index];
-            row.InsertStartedAt = started;
-            row.ProducerOperationId = operationId;
-            if (row.ProducerAdmittedAt == 0)
-                row.ProducerAdmittedAt = started;
-            events[index] = row.Message;
-            unit.AddOutboxMessage(row.Message);
+            if (stages is not null) stages.Acquired = Stopwatch.GetTimestamp();
+            var events = new BenchmarkEvent[group.Length];
+            var operationId = oneBusinessWritePerTransaction ? group[0].Message.OutboxMessageId : Guid.Empty;
+            for (var index = 0; index < group.Length; index++)
+            {
+                var row = group[index];
+                row.InsertStartedAt = started;
+                row.ProducerOperationId = operationId;
+                if (row.ProducerAdmittedAt == 0)
+                    row.ProducerAdmittedAt = started;
+                events[index] = row.Message;
+                unit.AddOutboxMessage(row.Message);
+            }
+
+            if (stages is not null) stages.Prepared = Stopwatch.GetTimestamp();
+            await WriteProducerBusinessAsync(unit, events, oneBusinessWritePerTransaction, ct);
+            if (stages is not null) stages.Business = Stopwatch.GetTimestamp();
+            await unit.CommitAsync(ct);
+            var committed = Stopwatch.GetTimestamp();
+            foreach (var row in group)
+                row.ProducerCommitAt = committed;
         }
 
-        await WriteProducerBusinessAsync(unit, events, oneBusinessWritePerTransaction, ct);
-        await unit.CommitAsync(ct);
-        var committed = Stopwatch.GetTimestamp();
-        foreach (var row in group)
-            row.ProducerCommitAt = committed;
+        if (stages is not null)
+        {
+            stages.Released = Stopwatch.GetTimestamp();
+            group[0].Stages = stages;
+        }
     }
 
     private static async Task DrainAsync(Task completion, Observation[] rows, Settings settings, CancellationToken ct)

@@ -115,7 +115,7 @@ internal static partial class Program
             // Let the bus establish its listener or replication slot before starting the dispatcher. It still polls during reconnects.
             if (workerWake is not null) await workerWake.WaitAsync(limit.Token);
             var database = new BenchmarkDatabase(source, dispatchSource, workerWake, notifyProducer, layout, dispatchCommit,
-                statementsNote);
+                statementsNote, target.ConnectionString);
             var workload = new Workload(serializer, text, fixtureSha256, settings);
             try
             {
@@ -197,7 +197,8 @@ internal static partial class Program
     }
 
     private sealed record BenchmarkDatabase(NpgsqlDataSource Business, NpgsqlDataSource? Dispatcher, IOutboxNotifier? WorkerWake,
-        IOutboxNotifier? ProducerWake, OutboxStorageLayout Layout, string DispatchSynchronousCommit, string? StatementsNote);
+        IOutboxNotifier? ProducerWake, OutboxStorageLayout Layout, string DispatchSynchronousCommit, string? StatementsNote,
+        string ConnectionString);
 
     private static async Task MeasureAsync(BenchmarkDatabase database, Workload workload, Settings settings, string resourceName,
         IOutboxPublisher publisher, Func<IServiceProvider, CancellationToken, Task> receive, CancellationToken ct)
@@ -239,6 +240,7 @@ internal static partial class Program
         RunSnapshot afterWarmup;
         ScopeBoundary afterDatabaseCheck;
         ScopeBoundary verificationEnd;
+        ProducerSampler? sampler = null;
         try
         {
             // Only the in-process arm shares the worker's notifier. Poll and WAL producers send no notification.
@@ -256,6 +258,8 @@ internal static partial class Program
                 await CheckDatabaseAsync(source, workload.Warmup, settings, stop.Token);
             }
 
+            if (settings.ProducerDiagnostics)
+                sampler = ProducerSampler.Open(database.ConnectionString);
             // Only this database's entries, through the run's own connection: the disturbance check counts other clients.
             statementsNote ??= await TryStatementsCommandAsync(source,
                 $"SELECT pg_stat_statements_reset(0, {RunDatabaseOid}, 0)", stop.Token);
@@ -263,6 +267,7 @@ internal static partial class Program
             // Box-pool and GC counters after the warm-up's database check, or before the measured run without a warm-up.
             afterWarmup = RunSnapshot.Take();
             startedAt = Stopwatch.GetTimestamp();
+            sampler?.Start();
             dispatchTrace?.Start();
             batchSizes.Start();
             var measured = ProduceMeasuredAsync(producer, workload, settings, startedAt, stop.Token);
@@ -270,6 +275,7 @@ internal static partial class Program
             // ProduceMeasuredAsync has taken the load and drain boundaries (review finding 4). Everything from here is
             // verification: the same checks as before, measured as their own scope.
             producerRun = await measured;
+            sampler?.Stop();
             batchSizes.Stop();
             await CheckDatabaseAsync(source, workload.All.Where(static row => row.ProducerCommitAt != 0).ToArray(),
                 settings, stop.Token);
@@ -283,7 +289,8 @@ internal static partial class Program
         }
         finally
         {
-            // Repeats the stop above for a run that failed before it.
+            // Repeats the stops above for a run that failed before them.
+            sampler?.Stop();
             batchSizes.Stop();
             await stop.CancelAsync();
             try { await receiver; }
@@ -308,9 +315,10 @@ internal static partial class Program
                 await TryStatementsCommandAsync(source, $"SELECT pg_stat_statements_reset(0, {RunDatabaseOid}, 0)", ct) is not null)
                 statementsNote = "The statements file was written, but clearing this run's pg_stat_statements entries after it failed.";
         }
+        var producerDiagnostics = sampler is null ? null : await sampler.WriteAsync(workload, startedAt, settings.Output!, ct);
         await WriteReportAsync(workload, settings, resourceName, startedAt, producerRun, database.DispatchSynchronousCommit,
             dispatchTrace?.Capture(startedAt), disk, new ScopeBoundary(startedAt, afterWarmup),
-            afterDatabaseCheck, verificationEnd, batchSizes.Capture(), statementsNote, ct);
+            afterDatabaseCheck, verificationEnd, batchSizes.Capture(), statementsNote, producerDiagnostics, ct);
     }
 
     private const string RunDatabaseOid = "(SELECT oid FROM pg_database WHERE datname = current_database())";
@@ -518,6 +526,8 @@ internal static partial class Program
         public long InsertStartedAt;
         public long ProducerCommitAt;
         public Guid ProducerOperationId;
+        /// <summary>Set on the first row of a committed measured group, and only with --producer-diagnostics 1.</summary>
+        public ProducerStages? Stages;
         public long BrokerReceivedAt;
         public long DecodeFinishedAt;
         public long WorkerDequeuedAt;

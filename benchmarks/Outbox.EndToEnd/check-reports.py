@@ -1,4 +1,5 @@
 """Run against disposable PostgreSQL and RabbitMQ services. CounterTests needs neither. See README.md."""
+import csv
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,14 @@ import unittest
 
 
 DLL = Path(__file__).resolve().parent / "bin/Release/net10.0/Outbox.EndToEnd.dll"
+# The header of each file --producer-diagnostics 1 writes beside result.json.
+DIAGNOSTICS = {
+    ".producer-ops.csv": ["operationId", "scheduledMs", "offeredMs", "startedMs", "acquiredMs", "preparedMs", "businessMs",
+                          "committedMs", "releasedMs"],
+    ".producer-samples.csv": ["sample", "beforeMs", "afterMs", "serverEpochMs", "insertLsn", "flushLsn", "walSyncs",
+                              "walSyncMs", "gcPauseMs", "pendingWorkItems", "threadPoolThreads"],
+    ".producer-waits.csv": ["sample", "role", "statement", "state", "wait", "old", "backends"],
+}
 
 
 def setUpModule():
@@ -27,7 +36,8 @@ class ReportTests(unittest.TestCase):
         if not all(os.getenv(key) for key in ("OUTBOX_COMPARISON_CONNECTION", "OUTBOX_COMPARISON_AMQP")):
             raise RuntimeError("Explicitly select disposable PostgreSQL and AMQP services")
 
-    def run_case(self, messages=16, asynchronous=False, unavailable=False, inbox="npgsql", extra=()):
+    def run_case(self, messages=16, asynchronous=False, unavailable=False, inbox="npgsql", extra=(), files=None):
+        """files, when given, receives each producer diagnostics file's rows (header first), or None when it is missing."""
         env = dict(os.environ, OUTBOX_BENCHMARK_SOURCE_COMMIT="smoke")
         if unavailable:
             env["OUTBOX_COMPARISON_AMQP"] = "amqp://127.0.0.1:1/"
@@ -55,7 +65,34 @@ class ReportTests(unittest.TestCase):
                     self.assertLessEqual(row["decodeFinishedAtMs"], row["workerDequeuedAtMs"])
                     self.assertLessEqual(row["workerDequeuedAtMs"], row["firstHandlerAtMs"])
             self.assertEqual(report["sourceCommit"], "smoke")
+            if files is not None:
+                for suffix in DIAGNOSTICS:
+                    path = output.with_name("result" + suffix)
+                    files[suffix] = list(csv.reader(path.read_text(encoding="utf-8").splitlines())) if path.exists() else None
             return report
+
+    def test_producer_diagnostics(self):
+        files = {}
+        report = self.run_case(extra=("--producer-diagnostics", "1"), files=files)
+        for suffix, header in DIAGNOSTICS.items():
+            self.assertIsNotNone(files[suffix], suffix)
+            self.assertEqual(files[suffix][0], header)
+        summary = report["producerDiagnostics"]
+        operations = files[".producer-ops.csv"][1:]
+        # Per-message mode leaves producerOperationId empty in the JSON; the file still names the first event.
+        self.assertEqual(len(operations), report["producerTransactions"])
+        self.assertEqual(len(operations), summary["operations"])
+        for row in operations:
+            stages = [float(value) for value in row[3:]]
+            self.assertEqual(stages, sorted(stages), row)
+        self.assertGreater(summary["samples"], 0)
+        self.assertEqual(len(files[".producer-samples.csv"]) - 1, summary["samples"])
+        self.assertIsNone(summary["error"])
+
+        files = {}
+        report = self.run_case(files=files)
+        self.assertEqual(files, dict.fromkeys(DIAGNOSTICS))
+        self.assertIsNone(report["producerDiagnostics"])
 
     def test_grouped_sql_replay_and_rollback(self):
         for mode in ("npgsql", "ef-raw", "ef-pooled-raw"):

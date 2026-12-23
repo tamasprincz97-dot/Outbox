@@ -34,6 +34,49 @@ python3 queue_timeline.py sql-analysis sql-runs/r*.json
 python3 -m unittest test_queue_timeline
 ```
 
+## Producer stage diagnostics (idea 2)
+
+`--producer-diagnostics 1` shows what a busy producer waits for. It needs a paced run and `--output`, and writes three
+files beside the report. All times are milliseconds since the measured start.
+
+| File | One row per | Content |
+| --- | --- | --- |
+| `*.producer-ops.csv` | Committed producer transaction | `scheduledMs`, `offeredMs`, `startedMs` (a producer took it), `acquiredMs` (unit of work open, connection leased), `preparedMs` (events serialized), `businessMs` (business insert returned), `committedMs` and `releasedMs` (unit disposed, the producer is free) |
+| `*.producer-samples.csv` | Sampler tick, about every 10 ms | Client time before and after the query, server time, WAL insert and flush positions, WAL sync counters, GC pause total and thread pool state |
+| `*.producer-waits.csv` | Tick and group of backends | Role, `commit` or `other` statement, state, wait event, whether the transaction is older than 50 ms, and the number of backends |
+
+Read them with these limits in mind:
+
+- `businessMs` to `committedMs` is **one** span: the outbox insert and `COMMIT` are one library call. The waits show how much
+  of it is the commit. No file holds a flush time per transaction.
+- `preparedMs` to `businessMs` is one round trip too. It holds the pooled connection's session reset, `BEGIN` and the
+  business insert, so it is not the cost of the insert alone.
+- The role comes from the tables a backend has locked: `bench_producer`, `outbox.inbox_messages`, or another outbox table for
+  the dispatcher. Locks are held until the commit record is flushed. A client backend without such a lock is `other`,
+  and so is one whose transaction began while the sampler's query ran. Background processes such as `walwriter` appear
+  under their own type.
+- Servers publish the WAL sync counters about once per second. Use the flush position for anything shorter.
+  They are empty on PostgreSQL 18, which moved them to `pg_stat_io`.
+- The sampler raises `commits` but not `writeTransactions`, and its queries appear in the statements file. Use a
+  separate diagnostic run, and compare it with a run without the option before trusting its times.
+
+```bash
+cd benchmarks/Outbox.EndToEnd
+bash producer-stages.sh stage-runs
+python3 producer_stages.py stage-analysis stage-runs/r*.json
+python3 -m unittest test_producer_stages
+```
+
+`producer-stages.sh` runs four alternating pairs with the option off and on, 60 s each, with the
+[control](../../docs/performance/performance-ideas-2026-12-22.md) of 4 producers. `producer-stages.sh NEW_DIR 60 8` takes 8
+producers, as `inbox-sql-pairs.sh` does. `producer_stages.py` checks that the operations add up to the report and writes
+`stages.csv`, `windows.csv` (100 ms), `waits.csv`, `runs.csv` and `overhead.csv`. Each window of the offer time is `growing`
+(more operations admitted than started), `backlog` (not growing, but more operations queued than there are producers) or
+`steady`. A full queue drops offers and cannot grow, so read the first two together. Windows after the last offer are
+`drain`; the shares and waits leave them out. `overhead.csv` compares the two arms. Only a pair with a similar
+`msPerWalSync` says anything about the cost of the option; otherwise the difference is the disk's. Start PostgreSQL with
+`PG_TRACK_WAL_IO_TIMING=on`, or that value is 0.
+
 ## Paired EF inbox measurements
 
 Use the Release build and explicit disposable services above. The RabbitMQ 0-9-1 pairs use ordinary and
@@ -321,6 +364,7 @@ dotnet run -c Release --project benchmarks/Outbox.EndToEnd -- --broker rabbitmq 
 | `--commit-with-insert 0\|1` | Combine the producer outbox insert and commit on the Array or Batch writer. COPY is incompatible. |
 | `--wake-mode in-process\|poll\|listen-notify\|wal`, `--poll-ms N` | Default `in-process` and 5,000 ms fallback. The LISTEN/NOTIFY producer and dispatcher use separate notifiers. WAL and poll modes leave the writer without a notifier. WAL requires a disposable PostgreSQL instance running with `wal_level=logical`, configured senders and slots, and a role with replication permission. |
 | `--dispatch-trace-every N` | Sample dispatcher wakeups and batch phases using the existing activity source. Zero disables tracing. Positive values capture the first event and every Nth event in each stream, with at most 512 samples per stream. Use a separate diagnostic run. |
+| `--producer-diagnostics 0\|1` | Producer stage times and a PostgreSQL wait sampler in three CSV files beside the report. Off by default. See [producer stage diagnostics](#producer-stage-diagnostics-idea-2). |
 | `--p99-budget-ms N`, `--drain-timeout-seconds N`, `--run-timeout-seconds N` | Optional paced screen budget and bounded run and settlement drain. |
 | `--stall-p99-ms N` | The scheduled-to-producer-commit p99 above which a paced run's `stallFlag` is set. Default 25. |
 | `--durable-p99-budget-ms N` | The scheduled-to-business-commit and scheduled-to-settlement p99 budget of a paced run's `durableScreen`. Default 100. Set 0 to disable the screen. |

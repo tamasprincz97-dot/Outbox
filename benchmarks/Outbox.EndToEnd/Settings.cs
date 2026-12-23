@@ -35,6 +35,8 @@ internal static partial class Program
               --jetstream-replicas 1 --probe-producer-rollback 0|1 --probe-inbox-replay 0|1
               --probe-broker-redelivery 0|1
               --dispatch-trace-every N  (0 disables dispatch phase sampling)
+              --producer-diagnostics 0|1  (paced runs with --output: producer stage times and a 10 ms PostgreSQL wait sampler,
+                written to <output>.producer-ops.csv, .producer-samples.csv and .producer-waits.csv)
               --output path
             """;
 
@@ -107,6 +109,7 @@ internal static partial class Program
         public bool ProbeProducerRollback { get; init; }
         public bool ProbeInboxReplay { get; init; }
         public bool ProbeBrokerRedelivery { get; init; }
+        public bool ProducerDiagnostics { get; init; }
         public string? Output { get; init; }
 
         public static Settings Parse(string[] args)
@@ -203,6 +206,7 @@ internal static partial class Program
                 ProbeProducerRollback = Number("--probe-producer-rollback", 0, 0, 1) == 1,
                 ProbeInboxReplay = Number("--probe-inbox-replay", 0, 0, 1) == 1,
                 ProbeBrokerRedelivery = Number("--probe-broker-redelivery", 0, 0, 1) == 1,
+                ProducerDiagnostics = Number("--producer-diagnostics", 0, 0, 1) == 1,
                 Output = values.Remove("--output", out var path) ? path : null
             };
 
@@ -219,6 +223,8 @@ internal static partial class Program
 
             if (settings.OfferedRate > 0 && (double)settings.Messages / settings.OfferedRate >= settings.RunTimeoutSeconds)
                 throw new ArgumentException("The paced measurement window must fit inside the run timeout.");
+            if (settings.ProducerDiagnostics && (settings.OfferedRate == 0 || settings.Output is null))
+                throw new ArgumentException("--producer-diagnostics 1 requires a paced run (--offered-rate) and --output.");
             if (settings.P99BudgetMilliseconds > 0 && settings.OfferedRate == 0)
                 throw new ArgumentException("A p99 budget requires a paced run.");
             if ((settings.DispatchNoReset || settings.AsyncDispatchCommit) && settings.DispatchDataSource != "dedicated")
