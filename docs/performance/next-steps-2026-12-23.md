@@ -5,17 +5,22 @@
 compact evidence and analysis. **It does not change library behavior or defaults.** The short
 runs were on a shared WSL2 host. They tell us what to investigate, not what production can sustain.
 
+**Integrated on `perf/producer-stages-2026-12-23`.** That branch merges the feature branch into
+`perf/resume-2026-12-22` (`35f24c48`) and adds the producer diagnostics of §7. Where the two differ, this copy of the
+guide describes the integrated branch: one checkout now has both sets of tools. Unlike the feature branch, it contains a
+library change, the EF unit-of-work change of `31d6e705` (no automatic savepoint in `CommitAsync`).
+
 ## 1. Decisions and work order
 
 | Priority | Who / where | Next action | Deliverable or stop condition |
 |---|---|---|---|
 | 0 | Owner | Define the latency clock, retention requirement and typical production transaction | Written workload and success criteria before changing settings |
-| 1 | Developer, this branch | Check the evidence offline; run the Release smoke checks on disposable services | 4 timeline tests, 7 harness tests; no missing effects, duplicate business writes or false passes |
-| 2 | Developer, E24 | Extend the **row cursor** to an aged, partly expired inbox with concurrent work | Correctness first, then pass time, buffer visits and impact on live traffic; see §6 |
+| 1 | Developer, this branch | Check the evidence offline; run the Release smoke checks on disposable services | 4 timeline tests, 10 producer stage tests, 9 harness tests; no missing effects, duplicate business writes or false passes |
+| 2 | Built and measured as E25 on the local branch `perf/inbox-purge-cursor` (`9438d9df`). Two of its rules failed, so the owner decides about adoption | Was: extend the **row cursor** to an aged, partly expired inbox with concurrent work | Correctness first, then pass time, buffer visits and impact on live traffic; see §6 |
 | 3 | Operator, this branch | Repeat the grouped SQL pilot with 60 s offer windows | Eight reports per session. A second independent session is needed for a timing decision; see §5 |
-| 4 | Developer, producer instrumentation | Split busy operation time into acquisition, write, commit and return | Attribute completion deficits, not just individual slow calls; see §7 |
+| 4 | Operator, this branch | The instrumentation is built: `--producer-diagnostics 1`. Run `producer-stages.sh` for 60 s per run on a disk host | Attribute completion deficits, not just individual slow calls; see §7 |
 | 5 | Developer, recovery fixture | Measure outage recovery through the last consumer commit | No success on faster outbox drain alone; see §8 |
-| Separate queue | Operator, `perf/resume-2026-12-22` | Run C, then B, on a quiet host. Leave A parked | Different script versions and decision rules; see §9 |
+| Separate queue | Operator, `perf/resume-2026-12-22` | Run C, then B, on a quiet host. Leave A parked | Pinned harness revision and its own decision rules; see §9 |
 
 Do not overlap work on a measurement host. Pick **one** sequence at a time. If the owner wants the
 previously registered measurements first, use §9 before starting §5 or §6. No run in this branch
@@ -56,13 +61,16 @@ replaces the existing dispatcher gate or changes its threshold.
 | `7cd3df9` | E24 purge experiment, pilot evidence and measured results |
 | `bd20ce81` | `main` at handover; already includes #62 EF measurements and #63 lock-wait work |
 | `31d6e705` | Separate `perf/resume-2026-12-22` branch; extended EF runner, unit-of-work change, E20–E23, previous plan |
+| `35f24c48` | Merge of `92968cfe` into `31d6e705` on `perf/producer-stages-2026-12-23` |
 
 For this guide's local commands use Bash in the repository root, not the other performance checkout.
 Use a new sibling worktree if your current checkout has unrelated changes. Do not reset a dirty tree.
+The producer diagnostics of §7 exist only on `perf/producer-stages-2026-12-23`, a local branch until it is pushed. To
+reproduce the archived pilots at their own revision, use `origin/feature/performance-improvements-2026-12-22` instead.
 
 ```bash
 git fetch origin
-git worktree add --detach ../outbox-perf-pilots origin/feature/performance-improvements-2026-12-22
+git worktree add --detach ../outbox-perf-pilots perf/producer-stages-2026-12-23
 cd ../outbox-perf-pilots
 git status --short --branch
 git log -4 --oneline
@@ -97,7 +105,7 @@ mkdir "$run"
 } > "$run/environment.txt"
 dotnet build benchmarks/Outbox.EndToEnd -c Release
 dotnet build benchmarks/Experiments/e24-inbox-purge -c Release
-(cd benchmarks/Outbox.EndToEnd && python3 -B -m unittest test_queue_timeline)
+(cd benchmarks/Outbox.EndToEnd && python3 -B -m unittest test_queue_timeline test_producer_stages)
 ```
 
 The local environment file is **not** the quiet-host preflight. For an eligible WSL timing session,
@@ -223,6 +231,10 @@ and broker health. Start a **new** session after correcting the cause; record wh
 
 ## 6. Advance the inbox purge cursor (ideas 14 and 26)
 
+**Status.** The aged and partly expired inbox below was built as E25 on the local branch `perf/inbox-purge-cursor`
+(`docs/performance/inbox-purge-2026-12-23.md` at `9438d9df`). Open from step 4: autovacuum during the purge, and the business
+and settlement p99 of a live consumer. The owner decides about adoption, because two rules failed.
+
 ### Reproduce what is implemented
 
 [E24](../../benchmarks/Experiments/e24-inbox-purge/Program.cs) is a standalone Npgsql experiment.
@@ -300,14 +312,19 @@ average. A burst of returns can be the consequence of a stall, not the cause of 
 2. Find intervals with growing queues. `waitingFullMs / waitingMs` is the share of sampled queue
    time with all slots active; skip the ratio when waiting time is zero. In the archived eight-producer
    runs the share was 96%. That does not mean PostgreSQL was busy for 96% of wall time.
-3. **Next implementation:** in [ProducerLoad.cs](../../benchmarks/Outbox.EndToEnd/ProducerLoad.cs)
-   record per-operation timestamps around unit-of-work acquisition, business SQL, outbox write and
-   commit return. Use monotonic timestamps and the same operation ID. Label combined calls as combined;
-   do not invent a server flush timestamp. Add an instrumentation-off control and quantify overhead.
-4. Align the 100 ms bins with connection-pool waits, backend wait samples, WAL sync deltas and GC
-   pauses. Include a clock alignment marker and document sampler interval and overhead. Distinguish
-   connection lease wait from server-side waits. Use write-transaction counters where available, not
-   total PostgreSQL commits polluted by connection resets. Do not subtract independent p99s.
+3. **Implemented:** `--producer-diagnostics 1` records the stages of each producer transaction and samples the
+   server's waits every 10 ms. The outbox insert and `COMMIT` are one library call, so they are one stage. See the
+   [harness README](../../benchmarks/Outbox.EndToEnd/README.md#producer-stage-diagnostics-idea-2).
+4. **Next run:** `producer-stages.sh NEW_DIR` on the disk host, 60 s per run, then `producer_stages.py`.
+   It puts the stages, flush progress and GC pauses into the same 100 ms bins and sums the waits per
+   kind of window. The default is the control with 4 producers, which idea 2 asks for; the archived runs
+   in step 2 had 8 (third argument). Look at `overhead.csv` first, and only at pairs with a similar
+   `msPerWalSync`: if the arm with the option is clearly slower there or drops more offers, its times
+   describe the sampler as well. The result needs at least one run that dropped offers; the short
+   functional runs so far do not answer the question. Then take the old producer waits of the `growing`
+   and `backlog` windows to the table in [idea
+   2](performance-ideas-2026-12-22.md#2-what-slow-producer-transactions-wait-for). Do not subtract
+   independent p99s.
 5. The current burst test requires 100 ms clear then 100 ms continuously at or above 192 received
    deliveries awaiting handler entry. Only one archived eight-producer onset qualified; 33 returns
    preceded it, below 60. Do not add a limiter yet. If many independent future episodes consistently
@@ -347,7 +364,8 @@ inbox pilot used workstation GC. A Server GC rerun is a separate series, not an 
 git cat-file -e '22891ae^{commit}'
 git cat-file -e '3777217^{commit}'
 for bytes in 512 8192; do
-  bash benchmarks/Experiments/e18-ef-save/compare.sh 4 1000 "$bytes" 3777217 \
+  bash benchmarks/Experiments/e18-ef-save/compare.sh 4 1000 "$bytes" 3777217 22891ae \
+    Princz.Outbox.Persistence.EFCore/EFCore/OutboxSaveChangesInterceptor.cs plain,idle,one,two,nested \
     > "$run/save-$bytes.jsonl" 2> "$run/save-$bytes.log"
 done
 python3 benchmarks/Outbox.EndToEnd/ef-pairs.py "$run/ef-pairs" \
@@ -361,11 +379,11 @@ Compare factories within handler, round, rate and batch size. Empty handlers sti
 marker. Raw SQL must use the inbox transaction. Allocation is whole process per admitted message;
 it is not the allocation of the factory alone. Do not remove payload validation from only one arm.
 
-### Other branch only: C then B, not A
+### Registered runs at the pinned revision: C then B, not A
 
 Use the [pinned plan at 31d6e705](https://github.com/tamasprincz97-dot/Outbox/blob/31d6e7057087bd48a974d9400466d38f7dad3a4b/docs/performance/performance-plan-2026-12-22.md#runs-for-a-quiet-host)
-for the authoritative commands and rules. **This branch's `ef-pairs.py` does not accept `--producers`
-or `--handlers`.** The published branch has them. Do not copy one executable over the other. The
+for the authoritative commands and rules. `origin/feature/performance-improvements-2026-12-22` has an older
+`ef-pairs.py` without `--producers` and `--handlers`; `perf/resume-2026-12-22` and the integrated branch have them. The
 following commands assume a separate checkout at that revision, a fresh shell with the disposable
 service variables, and no competing runs. If using the existing WSL copy, verify it first:
 
@@ -414,6 +432,10 @@ effect is too small for that test. Idea 23 changes SQL at a fixed group limit; i
 The 1,500/s dispatcher readiness and `DispatchCheck` rule remains separate until the owner changes it.
 
 ## 10. Integration, regression checks and handoff
+
+Steps 1 to 3 are done on `perf/producer-stages-2026-12-23` for the target `perf/resume-2026-12-22`. The EF page, the
+allocation page and the `ef-pairs.py` of the target were kept. Of step 4, the regression suite passed in both layouts on
+Linux (1,786 tests each). Packaging and the MassTransit floor were not run.
 
 1. Fetch both branches. Before integrating, review `git diff origin/main...HEAD --stat` (work
    introduced since the common ancestor) **and** `git diff origin/main HEAD --stat` (tree differences).

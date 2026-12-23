@@ -164,7 +164,7 @@ to move the target.
 | 4 | [13. Retention and completion](#13-retention-and-completion-at-the-target-rate) | Holding the rate | A guide section | Hours |
 | 5 | [14. The inbox purge](#14-the-inbox-purge-at-the-target-rate) | Holding the rate | A small code change and a test | Hours |
 | 6 | [7. `lz4` for the payload](#7-lz4-for-the-payload-column) | 0.1 ms per producer transaction, JSON only; server CPU | A decision | A migration |
-| 7 | [2. What slow producer transactions wait for](#2-what-slow-producer-transactions-wait-for) | Diagnosis of the dropped offers | A sampler, one run | A day |
+| 7 | [2. What slow producer transactions wait for](#2-what-slow-producer-transactions-wait-for) | Diagnosis of the dropped offers | One run on disk; the sampler exists | An hour |
 | 8 | [17. A test server with a fixed sync cost](#17-a-test-server-with-a-fixed-sync-cost) | Needed for ideas 21 and 22 | A compose file and a build script, five runs | Hours |
 | 9 | [21. `CommitWithInsert` where a retry is safe](#21-commitwithinsert-where-a-retry-is-safe) | 0.25 to 0.8 ms per producer transaction, in memory | A test, ten pairs | A day |
 | 10 | [22. Two RabbitMQ publisher settings](#22-two-rabbitmq-publisher-settings) | A lead: 6 to 10 ms less p99 at 6,000/s in memory | Ten pairs each | An hour |
@@ -250,6 +250,11 @@ keeps one core busy, so replace that loop with a delay. Use it in a diagnostic r
 connection pools as they are, because separate pools per role would change the control.
 
 **Settle.** One control run on disk with at least one round that drops offers.
+
+**Status, 2026-12-23.** The option exists as `--producer-diagnostics 1`, with stage times per producer transaction beside the
+waits ([harness README](../../benchmarks/Outbox.EndToEnd/README.md#producer-stage-diagnostics-idea-2)). It uses a delay and
+its own thread instead of the wait loop, and has no parameter in `run-matrix.ps1`: `producer-stages.sh` runs the pairs. The
+run that settles the question is still open.
 
 ## A shorter producer transaction
 
@@ -617,6 +622,10 @@ are 1 ms apart, turn autovacuum off on the server and sequential scans off in th
 (`Options=-c enable_seqscan=off`; a `SET` in psql does not reach it), and time three calls of `PurgeAsync` with a batch
 size of 1,000 and `inboxBefore` 500, 1,000 and 1,500 s after the first marker. Each call purges 500 batches. The third
 may take at most 15% longer than the first; today it takes about 47% longer.
+
+**Status, 2026-12-23.** Built and measured as E25 on the local branch `perf/inbox-purge-cursor`
+(`docs/performance/inbox-purge-2026-12-23.md` at `9438d9df`). Over four passes the last took 2% longer than the first. Two of
+its own, stricter rules failed, so the owner decides about adoption.
 
 ### 15. Recovery after an outage
 
