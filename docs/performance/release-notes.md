@@ -15,6 +15,11 @@ Changes after the `v0.1.1` tag (`aadb59a`).
   host over loopback: p50 1,754 to 497 µs and 5,524 to 1,236 B per claim. Claims without a timeout run the same code
   as before. The transaction-local setting `outbox.claim_previous_lock_timeout` holds the previous value during the claim. See
   [the measurement](inbox-lock-wait-2026-12-22.md). Tests: `InboxLockWaitTests`.
+  - Fixed before release: with automatic preparation on, a group claim that lost its connection while reading its ids put
+    a damaged batch back in the process-wide pool, and the next group claim that took it failed on a healthy connection
+    ("An open data reader exists for this command") and closed it. A batch is now kept only when its whole answer was
+    read, so a claim that failed or timed out builds a new one next time. Tests:
+    `GroupClaimThatLosesItsAnswerAmongTheIds_DoesNotBreakTheNextClaimOnAHealthyConnection`, `Claim_ReturnsItsBatchToThePool`.
 - Fixed (AMQP 1.0): a row whose id carries the first millisecond after year 9999 threw instead of going out without a
   creation time, because the limit was computed as a double and rounded up. Tests: `Amqp10MessagesTests`.
 - Fixed (Split startup check): any constraint in the database named `FK_outbox_message_state_outbox_message_records_id`

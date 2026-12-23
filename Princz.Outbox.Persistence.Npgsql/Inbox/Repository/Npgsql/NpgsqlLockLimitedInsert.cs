@@ -35,9 +35,10 @@ internal sealed class NpgsqlLockLimitedInsert<TKey> : IPooledResettable
     private readonly NpgsqlParameter<TKey> _key;
     private readonly NpgsqlParameter<int> _consumerId = new() { NpgsqlDbType = NpgsqlDbType.Integer };
     private readonly NpgsqlBatch _batch;
-    // A send that fails during automatic preparation leaves the commands marked as being prepared (Npgsql 10.0.3), and nothing
-    // public clears the mark: the batch would then fail on healthy connections.
-    private bool _sent;
+    // A send or read that fails during automatic preparation can leave the commands marked as being prepared (Npgsql 10.0.3:
+    // a failed NextResult clears the mark, a failed Read does not), and nothing public clears it: the batch would then fail on
+    // healthy connections. So only a batch whose whole answer was read is kept.
+    private bool _answerRead;
 
     /// <summary>Builds the batch around an insert whose $1 is the key, of the given type, and $2 the consumer id.</summary>
     internal NpgsqlLockLimitedInsert(string insertSql, NpgsqlDbType keyType)
@@ -55,7 +56,8 @@ internal sealed class NpgsqlLockLimitedInsert<TKey> : IPooledResettable
     }
 
     /// <summary>Sends the batch. The reader stands on the limit's result; the insert's comes next. Read to the last result, so
-    /// that a failed insert or restore is thrown, and dispose the reader before this object goes back to its pool.</summary>
+    /// that a failed insert or restore is thrown, call <see cref="AnswerRead"/>, and dispose the reader before this object goes
+    /// back to its pool.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     internal async ValueTask<NpgsqlDataReader> ExecuteAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         TKey key, int consumerId, int lockWaitMilliseconds, CancellationToken ct)
@@ -63,18 +65,19 @@ internal sealed class NpgsqlLockLimitedInsert<TKey> : IPooledResettable
         _limit.TypedValue = lockWaitMilliseconds;
         _key.TypedValue = key;
         _consumerId.TypedValue = consumerId;
-        _sent = false;
-        var reader = await _batch.Bind(connection, transaction).ExecuteReaderAsync(ct);
-        _sent = true;
-        return reader;
+        _answerRead = false;
+        return await _batch.Bind(connection, transaction).ExecuteReaderAsync(ct);
     }
+
+    /// <summary>The last result was read: the pool may keep this batch. A caller that does not call it only loses pooling.</summary>
+    internal void AnswerRead() => _answerRead = true;
 
     public bool TryReset()
     {
         _batch.Unbind();
         // A group's array belongs to the caller.
         _key.TypedValue = default;
-        return _sent;
+        return _answerRead;
     }
 
     public void Dispose() => _batch.Dispose();
