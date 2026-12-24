@@ -1057,18 +1057,111 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture, ITestOutputHelp
         var first = CreateMessage();
         var second = CreateMessage();
         await using var repository = await CreateRepositoryAsync(directNpgsql: true);
-        var handled = new List<Guid[]>();
+        var handled = new List<ProductAddedEvent[]>();
         var consumer = new TestBatchConsumer(repository.Repository, messages =>
         {
-            handled.Add([.. messages.Select(static message => message.OutboxMessageId)]);
+            handled.Add([.. messages]);
             return Task.CompletedTask;
         });
 
+        var third = CreateMessage();
+        var fourth = CreateMessage();
+        var fifth = CreateMessage();
+        var sixth = CreateMessage();
         await consumer.Consume(CreateBatchContext(known));
-        await consumer.Consume(CreateBatchContext(second, known, first, second));
+        await consumer.Consume(CreateBatchContext(second, known, first, second with { OutboxMessageId = second.OutboxMessageId, Name = "later delivery" }));
         await consumer.Consume(CreateBatchContext(first, second));
+        // Only repeats, no duplicate of an earlier group; then a group in which every message is new.
+        await consumer.Consume(CreateBatchContext(third, fourth, third));
+        await consumer.Consume(CreateBatchContext(sixth, fifth));
 
-        Assert.Equal([[known.OutboxMessageId], [second.OutboxMessageId, first.OutboxMessageId]], handled);
+        Assert.Equal([[known], [second, first], [third, fourth], [sixth, fifth]], handled);
+    }
+
+    [Fact]
+    public async Task BatchConsumer_RetryingStrategy_ReplaysMixedGroupWithOriginalDeliveryOrder()
+    {
+        var first = CreateMessage();
+        var second = CreateMessage();
+        var handled = new List<IReadOnlyList<ProductAddedEvent>>();
+        await using var repository = new EFCoreInboxRepository<FirstMicroserviceDbContext>(CreateRetryingContext());
+        var consumer = new TestBatchConsumer(repository, messages =>
+        {
+            handled.Add(messages);
+            return handled.Count == 1
+                ? throw new NpgsqlException("transient", new TimeoutException())
+                : Task.CompletedTask;
+        });
+
+        await consumer.Consume(CreateBatchContext(second, first, second with { OutboxMessageId = second.OutboxMessageId, Name = "later delivery" }));
+
+        Assert.Collection(handled, messages => Assert.Equal([second, first], messages),
+            messages => Assert.Equal([second, first], messages));
+        Assert.NotSame(handled[0], handled[1]);
+    }
+
+    /// <summary>Measures the adapter's warm allocations for an all-new group and a group with one repeated id.</summary>
+#if DEBUG
+    [Theory(Skip = "Allocation bound is measured on Release builds only.")]
+#else
+    [Theory]
+#endif
+    [InlineData(false)]
+    [InlineData(true)]
+    public void BatchConsumer_GroupFiltering_AllocatesWithinBudget(bool withRepeat)
+    {
+        var messages = Enumerable.Range(0, 16).Select(_ => CreateMessage()).ToArray();
+        if (withRepeat)
+            messages[^1] = messages[3] with { OutboxMessageId = messages[3].OutboxMessageId, Name = "later delivery" };
+        var expected = withRepeat ? messages[..^1] : messages;
+        IReadOnlyList<ProductAddedEvent>? handled = null;
+        var consumer = new TestBatchConsumer(new ClaimDistinctIdsRepository(), group =>
+        {
+            handled = group;
+            return Task.CompletedTask;
+        });
+        var context = CreateBatchContext(messages);
+        for (var i = 0; i < 50; i++) consumer.Consume(context).GetAwaiter().GetResult();
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < 200; i++) consumer.Consume(context).GetAwaiter().GetResult();
+        var perGroup = (GC.GetAllocatedBytesForCurrentThread() - before) / 200.0;
+
+        output.WriteLine($"Batch consumer: {perGroup:F1} bytes per group of 16 (repeated id: {withRepeat})");
+        Assert.Equal(expected, handled);
+        var bound = withRepeat ? RepeatGroupBound : AllNewGroupBound;
+        Assert.True(perGroup < bound, $"A group of 16 allocated {perGroup:F1} bytes in the consumer (repeated id: {withRepeat}).");
+    }
+
+    // Measured on .NET 10 for a group of 16 with one repeated id: 7,504 B per group with the filter built by LINQ and 7,368 B
+    // with the pre-sized list.
+    private const double RepeatGroupBound = 7_504;
+
+    // Measured on .NET 10: 7,512 B per group of 16 before the change and 6,624 B after (the proxies' contexts included). The
+    // rule set before the change was a saving of at least 500 B per group, with the group claim's pooled builder (a
+    // PostgreSQL path, measured outside this test: 224 B per group).
+    private const double AllNewGroupBound = 7_512 - 500;
+
+    private sealed class ClaimDistinctIdsRepository : IInboxRepository, IInboxBatchProcessingSession
+    {
+        private readonly HashSet<Guid> _new = [];
+        public IReadOnlySet<Guid> NewMessageIds => _new;
+        public System.Data.Common.DbTransaction Transaction => throw new NotSupportedException();
+        public ValueTask CommitAsync(CancellationToken ct = default) => default;
+        public ValueTask DisposeAsync() => default;
+
+        public ValueTask<IInboxBatchProcessingSession?> BeginBatchProcessingAsync(Guid[] messageIds, int consumerId, CancellationToken ct = default)
+        {
+            _new.Clear();
+            _new.UnionWith(messageIds);
+            return new(this);
+        }
+
+        public ValueTask<IInboxProcessingSession?> BeginProcessingAsync(Guid messageId, int consumerId, CancellationToken ct = default) =>
+            throw new NotSupportedException();
+
+        public ValueTask ExecuteProcessingAsync<TState>(Func<TState, CancellationToken, ValueTask> attempt, TState state,
+            CancellationToken ct = default) => attempt(state, ct);
     }
 
     private static ConsumeContext<Batch<ProductAddedEvent>> CreateBatchContext(params ProductAddedEvent[] messages)

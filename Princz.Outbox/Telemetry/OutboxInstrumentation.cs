@@ -48,12 +48,20 @@ public static class OutboxInstrumentation
     public static readonly Counter<long> MessagesPurged =
         Meter.CreateCounter<long>("outbox.messages_purged", unit: MessagesUnit, description: "Outbox and inbox rows removed by retention.");
 
+    // Bucket limits in seconds for the two message ages. OpenTelemetry's default limits start at 5, which would put every
+    // age up to 5 s into one bucket and hide a 100 ms target. Declared before the histograms that read it.
+    private static readonly InstrumentAdvice<double> AgeAdvice = new()
+    {
+        HistogramBucketBoundaries = [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300, 1800],
+    };
+
     /// <summary>
     /// Seconds from enqueue (the time in the message id) to its saved completion, per completed message. It inherits the
     /// producer's clock offset, bounded by <c>MaxIdClockSkew</c>. Instrument name: <c>outbox.message_age_at_publish</c>.
     /// </summary>
     public static readonly Histogram<double> MessageAgeAtPublish =
-        Meter.CreateHistogram<double>("outbox.message_age_at_publish", unit: "s", description: "Time from enqueue to completed publish.");
+        Meter.CreateHistogram("outbox.message_age_at_publish", unit: "s", description: "Time from enqueue to completed publish.",
+            tags: null, advice: AgeAdvice);
 
     private const long UnknownDeadLetterCount = -1;
     private static long s_deadLetters = UnknownDeadLetterCount;
@@ -210,5 +218,32 @@ public static class OutboxInstrumentation
             "inbox.handler_duration",
             unit: "ms",
             description: "Duration of the inbox consumer message handler.");
+
+    /// <summary>
+    /// New inbox messages of each attempt that started its handler, also when the attempt fails: one for a delivery, the
+    /// new messages for a group. Divided by the count of <see cref="InboxHandlerDuration"/>, it gives the mean group size.
+    /// Instrument name: <c>inbox.messages_processed</c>.
+    /// </summary>
+    public static readonly Counter<long> InboxMessagesProcessed =
+        Meter.CreateCounter<long>(
+            "inbox.messages_processed",
+            unit: MessagesUnit,
+            description: "New inbox messages whose handler started, failed attempts included.");
+
+    /// <summary>
+    /// Seconds from the time in the message id to just before its handler starts, one value per new message, also in a
+    /// group. It includes the producer's transaction, so it is an upper bound for the enqueue-to-handler time, apart from
+    /// the offset between the producer's clock and this host's. Ids whose time is before
+    /// <see cref="OutboxMessageIds.MinTimestamp"/> or more than a minute ahead record nothing; an id up to a minute ahead
+    /// records 0. This skips almost all random ids (UUIDv4) from other systems; about 0.08% of them fall between the two
+    /// limits and record a meaningless age. Instrument name: <c>inbox.message_age_at_handler</c>.
+    /// </summary>
+    public static readonly Histogram<double> InboxMessageAgeAtHandler =
+        Meter.CreateHistogram<double>(
+            "inbox.message_age_at_handler",
+            unit: "s",
+            description: "Time from the message id to the start of its inbox handler.",
+            tags: null,
+            advice: AgeAdvice);
 }
 

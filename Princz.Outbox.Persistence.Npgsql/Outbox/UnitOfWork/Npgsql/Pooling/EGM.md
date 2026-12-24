@@ -39,7 +39,8 @@ Both types are internal. This directory declares no public type.
 - `Bind(connection, transaction, rows, content, end)` on the Batch buffer fills one insert per `OutboxContentMetadata`
   row, adds `COMMIT` when `end` is true, and returns the attached `NpgsqlBatch`. [NpgsqlBatchWriteBuffer.cs:Bind]
 - Both types implement `IPooledResettable`: `TryReset()` empties the buffer and returns false when it is too large to
-  keep, and `Dispose()` resets and then disposes the commands. [NpgsqlBatchWriteBuffer.cs:TryReset]
+  keep (the Batch buffer first trims itself to 1024 inserts), and `Dispose()` resets and then disposes the commands.
+  [NpgsqlBatchWriteBuffer.cs:TryReset]
 
 ## Invariants
 
@@ -75,8 +76,10 @@ Both types are internal. This directory declares no public type.
 - A pooled buffer holds no connection: `TryReset` sets the connection and the transaction to null.
   [NpgsqlBatchWriteBuffer.cs:TryReset]
 - An Array buffer whose id list has a capacity above 4096 is not kept in the pool. [NpgsqlArrayWriteBuffer.cs:RetainedRows]
-- A Batch buffer that caches more than 1024 insert commands is not kept in the pool.
-  [NpgsqlBatchWriteBuffer.cs:MaxRetained]
+- A Batch buffer keeps at most 1024 cached insert commands, so a larger unit builds only the inserts beyond them. A
+  buffer whose last unit had more than 2048 messages is not kept in the pool, because its insert list and its batch's
+  command list keep arrays sized for that unit. [NpgsqlBatchWriteBuffer.cs:MaxRetained]
+  [NpgsqlBatchWriteBuffer.cs:RemoveRange]
 - One buffer serves one unit of work at a time. Neither class synchronizes its mutable state.
   [NpgsqlArrayWriteBuffer.cs:_bound]
 - `Bind` adds only inserts and the optional `COMMIT`. For a nonempty unit of work, notification happens after a

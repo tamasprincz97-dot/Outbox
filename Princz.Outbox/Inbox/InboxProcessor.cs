@@ -15,9 +15,10 @@ public static class InboxProcessor
 {
     /// <summary>
     /// Processes one delivery. Acknowledge it (ack, store the offset) only after the returned task completes successfully,
-    /// which it also does for a duplicate. After an exception, do not acknowledge it: nack it (RabbitMQ, NATS) so the
-    /// broker redelivers it. On Kafka, where an offset covers the whole partition, seek back to the failed message before
-    /// storing any later offset; storing a later one skips it.
+    /// which it also does for a duplicate. After an exception, do not acknowledge it, so the broker redelivers it: on
+    /// RabbitMQ reject it with requeue, which counts towards a quorum queue's delivery limit, and nack it only while the
+    /// database is away, which from RabbitMQ 4.3 does not count; on NATS nak it. On Kafka, where an offset covers the
+    /// whole partition, seek back to the failed message before storing any later offset; storing a later one skips it.
     /// </summary>
     /// <remarks>
     /// <para>
@@ -49,7 +50,9 @@ public static class InboxProcessor
     /// <para>
     /// Each attempt runs in the logging scope <c>OutboxMessageId</c> on <paramref name="logger"/>. A duplicate is counted in
     /// <see cref="OutboxInstrumentation.InboxDuplicatesDetected"/> and logged at Debug; each attempt that claimed the marker
-    /// records <see cref="OutboxInstrumentation.InboxHandlerDuration"/> (handler and commit), also when it fails.
+    /// records <see cref="OutboxInstrumentation.InboxHandlerDuration"/> (handler and commit), also when it fails, and counts
+    /// in <see cref="OutboxInstrumentation.InboxMessagesProcessed"/>; <see cref="OutboxInstrumentation.InboxMessageAgeAtHandler"/>
+    /// records the message's age from its id just before the handler.
     /// </para>
     /// <para>
     /// The argument checks throw synchronously, before any database work. Await the returned task exactly once, or call
@@ -109,6 +112,9 @@ public static class InboxProcessor
                 return;
             }
 
+            OutboxInstrumentation.InboxMessagesProcessed.Add(1);
+            if (OutboxInstrumentation.InboxMessageAgeAtHandler.Enabled)
+                RecordAgeAtHandler(NowUnixMilliseconds(), attempt.MessageId);
             var histogram = OutboxInstrumentation.InboxHandlerDuration;
             var handlerStarted = histogram.Enabled ? Stopwatch.GetTimestamp() : 0;
             try
@@ -138,7 +144,8 @@ public static class InboxProcessor
     /// The handler processes the deliveries whose ids are in <see cref="IInboxBatchProcessingSession.NewMessageIds"/> and
     /// skips the others, which are duplicates. It does not run when no id is new. A redelivered or repeated id counts in
     /// <see cref="OutboxInstrumentation.InboxDuplicatesDetected"/>; <see cref="OutboxInstrumentation.InboxHandlerDuration"/>
-    /// records one value for the group.
+    /// records one value for the group, <see cref="OutboxInstrumentation.InboxMessagesProcessed"/> counts its new ids and
+    /// <see cref="OutboxInstrumentation.InboxMessageAgeAtHandler"/> records one age per new id.
     /// </para>
     /// <para>
     /// The group is atomic: when the claim, the handler or the commit throws, every marker and every enlisted write rolls
@@ -186,6 +193,10 @@ public static class InboxProcessor
         if (session is null)
             return;
 
+        var newIds = session.NewMessageIds;
+        OutboxInstrumentation.InboxMessagesProcessed.Add(newIds.Count);
+        if (OutboxInstrumentation.InboxMessageAgeAtHandler.Enabled)
+            RecordAgesAtHandler(attempt.MessageIds, newIds);
         var histogram = OutboxInstrumentation.InboxHandlerDuration;
         var handlerStarted = histogram.Enabled ? Stopwatch.GetTimestamp() : 0;
         try
@@ -199,6 +210,45 @@ public static class InboxProcessor
             if (handlerStarted != 0)
                 histogram.Record(Stopwatch.GetElapsedTime(handlerStarted).TotalMilliseconds);
         }
+    }
+
+    private static readonly long MinIdUnixMilliseconds = OutboxMessageIds.MinTimestamp.ToUnixTimeMilliseconds();
+    private const long MaxIdLeadMilliseconds = 60_000;
+
+    // The processor is static and its callers pass no clock, so it reads the system clock: the age compares the producer's
+    // clock with this host's anyway, and a parameter for it would change public signatures.
+    private static long NowUnixMilliseconds() => TimeProvider.System.GetUtcNow().ToUnixTimeMilliseconds();
+
+    private static void RecordAgesAtHandler(Guid[] ids, IReadOnlySet<Guid> newIds)
+    {
+        var now = NowUnixMilliseconds();
+        // The input array is contiguous, so use it when every delivery is new.
+        if (newIds.Count == ids.Length)
+        {
+            foreach (var id in ids)
+                RecordAgeAtHandler(now, id);
+            return;
+        }
+
+        // Both built-in repositories return a HashSet for claimed ids. Its struct enumerator avoids boxing.
+        if (newIds is HashSet<Guid> claimed)
+        {
+            foreach (var id in claimed)
+                RecordAgeAtHandler(now, id);
+            return;
+        }
+
+        foreach (var id in newIds)
+            RecordAgeAtHandler(now, id);
+    }
+
+    private static void RecordAgeAtHandler(long now, Guid id)
+    {
+        var ms = OutboxMessageIds.GetUnixMilliseconds(id);
+        // Ids that other systems made may carry no time. Up to a minute ahead is clock skew: 0, as histograms expect no
+        // negative values.
+        if (ms >= MinIdUnixMilliseconds && ms <= now + MaxIdLeadMilliseconds)
+            OutboxInstrumentation.InboxMessageAgeAtHandler.Record(Math.Max(0, now - ms) / (double)TimeSpan.MillisecondsPerSecond);
     }
 
     private readonly record struct BatchAttempt<TState>(IInboxRepository Repository, Guid[] MessageIds, int ConsumerId,

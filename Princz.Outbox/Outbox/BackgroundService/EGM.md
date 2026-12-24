@@ -180,7 +180,8 @@ Public types are `OutboxServiceCollectionExtensions`, `OutboxDispatcher`, `Outbo
   counts published messages before the save, so a failed save counts them again when they are resent.
   [OutboxDispatcher.cs:MessagesPublished]
 - With a listener on the activity source, each batch that is not empty creates one `outbox.dispatch` span that links the
-  stored traceparents. Each wake creates an `outbox.worker.wake` span. [OutboxDispatcher.cs:StartBatchActivity]
+  stored traceparents, one link per row with a valid traceparent. A row whose traceparent equals its neighbour's reuses
+  the parsed context. Each wake creates an `outbox.worker.wake` span. [OutboxDispatcher.cs:StartBatchActivity]
   [OutboxDispatchTracing.cs:RecordWorkerWake]
 - The fresh worker logs its start, stop and drains. Both workers log errors, outages and recovery. A thrown batch
   publisher error reaches the worker as a dispatch error, not as individual publish failures.

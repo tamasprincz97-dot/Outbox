@@ -347,10 +347,20 @@ public sealed class OutboxDispatcher(
         Activity? activity;
         try
         {
+            // The rows of one producer transaction share a traceparent and are neighbours: parse it once, which saves its two
+            // id strings per further row. Each row still gets its own link.
+            ReadOnlySpan<byte> previous = default;
+            var parsed = false;
+            ActivityContext context = default;
             for (var i = 0; i < batch.Count; i++)
             {
-                if (TraceParentUtf8.TryParse(batch[i].TraceParent.Span, out var context))
-                    links.Add(new ActivityLink(context));
+                var traceParent = batch[i].TraceParent.Span;
+                if (previous.IsEmpty || !traceParent.SequenceEqual(previous))
+                {
+                    parsed = TraceParentUtf8.TryParse(traceParent, out context);
+                    previous = traceParent;
+                }
+                if (parsed) links.Add(new ActivityLink(context));
             }
 #pragma warning disable SS062 // StopBatchActivity stops it: the span lives in Activity.Current, not in a local.
             activity = OutboxInstrumentation.ActivitySource.StartActivity(BatchSpanName, ActivityKind.Producer,

@@ -42,6 +42,62 @@ public sealed class NpgsqlBatchWriteBufferTests
         AssertReleased(large);
     }
 
+    /// <summary>
+    /// A unit larger than the buffer keeps goes back to the pool trimmed to the kept size, so the next large unit builds
+    /// only the inserts beyond it instead of all of them.
+    /// </summary>
+#if DEBUG
+    [Fact(Skip = "Allocation bound is measured on Release builds only.")]
+#else
+    [Fact]
+#endif
+    public void LargeUnits_KeepTheirBufferTrimmed_AndBuildOnlyTheInsertsBeyondIt()
+    {
+        const int Messages = 2_000, Commits = 20;
+        ReadOnlyMemory<byte> content = new byte[Messages * 16];
+        var rows = Enumerable.Range(0, Messages).Select(i => new OutboxContentMetadata(
+            OutboxMessageIds.New(), 1, i * 16, 16, OutboxContentEncoding.None, OutboxContentFormat.Raw, "00-trace")).ToArray();
+        var pool = NpgsqlCommandPool.Create(() => new NpgsqlBatchWriteBuffer(OutboxLayoutSql.Single), 2);
+        void Commit()
+        {
+            var buffer = pool.Get();
+            // ! Bind never calls the connection or the transaction.
+            buffer.Bind(null!, null!, rows, content, end: true);
+            pool.Return(buffer);
+        }
+        Commit();
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < Commits; i++) Commit();
+        var perMessage = (GC.GetAllocatedBytesForCurrentThread() - before) / (double)(Commits * Messages);
+
+        var kept = pool.Get();
+        Assert.True(kept.Cached <= 1024, $"The pooled buffer kept {kept.Cached} inserts.");
+        Assert.True(perMessage < LargeUnitBound, $"A unit of {Messages} messages allocated {perMessage:F1} bytes per message.");
+    }
+
+    // Measured on .NET 10: 1,903.9 B per message with a fresh buffer per unit before the change, 855.0 B after. The rule set
+    // before the change was a saving of at least 500 B per message on the second and later commits.
+    private const double LargeUnitBound = 1_903.9 - 500;
+
+    /// <summary>
+    /// A unit of more than twice the kept size is not kept, so neither the insert list nor the batch's own command list keeps
+    /// an array sized for it; one of up to twice the kept size is kept, trimmed.
+    /// </summary>
+    [Theory]
+    [InlineData(2_048, true)]
+    [InlineData(2_049, false)]
+    public void TryReset_AfterAVeryLargeUnit_DropsTheBuffer(int messages, bool kept)
+    {
+        ReadOnlyMemory<byte> content = new byte[messages];
+        var rows = Enumerable.Range(0, messages).Select(i => new OutboxContentMetadata(
+            OutboxMessageIds.New(), 1, i, 1, OutboxContentEncoding.None, OutboxContentFormat.Raw, null)).ToArray();
+        var buffer = new NpgsqlBatchWriteBuffer(OutboxLayoutSql.Single);
+        buffer.Bind(null!, null!, rows, content, end: true);
+        Assert.Equal(kept, buffer.TryReset());
+        Assert.True(buffer.Cached <= 1024, $"The buffer kept {buffer.Cached} inserts.");
+    }
+
     [Fact]
     public void TryReset_AfterABindThatFailedMidway_ReleasesTheInsertsItFilled()
     {
