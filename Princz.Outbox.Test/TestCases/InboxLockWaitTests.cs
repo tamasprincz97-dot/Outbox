@@ -1,8 +1,10 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using Microsoft.Extensions.ObjectPool;
 using Npgsql;
 using NpgsqlTypes;
 using Princz.Outbox.Persistence.Npgsql;
+using Princz.Outbox.Test.TestUtils;
 using Princz.Outbox.Test.TestUtils.PostgreSql;
 using Xunit;
 
@@ -358,8 +360,54 @@ public sealed class InboxLockWaitTests(TestDbInDockerFixture fixture) : IClassFi
         }
     }
 
+    // Npgsql 10.0.3 clears the being-prepared mark when NextResult fails, not when Read does: a group claim that loses its answer
+    // among the ids, in the call that auto-prepares it, leaves its batch unusable. The cut is counted, not timed: the results
+    // before the ids take under a kilobyte, each id row 27 bytes.
     [Fact]
-    public async Task LimitedInsert_IsKeptByThePool_OnlyWhenItsLastSendSucceeded()
+    public async Task GroupClaimThatLosesItsAnswerAmongTheIds_DoesNotBreakTheNextClaimOnAHealthyConnection()
+    {
+        var server = new NpgsqlConnectionStringBuilder(ConnectionString);
+        await using var proxy = PausableTcpProxy.Start(server.Host!, server.Port);
+        await using var failing = Source(options => (options.Host, options.Port, options.MaxAutoPrepare, options.AutoPrepareMinUsages) =
+            ("127.0.0.1", proxy.Port, 20, 1));
+        await using var healthy = Source();
+        var ids = Enumerable.Range(0, 5_000).Select(static _ => Guid.CreateVersion7()).ToArray();
+        await WithEmptyPoolAsync(NpgsqlInboxInsertMany.LimitedPool, async () =>
+        {
+            await using (var connection = await failing.OpenConnectionAsync())
+            {
+                await using var transaction = await connection.BeginTransactionAsync();
+                proxy.CutServerAfter(50_000);
+                await Assert.ThrowsAnyAsync<NpgsqlException>(async () => await NpgsqlInboxInsertMany.InsertAsync(connection, transaction, ids,
+                    ConsumerId, LimitMilliseconds, CancellationToken.None));
+            }
+
+            // Takes the failed claim's batch if the pool kept it.
+            await using var next = await healthy.OpenConnectionAsync();
+            await using var nextTransaction = await next.BeginTransactionAsync();
+            Assert.True(await ClaimAsync(group: true, next, nextTransaction, Guid.CreateVersion7()));
+        });
+    }
+
+    /// <summary>Runs with the pool emptied, so a claim takes the batch the claim before it returned, or builds one. Test
+    /// collections run one at a time (xunit.runner.json), so no other test uses the pool meanwhile.</summary>
+    private static async Task WithEmptyPoolAsync<T>(ObjectPool<NpgsqlLockLimitedInsert<T>> pool, Func<Task> test)
+    {
+        // A kept batch resets to true, a new one to false.
+        var kept = new List<NpgsqlLockLimitedInsert<T>>();
+        NpgsqlLockLimitedInsert<T> insert;
+        while ((insert = pool.Get()).TryReset())
+        {
+            Assert.True(kept.Count < 1_000, "A new batch must not reset to true: the pool would never look empty.");
+            kept.Add(insert);
+        }
+        insert.Dispose();
+        try { await test(); }
+        finally { kept.ForEach(pool.Return); }
+    }
+
+    [Fact]
+    public async Task LimitedInsert_IsKeptByThePool_OnlyWhenItsWholeAnswerWasRead()
     {
         await using var source = Source();
         using var insert = new NpgsqlLockLimitedInsert<int>("SELECT $1 + $2", NpgsqlDbType.Integer);
@@ -367,15 +415,48 @@ public sealed class InboxLockWaitTests(TestDbInDockerFixture fixture) : IClassFi
         {
             await using var transaction = await connection.BeginTransactionAsync();
             await (await insert.ExecuteAsync(connection, transaction, 1, ConsumerId, LimitMilliseconds, CancellationToken.None)).DisposeAsync();
+            Assert.False(insert.TryReset());
+
+            await using (var reader = await insert.ExecuteAsync(connection, transaction, 1, ConsumerId, LimitMilliseconds, CancellationToken.None))
+            {
+                while (await reader.NextResultAsync()) { }
+                insert.AnswerRead();
+            }
+
             Assert.True(insert.TryReset());
         }
 
+        // A new send forgets the answer before it.
         await using var terminated = await source.OpenConnectionAsync();
         await using var lost = await terminated.BeginTransactionAsync();
         await using (var other = Source()) await TerminateAsync(other, terminated);
         await Assert.ThrowsAnyAsync<Exception>(async () =>
             await insert.ExecuteAsync(terminated, lost, 1, ConsumerId, LimitMilliseconds, CancellationToken.None));
         Assert.False(insert.TryReset());
+    }
+
+    // The pool keeps only batches whose callers say the answer was read, so a caller that stops saying it silently stops pooling.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Claim_ReturnsItsBatchToThePool(bool group)
+    {
+        await using var source = Source();
+        if (group) await ReturnsItsBatchAsync(NpgsqlInboxInsertMany.LimitedPool);
+        else await ReturnsItsBatchAsync(NpgsqlInboxInsert.LimitedPool);
+
+        Task ReturnsItsBatchAsync<T>(ObjectPool<NpgsqlLockLimitedInsert<T>> pool) => WithEmptyPoolAsync(pool, async () =>
+        {
+            await using (var connection = await source.OpenConnectionAsync())
+            {
+                await using var transaction = await connection.BeginTransactionAsync();
+                Assert.True(await ClaimAsync(group, connection, transaction, Guid.CreateVersion7()));
+            }
+
+            var returned = pool.Get();
+            try { Assert.True(returned.TryReset(), "The claim's batch did not go back to the pool."); }
+            finally { pool.Return(returned); }
+        });
     }
 
     private static async Task TerminateAsync(NpgsqlDataSource administrator, NpgsqlConnection victim)

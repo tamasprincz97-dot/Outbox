@@ -34,7 +34,8 @@ All types are internal. Applications reach them through `AddNpgsqlInboxServices`
   the ids whose marker this call inserted. [NpgsqlInboxInsert.cs:InsertAsync]
 - `NpgsqlLockLimitedInsert<TKey>.ExecuteAsync(connection, transaction, key, consumerId, lockWaitMilliseconds, ct)` sends the
   batch and returns its reader, which stands on the result of the limit statement. The insert's result comes next. The
-  caller reads to the last result and disposes the reader. [NpgsqlLockLimitedInsert.cs:ExecuteAsync]
+  caller reads to the last result, calls `AnswerRead()` so that the pool may keep the batch, and disposes the reader.
+  [NpgsqlLockLimitedInsert.cs:ExecuteAsync]
 - `NpgsqlInboxInsert.ValidateLockWaitTimeout(timeout)` converts an optional timeout to whole milliseconds. The Npgsql and
   EF Core registrations both use it. [NpgsqlInboxInsert.cs:ValidateLockWaitTimeout]
 
@@ -72,9 +73,10 @@ All types are internal. Applications reach them through `AddNpgsqlInboxServices`
 - `NpgsqlLockLimitedInsert<TKey>` must not prepare its batch. Preparing parses the insert, which takes the table's lock, in a
   round trip before the limit is set; on a new connection that wait would have no limit.
   [NpgsqlLockLimitedInsert.cs:ExecuteReaderAsync]
-- `NpgsqlLockLimitedInsert<TKey>` goes back to its pool only when its last send succeeded. With automatic preparation on, a
-  failed send leaves the batch unusable (Npgsql 10.0.3), and the pool serves every data source.
-  [NpgsqlLockLimitedInsert.cs:_sent]
+- `NpgsqlLockLimitedInsert<TKey>` goes back to its pool only when the whole answer of its last send was read; each caller
+  says so after its last `NextResultAsync`. With automatic preparation on, a send or read that fails part way can leave the
+  batch unusable (Npgsql 10.0.3), and the pool serves every data source. A claim that failed or timed out builds a new
+  batch next time. [NpgsqlLockLimitedInsert.cs:_answerRead]
 - With automatic preparation on, a claim that fails while its statement is planned, for example behind an `ALTER INDEX`, can
   leave that connection with a half-prepared statement (an Npgsql 10.0.3 defect). The next use of the statement then fails once
   and closes the connection. [NpgsqlLockLimitedInsert.cs:ExecuteReaderAsync]

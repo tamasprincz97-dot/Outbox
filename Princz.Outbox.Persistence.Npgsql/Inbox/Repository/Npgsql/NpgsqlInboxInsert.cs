@@ -19,7 +19,7 @@ internal sealed class NpgsqlInboxInsert : IPooledResettable
 
     // Commands hold no connection while pooled, so one process-wide pool serves every data source.
     private static readonly ObjectPool<NpgsqlInboxInsert> Pool = NpgsqlCommandPool.Create(static () => new NpgsqlInboxInsert());
-    private static readonly ObjectPool<NpgsqlLockLimitedInsert<Guid>> LimitedPool =
+    internal static readonly ObjectPool<NpgsqlLockLimitedInsert<Guid>> LimitedPool =
         NpgsqlCommandPool.Create(static () => new NpgsqlLockLimitedInsert<Guid>(Sql, NpgsqlDbType.Uuid));
 
     private readonly NpgsqlCommand _command = new(Sql);
@@ -78,6 +78,7 @@ internal sealed class NpgsqlInboxInsert : IPooledResettable
             await using var reader = await insert.ExecuteAsync(connection, transaction, messageId, consumerId, lockWaitMilliseconds, ct);
             // The insert returns no rows, so the restore's result is the next one.
             while (await reader.NextResultAsync(ct)) { }
+            insert.AnswerRead();
             // Counts the insert only: a SELECT affects no rows.
             return reader.RecordsAffected > 0;
         }
@@ -115,7 +116,7 @@ internal sealed class NpgsqlInboxInsertMany : IPooledResettable
         """;
 
     private static readonly ObjectPool<NpgsqlInboxInsertMany> Pool = NpgsqlCommandPool.Create(static () => new NpgsqlInboxInsertMany());
-    private static readonly ObjectPool<NpgsqlLockLimitedInsert<Guid[]>> LimitedPool =
+    internal static readonly ObjectPool<NpgsqlLockLimitedInsert<Guid[]>> LimitedPool =
         NpgsqlCommandPool.Create(static () => new NpgsqlLockLimitedInsert<Guid[]>(Sql, NpgsqlDbType.Array | NpgsqlDbType.Uuid));
 
     private readonly NpgsqlCommand _command = new(Sql);
@@ -171,8 +172,9 @@ internal sealed class NpgsqlInboxInsertMany : IPooledResettable
             await reader.NextResultAsync(ct);
             while (await reader.ReadAsync(ct))
                 claimed.Add(reader.GetGuid(0));
-            // The restore, so that its failure is thrown here.
-            await reader.NextResultAsync(ct);
+            // To the end, so that the restore's failure, or a connection lost in the last bytes, is thrown here.
+            while (await reader.NextResultAsync(ct)) { }
+            insert.AnswerRead();
             return claimed;
         }
         catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.LockNotAvailable)

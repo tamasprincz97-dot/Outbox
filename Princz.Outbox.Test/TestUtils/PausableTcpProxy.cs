@@ -6,7 +6,7 @@ namespace Princz.Outbox.Test.TestUtils;
 /// <summary>
 /// A TCP proxy on a loopback port that can stop forwarding what the client sends, so the client's socket buffer fills
 /// and its writes stand still: a broker that has stopped reading, made certain instead of raced for. What the server
-/// sends is always forwarded.
+/// sends is forwarded unless a cut was set.
 /// </summary>
 internal sealed class PausableTcpProxy : IAsyncDisposable
 {
@@ -17,6 +17,7 @@ internal sealed class PausableTcpProxy : IAsyncDisposable
     private readonly Lock _gate = new();
     private readonly List<Task> _running = [];
     private volatile TaskCompletionSource? _paused;
+    private long _serverBytesLeft = long.MaxValue;
 
     private PausableTcpProxy(string host, int port) => (_host, _port) = (host, port);
 
@@ -43,6 +44,10 @@ internal sealed class PausableTcpProxy : IAsyncDisposable
         _paused = null;
         paused?.TrySetResult();
     }
+
+    /// <summary>Forwards only this many more bytes of what the server sends, then closes the connection: an answer lost at a
+    /// counted position instead of a timed one.</summary>
+    public void CutServerAfter(long bytes) => Interlocked.Exchange(ref _serverBytesLeft, bytes);
 
     private void Track(Task task)
     {
@@ -90,6 +95,17 @@ internal sealed class PausableTcpProxy : IAsyncDisposable
                 if (pausable && _paused is { } paused) await paused.Task.WaitAsync(_stop.Token);
                 var read = await from.ReadAsync(buffer, _stop.Token);
                 if (read == 0) return;
+                if (!pausable && Interlocked.Read(ref _serverBytesLeft) is var left and not long.MaxValue)
+                {
+                    if (read >= left)
+                    {
+                        await to.WriteAsync(buffer.AsMemory(0, (int)left), _stop.Token);
+                        return;
+                    }
+
+                    Interlocked.Add(ref _serverBytesLeft, -read);
+                }
+
                 await to.WriteAsync(buffer.AsMemory(0, read), _stop.Token);
             }
         }
