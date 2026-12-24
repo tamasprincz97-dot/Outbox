@@ -1251,7 +1251,7 @@ publisher sent a message. A message with a delivery delay also carries the heade
   smoke run on a shared VM (a lead, not a measurement). It has no batch path.
 - It needs RabbitMQ 4.0 or later, 4.3 for the queue name and reason, 4.4 for delays.
 - **A message over the broker's size limit costs two connections.** RabbitMQ 4.4 answers it by ending the AMQP session, which
-  `RabbitMQ.AMQP.Client` 1.4.1 shares between all links of a connection and does not replace. The publisher then replaces the
+  `RabbitMQ.AMQP.Client` 1.6.0 shares between all links of a connection and does not replace. The publisher then replaces the
   connection, at most once a second, but at once for a message sent alone; the messages in flight with the large one, and
   the ones that meet the ended session before the replacement, are interrupted and sent again alone, and the large one, sent
   alone, is dead-lettered and ends the new session too. The session ends for every link of the connection: with

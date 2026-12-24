@@ -74,7 +74,7 @@ namespace Princz.Outbox.Transport.RabbitMqAmqp10;
 /// <see cref="OutboxPublishStatus.Outage"/>, never as its own.
 /// </para>
 /// <para>
-/// RabbitMQ 4.4 answers a message over its max_message_size by ending the session, which RabbitMQ.AMQP.Client 1.4.1
+/// RabbitMQ 4.4 answers a message over its max_message_size by ending the session, which RabbitMQ.AMQP.Client 1.6.0
 /// shares between all links of a connection and never replaces. The next open on that connection fails, and the
 /// publisher then closes the connection and opens a new one, at most once per <see cref="RetryOpenAfter"/>. A shared
 /// publish that meets the ended session within that second was not sent and is <see cref="OutboxPublishStatus.Interrupted"/>,
@@ -264,8 +264,8 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
         return publisher;
     }
 
-    // RabbitMQ.AMQP.Client 1.4.1 keeps the native link here and exposes neither its state nor the broker's attach. Read
-    // only; a client without the field skips the check (RabbitMqAmqp10OutboxPublisherTests pins it for 1.4.1).
+    // RabbitMQ.AMQP.Client 1.6.0 keeps the native link here and exposes neither its state nor the broker's attach. Read
+    // only; a client without the field skips the check (RabbitMqAmqp10OutboxPublisherTests pins it for 1.6.0).
 #pragma warning disable S3011 // The only way to the link's state; nothing is written through it.
     internal static readonly FieldInfo? NativeSenderLink =
         typeof(AmqpPublisher).GetField("_senderLink", BindingFlags.Instance | BindingFlags.NonPublic);
@@ -288,7 +288,7 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
         if (link.LinkState == global::Amqp.LinkState.Attached)
         {
             // Any answer will do, a missing queue's included; the request only orders the reads. Only the caller's cancellation
-            // ends the open: the client's own request timeout (1.4.1) also ends in an OperationCanceledException, of a linked
+            // ends the open: the client's own request timeout (1.6.0) also ends in an OperationCanceledException, of a linked
             // token, and is swallowed like any other failed request.
             try { await sender.Connection.Management().GetQueueInfoAsync(OrderingProbeQueue, ct); }
             catch (Exception) when (!ct.IsCancellationRequested) { }

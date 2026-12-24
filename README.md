@@ -13,7 +13,7 @@ A transactional outbox and inbox for .NET 10 on PostgreSQL. Messages are written
 | Status | Preview (`0.1.0`). Reference the projects or [install from nuget.org](#install). |
 | Runtime | .NET 10 only (`net10.0`) |
 | Database | PostgreSQL 14 or later. The tests run on PostgreSQL 17. |
-| RabbitMQ | RabbitMQ.Client 7.3.0-beta.0, a prerelease. The AMQP 1.0 publisher needs RabbitMQ 4.0 or later (4.4 for delayed delivery). |
+| RabbitMQ | RabbitMQ.Client 7.3.1 or later. The AMQP 1.0 publisher needs RabbitMQ 4.0 or later (4.4 for delayed delivery). |
 | MassTransit | 8.3.6 up to, not including, 9.0 |
 | Wolverine | WolverineFx 6.59.1 |
 | Kafka | Confluent.Kafka 2.16.0, or Dekaf 1.29.0 (tested on Kafka 4.0 to 4.4) |

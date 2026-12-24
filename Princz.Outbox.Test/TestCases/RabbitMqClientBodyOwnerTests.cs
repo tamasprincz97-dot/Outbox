@@ -12,16 +12,16 @@ namespace Princz.Outbox.Test.TestCases;
 /// These tests are about the dependency, not about this library. Run them again when the client version changes.
 /// </summary>
 /// <remarks>
-/// Read in the client's source at tag v7.3.0-beta.0 (projects/RabbitMQ.Client):
+/// Read in the client's source at tag v7.3.1 (projects/RabbitMQ.Client):
 /// <list type="bullet">
 /// <item>The method and header frames (the <c>BasicProperties</c>) are written into the client's own pooled buffer by
 /// <c>Framing.SerializeToFrames</c> (Impl/Frame.cs:231-286), which <c>SessionBase.TransmitAsync</c> (Impl/SessionBase.cs:182-211)
 /// calls before it hands the frame to the connection's write queue. So the properties are no longer read once the awaited
 /// publish has completed; only the body is read later, by the write loop.</item>
 /// <item>Every path that ends a publish without writing the body releases the owner: the <c>finally</c> of
-/// <c>BasicPublishCoreAsync</c> while the owner has not reached a frame (Impl/Channel.BasicPublish.cs:268-273),
+/// <c>BasicPublishCoreAsync</c> while the owner has not reached a frame (Impl/Channel.BasicPublish.cs:277-283),
 /// <c>TransmitAsync</c> on a closed session or a failed serialization (Impl/SessionBase.cs:186-209), and the frame's own
-/// disposal when the write queue refuses it or is drained at shutdown (Impl/SocketFrameHandler.cs:337-420).</item>
+/// disposal when the write queue refuses it or is drained at shutdown (Impl/SocketFrameHandler.cs:350-440).</item>
 /// </list>
 /// </remarks>
 public sealed class RabbitMqClientBodyOwnerTests(RabbitMqPublisherFixture fixture) : IClassFixture<RabbitMqPublisherFixture>

@@ -60,7 +60,7 @@ public sealed class RabbitMqClientTracingTests(RabbitMqPublisherFixture fixture)
         Assert.Equal(Stored, await PublishedTraceParentAsync(factory));
     }
 
-    // A characterization of the dependency: it records what RabbitMQ.Client 7.3.0-beta.0 does, which the README warns about.
+    // A characterization of the dependency: it records what RabbitMQ.Client 7.3.1 does, which the README warns about.
     [Fact]
     public async Task StoredTraceparent_WithClientTracingAtItsDefaults_IsReplacedByTheClientsSpan()
     {

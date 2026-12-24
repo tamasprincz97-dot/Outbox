@@ -136,7 +136,7 @@ public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqPublisherFixture 
         Assert.Equal(Amqp10.State.Closed, opened?.State);
     }
 
-    // RabbitMQ refuses the link with an attach that has no target and then a detach. RabbitMQ.AMQP.Client 1.4.1 reports the
+    // RabbitMQ refuses the link with an attach that has no target and then a detach. RabbitMQ.AMQP.Client 1.6.0 reports the
     // open as done on the attach and checks the link once; when the detach has not been read by then, the open succeeds.
     // Through this proxy every open meets that (20 of 20 before the fix, on Linux); on a direct loopback connection none does.
     // Without the field the check above is skipped silently: a client upgrade that renames it must fail here.
@@ -561,7 +561,7 @@ public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqPublisherFixture 
     }
 
     /// <summary>
-    /// RabbitMQ 4.4 answers a message over its size limit by ending the session, which RabbitMQ.AMQP.Client 1.4.1 shares
+    /// RabbitMQ 4.4 answers a message over its size limit by ending the session, which RabbitMQ.AMQP.Client 1.6.0 shares
     /// between all links of a connection and never replaces. The publisher then replaces the whole connection, once.
     /// </summary>
     [Fact]
@@ -931,8 +931,9 @@ public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqPublisherFixture 
     }
 
     /// <summary>
-    /// A characterization, as RabbitMQ 4.4 answered through RabbitMQ.AMQP.Client 1.4.1 on 2026-11-15: the first message after
-    /// the deletion is released as unroutable (outcome Released, no error), and every later one is rejected with
+    /// A characterization, as RabbitMQ 4.4 answered through RabbitMQ.AMQP.Client 1.4.1 on 2026-11-15 and through 1.6.0 on
+    /// 2026-12-24: the first message after the deletion is released as unroutable (outcome Released, no error), and every
+    /// later one is rejected with
     /// <c>amqp:not-found</c> ("no exchange '...' in vhost '/'"), which is an outage. The link never works again, also when
     /// the exchange is declared again, so the publisher drops it; while the exchange is missing, opening a new one fails.
     /// </summary>
@@ -1148,7 +1149,7 @@ public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqPublisherFixture 
     }
 
     /// <summary>
-    /// RabbitMQ 4.4 detaches the link of a deleted queue with <c>amqp:resource-deleted</c>, and RabbitMQ.AMQP.Client 1.4.1
+    /// RabbitMQ 4.4 detaches the link of a deleted queue with <c>amqp:resource-deleted</c>, and RabbitMQ.AMQP.Client 1.6.0
     /// goes on reporting the sender open: it refuses each later send itself, with the link's old error. That refusal says
     /// nothing about the message, so nothing may be charged, and the link has to be replaced.
     /// </summary>
