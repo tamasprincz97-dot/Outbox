@@ -36,9 +36,20 @@ public abstract class InboxBatchConsumer<T>(IInboxRepository inboxRepository) : 
         await InboxProcessor.ProcessBatchAsync(_inboxRepository, ids, ConsumerId,
             static (state, session, ct) =>
             {
-                // Each new message once, in delivery order.
-                var remaining = new HashSet<Guid>(session.NewMessageIds);
-                var fresh = state.Messages.Where(message => remaining.Remove(message.OutboxMessageId)).ToList();
+                var newIds = session.NewMessageIds;
+                // The new ids come from the group, so as many as messages means no duplicate and no repeat: hand it over as is.
+                if (newIds.Count == state.Messages.Length)
+                    return new ValueTask(state.Consumer.ConsumeMessages(state.Messages, session, ct));
+
+                // Keep the first delivery for each claimed id, with fresh state for every attempt.
+                var remaining = new HashSet<Guid>(newIds);
+                var fresh = new List<T>(newIds.Count);
+                foreach (var message in state.Messages)
+                {
+                    if (remaining.Remove(message.OutboxMessageId))
+                        fresh.Add(message);
+                }
+
                 return new ValueTask(state.Consumer.ConsumeMessages(fresh, session, ct));
             }, (Consumer: this, Messages: messages), context.CancellationToken);
     }

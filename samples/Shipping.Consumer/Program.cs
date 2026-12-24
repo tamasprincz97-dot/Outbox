@@ -20,18 +20,24 @@ builder.Services.AddInboxServices<ShippingDbContext>();
 
 var rabbit = builder.Configuration.GetSection("RabbitMq");
 var orderPlacedInboxBatch = builder.Configuration.GetValue("Samples:OrderPlacedInboxBatch", 1);
-if (orderPlacedInboxBatch is < 1 or > ushort.MaxValue)
-    throw new InvalidOperationException("Samples:OrderPlacedInboxBatch must be between 1 and 65535.");
+const int concurrentInboxBatches = 8;
+// The prefetch is size times 8 groups and must fit RabbitMQ's 16 bits.
+if (orderPlacedInboxBatch is < 1 or > ushort.MaxValue / concurrentInboxBatches)
+    throw new InvalidOperationException(
+        $"Samples:OrderPlacedInboxBatch must be between 1 and {ushort.MaxValue / concurrentInboxBatches}.");
 
 builder.Services.AddMassTransit(bus =>
 {
     if (orderPlacedInboxBatch == 1)
         bus.AddConsumer<OrderPlacedConsumer>();
     else
+        // MassTransit's defaults are a wait of 1 s and one group at a time. It raises the endpoint's prefetch to size times groups.
+        // Groups run at the same time, so the order of messages is lost; the consumer's insert does not depend on it.
         bus.AddConsumer<OrderPlacedBatchConsumer>(consumer => consumer.Options<BatchOptions>(options => options
             .SetMessageLimit(orderPlacedInboxBatch)
             .SetTimeLimit(TimeSpan.FromMilliseconds(10))
-            .SetTimeLimitStart(BatchTimeLimitStart.FromFirst)));
+            .SetTimeLimitStart(BatchTimeLimitStart.FromFirst)
+            .SetConcurrencyLimit(concurrentInboxBatches)));
 
     bus.AddConsumer<OrderCancelledConsumer>();
     bus.AddConsumer<PaymentCapturedConsumer>();
@@ -56,6 +62,7 @@ builder.Services.AddMassTransit(bus =>
                     binding.ExchangeType = "topic";
                     binding.RoutingKey = routingKey;
                 });
+                endpoint.UseMessageRetry(DatabaseOutageRetry.Configure);
                 consumer(endpoint);
             });
         FromOrders(OrderTopology.ShippingOrderPlacedQueue, OrderTopology.OrderPlacedRoutingKey, endpoint =>
@@ -63,17 +70,20 @@ builder.Services.AddMassTransit(bus =>
             if (orderPlacedInboxBatch == 1)
                 endpoint.ConfigureConsumer<OrderPlacedConsumer>(context);
             else
-            {
-                endpoint.PrefetchCount = Math.Max(endpoint.PrefetchCount, orderPlacedInboxBatch);
                 endpoint.ConfigureConsumer<OrderPlacedBatchConsumer>(context);
-            }
         });
         FromOrders(OrderTopology.ShippingOrderCancelledQueue, OrderTopology.OrderCancelledRoutingKey, e => e.ConfigureConsumer<OrderCancelledConsumer>(context));
 
         // MassTransitOutboxPublisher (billing) publishes in MassTransit's envelope to its per-type exchange: default topology.
         cfg.ReceiveEndpoint(PaymentTopology.ShippingPaymentCapturedQueue, endpoint =>
         {
-            endpoint.UseMessageRetry(retry => retry.Interval(10, TimeSpan.FromSeconds(1)));
+            endpoint.UseMessageRetry(DatabaseOutageRetry.Configure);
+            // Waits for the shipment, which may not exist yet. An outage passes through to the retry above.
+            endpoint.UseMessageRetry(retry =>
+            {
+                retry.Interval(10, TimeSpan.FromSeconds(1));
+                retry.Ignore<Exception>(DatabaseOutageRetry.Matches);
+            });
             endpoint.ConfigureConsumer<PaymentCapturedConsumer>(context);
         });
     });

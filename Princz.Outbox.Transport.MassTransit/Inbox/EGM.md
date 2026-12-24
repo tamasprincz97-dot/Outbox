@@ -69,7 +69,8 @@ Batches:
   fails therefore fails its whole batch every time, unless `ConsumeMessages` handles it or the endpoint's retry and
   error queue take the batch. [InboxBatchConsumer.cs:ConsumeMessages]
 - `ConsumeMessages` receives each new message once, in delivery order. Messages that were already processed, and repeats
-  within the batch, are left out. [InboxBatchConsumer.cs:remaining]
+  within the batch, are left out. The first delivery supplies the payload for a repeated id. Each mixed attempt filters
+  into a list sized to the claim count using a private copy of the claimed ids. [InboxBatchConsumer.cs:remaining]
 - `InboxBatchConsumer<T>` needs a repository that can claim groups. Both built-in repositories can. The default
   implementation in `IInboxRepository` throws `NotSupportedException`.
   [Princz.Outbox.Abstractions/Inbox/Repository/IInboxRepository.cs:NotSupportedException]
@@ -110,8 +111,8 @@ Batches:
   `InboxFilter (duplicate)`. [InboxFilter.cs:NotifyConsumed]
 - The filter creates a consume scope for each delivery, or reuses the one on the context, and disposes its handle when
   `Send` ends. [InboxFilter.cs:ConsumeScopeProvider]
-- `InboxProcessor` counts duplicates and records the handler duration.
-  [Princz.Outbox/Inbox/InboxProcessor.cs:InboxHandlerDuration]
+- `InboxProcessor` counts duplicates and processed messages, and records the handler duration and the message age.
+  [Princz.Outbox/Inbox/InboxProcessor.cs:InboxHandlerDuration] [Princz.Outbox/Inbox/InboxProcessor.cs:InboxMessagesProcessed]
 - `InboxProcessor` writes a Debug entry per duplicate to the logger that `InboxConsumer<T>` and `InboxFilter<T>` pass.
   The batch path takes no logger and writes no entry. [Princz.Outbox/Inbox/InboxProcessor.cs:LogInboxDuplicateMessage]
 - The default consumer ids are cached in static state for the lifetime of the process, which keeps the consumer types

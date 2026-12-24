@@ -15,6 +15,31 @@ Changes after the `v0.1.1` tag (`aadb59a`).
     add. The exception's `Entries` list is empty, and EF command interceptors and logging do not see the insert.
   - The context's data source must not use multiplexing, because the insert is prepared explicitly, and the unit's transaction must
     expose its `NpgsqlTransaction`, as EF's own do.
+- Changed (allocations): fewer bytes on five paths. All figures are allocated bytes from deterministic test programs; no timing is
+  claimed. Tests: `PublisherBoxAllocationTests`, `InboxProcessingTests`, `NpgsqlBatchWriteBufferTests`, `OutboxDispatcherAllocationTests`.
+  - The MassTransit and Wolverine publishers take the state of a suspended publish from the library's process-wide pool: up to
+    245 B and 266 B less per message with 16 publishes in flight whose sends complete on another thread. Through the dispatcher
+    with four completing threads, MassTransit saved about 120 to 170 B.
+  - `InboxBatchConsumer` passes a group in which every message is new to `ConsumeMessages` as delivered, without a set and a
+    filtered list: 888 B less per group of 16.
+  - The Npgsql group claim uses the pooled async builder: 224 B less per group. Behaviour change: await the value of
+    `NpgsqlInbox.TryClaimManyAsync` exactly once, as already needed for `TryClaimAsync`. Awaiting it twice, or reading it with a
+    blocking call before it completes, throws.
+  - The dispatcher parses a traceparent that neighbouring rows share once: 115 B less per row with five rows per traceparent,
+    nothing when all differ. Every row still gets its own link.
+  - The Batch writer keeps its buffer after a unit of up to 2,048 messages, trimmed to 1,024 inserts, instead of building every
+    insert again: 1,049 B less per message in units of 2,000, from the second commit on.
+- Added (inbox metrics): two instruments on the `Princz.Outbox` meter. Tests: `InboxMetricsTests`.
+  - `inbox.messages_processed` (counter) counts the new messages of each inbox attempt that started its handler, failed
+    attempts included. Divided by the count of `inbox.handler_duration` it gives the mean group size.
+  - `inbox.message_age_at_handler` (histogram, seconds) records, per new message, the time from the time in its id to just
+    before its handler: an upper bound for the end-to-end time, apart from the offset between the two hosts' clocks.
+  - Neither allocates per message, and the age reads no clock while nobody listens to it. `docs/monitoring.md` has a table of
+    which metric shows which limit.
+- Changed (metrics, may need a dashboard change): `outbox.message_age_at_publish` now advises bucket limits from 0.005 to
+  1800 s. OpenTelemetry's default limits put every age up to 5 s into one bucket, so a 100 ms target could not be read. The
+  OpenTelemetry .NET SDK honours the advice from version 1.10. Queries and alerts that name a former limit, such as `le="25"`,
+  must be changed, and ages above 1800 s share the last bucket. See `docs/monitoring.md`.
 - Changed (EF Core unit of work): `EFCoreOutboxUnitOfWork.CommitAsync` turns off EF Core's automatic savepoint for its own
   save, as the EF inbox already does. The savepoint took two of the commit's round trips and protected nothing, because a
   failed save ends the unit and rolls its transaction back. Measured on one WSL host over loopback with one 512 B event: p50

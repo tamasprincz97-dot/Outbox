@@ -813,6 +813,67 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         Assert.Single(await context.OutboxMessages.ToListAsync());
     }
 
+    /// <summary>
+    /// Documents the price of CommitWithInsert: COMMIT travels with the insert, so a connection lost while the insert waits
+    /// for a lock leaves the server holding both. The caller sees a failure, and the row still commits once the lock goes.
+    /// A retry of the caller would save it twice. The connection is cut by a proxy and not by pg_terminate_backend, which
+    /// would roll the transaction back.
+    /// </summary>
+    [Theory]
+    [InlineData("v1-onetrip")]
+    [InlineData("array-onetrip")]
+    public async Task OneTrip_ConnectionLostDuringBlockedInsert_CallerFailsButTheRowCommits(string writer)
+    {
+        await ResetAsync();
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        var server = new NpgsqlConnectionStringBuilder(TestDbContextFactory.ConnectionString);
+        await using var proxy = PausableTcpProxy.Start(server.Host!, server.Port);
+        var throughProxy = new NpgsqlConnectionStringBuilder(TestDbContextFactory.ConnectionString)
+        {
+            Host = "127.0.0.1", Port = proxy.Port, MaxPoolSize = 1,
+        };
+        // One connection, warmed first, so the insert is prepared and the blocked save sends insert and COMMIT together.
+        await using var writers = NpgsqlDataSource.Create(throughProxy.ConnectionString);
+        await using (var warm = await CreateAsync(writer, writers))
+        {
+            warm.AddOutboxMessage(Message(0));
+            await warm.CommitAsync();
+        }
+        await using var blocker = await source.OpenConnectionAsync();
+        await using var blockTransaction = await blocker.BeginTransactionAsync();
+        await using (var command = new NpgsqlCommand($"LOCK TABLE {Tables.FirstInsert} IN ACCESS EXCLUSIVE MODE", blocker, blockTransaction))
+            await command.ExecuteNonQueryAsync();
+        await using var unit = await CreateAsync(writer, writers);
+        var lost = Message(1);
+        unit.AddOutboxMessage(lost);
+        var commit = unit.CommitAsync().AsTask();
+        var waiting = false;
+        for (var attempt = 0; attempt < 500 && !waiting; attempt++)
+        {
+            await using var inspect = source.CreateCommand("""
+                SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
+                    AND wait_event_type = 'Lock' AND pid <> pg_backend_pid())
+                """);
+            waiting = (bool)(await inspect.ExecuteScalarAsync())!;
+            if (!waiting) await Task.Delay(10);
+        }
+        Assert.True(waiting, "The insert did not reach the lock.");
+
+        await proxy.DisposeAsync();
+        await Assert.ThrowsAnyAsync<NpgsqlException>(() => commit);
+        await blockTransaction.RollbackAsync();
+
+        await using var saved = source.CreateCommand($"SELECT count(*) FROM {Tables.State} WHERE id = $1");
+        saved.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = lost.OutboxMessageId });
+        var count = 0L;
+        for (var attempt = 0; attempt < 500 && count == 0; attempt++)
+        {
+            count = (long)(await saved.ExecuteScalarAsync())!;
+            if (count == 0) await Task.Delay(10);
+        }
+        Assert.Equal(1L, count);
+    }
+
     [Fact]
     public async Task OneTrip_ArrayWriter_SavesOnlyOnSuccess_AndLeavesRowsUnowned()
     {

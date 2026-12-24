@@ -1,0 +1,22 @@
+# Diagnostic override, loaded after compose.tmpfs.yml: every WAL sync of the in-memory server sleeps for a fixed time, so a
+# commit pays a known sync cost and nothing that a real disk adds. Linux on x86-64 only. Build the library first:
+#
+#   bash benchmarks/build-syncdelay.sh 1000 "$PWD/artifacts/syncdelay-1000.so"
+#   SYNC_DELAY_SO=$PWD/artifacts/syncdelay-1000.so PG_TRACK_WAL_IO_TIMING=on docker compose -f benchmarks/compose.yml \
+#       -f benchmarks/compose.tmpfs.yml -f benchmarks/compose.syncdelay.yml up -d --force-recreate --wait pg
+#
+# Without compose.tmpfs.yml the data files would sit on the real disk, whose fsync() costs are not replaced. A run on this
+# server ranks options for a disk with that sync time and unlimited bandwidth; it is a diagnostic, never a result.
+# LD_PRELOAD also reaches initdb and every command that `docker exec` starts in the container, which is harmless.
+services:
+  pg:
+    volumes:
+      # Long form: a missing library stops Compose instead of becoming an empty directory and a server without the delay.
+      - type: bind
+        source: ${SYNC_DELAY_SO:?Set SYNC_DELAY_SO to the absolute path of a library from build-syncdelay.sh}
+        target: /syncdelay.so
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      LD_PRELOAD: /syncdelay.so

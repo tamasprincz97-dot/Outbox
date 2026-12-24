@@ -30,6 +30,9 @@ in the namespace `Princz.Outbox.Transport.MassTransit`.
   [MassTransitOutboxPublisher.cs:CorrelationId]
 - `Published` is returned only after the awaited `Publish` call completes. The class catches no exceptions, and the
   caller's token is passed to the call. [MassTransitOutboxPublisher.cs:Publish]
+- `PublishAsync` uses the library's shared-pool builder, so its result must be read once, and not between completion and
+  the run of a registered continuation, as the dispatcher does. [MassTransitOutboxPublisher.cs:SharedPoolValueTaskMethodBuilder]
+  [Princz.Outbox/Threading/EGM.md]
 - This publisher never reports `Interrupted` and uses the default `PublishAloneAsync`. If one message closes a
   shared bus channel, each affected in-flight publish that throws a non-cancellation exception is charged as
   `Failed`, including messages that did not cause the failure. [MassTransitOutboxPublisher.cs:PublishAsync]

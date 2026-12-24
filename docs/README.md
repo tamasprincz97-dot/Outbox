@@ -12,7 +12,7 @@ Princz.Outbox writes messages to PostgreSQL in the same transaction as your busi
 ## Integrate and operate
 
 - [Integration recipes](integrations.md) covers EF Core and Npgsql writers, a standalone dispatcher, MassTransit and Wolverine, and inbox consumers.
-- [Production checklist](../README.md#production-checklist) lists connections, timeouts, vacuum and retention.
+- [Production checklist](../README.md#production-checklist) lists connections, timeouts, vacuum, retention and WAL size.
 - [Storage layouts and partitioning](storage-layouts.md) covers the tables, indexes and retention.
 - [Monitoring and troubleshooting](monitoring.md) covers the library's telemetry and PostgreSQL diagnostics.
 

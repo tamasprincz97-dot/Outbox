@@ -23,7 +23,10 @@ internal sealed class NpgsqlBatchWriteBuffer(OutboxLayoutSql sql) : IPooledReset
     // The inserts the last Bind filled, set before its loop so a bind that fails midway is still cleared in full.
     private int _bound;
 
-    /// <summary>Beyond this many cached inserts the buffer is not kept.</summary>
+    /// <summary>
+    /// The most cached inserts the buffer keeps; a larger unit's extra inserts are dropped when it goes back to its pool, and
+    /// a buffer that served more than twice this many is not kept.
+    /// </summary>
     private const int MaxRetained = 1024;
 
     [StructLayout(LayoutKind.Auto)]
@@ -99,7 +102,13 @@ internal sealed class NpgsqlBatchWriteBuffer(OutboxLayoutSql sql) : IPooledReset
             insert.TraceParent.TypedValue = null;
         }
         _bound = 0;
-        return _inserts.Count <= MaxRetained;
+        // Trimmed rather than dropped, so a larger unit builds only the inserts beyond these. Neither a batch command nor a
+        // parameter holds anything to dispose.
+        var count = _inserts.Count;
+        if (count > MaxRetained) _inserts.RemoveRange(MaxRetained, count - MaxRetained);
+        // The insert list and the batch's own command list keep arrays sized for the largest unit, so a buffer that served
+        // more than twice the kept size is dropped.
+        return count <= 2 * MaxRetained;
     }
 
     public void Dispose()

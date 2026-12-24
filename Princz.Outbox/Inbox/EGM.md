@@ -74,6 +74,14 @@ package wraps the processor in consumer base classes and a consume filter.
   claim, so an attempt that is retried can count them again. [InboxProcessor.cs:InboxDuplicatesDetected]
 - The histogram `inbox.handler_duration` records the handler and the commit of each attempt that claimed a marker, also
   when the attempt fails. A group records one value. [InboxProcessor.cs:InboxHandlerDuration]
+- The counter `inbox.messages_processed` adds the new messages of the same attempts, also when nobody listens to the
+  duration: 1 for a delivery, the count of new ids for a group. [InboxProcessor.cs:InboxMessagesProcessed]
+- While something listens to `inbox.message_age_at_handler`, each new message records, just before the handler, the
+  system clock minus the time in its id, in seconds and at least 0. A repeated id of a group records once. Ids before
+  `OutboxMessageIds.MinTimestamp` or more than a minute ahead record nothing. Without a listener the clock is not read.
+  An all-new group walks the input array. A mixed group walks the distinct claimed ids, using the built-in repositories'
+  `HashSet<Guid>` enumerator without boxing. Other repositories may allocate an enumerator once per mixed attempt.
+  [InboxProcessor.cs:RecordAgeAtHandler] [InboxProcessor.cs:RecordAgesAtHandler]
 - `ProcessAsync` opens a log scope with the message id and logs a duplicate at Debug level. The batch method logs
   nothing. [InboxProcessor.cs:BeginMessageScope] [InboxProcessor.cs:LogInboxDuplicateMessage]
 - `InboxConsumerId.Of` caches every consumer type in a static dictionary that is never cleared, so a type from a

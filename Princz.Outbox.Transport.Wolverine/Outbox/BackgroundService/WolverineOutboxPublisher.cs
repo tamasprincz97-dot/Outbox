@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Text;
+using Princz.Outbox.Threading;
 using Wolverine;
 
 namespace Princz.Outbox.Transport.Wolverine;
@@ -19,7 +20,7 @@ public sealed class WolverineOutboxPublisher : IOutboxPublisher
     /// <summary>
     /// Waits for the endpoint to confirm the send. Cancellation ends the wait, while Wolverine may still finish the send.
     /// </summary>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder<>))]
     public async ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();

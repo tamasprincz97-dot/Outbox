@@ -12,33 +12,15 @@ set -euo pipefail
 mode=${1:-arms}
 name=outbox-e21-$$
 tmp=$(mktemp)
-trap 'docker rm -fv "$name" >/dev/null 2>&1 || true; rm -f "$tmp" "$tmp.wal" "$tmp.disk" "$tmp.tx" "$tmp.o" "$tmp.so"' EXIT
+trap 'docker rm -fv "$name" >/dev/null 2>&1 || true; rm -f "$tmp" "$tmp.wal" "$tmp.disk" "$tmp.tx" "$tmp.so"' EXIT
 extra=(); storage=()
 case $mode in
     series) seconds=${2:-40}; checkpoint=${3:-0}; extra=("${@:4}") ;;
     arms) seconds=${2:-3}; rounds=${3:-3} ;;
     fixed | lz4)
         seconds=${3:-3}; rounds=${4:-$([ "$mode" = lz4 ] && echo 5 || echo 3)}
-        # fdatasync() that sleeps for NS nanoseconds, continues after a signal, and reports success. PostgreSQL syncs its
-        # WAL with it. Data files use fsync(), which costs nothing in memory. Assembly, because `as` and `ld` are enough.
-        as --defsym NS=$((${2:-1000} * 1000)) -o "$tmp.o" <<'ASM'
-        .globl fdatasync
-        .type fdatasync, @function
-fdatasync:
-        push $NS
-        push $0
-1:      mov $35, %eax           # nanosleep(rsp, rsp): the kernel writes the rest of the time back
-        mov %rsp, %rdi
-        mov %rsp, %rsi
-        syscall
-        cmp $-4, %rax           # EINTR
-        je 1b
-        add $16, %rsp
-        xor %eax, %eax
-        ret
-        .section .note.GNU-stack, "", @progbits
-ASM
-        ld -shared -o "$tmp.so" "$tmp.o"; chmod 644 "$tmp.so"
+        # Every WAL sync sleeps for the given time; data files use fsync(), which costs nothing in memory.
+        bash "$(dirname "$0")/../../build-syncdelay.sh" "${2:-1000}" "$tmp.so"
         storage=(--tmpfs /var/lib/postgresql/data:size=6g -v "$tmp.so:/delay.so:ro" -e LD_PRELOAD=/delay.so) ;;
     *) echo "unknown mode $mode" >&2; exit 2 ;;
 esac

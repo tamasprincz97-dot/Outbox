@@ -321,6 +321,42 @@ Known limit: a variant whose gain is fewer commits or fewer WAL syncs, such as c
 
 Not yet tested, with `-SharedServer`: whether the 12 GB tmpfs holds a whole phase between recreates (`Tuning` runs 48 arms on one server). Each run drops its database, so the guard is the WAL limit: at 6,000 events/s about 60 MB/s of WAL means a checkpoint about every minute, cheap on tmpfs, and WAL of 4 to 5 GB plus one run's rows (about 3 GB) stays under 75 % of 12 GB. The `df` check runs only between phases and stops the next phase; it does not guard against a phase overflowing. Also not yet tested: whether PostgreSQL's 14 GB, RabbitMQ's 6 GB and Kafka fit the 31 GB VM together, which the memory check guards.
 
+### A server with a fixed sync cost (idea 17)
+
+The tmpfs server makes a WAL sync free, so it hides any gain from fewer syncs. `benchmarks/compose.syncdelay.yml`, loaded after `compose.tmpfs.yml`, gives every WAL sync a fixed cost instead. It preloads a small library that replaces `fdatasync()` with a sleep. `benchmarks/build-syncdelay.sh <microseconds> <output.so>` builds it with `as` and `ld`; E21 uses the same script. Linux on x86-64 only.
+
+This runs the control of the [ideas page](../../docs/performance/performance-ideas-2026-12-22.md#17-a-test-server-with-a-fixed-sync-cost) for five rounds with a sleep of 1,000 µs, about 12 minutes. Start it in the repository root of the Linux host.
+
+```powershell
+bash benchmarks/build-syncdelay.sh 1000 "$PWD/artifacts/syncdelay-1000.so"
+$env:SYNC_DELAY_SO = "$PWD/artifacts/syncdelay-1000.so"   # an absolute path; Compose refuses the file without it
+$env:DOTNET_gcServer = '1'
+$env:PG_TRACK_WAL_IO_TIMING = 'on'
+$compose = '-f', "$PWD/benchmarks/compose.yml", '-f', "$PWD/benchmarks/compose.tmpfs.yml", '-f', "$PWD/benchmarks/compose.syncdelay.yml"
+$fresh = {
+    docker compose @compose up -d --force-recreate --wait pg
+    do { Start-Sleep 1; docker exec outbox-comparisons-pg pg_isready -h 127.0.0.1 } while ($LASTEXITCODE)
+    docker exec outbox-comparisons-pg vacuumdb -U postgres --all --analyze-only --quiet
+    docker exec outbox-comparisons-pg psql -U postgres -c CHECKPOINT
+    Start-Sleep 2
+}
+& $fresh
+./benchmarks/Outbox.EndToEnd/run-matrix.ps1 -Profile RabbitBatching -OfferedRate 3000 -InboxWorkers 8 -InboxCap 4 -DispatcherBatches 4 -ProducerBatch 5 -WindowSeconds 60 -P99BudgetMs 100 -Rounds 5 -BeforeEachCase $fresh -InMemoryDiagnostic
+docker compose -f benchmarks/compose.yml up -d --force-recreate --wait pg   # back to the ordinary server
+```
+
+The decision is the gap between the highest and the lowest `producerTransactionMeanMs` of the five rounds; the ideas page gives the thresholds.
+
+Check the sync time before you use the numbers: `pg_stat_wal` should show `wal_sync_time / wal_sync` a little above the set time. On 2026-12-23 a sleep of 1,000 µs gave 1.13 ms per sync on a busy host, and `pg_test_fsync` reported 1,179 µs per `fdatasync`; without the library both were near zero.
+
+Limits:
+
+- The rows of `summary.csv` carry `executionEvidence = in-memory-diagnostic`; nothing in them records the sleep. Name the sleep in the result.
+- Only `fdatasync()` sleeps. With `wal_sync_method` set to `open_datasync` or `fsync` there is no delay. Data files use `fsync()`, which stays free in memory.
+- It ranks options for a disk with that sync time and unlimited bandwidth. It does not show how a real disk stalls, how its sync time varies or what a checkpoint costs on it.
+- The sleep is a minimum: the kernel adds its timer slack, and more on a busy host.
+- `LD_PRELOAD` reaches every process in the container, `initdb` and `docker exec` commands included. Only their `fdatasync()` calls change.
+
 ### Statements, producer transactions and dispatcher batch sizes
 
 Every run creates `pg_stat_statements` in its own database right after creating it (the library is already in `shared_preload_libraries`), resets that database's entries at the start of the measured window and reads them after the PostgreSQL counters at its end, all through the run's own connections. With `--output`, the result is a `*.statements.csv` file beside the run's JSON: `queryId`, `query`, `calls`, `rows`, `totalExecMs` and `meanExecMs` per statement, quoted as RFC 4180 describes (the query text keeps its commas, quotes and line breaks). The harness's own reconciliation and counter queries after the load are in the file too. After writing the file the run resets its database's entries again, because the view keeps a fixed number of entries across runs; when that reset fails, `statementsNote` says so and the file stays. When the extension cannot be created or reset, for example under a connection string without superuser rights, the run goes on without the file and the report's `statementsNote` says why. The view also keeps the entries of dropped databases across server restarts, because `pg_stat_statements.save` is on by default; `run-quiet-session.ps1` therefore clears the whole view once, right after starting the services.
@@ -331,8 +367,11 @@ The report also carries:
 | --- | --- |
 | `producerTransactionMs`, `producerTransactionMeanMs` | Percentiles and mean of the producer transaction time, from opening the unit of work to its commit, with one sample per transaction. Admitted events are grouped by their insert start and commit time; the last transaction of the measured cohort may be partial. |
 | `dispatchBatchSizes` | Rows per claimed dispatcher batch inside the measured window, which ends once every admitted message settled, before the replay probes: `batches`, `rows`, `meanRows` and a `histogram` of `size` and `count`. It listens to the `outbox.messages_acquired` counter and locks its histogram during each enabled callback. Compare runs with the same instrumentation. That counter skips empty claims, so idle polls do not appear, and it also counts claims of the retry lane. |
+| `inboxMetrics` | The library's inbox instruments over the same window: `attempts` (values of `inbox.handler_duration`, one per attempt that started its handler, failed ones included), `messagesProcessed` (`inbox.messages_processed`) and `meanGroup` (their quotient, which equals `inboxMeanGroup` when no delivery was a duplicate and every claim succeeded). It locks during each callback. `inbox.message_age_at_handler` is not reported: the harness makes every message id before the run, so that age would grow with the run's length and say nothing about the delay. |
 
-`summary.csv` and `session-arms.csv` add `producerTransactionMeanMs`, `producerTransactionP99Ms`, `meanDispatchBatchSize` and `offerToCommitP99Ms` (the p99 of `scheduledToProducerCommitMs`, from the scheduled offer to the producer commit). The cells stay empty when the report lacks the field: on burst arms for `offerToCommitP99Ms`, and for any field missing from an older report. `session-arms.csv` also records `pgVariant`, the server the run used: `ordinary`, `tmpfs` or `bigbuffers`. `seq` orders arms across the session. `startedUtc` is recorded before per-arm setup, so a failed recreate still has a sequence number and a start timestamp. Matrix times come from the `manifest.json` beside each `summary.csv`. Other arms record completion when the harness process returns, so a setup failure can leave `completedUtc` empty. Benchmark window durations come from the per-arm reports.
+`summary.csv` and `session-arms.csv` add `producerTransactionMeanMs`, `producerTransactionP99Ms`, `meanDispatchBatchSize` and `offerToCommitP99Ms` (the p99 of `scheduledToProducerCommitMs`, from the scheduled offer to the producer commit). The cells stay empty when the report lacks the field: on burst arms for `offerToCommitP99Ms`, and for any field missing from an older report. `summary.csv` also has `firstHandlerSecondP99LowerQuartileMs` and, on paced arms, `slowSeconds` (below), from the report's `stall` section. `session-arms.csv` also records `pgVariant`, the server the run used: `ordinary`, `tmpfs` or `bigbuffers`. `seq` orders arms across the session. `startedUtc` is recorded before per-arm setup, so a failed recreate still has a sequence number and a start timestamp. Matrix times come from the `manifest.json` beside each `summary.csv`. Other arms record completion when the harness process returns, so a setup failure can leave `completedUtc` empty. Benchmark window durations come from the per-arm reports.
+
+`firstHandlerSecondP99LowerQuartileMs` is the lower quartile, by nearest rank, of the per-second commit-to-entry p99 in the report's `stall.timeline`. On the disk host, which has slow stretches of about 30 s, it is steadier than the p99 over all messages. It was chosen after seeing the session of 2026-12-07, and the session of 2026-12-09 confirmed it (`benchmarks/Experiments/e23-rule-check`). There a constant gain of 5 ms, taken off recorded rounds of one arm rather than measured between two real arms, made that arm lower in at least 4 of 5 rounds in 100% of draws from the 41 equal rounds of 2026-12-07 and in 85% from the 12 equal rounds of 2026-12-09 at 1,500 events/s; the p99 over all messages was lower in 38% and 48%. At no gain the 4-of-5 rule raises a false alarm in 6 of 32 orderings, about 19%, for any figure. The figure describes only the seconds in which the disk was healthy, an arm that writes more may cause the slow state, and with most seconds slow it describes the slow state too. An arm therefore wins on it only if it is lower in at least 4 of 5 rounds, its overall p99 (`firstHandlerP99Ms`) and its number of slow seconds (`slowSeconds`) are not higher at the median of the rounds, and in total no more offers are dropped. That whole rule found the same 5 ms gain in only 28% and 35% of draws, and about as often at 10 ms, because a gain in this figure does not change the slow seconds or the drops; at no gain it passed in 8% and 11%. So "no win" does not mean "no gain". A slow second is a second of the timeline whose scheduled-to-commit p99 is above `stall.stallP99BudgetMs` (`--stall-p99-ms`, default 25; reports older than that option have no budget, and 25 is used for them); the equal rounds of 2026-12-07 had 3 to 45 of them. Only the phases that run through `run-matrix.ps1` (Ladder, Dispatch, Topology, Tuning, DispatchCheck and Readiness) write `summary.csv`. `session-arms.csv` does not carry these columns, so for Producer, DiskProof, InboxGroups, Kafka and MemoryLadder arms take them from the raw reports with `figures()` in `benchmarks/Experiments/e23-rule-check/check.py`.
 
 ## Run a single arm
 

@@ -231,6 +231,7 @@ internal static partial class Program
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         using var dispatchTrace = settings.DispatchTraceEvery > 0 ? new DispatchTrace(settings.DispatchTraceEvery) : null;
         using var batchSizes = new DispatchBatchSizes();
+        using var inboxMetrics = new InboxMetrics();
         var statementsNote = database.StatementsNote;
         await host.StartAsync(stop.Token);
         var receiver = receive(host.Services, stop.Token);
@@ -270,6 +271,7 @@ internal static partial class Program
             sampler?.Start();
             dispatchTrace?.Start();
             batchSizes.Start();
+            inboxMetrics.Start();
             var measured = ProduceMeasuredAsync(producer, workload, settings, startedAt, stop.Token);
             await WaitOrThrowAsync(measured, receiver, stop);
             // ProduceMeasuredAsync has taken the load and drain boundaries (review finding 4). Everything from here is
@@ -277,6 +279,7 @@ internal static partial class Program
             producerRun = await measured;
             sampler?.Stop();
             batchSizes.Stop();
+            inboxMetrics.Stop();
             await CheckDatabaseAsync(source, workload.All.Where(static row => row.ProducerCommitAt != 0).ToArray(),
                 settings, stop.Token);
             // The window's end before the scopes were split, kept for the reports' ...IncludingVerification values.
@@ -292,6 +295,7 @@ internal static partial class Program
             // Repeats the stops above for a run that failed before them.
             sampler?.Stop();
             batchSizes.Stop();
+            inboxMetrics.Stop();
             await stop.CancelAsync();
             try { await receiver; }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
@@ -318,7 +322,7 @@ internal static partial class Program
         var producerDiagnostics = sampler is null ? null : await sampler.WriteAsync(workload, startedAt, settings.Output!, ct);
         await WriteReportAsync(workload, settings, resourceName, startedAt, producerRun, database.DispatchSynchronousCommit,
             dispatchTrace?.Capture(startedAt), disk, new ScopeBoundary(startedAt, afterWarmup),
-            afterDatabaseCheck, verificationEnd, batchSizes.Capture(), statementsNote, producerDiagnostics, ct);
+            afterDatabaseCheck, verificationEnd, batchSizes.Capture(), inboxMetrics.Capture(), statementsNote, producerDiagnostics, ct);
     }
 
     private const string RunDatabaseOid = "(SELECT oid FROM pg_database WHERE datname = current_database())";

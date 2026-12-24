@@ -135,4 +135,61 @@ internal static partial class Program
 
         public void Dispose() => _listener?.Dispose();
     }
+
+    private sealed record InboxMetricsCapture(long Attempts, long MessagesProcessed, double? MeanGroup);
+
+    // The library's inbox counts, as an operator would read them: inbox.handler_duration has one value per attempt that
+    // started the handler, inbox.messages_processed counts their new messages. inbox.message_age_at_handler is left out:
+    // the workload makes every id before the run, so the age would measure the time since then, not a delay.
+    private sealed class InboxMetrics : IDisposable
+    {
+        private readonly Lock _lock = new();
+        private MeterListener? _listener;
+        private bool _recording;
+        private long _attempts;
+        private long _messages;
+
+        public void Start()
+        {
+            lock (_lock) _recording = true;
+            _listener = new MeterListener
+            {
+                InstrumentPublished = static (instrument, listener) =>
+                {
+                    if (instrument.Meter.Name == OutboxInstrumentation.MeterName
+                        && instrument.Name is "inbox.handler_duration" or "inbox.messages_processed")
+                        listener.EnableMeasurementEvents(instrument);
+                }
+            };
+            // Several consumers record at once.
+            _listener.SetMeasurementEventCallback<long>((_, messages, _, _) =>
+            {
+                lock (_lock)
+                {
+                    if (_recording) _messages += messages;
+                }
+            });
+            _listener.SetMeasurementEventCallback<double>((_, _, _, _) =>
+            {
+                lock (_lock)
+                {
+                    if (_recording) _attempts++;
+                }
+            });
+            _listener.Start();
+        }
+
+        public void Stop()
+        {
+            lock (_lock) _recording = false;
+        }
+
+        public InboxMetricsCapture Capture()
+        {
+            lock (_lock)
+                return new InboxMetricsCapture(_attempts, _messages, _attempts > 0 ? (double)_messages / _attempts : null);
+        }
+
+        public void Dispose() => _listener?.Dispose();
+    }
 }

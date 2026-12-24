@@ -12,12 +12,26 @@ Everything here is optional. The library never calls an extension, and the queri
 - `outbox.publisher_outages` (counter): dispatch attempts that found the broker unavailable and spent no retry. While it rises the broker is unreachable and dispatch waits up to 30 seconds between attempts.
 - `outbox.publish_duration` (histogram, milliseconds): the time one batch spent publishing, including messages it had to publish again alone.
 - `outbox.message_age_at_publish` (histogram, seconds): from enqueue (the time in the id) to the saved completion, per message. It includes the producer's clock offset, at most `MaxIdClockSkew`.
+- `inbox.messages_processed` (counter): the new messages of each inbox attempt that started its handler, failed attempts included: one per delivery, the new ids of a group. Divided by the count of `inbox.handler_duration`, which records one value per such attempt, it gives the mean group size. Duplicates are counted in `inbox.duplicates_detected` instead.
+- `inbox.message_age_at_handler` (histogram, seconds): from the time in the message id to just before its handler starts, one value per new message, also in a group. It includes the producer's transaction and the time on the broker, so it is an upper bound for the end-to-end time, apart from the offset between the producer's and the consumer's clocks. Ids whose time is before 2020 or more than a minute ahead record nothing; an id up to a minute ahead records 0. Almost all random ids (UUIDv4) from other systems are skipped this way, but about 0.08% of them fall between 2020 and now and record a meaningless age of up to several years, which distorts the sum and the mean: read percentiles when consumers receive such ids. Recorded only while something listens to it.
+- Bucket limits of the two age histograms: both advise the limits 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300 and 1800 seconds, so a 100 ms target can be read; OpenTelemetry's default limits (0, 5, 10, 25 and so on) would put every age up to 5 s into one bucket. The OpenTelemetry .NET SDK honours this advice from version 1.10; a view that sets its own bucket limits or another aggregation replaces it, a view that only renames the metric or limits its tags keeps these limits, and collectors that ignore advice keep their defaults. Existing charts of `outbox.message_age_at_publish` change with the new buckets, and each series gets about one more bucket. Queries and alerts that name a former limit, such as `le="25"`, must be changed, and ages above 1800 s now share the last bucket (the defaults went up to 10,000 s); for long outages use `outbox.oldest_pending_age`. The histograms in milliseconds keep the defaults.
 - `outbox.messages_purged` (counter, tagged `kind` = processed, failed or inbox): what retention removed. Flat while the tables grow means cleanup has stalled.
 - Processed counts come from these counters, not the tables: under `OutboxCompletion.DeleteMessage` (opt-in since 0.1.1) no processed row exists, and `outbox.messages_purged` with `kind` = processed stays at zero.
 - Tracing: with a listener on the `Princz.Outbox` ActivitySource, each batch is one `outbox.dispatch` span linking the traceparents stored with its messages. Messages enqueued under a recorded Activity carry its traceparent to the broker (`traceparent` header).
 - `outbox.partition.headroom` (gauge, seconds; partitioned tables only, reported by processes that maintain partitions): time until inserts run past the newest partition. Alert when it falls below one partition Interval; inserts fail with 23514 when it reaches 0. The startup check and cleanup also log it (Critical / Error).
 - Health checks: `Princz.Outbox.Diagnostics.HealthChecks` turns the oldest pending age, the fresh lane's broker outage and the time since the last fresh batch into `outbox-backlog`, `outbox-broker` and `outbox-worker` (liveness) checks, read from `OutboxDispatchState` without a query ([guide](guide.md#health-checks)).
 - Logs for broker outages, recoveries, failed drains and cleanup runs (with partitions created and dropped). A failed publish logs the full exception; the row's `error` keeps only `"{type}: {message}"`, at most 2048 characters.
+
+Which metric shows which limit:
+
+| Limit | Metric | What it shows |
+|---|---|---|
+| Dispatch falls behind the writers | `outbox.messages_enqueued` against `outbox.messages_published`, `outbox.oldest_pending_age` | A widening gap, an age that keeps growing |
+| Publish to the broker | `outbox.publish_duration`, `outbox.publisher_outages` | Slow batches, an unreachable broker |
+| Producer to publish | `outbox.message_age_at_publish` | Time from the id to the saved completion |
+| Small inbox groups (each costs a commit) | `inbox.messages_processed` / count of `inbox.handler_duration` | Mean group size; near 1 means a commit per message |
+| Inbox handler and commit | `inbox.handler_duration` | Time per attempt, also for failed ones |
+| Producer to consumer | `inbox.message_age_at_handler` | Upper bound of the end-to-end time, apart from the clock offset; rising while `outbox.message_age_at_publish` stays flat means the consumers fall behind |
 
 ### Partitioned tables
 

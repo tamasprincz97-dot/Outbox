@@ -1,0 +1,374 @@
+using System.Collections.ObjectModel;
+using System.Data.Common;
+using System.Diagnostics.Metrics;
+using Microsoft.Extensions.Logging.Abstractions;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace Princz.Outbox.Test.TestCases;
+
+/// <summary>
+/// The consumer-side instruments, on a repository in memory: <c>inbox.messages_processed</c> counts the new messages of each
+/// attempt that started the handler, <c>inbox.message_age_at_handler</c> records one age per new message.
+/// </summary>
+public class InboxMetricsTests(ITestOutputHelper output)
+{
+    private const string Processed = "inbox.messages_processed";
+    private const string Age = "inbox.message_age_at_handler";
+    private const string Duration = "inbox.handler_duration";
+
+    private static readonly Func<int, IInboxProcessingSession, CancellationToken, ValueTask> Succeed = static (_, _, _) => ValueTask.CompletedTask;
+    private static readonly Func<int, IInboxBatchProcessingSession, CancellationToken, ValueTask> SucceedGroup = static (_, _, _) => ValueTask.CompletedTask;
+
+    private static Guid MadeSecondsAgo(double seconds) => OutboxMessageIds.New(DateTimeOffset.UtcNow.AddSeconds(-seconds));
+
+    [Fact]
+    public async Task ProcessAsync_Success_CountsOne_AndRecordsTheAgeFromTheId()
+    {
+        using var metrics = new InboxMeasurements(Processed, Age);
+        var repository = new FakeRepository();
+
+        await metrics.RecordAsync(() => InboxProcessor.ProcessAsync(repository, MadeSecondsAgo(5), 1, Succeed, 0, NullLogger.Instance));
+
+        Assert.Equal(new double[] { 1 }, metrics.Values(Processed));
+        Assert.InRange(Assert.Single(metrics.Values(Age)), 5, 60);
+    }
+
+    // The age is taken before the handler runs, not after it or the commit.
+    [Fact]
+    public async Task Age_IsRecordedBeforeTheHandler_SingleAndGroup()
+    {
+        var repository = new FakeRepository();
+        using var metrics = new InboxMeasurements(Age);
+
+        await metrics.RecordAsync(() => InboxProcessor.ProcessAsync(repository, MadeSecondsAgo(5), 1,
+            static (m, _, _) => { Assert.Single(m.Values(Age)); return ValueTask.CompletedTask; }, metrics, NullLogger.Instance));
+        await metrics.RecordAsync(() => InboxProcessor.ProcessBatchAsync(repository, [MadeSecondsAgo(5), MadeSecondsAgo(5)], 1,
+            static (m, _, _) => { Assert.Equal(3, m.Values(Age).Length); return ValueTask.CompletedTask; }, metrics));
+    }
+
+    [Fact]
+    public async Task ProcessAsync_FailingHandler_And_FailedCommit_AreCounted_WithTheirAges()
+    {
+        using var metrics = new InboxMeasurements(Processed, Age);
+        var repository = new FakeRepository();
+
+        await metrics.RecordAsync(() => Assert.ThrowsAsync<InvalidOperationException>(() => InboxProcessor.ProcessAsync(repository,
+            MadeSecondsAgo(5), 1, static (_, _, _) => throw new InvalidOperationException("handler failed"), 0, NullLogger.Instance).AsTask()));
+        repository.FailCommit = true;
+        await metrics.RecordAsync(() => Assert.ThrowsAsync<InvalidOperationException>(() => InboxProcessor.ProcessAsync(repository,
+            MadeSecondsAgo(5), 1, Succeed, 0, NullLogger.Instance).AsTask()));
+
+        Assert.Equal(new double[] { 1, 1 }, metrics.Values(Processed));
+        Assert.Equal(2, metrics.Values(Age).Length);
+    }
+
+    [Fact]
+    public async Task ProcessAsync_Duplicate_CountsNothing_AndRecordsNoAge()
+    {
+        var repository = new FakeRepository();
+        var id = MadeSecondsAgo(5);
+        await InboxProcessor.ProcessAsync(repository, id, 1, Succeed, 0, NullLogger.Instance);
+        using var metrics = new InboxMeasurements(Processed, Age);
+
+        await metrics.RecordAsync(() => InboxProcessor.ProcessAsync(repository, id, 1, Succeed, 0, NullLogger.Instance));
+
+        Assert.Empty(metrics.Values(Processed));
+        Assert.Empty(metrics.Values(Age));
+    }
+
+    // A committed duplicate and a repeated id are not new: the group counts its two new messages and records two ages.
+    [Fact]
+    public async Task ProcessBatchAsync_WithADuplicateAndARepeatedId_CountsAndAgesEachNewMessageOnce()
+    {
+        var repository = new FakeRepository();
+        var duplicate = MadeSecondsAgo(30);
+        await InboxProcessor.ProcessAsync(repository, duplicate, 1, Succeed, 0, NullLogger.Instance);
+        using var metrics = new InboxMeasurements(Processed, Age);
+        var repeated = MadeSecondsAgo(10);
+        var single = MadeSecondsAgo(20);
+
+        await metrics.RecordAsync(() => InboxProcessor.ProcessBatchAsync(repository, [repeated, duplicate, single, repeated], 1, SucceedGroup, 0));
+
+        Assert.Equal(new double[] { 2 }, metrics.Values(Processed));
+        var ages = metrics.Values(Age).Order().ToArray();
+        Assert.Equal(2, ages.Length);
+        Assert.InRange(ages[0], 10, 19);
+        Assert.InRange(ages[1], 20, 29);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProcessBatchAsync_WithLargeMixedGroup_RecordsOneAgePerClaimedId(bool wrapClaimedIds)
+    {
+        const int Groups = 1_024;
+        var repository = new FakeRepository(wrapClaimedIds);
+        var ids = new Guid[Groups * 4];
+        for (var i = 0; i < ids.Length; i += 4)
+        {
+            var duplicate = MadeSecondsAgo(180);
+            repository.Committed!.Add(duplicate);
+            var repeated = MadeSecondsAgo(10);
+            ids[i] = duplicate;
+            ids[i + 1] = repeated;
+            ids[i + 2] = MadeSecondsAgo(60);
+            ids[i + 3] = repeated;
+        }
+
+        using var metrics = new InboxMeasurements(Processed, Age);
+        await metrics.RecordAsync(() => InboxProcessor.ProcessBatchAsync(repository, ids, 1, SucceedGroup, 0));
+
+        Assert.Equal(new double[] { Groups * 2 }, metrics.Values(Processed));
+        var ages = metrics.Values(Age);
+        Assert.Equal(Groups * 2, ages.Length);
+        Assert.Equal(Groups, ages.Count(age => age is >= 10 and < 60));
+        Assert.Equal(Groups, ages.Count(age => age is >= 60 and < 180));
+    }
+
+    [Fact]
+    public async Task ProcessBatchAsync_FailingHandler_CountsTheGroup_AndAllDuplicates_CountNothing()
+    {
+        var repository = new FakeRepository();
+        var ids = new[] { MadeSecondsAgo(5), MadeSecondsAgo(5) };
+        using var metrics = new InboxMeasurements(Processed, Age);
+
+        await metrics.RecordAsync(() => Assert.ThrowsAsync<InvalidOperationException>(() => InboxProcessor.ProcessBatchAsync(repository, ids, 1,
+            static (_, _, _) => throw new InvalidOperationException("handler failed"), 0).AsTask()));
+        await metrics.RecordAsync(() => InboxProcessor.ProcessBatchAsync(repository, ids, 1, SucceedGroup, 0));
+        await metrics.RecordAsync(() => InboxProcessor.ProcessBatchAsync(repository, ids, 1, SucceedGroup, 0));
+
+        Assert.Equal(new double[] { 2, 2 }, metrics.Values(Processed));
+        Assert.Equal(4, metrics.Values(Age).Length);
+    }
+
+    // Ids that other systems made may carry no time: a UUIDv4 is counted but gets no age.
+    [Fact]
+    public async Task ForeignIds_AreCounted_ButRecordNoAge()
+    {
+        var repository = new FakeRepository();
+        using var metrics = new InboxMeasurements(Processed, Age);
+        var beforeMinTimestamp = Guid.Parse("00000000-0001-4000-8000-000000000001");
+        var farFuture = Guid.Parse("ffffffff-ffff-4fff-bfff-ffffffffffff");
+
+        await metrics.RecordAsync(() => InboxProcessor.ProcessAsync(repository, beforeMinTimestamp, 1, Succeed, 0, NullLogger.Instance));
+        await metrics.RecordAsync(() => InboxProcessor.ProcessBatchAsync(repository, [farFuture, MadeSecondsAgo(5)], 1, SucceedGroup, 0));
+
+        Assert.Equal(new double[] { 1, 2 }, metrics.Values(Processed));
+        Assert.InRange(Assert.Single(metrics.Values(Age)), 5, 60);
+    }
+
+    // Up to a minute ahead is clock skew between the hosts, recorded as age 0; further ahead the id carries no time.
+    [Fact]
+    public async Task IdsFromTheFuture_RecordZeroWithinAMinute_AndNothingBeyond()
+    {
+        var repository = new FakeRepository();
+        using var metrics = new InboxMeasurements(Processed, Age);
+
+        await metrics.RecordAsync(() => InboxProcessor.ProcessAsync(repository, MadeSecondsAgo(-30), 1, Succeed, 0, NullLogger.Instance));
+        await metrics.RecordAsync(() => InboxProcessor.ProcessBatchAsync(repository, [MadeSecondsAgo(-120)], 1, SucceedGroup, 0));
+
+        Assert.Equal(new double[] { 1, 1 }, metrics.Values(Processed));
+        Assert.Equal(new double[] { 0 }, metrics.Values(Age));
+    }
+
+    // The counter must not depend on the duration histogram, which is skipped when nobody listens to it.
+    [Fact]
+    public async Task Counter_CountsWithoutAListenerOnTheDurationOrTheAge()
+    {
+        var repository = new FakeRepository();
+        using var metrics = new InboxMeasurements(Processed);
+
+        await metrics.RecordAsync(() => InboxProcessor.ProcessAsync(repository, MadeSecondsAgo(5), 1, Succeed, 0, NullLogger.Instance));
+        await metrics.RecordAsync(() => InboxProcessor.ProcessBatchAsync(repository, [MadeSecondsAgo(5), MadeSecondsAgo(5)], 1, SucceedGroup, 0));
+
+        Assert.Equal(new double[] { 1, 2 }, metrics.Values(Processed));
+    }
+
+    // OpenTelemetry's default limits start at 5, so in seconds a 100 ms target needs its own limits below it.
+    [Fact]
+    public void AgeHistograms_AdviseAscendingLimits_WithAtLeastFiveUpTo100Milliseconds()
+    {
+        foreach (var histogram in new[] { OutboxInstrumentation.MessageAgeAtPublish, OutboxInstrumentation.InboxMessageAgeAtHandler })
+        {
+            var limits = histogram.Advice?.HistogramBucketBoundaries;
+            Assert.NotNull(limits);
+            Assert.Equal(limits.Order(), limits);
+            Assert.Equal(limits.Count, limits.Distinct().Count());
+            Assert.Contains(0.1, limits);
+            Assert.True(limits.Count(l => l <= 0.1) >= 5, $"{histogram.Name}: {string.Join(", ", limits)}");
+            // The limits above 0.1 are documented in monitoring.md too; without them every slower age shares one bucket.
+            Assert.Equal(new double[] { 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300, 1800 }, limits);
+        }
+    }
+
+    /// <summary>
+    /// A warm attempt on a repository that allocates nothing: the bytes the processor itself allocates, with no listener and
+    /// with listeners on all three inbox instruments. The listeners must add nothing, per attempt and so per message.
+    /// </summary>
+#if DEBUG
+    [Fact(Skip = "Allocation bound is measured on Release builds only.")]
+#else
+    [Fact]
+#endif
+    public void WarmAttempts_ListenersOnTheInboxInstruments_AddNoAllocation()
+    {
+        var quiet = Measure();
+        long[] listened;
+        using (var listener = new MeterListener())
+        {
+            listener.InstrumentPublished = static (instrument, l) =>
+            {
+                if (instrument.Meter.Name == OutboxInstrumentation.MeterName && instrument.Name is Processed or Age or Duration)
+                    l.EnableMeasurementEvents(instrument);
+            };
+            listener.SetMeasurementEventCallback<long>(static (_, _, _, _) => { });
+            listener.SetMeasurementEventCallback<double>(static (_, _, _, _) => { });
+            listener.Start();
+            listened = Measure();
+        }
+
+        output.WriteLine($"Bytes in 2,000 single attempts, groups of 4 new, groups with a repeated id: quiet {string.Join(", ", quiet)}; " +
+            $"listened {string.Join(", ", listened)}.");
+        // Without a listener the attempts allocate nothing, as before the instruments existed.
+        Assert.Equal(new long[3], quiet);
+        Assert.Equal(quiet, listened);
+    }
+
+    private static long[] Measure()
+    {
+        const int Rounds = 2_000;
+        var repository = new FakeRepository { Committed = null };
+        var singles = Enumerable.Range(0, Rounds).Select(_ => MadeSecondsAgo(1)).ToArray();
+        var groups = Enumerable.Range(0, Rounds).Select(_ => new[] { MadeSecondsAgo(1), MadeSecondsAgo(1), MadeSecondsAgo(1), MadeSecondsAgo(1) }).ToArray();
+        var repeats = groups.Select(g => new[] { g[0], g[1], g[0], g[2] }).ToArray();
+        var result = new long[3];
+        for (var pass = 0; pass < 2; pass++)
+        {
+            // The first pass warms up; the second is measured.
+            result[0] = Loop(singles, static (r, id) => InboxProcessor.ProcessAsync(r, id, 1, Succeed, 0, NullLogger.Instance), repository);
+            result[1] = Loop(groups, static (r, ids) => InboxProcessor.ProcessBatchAsync(r, ids, 1, SucceedGroup, 0), repository);
+            result[2] = Loop(repeats, static (r, ids) => InboxProcessor.ProcessBatchAsync(r, ids, 1, SucceedGroup, 0), repository);
+        }
+        return result;
+
+        static long Loop<T>(T[] items, Func<FakeRepository, T, ValueTask> run, FakeRepository repository)
+        {
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            foreach (var item in items)
+            {
+                var task = run(repository, item);
+                Assert.True(task.IsCompletedSuccessfully);
+            }
+            return GC.GetAllocatedBytesForCurrentThread() - before;
+        }
+    }
+
+    /// <summary>
+    /// Collects the named inbox measurements recorded inside <see cref="RecordAsync"/> only: the attempt records on its own
+    /// async flow, so an AsyncLocal set here keeps out what other tests record on the shared meter.
+    /// </summary>
+    private sealed class InboxMeasurements : IDisposable
+    {
+        private static readonly AsyncLocal<InboxMeasurements?> Recording = new();
+        private readonly MeterListener _listener = new();
+        private readonly List<(string Name, double Value)> _values = [];
+
+        public InboxMeasurements(params string[] names)
+        {
+            _listener.InstrumentPublished = (instrument, listener) =>
+            {
+                if (instrument.Meter.Name == OutboxInstrumentation.MeterName && names.Contains(instrument.Name))
+                    listener.EnableMeasurementEvents(instrument);
+            };
+            _listener.SetMeasurementEventCallback<long>(static (instrument, value, _, _) => Add(instrument, value));
+            _listener.SetMeasurementEventCallback<double>(static (instrument, value, _, _) => Add(instrument, value));
+            _listener.Start();
+        }
+
+        private static void Add(Instrument instrument, double value)
+        {
+            if (Recording.Value is { } owner)
+                lock (owner._values) owner._values.Add((instrument.Name, value));
+        }
+
+        public double[] Values(string name)
+        {
+            lock (_values) return _values.Where(x => x.Name == name).Select(x => x.Value).ToArray();
+        }
+
+        public async Task RecordAsync(Func<ValueTask> action)
+        {
+            Recording.Value = this;
+            try { await action(); }
+            finally { Recording.Value = null; }
+        }
+
+        public async Task RecordAsync(Func<Task> action)
+        {
+            Recording.Value = this;
+            try { await action(); }
+            finally { Recording.Value = null; }
+        }
+
+        public void Dispose() => _listener.Dispose();
+    }
+
+    /// <summary>
+    /// Markers in memory: an id is a duplicate once a commit stored it. With <see cref="Committed"/> null it stores nothing and
+    /// reuses its sessions and set, so it allocates nothing itself.
+    /// </summary>
+    private sealed class FakeRepository : IInboxRepository
+    {
+        private readonly HashSet<Guid> _new = [];
+        private readonly IReadOnlySet<Guid> _claimedIds;
+        private readonly Session _session;
+
+        public FakeRepository(bool wrapClaimedIds = false)
+        {
+            _claimedIds = wrapClaimedIds ? new ReadOnlySet<Guid>(_new) : _new;
+            _session = new Session(this);
+        }
+
+        public HashSet<Guid>? Committed { get; init; } = [];
+        public bool FailCommit { get; set; }
+
+        public ValueTask<IInboxProcessingSession?> BeginProcessingAsync(Guid messageId, int consumerId, CancellationToken ct = default)
+        {
+            _new.Clear();
+            if (Committed?.Contains(messageId) != true)
+                _new.Add(messageId);
+            return new(_new.Count == 0 ? null : _session);
+        }
+
+        public ValueTask<IInboxBatchProcessingSession?> BeginBatchProcessingAsync(Guid[] messageIds, int consumerId, CancellationToken ct = default)
+        {
+            _new.Clear();
+            foreach (var id in messageIds)
+            {
+                if (Committed?.Contains(id) != true)
+                    _new.Add(id);
+            }
+            return new(_new.Count == 0 ? null : _session);
+        }
+
+        public ValueTask ExecuteProcessingAsync<TState>(Func<TState, CancellationToken, ValueTask> attempt, TState state,
+            CancellationToken ct = default) => attempt(state, ct);
+
+        private sealed class Session(FakeRepository repository) : IInboxBatchProcessingSession
+        {
+            public IReadOnlySet<Guid> NewMessageIds => repository._claimedIds;
+            public DbTransaction Transaction => throw new NotSupportedException();
+
+            public ValueTask CommitAsync(CancellationToken ct = default)
+            {
+                if (repository.FailCommit)
+                    throw new InvalidOperationException("commit failed");
+                repository.Committed?.UnionWith(repository._new);
+                return ValueTask.CompletedTask;
+            }
+
+            public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        }
+    }
+}

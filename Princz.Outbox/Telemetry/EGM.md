@@ -38,6 +38,11 @@ cached gauge values are internal, and so is `TraceParentUtf8`.
   its commit in milliseconds. Each attempt that claims a marker contributes one sample, even on failure. A group is
   one attempt, not one sample per message. [OutboxInstrumentation.cs:InboxDuplicatesDetected]
   [OutboxInstrumentation.cs:InboxHandlerDuration] [Princz.Outbox/Inbox/InboxProcessor.cs:InboxHandlerDuration]
+- `inbox.messages_processed` counts the new messages of those attempts, so divided by the count of
+  `inbox.handler_duration` it gives the mean group size. `inbox.message_age_at_handler` measures, in seconds, the time
+  from the id to just before the handler, one sample per new message; ids before `MinTimestamp` or more than a minute
+  ahead record nothing, which skips almost all random ids (about 0.08% of UUIDv4 ids still record a meaningless age).
+  [OutboxInstrumentation.cs:InboxMessagesProcessed] [OutboxInstrumentation.cs:InboxMessageAgeAtHandler]
 - The histograms `outbox.read_duration`, `outbox.publish_duration`, `outbox.save_duration`, `outbox.rollback_duration`
   and `outbox.transaction_duration` measure the phases of a batch in milliseconds. The last one runs from the dispatch
   of a batch to its disposal, so it includes the wait for a connection. An empty read records no `transaction_duration`.
@@ -78,6 +83,14 @@ cached gauge values are internal, and so is `TraceParentUtf8`.
   not subtracted. [OutboxInstrumentation.cs:MessagesEnqueued]
 - `outbox.message_age_at_publish` uses the time in the message id, so it includes the clock offset of the producer.
   [OutboxInstrumentation.cs:MessageAgeAtPublish]
+- `outbox.message_age_at_publish` and `inbox.message_age_at_handler` share one bucket advice in seconds, 0.005 up to
+  1800 with six limits at or below 0.1, because OpenTelemetry's default limits would put every age up to 5 s into one
+  bucket. A view that sets its own limits or another aggregation replaces it, a view that only renames the metric or
+  limits its tags keeps it; the histograms in milliseconds give no advice.
+  [OutboxInstrumentation.cs:AgeAdvice]
+- `inbox.message_age_at_handler` also includes the producer's transaction and the time on the broker, so it is an upper
+  bound for the end-to-end time, apart from the offset between the two clocks. It is never negative.
+  [OutboxInstrumentation.cs:InboxMessageAgeAtHandler]
 - `TryParse` returns false for anything that is not a valid traceparent of exactly 55 bytes with lowercase hex fields,
   and never throws. A malformed value then costs only the trace link and not the batch.
   [TraceParentUtf8.cs:Version00Length]

@@ -7,7 +7,8 @@ empties those caches, so every publish allocates again. The builder here takes t
 that all threads share.
 
 Apply it with `[AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder<>))]`. In the library, one publish method in
-each of the Transport.KafkaDekaf, Transport.Nats and Transport.RabbitMqAmqp10 packages uses it. All types are internal
+each of the Transport.KafkaDekaf, Transport.MassTransit, Transport.Nats, Transport.RabbitMqAmqp10 and
+Transport.Wolverine packages uses it. All types are internal
 and are in the namespace `Princz.Outbox.Threading`; other packages reach them through the `InternalsVisibleTo` list in
 the project root.
 

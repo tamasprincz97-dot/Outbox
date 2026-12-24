@@ -14,6 +14,7 @@ public static class NpgsqlInbox
     /// so redelivery can claim it again. A concurrent claim of the same key waits for the transaction that holds it. At higher
     /// isolation levels, PostgreSQL can report a serialization failure instead of returning false.
     /// Under a retrying execution strategy, run the claim and the handler as one retried unit, on a new transaction each attempt.
+    /// Await the returned value exactly once: it comes from a pool and is reused after it is read.
     /// </summary>
     /// <param name="connection">The open connection of <paramref name="transaction"/>.</param>
     /// <param name="transaction">The caller's transaction; the caller commits or rolls it back.</param>
@@ -55,7 +56,8 @@ public static class NpgsqlInbox
     /// <remarks>
     /// The markers are inserted in id order, so transactions that claim overlapping groups wait for each other and do not
     /// deadlock. Acknowledge the deliveries (ack, store the offset) only after the commit. The rest is as for
-    /// <see cref="TryClaimAsync(NpgsqlConnection, NpgsqlTransaction, Guid, int, CancellationToken)"/>.
+    /// <see cref="TryClaimAsync(NpgsqlConnection, NpgsqlTransaction, Guid, int, CancellationToken)"/>, including: await the
+    /// returned value exactly once.
     /// </remarks>
     /// <param name="connection">The open connection of <paramref name="transaction"/>.</param>
     /// <param name="transaction">The caller's transaction; the caller commits or rolls it back.</param>

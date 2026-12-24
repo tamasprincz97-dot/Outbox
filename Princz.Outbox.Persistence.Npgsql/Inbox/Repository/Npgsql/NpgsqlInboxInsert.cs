@@ -137,6 +137,7 @@ internal sealed class NpgsqlInboxInsertMany : IPooledResettable
 
     /// <summary>The ids whose marker this call inserted. An id whose marker already exists, committed or inserted earlier in
     /// this transaction, is left out; one repeated in the group is returned once.</summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     internal static async ValueTask<IReadOnlySet<Guid>> InsertAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid[] messageIds, int consumerId, CancellationToken ct)
     {
@@ -161,6 +162,7 @@ internal sealed class NpgsqlInboxInsertMany : IPooledResettable
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private static async ValueTask<IReadOnlySet<Guid>> InsertLimitedAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid[] messageIds, int consumerId, int lockWaitMilliseconds, CancellationToken ct)
     {

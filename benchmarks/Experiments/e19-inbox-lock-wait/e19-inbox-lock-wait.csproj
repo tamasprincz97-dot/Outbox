@@ -11,5 +11,6 @@
     <ProjectReference Include="../../../Princz.Outbox.Persistence.Npgsql/Princz.Outbox.Persistence.Npgsql.csproj" />
     <PackageReference Include="Npgsql" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
+    <None Include="../../../Princz.Outbox.Persistence.Npgsql/outbox.sql" Link="outbox.sql" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

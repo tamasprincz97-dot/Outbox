@@ -39,8 +39,9 @@ hardware gives without the samples), and an unreported warmup of every operation
   response returns its id, which is the consumers' inbox key.
 - **The whole flow per order** (`lifecycle`), with the two waits observed by a 5 ms database poll.
 - **Inside the library:** `outbox.read_duration`, `publish_duration`, `save_duration`, `transaction_duration` (per batch),
-  `message_age_at_publish` and `inbox.handler_duration`, per app and phase. The apps record them when
-  `SAMPLE_TELEMETRY_RAW` names a file (`samples/Shared/SampleTelemetry.cs`); otherwise they record nothing extra.
+  `message_age_at_publish`, `inbox.handler_duration` and `inbox.message_age_at_handler`, per app and phase. The apps
+  record them when `SAMPLE_TELEMETRY_RAW` names a file (`samples/Shared/SampleTelemetry.cs`); otherwise they record
+  nothing extra.
 - **CPU:** cores used by each app and by the whole host, per phase.
 
 Each percentile is computed per round; the table shows the median of the rounds and the range over rounds.

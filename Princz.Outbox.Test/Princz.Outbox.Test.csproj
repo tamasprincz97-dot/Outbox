@@ -36,6 +36,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="../samples/Shared/MassTransit/DatabaseOutageRetry.cs" Link="Samples/DatabaseOutageRetry.cs" />
     <!-- Already transitive; listed directly because Stryker.NET looks for the project to mutate among direct references only (mutation/README.md). -->
     <ProjectReference Include="..\Princz.Outbox\Princz.Outbox.csproj" />
     <ProjectReference Include="..\Princz.Outbox.Persistence.EFCore\Princz.Outbox.Persistence.EFCore.csproj" />

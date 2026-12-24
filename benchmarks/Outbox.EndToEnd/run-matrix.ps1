@@ -629,6 +629,18 @@ function Read-Result($Case) {
     $producerTransaction = $report['producerTransactionMs']
     $batchSizes = $report['dispatchBatchSizes']
     $offerToCommit = $report['scheduledToProducerCommitMs']
+    # The steadier figures for comparing arms on a disk with slow stretches (benchmarks/Experiments/e23-rule-check): the
+    # lower quartile of the per-second commit-to-entry p99, and the seconds whose schedule-to-commit p99 is over the budget.
+    $stall = $report['stall']
+    $secondP99 = @()
+    $slowSeconds = $null
+    if ($stall -is [Collections.IDictionary]) {
+        $secondP99 = @($stall['timeline'] | ForEach-Object { $_['producerCommitToFirstHandlerP99Ms'] } |
+            Where-Object { $null -ne $_ } | Sort-Object)
+        if ($Case.offeredRate -gt 0) {
+            $slowSeconds = @($stall['timeline'] | Where-Object { $_['scheduledToProducerCommitP99Ms'] -gt $stall['stallP99BudgetMs'] }).Count
+        }
+    }
     $result = @{
         broker = $report['broker']; inbox = $report['inbox']; codec = $report['codec']
         bytes = (Read-Metric $report 'encodedBodyBytes'); workers = (Read-Metric $report 'consumers')
@@ -646,6 +658,7 @@ function Read-Result($Case) {
         producerBusinessRows = $(if ($report.Contains('producerBusinessRows')) { Read-Metric $report 'producerBusinessRows' })
         meanInboxGroupSize = $(if ($groups -gt 0) { $groupMessages / $groups })
         producerTransactionMeanMs = $report['producerTransactionMeanMs']
+        producerTransactionP50Ms = $(if ($producerTransaction -is [Collections.IDictionary]) { Read-Metric $producerTransaction 'p50' })
         producerTransactionP99Ms = $(if ($producerTransaction -is [Collections.IDictionary]) { Read-Metric $producerTransaction 'p99' })
         meanDispatchBatchSize = $(if ($batchSizes -is [Collections.IDictionary]) { $batchSizes['meanRows'] })
         offerToCommitP99Ms = $(if ($offerToCommit -is [Collections.IDictionary]) { Read-Metric $offerToCommit 'p99' })
@@ -660,6 +673,9 @@ function Read-Result($Case) {
         acknowledgedPerSecond = (Read-Metric $report 'acknowledgedMessagesPerSecond')
         firstHandlerP95Ms = (Read-Metric $report['producerCommitToFirstHandlerMs'] 'p95' -Signed)
         firstHandlerP99Ms = (Read-Metric $report['producerCommitToFirstHandlerMs'] 'p99' -Signed)
+        # Nearest rank, as the harness takes its percentiles.
+        firstHandlerSecondP99LowerQuartileMs = $(if ($secondP99.Count) { $secondP99[[Math]::Ceiling($secondP99.Count * 0.25) - 1] })
+        slowSeconds = $slowSeconds
         insertToFirstHandlerP99Ms = $(if ($report.Contains('insertToFirstHandlerMs')) {
             Read-Metric $report['insertToFirstHandlerMs'] 'p99'
         })
@@ -729,7 +745,8 @@ $rows = @(
             claimWithSave = $null; batchPublish = $null; publishParallelism = $null
             wakeMode = $null; pollMs = $null; separateConnection = $null
             meanInboxGroupSize = $null
-            producerTransactionMeanMs = $null; producerTransactionP99Ms = $null; meanDispatchBatchSize = $null
+            producerTransactionMeanMs = $null; producerTransactionP50Ms = $null; producerTransactionP99Ms = $null
+            meanDispatchBatchSize = $null
             offerToCommitP99Ms = $null
             offered = $null; admitted = $null; dropped = $null; firstHandlerEntries = $null
             measurementSeconds = $null; handlerEntriesInWindow = $null; offersInWindow = $null
@@ -737,7 +754,8 @@ $rows = @(
             firstHalfBacklogPerSecond = $null; secondHalfBacklogPerSecond = $null
             sustainableScreen = $null; budgetVerdict = $null; producerPerSecond = $null; firstHandlerPerSecond = $null
             committedPerSecond = $null; acknowledgedPerSecond = $null
-            firstHandlerP95Ms = $null; firstHandlerP99Ms = $null; insertToFirstHandlerP99Ms = $null
+            firstHandlerP95Ms = $null; firstHandlerP99Ms = $null; firstHandlerSecondP99LowerQuartileMs = $null
+            slowSeconds = $null; insertToFirstHandlerP99Ms = $null
             businessP95Ms = $null; businessP99Ms = $null
             settlementP99Ms = $null
             walSyncs = $null; walSyncMs = $null; walWrites = $null; walWriteMs = $null; walBytes = $null; commits = $null

@@ -73,6 +73,9 @@ Publishing:
   [WolverineOutboxGuard.cs:ApplyCorrelation]
 - `t_storedParent` is set only around the synchronous part of the send and is restored in `finally`, so a nested publish
   on the same thread keeps its own parent. [WolverineOutboxPublisher.cs:t_storedParent]
+- `PublishAsync` uses the library's shared-pool builder, so its result must be read once, and not between completion and
+  the run of a registered continuation, as the dispatcher does. [WolverineOutboxPublisher.cs:SharedPoolValueTaskMethodBuilder]
+  [Princz.Outbox/Threading/EGM.md]
 
 Registration and startup order:
 

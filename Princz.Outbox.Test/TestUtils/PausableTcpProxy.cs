@@ -114,8 +114,10 @@ internal sealed class PausableTcpProxy : IAsyncDisposable
         catch (ObjectDisposedException) { }
     }
 
+    /// <summary>Closes every connection, as a lost network would. A second call does nothing.</summary>
     public async ValueTask DisposeAsync()
     {
+        if (_stop.IsCancellationRequested) return;
         await _stop.CancelAsync();
         _listener.Stop();
         Task[] running;

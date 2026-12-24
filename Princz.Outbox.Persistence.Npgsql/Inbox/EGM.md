@@ -18,6 +18,10 @@ the transaction itself. Both run the same SQL, which is in the [Npgsql repositor
   statement and returns the ids that are new. [NpgsqlInbox.cs:TryClaimManyAsync]
 - An internal overload of `TryClaimAsync` takes a lock-wait limit in milliseconds. The EF Core package calls it; the public
   methods apply no limit. [NpgsqlInbox.cs:lockWaitMilliseconds]
+- Await the value of either public claim method exactly once, and do not read it with a blocking call before it completes.
+  Both come from pooled async builders that reuse the state after the first read. This is documented and not enforced.
+  [NpgsqlInbox.cs:pool]
+  [Princz.Outbox.Persistence.Npgsql/Inbox/Repository/Npgsql/NpgsqlInboxInsert.cs:PoolingAsyncValueTaskMethodBuilder]
 - `AddNpgsqlInboxServices(services, dataSource)` and `AddNpgsqlInboxServices(services, dataSource, lockWaitTimeout)`
   (public) register the repository as a singleton `IInboxRepository`.
   [NpgsqlInboxServiceCollectionExtensions.cs:AddNpgsqlInboxServices]

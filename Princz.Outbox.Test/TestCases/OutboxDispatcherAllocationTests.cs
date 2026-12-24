@@ -3,10 +3,11 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Princz.Outbox.Test.TestUtils;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace Princz.Outbox.Test.TestCases;
 
-public sealed class OutboxDispatcherAllocationTests
+public sealed class OutboxDispatcherAllocationTests(ITestOutputHelper output)
 {
     private static readonly AsyncLocal<object?> DispatchScope = new();
 
@@ -227,6 +228,49 @@ public sealed class OutboxDispatcherAllocationTests
         Assert.True(perBatch < LinkedBatchBound, $"A warm traced dispatch of 100 linked messages allocated {perBatch:F1} bytes.");
     }
 
+    /// <summary>
+    /// Neighbours with the same traceparent, the rows of one producer transaction, are parsed once and still get one link each;
+    /// a batch of different traceparents costs what it did.
+    /// </summary>
+    // The absolute bound holds for optimized code only; Debug builds allocate more in the async state machines.
+#if DEBUG
+    [Theory(Skip = "Allocation bound is measured on Release builds only.")]
+#else
+    [Theory]
+#endif
+    [InlineData(1)]
+    [InlineData(5)]
+    public async Task WarmTracedDispatch_ParsesASharedTraceParentOnce_AndLinksEveryRow(int sharedBy)
+    {
+        System.Diagnostics.Activity? last = null;
+        using var listener = new System.Diagnostics.ActivityListener
+        {
+            ShouldListenTo = source => source.Name == OutboxInstrumentation.ActivitySourceName,
+            Sample = (ref System.Diagnostics.ActivityCreationOptions<System.Diagnostics.ActivityContext> _) =>
+                System.Diagnostics.ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = activity => last = activity,
+        };
+        System.Diagnostics.ActivitySource.AddActivityListener(listener);
+        var dispatcher = Dispatcher(new ReusableStore(100, traced: true, sharedBy), new CompletedPublisher(), parallelism: 1);
+        for (var i = 0; i < 50; i++) await dispatcher.DispatchAsync();
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < 200; i++) _ = dispatcher.DispatchAsync().Result;
+        var perRow = (GC.GetAllocatedBytesForCurrentThread() - before) / 200.0 / 100;
+
+        Assert.Equal(Enumerable.Range(0, 100).Select(i => ReusableStore.TraceParentOf(i, sharedBy)),
+            last!.Links.Select(link => $"00-{link.Context.TraceId}-{link.Context.SpanId}-01"));
+        Assert.All(last.Links, link => Assert.True(link.Context.IsRemote));
+        output.WriteLine($"Traced dispatch: {perRow:F1} bytes per row with {sharedBy} rows per traceparent");
+        var bound = sharedBy == 1 ? DistinctRowBound : SharedRowBound;
+        Assert.True(perRow < bound, $"A warm traced dispatch allocated {perRow:F1} bytes per row with {sharedBy} rows per traceparent.");
+    }
+
+    // Measured on .NET 10: 218.1 B per row before the change, for 100 different traceparents and for 5 neighbours per
+    // traceparent alike; 218.1 B and 102.9 B after. The rule set before the change: at least 80 B less per row with 5
+    // neighbours, and no more with 100 different (the bound allows less than one object per batch).
+    private const double DistinctRowBound = 218.2, SharedRowBound = 218.1 - 80;
+
     // Measured on .NET 10: 21,512 B per batch with the reused list, 25,568 B with a list per batch (100 links of 40 B, and
     // the list). The difference is the list, so the bound sits halfway.
     private const double LinkedBatchBound = 23_500;
@@ -274,11 +318,17 @@ public sealed class OutboxDispatcherAllocationTests
     }
 
     /// <summary>Hands out the same batch on every read, so the store itself allocates nothing.</summary>
-    private sealed class ReusableStore(int count, bool traced = false) : IOutboxStore, IOutboxReadBatch
+    /// <remarks>A traced store gives each run of <paramref name="sharedBy"/> neighbours the same traceparent, in its own array.</remarks>
+    private sealed class ReusableStore(int count, bool traced = false, int sharedBy = 1) : IOutboxStore, IOutboxReadBatch
     {
+        // One trace id with a span id each, so a reuse that compared only the trace id would link the wrong span.
+        private static readonly System.Diagnostics.ActivityTraceId TraceId = System.Diagnostics.ActivityTraceId.CreateRandom();
+        private static readonly string[] TraceParents = Enumerable.Range(0, 100)
+            .Select(_ => $"00-{TraceId}-{System.Diagnostics.ActivitySpanId.CreateRandom()}-01").ToArray();
         private readonly OutboxStoredMessage[] _messages = Enumerable.Range(0, count)
             .Select(i => new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { (byte)i }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None,
-                traced ? System.Text.Encoding.UTF8.GetBytes($"00-{System.Diagnostics.ActivityTraceId.CreateRandom()}-{System.Diagnostics.ActivitySpanId.CreateRandom()}-01") : default)).ToArray();
+                traced ? System.Text.Encoding.UTF8.GetBytes(TraceParents[i / sharedBy]) : default)).ToArray();
+        internal static string TraceParentOf(int index, int sharedBy) => TraceParents[index / sharedBy];
         public IReadOnlyList<OutboxStoredMessage> Messages => _messages;
         public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default) => new(this);
         public ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures,
