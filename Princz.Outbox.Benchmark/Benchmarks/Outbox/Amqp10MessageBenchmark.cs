@@ -8,7 +8,7 @@ namespace Princz.Outbox.Benchmark.Outbox;
 /// (<see cref="Build"/>: the message object of a stored row) and the part the client adds inside its publish call
 /// (<see cref="BuildAndEncode"/>). In a real send <c>SenderLink.SendInternal</c> encodes with
 /// <c>Message.Encode(bufferManager, reservedBytes)</c>, which allocates one buffer of the estimated message size (the
-/// client sets no buffer manager; AMQPNetLite 2.5.4, <c>src/Message.cs</c>). That overload is internal, so this benchmark
+/// client sets no buffer manager; AMQPNetLite 2.5.5, <c>src/Message.cs</c>). That overload is internal, so this benchmark
 /// calls the public <c>Message.Encode()</c>, which starts at 128 bytes and grows as it writes: it overstates the client's
 /// share by those growth steps, up to about a kilobyte for a small message, and comes close for a large one.
 /// It explains the publishers lane's lead of about 4 KB plus the payload per message, or shows that it is elsewhere.

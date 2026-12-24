@@ -54,7 +54,7 @@ public sealed class RabbitMqAmqp10OutboxPublisherOptions
     /// <summary>Messages with more content bytes than this are dead-lettered without being sent. The default is
     /// <see cref="DefaultMaxMessageBytes"/>, which fits a broker with the default max_message_size; set it a little below
     /// your broker's limit when that differs. Null sends everything: a message over the broker's limit interrupts the
-    /// messages in flight with it, and RabbitMQ 4.4 ends the session over it, after which RabbitMQ.AMQP.Client 1.4.1 can
+    /// messages in flight with it, and RabbitMQ 4.4 ends the session over it, after which RabbitMQ.AMQP.Client 1.6.0 can
     /// open no link on that connection. The publisher then replaces the connection, and the message, sent alone on the new
     /// one, is dead-lettered and ends that session too: two replacements, during which publishes are an outage.</summary>
     public int? MaxMessageBytes { get; set; } = DefaultMaxMessageBytes;

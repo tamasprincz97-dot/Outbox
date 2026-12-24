@@ -57,8 +57,8 @@
          database-backed message persistence, which that middleware requires in its Eager mode. -->
     <PackageVersion Include="WolverineFx.EntityFrameworkCore" Version="6.59.1" />
     <PackageVersion Include="WolverineFx.Postgresql" Version="6.59.1" />
-    <PackageVersion Include="RabbitMQ.Client" Version="7.3.0-beta.0" />
-    <PackageVersion Include="RabbitMQ.AMQP.Client" Version="1.4.1" />
+    <PackageVersion Include="RabbitMQ.Client" Version="7.3.1" />
+    <PackageVersion Include="RabbitMQ.AMQP.Client" Version="1.6.0" />
     <PackageVersion Include="Confluent.Kafka" Version="2.16.0" />
     <PackageVersion Include="Dekaf" Version="1.29.0" />
     <PackageVersion Include="NATS.Client.JetStream" Version="3.3.2" />

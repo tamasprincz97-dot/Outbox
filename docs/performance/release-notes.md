@@ -51,6 +51,14 @@ Changes after the `v0.1.1` tag (`aadb59a`).
     before its handler: an upper bound for the end-to-end time, apart from the offset between the two hosts' clocks.
   - Neither allocates per message, and the age reads no clock while nobody listens to it. `docs/monitoring.md` has a table of
     which metric shows which limit.
+- Dependencies: `RabbitMQ.Client` 7.3.1 (was 7.3.0-beta.0, a prerelease) and `RabbitMQ.AMQP.Client` 1.6.0 (was 1.4.1), which brings
+  AMQPNetLite 2.5.5. No library code changed, and all tests pass unchanged in both layouts, among them the ones that pin what the publishers rely on (`RabbitMqClientBodyOwnerTests`, `RabbitMqClientTracingTests`).
+  - The new versions fix client defects that can reach a publisher: `AmqpPublisher.PublishAsync` could complete its result twice when a
+    publish raced a link detach, and a body over 64 KiB was copied into one array of its full size (it still is not copied with
+    `ZeroCopyBody`).
+  - `RabbitMQ.Client` 7.2 and older get no more security fixes. Read the client's 7.3.0 and 7.3.1 release notes before upgrading a host
+    that owns the connection. One change concerns consumers: their callbacks no longer see the trace span that was current when the
+    channel was created.
 - Changed (metrics, may need a dashboard change): `outbox.message_age_at_publish` now advises bucket limits from 0.005 to
   1800 s. OpenTelemetry's default limits put every age up to 5 s into one bucket, so a 100 ms target could not be read. The
   OpenTelemetry .NET SDK honours the advice from version 1.10. Queries and alerts that name a former limit, such as `le="25"`,

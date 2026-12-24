@@ -82,7 +82,7 @@ Links and connection:
   same result without another attempt, unless the connection is replaced first.
   [RabbitMqAmqp10OutboxPublisher.cs:RetryOpenAfter]
 - RabbitMQ 4.4 ends the session shared by all links when a message exceeds the broker's size limit.
-  RabbitMQ.AMQP.Client 1.4.1 cannot open a new link on that connection. The first send and the isolated retry
+  RabbitMQ.AMQP.Client 1.6.0 cannot open a new link on that connection. The first send and the isolated retry
   can each end a session, requiring two connection replacements, often within one second. A shared publish that meets
   the ended session before the replacement is `Interrupted`; other publishes during replacement report `Outage`.
   [RabbitMqAmqp10OutboxPublisherOptions.cs:MaxMessageBytes]
@@ -167,8 +167,8 @@ Outcomes:
 
 Message shape and memory:
 - The body is a slice of the batch's memory and is not copied when an array backs it. This is safe only because the client
-  encodes the whole message before its publish call returns. The code comment verifies this for RabbitMQ.AMQP.Client 1.4.1
-  and AMQPNetLite 2.5.4. [Amqp10Messages.cs:Body]
+  encodes the whole message before its publish call returns. The code comment verifies this for RabbitMQ.AMQP.Client 1.6.0
+  and AMQPNetLite 2.5.5. [Amqp10Messages.cs:Body]
 - The header, the annotations of a type and the content type symbols are shared between messages, so nothing may write to
   them after creation. A message with a delivery time must get annotations of its own. [Amqp10Messages.cs:s_annotations]
 - Every message is durable and carries the message id, `content-type`, the subject and the annotation `x-basic-type`.

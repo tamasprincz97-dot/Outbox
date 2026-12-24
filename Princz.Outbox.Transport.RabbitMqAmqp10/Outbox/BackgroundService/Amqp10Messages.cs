@@ -13,13 +13,13 @@ namespace Princz.Outbox.Transport.RabbitMqAmqp10;
 /// <remarks>
 /// The body is not copied here: a slice of the batch's memory is handed to the client as it is. That is safe because the
 /// client encodes the whole message into a buffer of its own before its publish call returns, also when the link has no
-/// credit and the delivery is queued: <c>AmqpPublisher.PublishAsync</c> (RabbitMQ.AMQP.Client 1.4.1,
-/// <c>Impl/AmqpPublisher.cs</c> line 188) calls <c>SenderLink.Send</c> synchronously, and <c>SenderLink.SendInternal</c>
-/// (AMQPNetLite 2.5.4, <c>src/SenderLink.cs</c> line 174) encodes as its first statement, before the credit check at
+/// credit and the delivery is queued: <c>AmqpPublisher.PublishAsync</c> (RabbitMQ.AMQP.Client 1.6.0,
+/// <c>Impl/AmqpPublisher.cs</c> line 206) calls <c>SenderLink.Send</c> synchronously, and <c>SenderLink.SendInternal</c>
+/// (AMQPNetLite 2.5.5, <c>src/SenderLink.cs</c> line 174) encodes as its first statement, before the credit check at
 /// line 207 that queues the encoded delivery. Check both again when either package is updated.
 /// <para>
 /// The header, the annotations of a type and the content type symbols are shared between messages. That is safe because
-/// the client only reads a message's sections when it encodes them (AMQPNetLite 2.5.4, <c>Described.Encode</c>,
+/// the client only reads a message's sections when it encodes them (AMQPNetLite 2.5.5, <c>Described.Encode</c>,
 /// <c>DescribedMap.EncodeValue</c>, <c>DescribedList.EncodeValue</c>), and <c>AmqpPublisher.PublishAsync</c> writes to none;
 /// only the <c>AmqpMessage</c> setters do, which nothing here calls. Check that again with the packages too.
 /// </para>

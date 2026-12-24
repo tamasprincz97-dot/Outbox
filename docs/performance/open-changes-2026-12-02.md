@@ -113,7 +113,7 @@ Housekeeping, owner only, do not touch from automation. Already merged or supers
 - Quiet-host gate run, Split in gates, open-loop lane: superseded by measurement-plan section 5, C1 and A7.
 - GuidBenchmark baseline; decided micro items out of the default run: not worth it. Cosmetic, and micro CI is dormant.
 - MassTransit floor failure on the 0.1.0 version commit: already done. Green twice, and the publish succeeded.
-- Prerelease RabbitMQ.Client 7.3.0-beta.0 dependency: superseded. Decided at release and documented; only a version watch remains.
+- Prerelease RabbitMQ.Client 7.3.0-beta.0 dependency: done. The dependency is 7.3.1, a final release, since 2026-12-24.
 - Sample-app config arms and smoke checks of 2026-11-13: not worth it as listed. The specific arms are in item 12.
 - D1 contended-allocation caveat and DotNext drop: already done (2edf8ba).
 - Round-3 rulings R-3, EF-1, M-3 and the N25 runner size: superseded. The still-open ones go into item 15.
