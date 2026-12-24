@@ -34,9 +34,13 @@ messages the context claimed and which rows it added. Nested saves can replace a
 ## Invariants
 
 ### Supported usage
-These are caller obligations, not runtime checks. The interceptor takes a snapshot of pending events before building
-outbox rows. EF can still write business changes made later without their events.
-[OutboxSaveChangesInterceptor.cs:AddPendingMessages]
+These are caller obligations, not runtime checks. The interceptor takes the pending events when it runs, and again
+after each round of building rows, so an event enqueued while the rows are built is written by the same save. An
+ambient event enqueued then is moved to the context's own list, also when its round fails, so a retry on the same
+context writes it. Only ambient events added after the newest one the save saw at its start are moved; an older one,
+which another context's save may have released meanwhile, stays in the flow for that context. An event
+enqueued after that, for example by a later interceptor, waits for the next save, while EF can write its business
+changes now. [OutboxSaveChangesInterceptor.cs:AddPendingMessages] [OutboxSaveChangesInterceptor.cs:TakeAddedMessages]
 
 1. Enqueue all events for a save before `OutboxSaveChangesInterceptor.SavingChanges` or `SavingChangesAsync` runs.
    [OutboxSaveChangesInterceptor.cs:SavingChangesAsync]
@@ -46,8 +50,8 @@ outbox rows. EF can still write business changes made later without their events
    [OutboxSaveChangesInterceptor.cs:ValidateMessage] [OutboxSaveChangesInterceptor.cs:CreateRow]
 4. Never start a nested `SaveChanges` or `SaveChangesAsync` from outbox serialization or change-tracking callbacks.
    [OutboxSaveChangesInterceptor.cs:ChangeTracker]
-5. Never swallow a nested save failure. Propagate it so the enclosing operation cannot commit incomplete work.
-   [OutboxSaveChangesInterceptor.cs:EnclosingSaves]
+5. Do not swallow a nested save failure. When one is swallowed and an event of the context is left without a row, the
+   save around it fails instead of committing the business changes without the event. [OutboxSaveChangesInterceptor.cs:Block]
 
 ### Buffering and save lifecycle
 - Each writing context needs `UseOutbox` or `AddInterceptors`. A context without the interceptor does not write its
@@ -64,19 +68,46 @@ outbox rows. EF can still write business changes made later without their events
   [OutboxSaveChangesInterceptor.cs:EnsureTimeOrdered]
 - The message type must be registered in `MessageTypeHelper`, otherwise the save throws `InvalidOperationException`.
   [OutboxSaveChangesInterceptor.cs:GetIdFromType]
-- When an unwritten attempt ends in failure or cancellation, its bound messages stay with the context, its ambient
-  claims are released and its added rows are detached. [OutboxSaveChangesInterceptor.cs:FinishSave]
+- When an unwritten attempt ends in failure or cancellation and no save around it can still write it, the attempt is
+  blocked. Its bound messages stay with the context and its ambient claims are released at once. One of its rows stays
+  tracked as `Added` without content, or a row without content is added when none is tracked; the others are detached.
+  [OutboxSaveChangesInterceptor.cs:Block]
+- A save on a blocked context that would write other changes is refused by PostgreSQL (SQLSTATE 23502 on the
+  `content` column) and rolled back. The interceptor then throws `InvalidOperationException`, whose inner exception is
+  the cause of the block, or EF's exception when the block has none, such as a cancellation by EF. Any other database
+  error keeps EF's exception. [OutboxSaveChangesInterceptor.cs:IsBlockingRowRefused]
+  [Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs:NestedSaveFailsAndIsSwallowed_TheOuterSaveWithoutAnEventFails_ThenARetryStoresOnce]
+  [Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs:UnrelatedDatabaseErrorOnABlockedContext_KeepsEFsException]
+- The next save on the same context that reaches the interceptor ends the blocked attempt, detaches its row and builds
+  a new attempt from the context-bound messages and the ambient messages visible in its own flow. An ambient message
+  added and released in an async method that has returned is not visible to its caller's save. A new lease of a pooled
+  context ends the block too.
+  [OutboxSaveChangesInterceptor.cs:FinishSave]
+  [Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs:BlockedContext_OnPooledContext_NextLeaseIsClean]
+- Building the rows runs application code, which may enqueue more events. They are built in further rounds, at most
+  64. A save whose every round enqueues another event fails with `InvalidOperationException` and is blocked.
+  [OutboxSaveChangesInterceptor.cs:MaxBuildRounds]
+  [Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs:EventEnqueuedEachTimeARowIsBuilt_FailsTheSaveAtTheRoundLimit]
+- A `SaveChangesAsync` whose token is already canceled and that brings no event an open attempt does not cover throws
+  before it ends or builds an attempt, so a nested one leaves the open attempt to the save around it. A save with such
+  events checks the token before each round, and a cancellation there blocks the attempt. After the last round it
+  leaves the token to EF, whose cancellation callback blocks the attempt. EF does not check the token of a save that an
+  interceptor answered: that save returns, and its callback blocks the attempt.
+  [Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs:SaveCanceledBetweenRounds_ThenRetry_WritesEachEventOnce]
+  [Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs:NestedSaveWithACanceledToken_IsSwallowed_TheOuterSaveFailsOnlyForAnEventWithoutARow]
+  [Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs:SaveCanceledWhileItsLastRoundIsBuilt_IsBlocked_AnotherContextWritesTheAmbientEvent]
 - A bad id timestamp, unregistered type or serialization error leaves the offending message pending. Until the cause
   is fixed it can fail every save on that context, or every outbox-enabled save in the flow for an ambient message.
   There is no remove operation. If the error is permanent, discard the context or end the affected flow.
-  [OutboxSaveChangesInterceptor.cs:FinishSave]
+  [OutboxSaveChangesInterceptor.cs:Block]
 - Failure handling uses the context's `SaveChangesFailed` event, not the interceptor override. The override misses
   concurrency exceptions. Handling both can count one failure twice and detach rows an enclosing save still needs.
   [OutboxSaveChangesInterceptor.cs:OnSaveChangesFailed] [OutboxSaveChangesInterceptor.cs:EnclosingSaves]
 - A throw before EF's error handling starts (for example in a later interceptor's `SavingChanges` or in `DetectChanges`)
   leaves the attempt open. Register the outbox interceptor after interceptors that can throw in `SavingChanges`.
   Retry an open attempt on the same context; discarding it can leave ambient messages claimed and unavailable to
-  other contexts. [OutboxSaveChangesInterceptor.cs:AddPendingMessages]
+  other contexts. A failure inside the interceptor itself (a row that cannot be built, a cancellation, a throwing
+  `ChangeTracker` handler) blocks the attempt instead. [OutboxSaveChangesInterceptor.cs:AddPendingMessages]
 - A successful save consumes the buffered messages before an enclosing transaction commits. After a rollback, rebuild
   the unit of work and enqueue the messages again on a fresh context. [OutboxSaveChangesInterceptor.cs:FinishSave]
 - On the same context, rollback does not reset EF's tracker. Normally the rows stay `Unchanged` and are not inserted
@@ -92,43 +123,65 @@ outbox rows. EF can still write business changes made later without their events
   graph. The collection test runs only in Release. [OutboxSaveChangesInterceptor.cs:AttemptEntry]
   [Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs:StuckAttempt_OnADiscardedContext_DoesNotKeepTheContextAlive]
 - A save counts as written only on evidence: the first outbox row is `Unchanged`, or `acceptAllChangesOnSuccess` was
-  false and EF reports at least as many saved entities as the attempt added. [OutboxSaveChangesInterceptor.cs:EndSave]
-- A save that an earlier interceptor answered writes no messages. Its one callback ends an open attempt only when EF
-  has already written the rows of that attempt. [OutboxSaveChangesInterceptor.cs:NoteSuppressedSave]
+  false and EF reports at least as many saved entities as the attempt added. The callback that reports the count an
+  earlier interceptor answered the attempt's save with is no evidence. [OutboxSaveChangesInterceptor.cs:EndSave]
+  [Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs:SaveAnsweredByAnEarlierInterceptorWithACountWithoutAcceptingChanges_KeepsTheEvent]
+- A save that an earlier interceptor answered writes no messages. When every event of the context is covered by the
+  open attempt, or there is none, the save is counted, and its one callback ends an open attempt only when EF has
+  already written the rows of that attempt. When the context has events no open attempt covers (a nested save that
+  brought its own, or a top-level save with events), the save builds an attempt like any other: it serializes those
+  events and fails on one that cannot be built. Nothing writes its rows, so unless a save around it can, the attempt is
+  blocked and its row stays tracked: `ChangeTracker.HasChanges()` is true after the save returns.
+  [OutboxSaveChangesInterceptor.cs:CountSuppressedSave]
+  [Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs:NestedSaveAnsweredByAnEarlierInterceptor_TheOuterSaveFails_ThenARetryStoresOnce]
+- A save with an attempt that an interceptor answered writes nothing, and its attempt is blocked like a failed one.
+  [Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs:SaveAnsweredByLaterInterceptor_KeepsAmbientAndBoundMessages]
+- A blocked attempt never counts as written, even when the application accepts its rows.
+  [OutboxSaveChangesInterceptor.cs:IsWritten]
 
 ### Replacing an open attempt
 - A new save on the same context finishes an open attempt as saved if EF already accepted its rows. Otherwise it
-  prepares replacement rows before it detaches any outer row or releases any claim. Preparation covers the bound
-  messages and the ambient messages that are free or claimed by the outer attempt. [OutboxSaveChangesInterceptor.cs:PrepareRows]
-- Preparation checks id times, serializes the payloads, resolves type ids and reads `CorrelationId`. An unregistered
-  type, a throwing getter or a serialization error fails the nested save without undoing the outer attempt. If the
-  caller catches the error, the outer save can still write its original rows. [OutboxSaveChangesInterceptor.cs:CreateRow]
-  [Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs:NestedSaveWhoseRowCannotBeBuilt_IsSwallowed_TheOuterSaveStillWritesItsOutboxRows]
-- Duplicate ids fail preparation with `InvalidOperationException`. The check covers the candidate rows and tracked
-  outbox entities, except for rows being replaced or deleted. [OutboxSaveChangesInterceptor.cs:ThrowDuplicateId]
-- The replacement uses the prepared rows without a second serialization. It skips ambient messages another save has
-  since claimed. A context-bound message added during preparation waits for the next save on that context.
-  [OutboxSaveChangesInterceptor.cs:PreparedRow] [OutboxSaveChangesInterceptor.cs:AddPendingMessages]
-  [Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs:MessagesTakenOrAddedWhileTheNestedSavePreparesItsRows_AreWrittenOnce]
-- If EF reports a nested failure after replacement, the rows stay tracked and the messages stay claimed while an
-  enclosing save may still write them. Each such failure uses up one enclosing save. A missing callback can delay
-  release until another save on the same context. [OutboxSaveChangesInterceptor.cs:EnclosingSaves]
+  ends it as not written: it detaches its rows and releases its ambient claims, then builds one attempt from all
+  pending messages, the ended attempt's included. A `StateChanged` handler that throws while the rows are detached
+  blocks the open attempt. [OutboxSaveChangesInterceptor.cs:FinishSave] [OutboxSaveChangesInterceptor.cs:AddPendingMessages]
+- Every save builds its rows in the same loop. It checks id times, serializes the payloads, resolves type ids and
+  reads `CorrelationId`, then takes the messages enqueued meanwhile. Ambient messages another save has claimed are
+  skipped. A duplicate id fails when EF tracks the row. [OutboxSaveChangesInterceptor.cs:CreateRow]
+  [OutboxSaveChangesInterceptor.cs:TakeAddedMessages]
+  [Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs:MessagesClaimedOrAddedWhileTheNestedSaveBuildsItsRows_AreWrittenOnce]
+- A nested save whose rows cannot be built (an unregistered type, a throwing getter, a serialization error, a
+  duplicate id) fails and blocks its attempt. If the caller swallows the error, the save around it fails.
+  [OutboxSaveChangesInterceptor.cs:Block]
+  [Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs:NestedSaveWhoseRowCannotBeBuilt_IsSwallowed_TheOuterSaveFails]
+- If EF reports a nested failure after the replacement, while it replaced an open attempt that was not blocked or
+  written, the rows stay tracked and the messages stay claimed: the save around it may still write them. Each such
+  failure uses up one enclosing save, and the last one blocks the attempt. An attempt that replaced a blocked one, or
+  none, has no enclosing save. Saves that an earlier interceptor answered while the replaced attempt was open still owe
+  their callbacks, so each counts as an enclosing save too. A missing callback can delay the end until another save on
+  the same context. [OutboxSaveChangesInterceptor.cs:EnclosingSaves]
+  [Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs:NestedFailureInsideAnAnsweredNestedSave_IsSwallowed_TheOuterSaveWritesEachEvent]
+  [Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs:NestedSavesFailAtEveryLevelAndAreSwallowed_TheOuterSaveStillWritesEachMessageOnce]
 - Pooled context cleanup is lazy. The first bound add or intercepted save with a new `ContextId` discards old bound
   messages and releases outstanding ambient claims. Until then, even on a read-only lease, those claims remain held.
   A new entry point must call `ResetForLease` before using state from a possibly different lease.
   [OutboxSaveChangesInterceptor.cs:ResetForLease]
 
 ### Save-time callbacks and nested save limits
-- If a nested failure is swallowed, the outer save can write business entities added by the nested code without
-  their events, particularly when there was no outer outbox attempt to replace.
-  [OutboxSaveChangesInterceptor.cs:AddPendingMessages]
-- A `ChangeTracker` handler can still throw during detachment (`StateChanged`) or tracking (`Tracking`, `Tracked`),
-  after the outer attempt has ended. Swallowing that exception can lose the outer rows.
-  [OutboxSaveChangesInterceptor.cs:ChangeTracker]
-- A bound event added after the snapshot can be lost on disposal. An ambient addition inside an async callback
-  can disappear when the caller's async flow is restored. [OutboxSaveChangesInterceptor.cs:SaveAttempt]
+- A swallowed nested failure that leaves an event without a row fails the save around it, whether or not that save
+  has events of its own, and inside a transaction that the application commits nothing is stored.
+  [Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs:NestedSaveFailsAndIsSwallowed_InATransactionThatIsCommitted_NothingIsStored]
+- A nested save that fails before it reaches the outbox interceptor (in an earlier interceptor's `SavingChanges`) is
+  not seen. Its events wait for the next save, and the save around it can write the nested code's business changes
+  without them. [OutboxSaveChangesInterceptor.cs:AddPendingMessages]
+- A `Tracking` handler that throws while the block adds its row leaves the attempt blocked without a refused row. A
+  save around it can then write the context's other changes without these events.
+  [OutboxSaveChangesInterceptor.cs:Block]
+- A bound event added after its save took the events can be lost on disposal. An ambient addition inside an async callback
+  can disappear when the caller's async flow is restored, and so can one in an async method whose save fails and whose
+  caller saves again. [OutboxSaveChangesInterceptor.cs:SaveAttempt]
 - With `acceptAllChangesOnSuccess: false`, saving again from `SavedChanges` can reinsert the rows EF left `Added`
-  and fail with SQLSTATE 23505. A later suppressor that reports enough saved entities can also look like a real write.
+  and fail with SQLSTATE 23505. A suppressor registered after the outbox interceptor that answers a save with an
+  attempt and reports enough saved entities can also look like a real write.
   [OutboxSaveChangesInterceptor.cs:EndSave]
 - In that same mode, if an interceptor throws from `SavedChanges` after the write, the failure callback has no
   saved count and the rows still look `Added`. The interceptor can release messages whose rows were written.
@@ -155,7 +208,9 @@ outbox rows. EF can still write business changes made later without their events
 - A save adds `OutboxMessageEntity` rows to the context, and EF inserts them into the tables of the context's layout.
   See [Database](../Outbox/Database/EGM.md). This directory issues no SQL itself.
   [OutboxSaveChangesInterceptor.cs:OutboxMessageEntity]
-- Ending an unwritten attempt detaches its added outbox rows, not application entities. [OutboxSaveChangesInterceptor.cs:Detached]
+- Ending an unwritten attempt detaches its added outbox rows, not application entities. A blocked attempt keeps one row
+  tracked as `Added` without content, or adds one, until the context's next save or lease.
+  [OutboxSaveChangesInterceptor.cs:Detached] [OutboxSaveChangesInterceptor.cs:Block]
 - The counter `outbox.messages_enqueued` grows by the number of messages when a save succeeds, which can be before the
   enclosing transaction commits or rolls back. [OutboxSaveChangesInterceptor.cs:MessagesEnqueued]
 - `IOutboxNotifier.SignalNewMessages` is called as described above, if a notifier was given or, with `AddOutboxWriter`,

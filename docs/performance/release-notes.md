@@ -31,21 +31,81 @@ Changes after the `v0.1.1` tag (`aadb59a`).
   them were never sent. These errors are now `Failed` for their own message, also before the first connect, and an unusable subject is
   not cached. Behaviour change: `ToSubject` in a wire format throws `ArgumentException` for a subject with whitespace
   inside it, as the publisher's own `Subject` already did. Tests: `NatsOutboxPublisherPreparationTests`, `NatsDispatchTests`.
-- Fixed (EF Core interceptor): a swallowed nested save whose message had no usable row could lose the outer save's outbox
-  rows. When the nested save's message had an unregistered type, a throwing `CorrelationId` getter or an id that the context
-  already tracks, or failed only its second serialization, the nested save failed after it had ended the outer attempt, and
-  the outer save committed its business rows without their outbox rows, or failed. The nested save now prepares every row,
-  and checks the ids, before it ends the outer attempt, and writes the prepared rows. A message that another flow adds in
-  between waits for the next save. A save that takes over no open attempt does what it did. A limit remains: when an
-  application's `ChangeTracker` handler (`StateChanged`, `Tracking` or `Tracked`) throws while the nested save replaces the
-  rows, and that exception is swallowed, the outer save still loses its outbox rows. Tests:
-  `OutboxInterceptorLifecycleTests`.
+- Fixed (EF Core interceptor): an event enqueued while a save builds its outbox rows could be lost. Building a row
+  runs application code: the serializer, the `CorrelationId` getter and `ChangeTracker` handlers. When that code added
+  an entity and enqueued its event (`AddPendingMessage`, context-bound or ambient), the save wrote the entity and left
+  the event for the context's next save, and disposing the context first lost it; an ambient event enqueued during an
+  `async` save was lost in any case. Every save, nested or not, now takes such events into the same attempt in further
+  rounds, checks their ids against the clock read for that round, and builds their rows, until no new ones appear. An
+  ambient event taken so stays with that context, so a retry on the same context writes it after a failed save, also
+  when the round that enqueued it failed. Only ambient events added after the newest one the save saw at its start are
+  taken, so an older one that another context's save released meanwhile stays for that context. A bad one fails the
+  save, so the entity is not written without its event. A save in which each of 64 rounds enqueues another event fails
+  with `InvalidOperationException`; before, such a save wrote its first event and left the next one pending.
+  `SaveChangesAsync` checks its cancellation token before each round and then leaves it to EF, so a save canceled
+  while its last round is built is blocked like a failed one (see the next entry). Events enqueued later in the save,
+  for example from a command interceptor or `SavedChanges`, are unchanged: a context-bound one waits for the context's
+  next save, an ambient one for the next save in its flow, or is dropped during `SaveChangesAsync`. A save whose rows
+  enqueue nothing does what it did. Tests: `EventAddedWhileRowsAreBuilt_IsWrittenWithItsEntity`,
+  `EventsAddedWhileTheRowsOfAddedEventsAreBuilt_AreAllWritten`,
+  `EventAddedWhileRowsAreBuilt_IsCheckedAgainstTheClockAfterItsEnqueue`,
+  `InvalidMessageAddedWhileRowsAreBuilt_FailsTheSave`,
+  `MessagesClaimedOrAddedWhileTheNestedSaveBuildsItsRows_AreWrittenOnce`,
+  `EventEnqueuedEachTimeARowIsBuilt_FailsTheSaveAtTheRoundLimit`,
+  `SaveCanceledBetweenRounds_ThenRetry_WritesEachEventOnce`,
+  `AmbientEventAddedWhileRowsAreBuilt_SaveFails_TheRetryWritesIt`,
+  `AmbientEventEnqueuedInARoundThatFails_TheRetryWritesIt`,
+  `AmbientEventEnqueuedWhileRowsAreBuilt_LeavesAnOlderEventReleasedMeanwhileToItsContext`,
+  `SaveCanceledWhileItsLastRoundIsBuilt_IsBlocked_AnotherContextWritesTheAmbientEvent`,
+  `SaveWithoutEvents_WithACanceledToken_StillThrows`.
+- Changed (EF Core interceptor), behaviour change: when a nested save fails and the application swallows the error, the
+  save around it now fails if any event of the context is left without an outbox row. This reverses the rule of
+  `v0.1.0` and `v0.1.1` (R-4), under which a nested save whose message failed the id check or the serializer did not
+  stop the outer save, and the outer save wrote its own rows without the nested event. #58, not released yet, had
+  extended that rule to every row that cannot be built. The rule did not cover a nested save that failed in the
+  database, was canceled or was answered by another interceptor, nor a `ChangeTracker` handler that threw, and a save
+  around it without events of its own committed the nested code's entities without their events. Now a save that fails inside
+  the interceptor or inside EF, with no save around it that can still write its events, blocks the context: its ambient
+  events are released at once, and one outbox row without content stays tracked, or one is added. PostgreSQL refuses
+  that row (SQLSTATE 23502), so a save around it is rolled back, and the interceptor throws `InvalidOperationException`
+  whose inner exception is the failure that blocked the context. Other database errors keep EF's exception. The next
+  save on the same context, or a new lease of a pooled context, ends the block; that save writes the context-bound
+  events and the ambient events visible in its flow once. A nested save that fails while a save around it is still
+  running and can write its events, as before, leaves the rows to that save; so does a nested `SaveChangesAsync` with a
+  canceled token and no events of its own, which throws before it touches that save. A save that an earlier interceptor
+  answers, and that brings events no open attempt covers, top-level or nested, now builds their rows like any other
+  save: it fails on an event that cannot be built, and as nothing writes the rows it blocks the context, so the blocking
+  row stays tracked and `ChangeTracker.HasChanges()` is true after it returns. Its answered count is no evidence of a
+  write, also with `acceptAllChangesOnSuccess: false`. Before, the save around a nested one committed the nested
+  entities without those events, and with `acceptAllChangesOnSuccess: false` a top-level one answered with a count as
+  large as its rows consumed its events. A canceled nested save that brought events of its own, answered or not, now
+  blocks the context too. Answered saves still running around a replaced attempt count as saves that may still write
+  it, so their callbacks no longer block it. Limits: a nested save that fails before it reaches the outbox interceptor is not seen, and a `Tracking`
+  handler that throws while the blocking row is added leaves the context blocked without it. Tests:
+  `NestedSaveWithAnInvalidMessage_IsSwallowed_TheOuterSaveFails`, `NestedSaveWhoseRowCannotBeBuilt_IsSwallowed_TheOuterSaveFails`,
+  `NestedSave_InvalidMessageAddedWhileItBuildsItsRows_IsSwallowed_TheOuterSaveFails`,
+  `NestedSaveFailsAndIsSwallowed_TheOuterSaveWithoutAnEventFails_ThenARetryStoresOnce`,
+  `NestedSaveWhoseTrackerHandlerThrows_IsSwallowed_TheOuterSaveFails`,
+  `NestedSaveFailsAndIsSwallowed_InATransactionThatIsCommitted_NothingIsStored`,
+  `SecondNestedSaveSucceedsAfterAFailedOne_EverythingIsStoredOnce`, `BlockedSave_ReleasesItsAmbientEvent_AnotherContextWritesIt`,
+  `BlockedContext_OnPooledContext_NextLeaseIsClean`, `UnrelatedDatabaseErrorOnABlockedContext_KeepsEFsException`,
+  `ApplicationAcceptsTheChangesOfABlockedSave_TheNextSaveWritesTheEvent`,
+  `BlockedSaveAnsweredWithACountWithoutAcceptingChanges_KeepsTheEvent`, `SaveFailsTwice_AnotherContextWritesTheAmbientEvent`,
+  `NestedSaveWhoseTrackingHandlerThrowsForEveryLaterRow_IsSwallowed_TheOuterSaveFails`,
+  `NestedSaveAnsweredByAnEarlierInterceptor_TheOuterSaveFails_ThenARetryStoresOnce`,
+  `NestedSaveWithACanceledToken_IsSwallowed_TheOuterSaveFailsOnlyForAnEventWithoutARow`,
+  `SaveAnsweredByAnEarlierInterceptorWithACountWithoutAcceptingChanges_KeepsTheEvent`,
+  `NestedFailureInsideAnAnsweredNestedSave_IsSwallowed_TheOuterSaveWritesEachEvent`.
+- Fixed (EF Core interceptor): a save started from a `ChangeTracker.Tracked` handler while an outbox row was tracked (which
+  rule 4 of the guide forbids) left the next save with the wrong row as its evidence. That save was then taken as failed
+  after EF had committed it, and the following save inserted the same event again (23505). `v0.1.0` and `v0.1.1` have the
+  bug. Tests: `SaveFromATrackedHandler_LaterSavesWriteEachEventOnce`.
 - Fixed (EF Core interceptor): lost outbox messages after nested saves on one context. When a save's `SavingChanges`
   started a second save, whose `SavingChanges` started a third, and the inner two failed on the database and were
   swallowed, the outer save committed its business rows without its outbox rows. Context-bound messages stayed pending
   for that context's next save and were lost if it was disposed first; ambient ones went to the next save in the flow.
   One nested level was not affected when the outer save had a message of its own; without one, a swallowed nested failure
-  can still leave an entity without its outbox row (a known limit, not fixed here). `v0.1.0` and `v0.1.1` have the bug.
+  could still leave an entity without its outbox row (fixed by the behaviour change above). `v0.1.0` and `v0.1.1` have the bug.
   The interceptor now counts the enclosing saves instead of keeping one flag. In exchange, when a save on the context threw
   in `SavingChanges` (EF calls nothing back for it) and the saves around or after it then fail too, ambient messages can
   stay claimed until that context's next save; before, another context could write them in some of these cases, for example

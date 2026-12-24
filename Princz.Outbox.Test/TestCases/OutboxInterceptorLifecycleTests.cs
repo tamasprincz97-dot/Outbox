@@ -242,7 +242,18 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
 
         await Assert.ThrowsAsync<DbUpdateConcurrencyException>(() => context.SaveChangesAsync());
 
-        Assert.Empty(context.ChangeTracker.Entries<OutboxMessageEntity>());
+        AssertAtMostTheBlockingRowIsTracked(context);
+    }
+
+    /// <summary>
+    /// A save that ends without its rows written leaves at most one outbox row tracked: the one that blocks its attempt,
+    /// <c>Added</c> without content. The context's next save removes it, or that save would fail on the database.
+    /// </summary>
+    private static void AssertAtMostTheBlockingRowIsTracked(DbContext context)
+    {
+        var tracked = context.ChangeTracker.Entries<OutboxMessageEntity>().Where(entry => entry.State != EntityState.Detached).ToArray();
+        Assert.True(tracked.Length <= 1, $"{tracked.Length} outbox rows stay tracked.");
+        Assert.All(tracked, entry => Assert.True(entry is { State: EntityState.Added, Entity.Content: null }, "A tracked row is not the blocking one."));
     }
 
     private sealed class SuppressConcurrency : SaveChangesInterceptor
@@ -311,7 +322,7 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
         OutboxSaveChangesInterceptor.AddPendingMessage(Message("ambient"));
         OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("bound"));
         Assert.Equal(0, await context.SaveChangesAsync());
-        Assert.Empty(context.ChangeTracker.Entries<OutboxMessageEntity>());
+        AssertAtMostTheBlockingRowIsTracked(context);
 
         suppressor.Suppress = false;
         await context.SaveChangesAsync();
@@ -639,7 +650,7 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
 
         Assert.Equal(2, await context.SaveChangesAsync());
         Assert.Empty(await ReadNamesAsync());
-        Assert.Empty(context.ChangeTracker.Entries<OutboxMessageEntity>());
+        AssertAtMostTheBlockingRowIsTracked(context);
 
         suppressor.Suppress = false;
         await context.SaveChangesAsync();
@@ -767,7 +778,7 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
         return cases;
     }
 
-    // The outermost failure ends the attempt: nothing stays tracked, and the retry writes each message once.
+    // The outermost failure blocks the attempt: at most the blocking row stays tracked, and the retry writes each message once.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -778,7 +789,7 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
         var expected = AddProductAndMessages(context, withAmbient: true);
 
         await Assert.ThrowsAsync<DbUpdateException>(() => SaveAsync(context, sync));
-        Assert.Empty(context.ChangeTracker.Entries<OutboxMessageEntity>());
+        AssertAtMostTheBlockingRowIsTracked(context);
         Assert.Empty(await ReadNamesAsync());
 
         await SaveAsync(context, sync);
@@ -864,15 +875,17 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
         Assert.Equal(expected, await ReadNamesAsync());
     }
 
-    // R-4. The nested save's own message fails the id check or the serializer. The nested save must fail before it ends the
-    // outer attempt, so the outer save still writes its outbox rows with its business rows. The bad message stays pending
-    // for its context and fails the next save there too: today's behaviour for a bound message that fails the check.
+    // The nested save's own message fails the id check or the serializer, and the nested save's caller swallows that. The
+    // outer save must fail, with the nested error as the cause, instead of writing its business rows without that event's
+    // row. The bad message stays pending for its context and fails the next save there too.
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    public async Task NestedSaveWithAnInvalidMessage_IsSwallowed_TheOuterSaveStillWritesItsOutboxRows(bool withAmbient, bool serializerRefuses)
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, true)]
+    [InlineData(true, true, true)]
+    public async Task NestedSaveWithAnInvalidMessage_IsSwallowed_TheOuterSaveFails(bool withAmbient, bool serializerRefuses, bool sync)
     {
         await ResetAsync();
         var nested = new SaveInSavingChanges();
@@ -881,52 +894,37 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
         nested.Run = async _ =>
         {
             OutboxSaveChangesInterceptor.AddPendingMessage(context, serializerRefuses ? Message(Refused) : MessageWithAnIdTooOld("bad"));
-            try { await context.SaveChangesAsync(); }
+            try { await SaveAsync(context, sync); }
             catch (Exception ex) { nestedError = ex; }
         };
         context.Products.Add(new Product { Id = 95, Name = "committed" });
         OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("outer"));
         if (withAmbient) OutboxSaveChangesInterceptor.AddPendingMessage(Message("ambient"));
 
-        await context.SaveChangesAsync();
+        var error = await AssertFailsForAnEventWithoutARowAsync(() => SaveAsync(context, sync), 95);
 
         Assert.IsType(serializerRefuses ? typeof(InvalidOperationException) : typeof(ArgumentException), nestedError);
-        var expected = withAmbient ? new[] { "ambient", "outer" } : new[] { "outer" };
-        using (var check = TestDbContextFactory.CreateDbContext())
-            Assert.True(await check.Products.AnyAsync(product => product.Id == 95));
-        Assert.Equal(expected, await ReadNamesAsync());
-        await Assert.ThrowsAsync(nestedError!.GetType(), () => context.SaveChangesAsync());
-        Assert.Equal(expected, await ReadNamesAsync());
+        Assert.Same(nestedError, error.InnerException);
+        await Assert.ThrowsAsync(nestedError!.GetType(), () => SaveAsync(context, sync));
+        Assert.Empty(await ReadNamesAsync());
     }
 
-    [Fact]
-    public void SyncNestedSaveWithAnInvalidMessage_IsSwallowed_TheOuterSaveStillWritesItsOutboxRows()
+    /// <summary>
+    /// The save fails with the error that names an event left without an outbox row, and nothing is stored: neither the
+    /// product <paramref name="productId"/> nor an outbox row.
+    /// </summary>
+    private async Task<InvalidOperationException> AssertFailsForAnEventWithoutARowAsync(Func<Task> save, int productId)
     {
-        ResetAsync().GetAwaiter().GetResult();
-        var nested = new SaveInSavingChanges();
-        using var context = CreateContextWithRefusingSerializer(nested);
-        Exception? nestedError = null;
-        nested.Run = _ =>
-        {
-            OutboxSaveChangesInterceptor.AddPendingMessage(context, MessageWithAnIdTooOld("bad"));
-            try { context.SaveChanges(); }
-            catch (Exception ex) { nestedError = ex; }
-            return Task.CompletedTask;
-        };
-        context.Products.Add(new Product { Id = 96, Name = "committed" });
-        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("outer"));
-        OutboxSaveChangesInterceptor.AddPendingMessage(Message("ambient"));
-
-        context.SaveChanges();
-
-        Assert.IsType<ArgumentException>(nestedError);
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(save);
+        Assert.Contains("without an outbox row", error.Message, StringComparison.Ordinal);
         using (var check = TestDbContextFactory.CreateDbContext())
-            Assert.True(check.Products.Any(product => product.Id == 96));
-        Assert.Equal(new[] { "ambient", "outer" }, ReadNamesAsync().GetAwaiter().GetResult());
+            Assert.False(await check.Products.AnyAsync(product => product.Id == productId));
+        Assert.Empty(await ReadNamesAsync());
+        return error;
     }
 
     // Building the nested save's rows needs more than the id check and the serializer: the type id, the correlation getter
-    // and an id that nothing else tracks. Each of them must also fail the nested save before it ends the outer attempt.
+    // and an id that nothing else tracks. A failure of any of them, swallowed, must fail the outer save too.
     [Theory]
     [InlineData("unregistered type", false)]
     [InlineData("unregistered type", true)]
@@ -937,7 +935,7 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
     [InlineData("id of an ambient message", false)]
     [InlineData("id of a tracked row", false)]
     [InlineData("id of a tracked row", true)]
-    public async Task NestedSaveWhoseRowCannotBeBuilt_IsSwallowed_TheOuterSaveStillWritesItsOutboxRows(string defect, bool sync)
+    public async Task NestedSaveWhoseRowCannotBeBuilt_IsSwallowed_TheOuterSaveFails(string defect, bool sync)
     {
         await ResetAsync();
         MessageTypeHelper.Add(200_111, typeof(ThrowingCorrelation));
@@ -975,12 +973,10 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
         OutboxSaveChangesInterceptor.AddPendingMessage(context, outer);
         OutboxSaveChangesInterceptor.AddPendingMessage(ambient);
 
-        await SaveAsync(context, sync);
+        var error = await AssertFailsForAnEventWithoutARowAsync(() => SaveAsync(context, sync), 98);
 
         Assert.IsType<InvalidOperationException>(nestedError);
-        using (var check = TestDbContextFactory.CreateDbContext())
-            Assert.True(await check.Products.AnyAsync(product => product.Id == 98));
-        Assert.Equal(defect == "id of a tracked row" ? new[] { "ambient", "outer", "tracked" } : new[] { "ambient", "outer" }, await ReadNamesAsync());
+        Assert.Same(nestedError, error.InnerException);
     }
 
     // EF lets a new row take the id of one it is about to delete, so that id is not a duplicate.
@@ -1009,8 +1005,7 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
         Assert.Equal(new[] { "outer", "replacement" }, await ReadNamesAsync());
     }
 
-    // The rows prepared before the outer attempt ended are the rows the nested save writes: a second serialization that
-    // failed there would lose the outer rows.
+    // The nested save builds the row of its own message once.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -1037,10 +1032,11 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
         Assert.Equal(new[] { "nested", "outer" }, await ReadNamesAsync());
     }
 
-    // While the nested save prepares its rows, another context writes the ambient messages it has prepared and a message is
-    // added to its own context. It must write neither: the first are taken, and the second was never prepared.
+    // While the nested save builds its rows, another context saves in the same flow and a message is added to the nested
+    // save's own context. The ambient messages are the nested save's claims, so the other context does not write them; the
+    // added message is taken into this save. Each is written once.
     [Fact]
-    public async Task MessagesTakenOrAddedWhileTheNestedSavePreparesItsRows_AreWrittenOnce()
+    public async Task MessagesClaimedOrAddedWhileTheNestedSaveBuildsItsRows_AreWrittenOnce()
     {
         await ResetAsync();
         var nested = new SaveInSavingChanges();
@@ -1056,7 +1052,6 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
         }), nested);
         nested.Run = _ =>
         {
-            // The newest ambient message is prepared first, so both are prepared or free when the other context saves.
             OutboxSaveChangesInterceptor.AddPendingMessage(Message("ambient 1"));
             OutboxSaveChangesInterceptor.AddPendingMessage(Message("ambient 2"));
             context.SaveChanges();
@@ -1067,9 +1062,977 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
         context.SaveChanges();
 
         Assert.True(interrupted);
-        Assert.Equal(new[] { "ambient 1", "ambient 2", "outer" }, await ReadNamesAsync());
+        Assert.Equal(new[] { "added", "ambient 1", "ambient 2", "outer" }, await ReadNamesAsync());
         context.SaveChanges();
         Assert.Equal(new[] { "added", "ambient 1", "ambient 2", "outer" }, await ReadNamesAsync());
+    }
+
+    // P1 of the 2026-12-20 review. Building a row runs application code (the serializer, a correlation getter). An entity it
+    // adds is written by this save, so the event it enqueues with it must be too: disposing the context loses a pending one.
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(false, false, true)]
+    [InlineData(false, true, false)]
+    [InlineData(false, true, true)]
+    [InlineData(true, false, false)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, false)]
+    [InlineData(true, true, true)]
+    public async Task EventAddedWhileRowsAreBuilt_IsWrittenWithItsEntity(bool nestedSave, bool ambient, bool sync)
+    {
+        await ResetAsync();
+        var nested = new SaveInSavingChanges();
+        FirstMicroserviceDbContext? context = null;
+        var trigger = nestedSave ? "nested" : "outer";
+        var added = false;
+        using var created = context = CreateContextWithSerializer(new ObservedSerializer(TestDataFactory.JsonOutboxSerializer, message =>
+        {
+            if (added || message is not ProductAddedEvent { Name: var name } || name != trigger) return;
+            added = true;
+            context!.Products.Add(new Product { Id = 99, Name = "added" });
+            if (ambient) OutboxSaveChangesInterceptor.AddPendingMessage(Message("added"));
+            else OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("added"));
+        }), nested);
+        if (nestedSave)
+        {
+            nested.Run = _ =>
+            {
+                OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("nested"));
+                return SaveAsync(context, sync);
+            };
+        }
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("outer"));
+
+        await SaveAsync(context, sync);
+        context.Dispose();
+
+        Assert.True(added);
+        using (var check = TestDbContextFactory.CreateDbContext())
+            Assert.True(await check.Products.AnyAsync(product => product.Id == 99));
+        Assert.Equal(nestedSave ? new[] { "added", "nested", "outer" } : new[] { "added", "outer" }, await ReadNamesAsync());
+    }
+
+    // A message enqueued while the nested save builds its rows is checked like the others. One that fails the check fails
+    // the nested save, and when that failure is swallowed, the outer save fails too.
+    [Theory]
+    [InlineData("id too old", false)]
+    [InlineData("id too old", true)]
+    [InlineData("id of the outer message", false)]
+    [InlineData("id of the outer message", true)]
+    public async Task NestedSave_InvalidMessageAddedWhileItBuildsItsRows_IsSwallowed_TheOuterSaveFails(string defect, bool sync)
+    {
+        await ResetAsync();
+        var nested = new SaveInSavingChanges();
+        FirstMicroserviceDbContext? context = null;
+        var outer = Message("outer");
+        var added = false;
+        using var created = context = CreateContextWithSerializer(new ObservedSerializer(TestDataFactory.JsonOutboxSerializer, message =>
+        {
+            if (added || message is not ProductAddedEvent { Name: "nested" }) return;
+            added = true;
+            OutboxSaveChangesInterceptor.AddPendingMessage(context!, defect == "id too old"
+                ? MessageWithAnIdTooOld("bad")
+                : Message("bad") with { OutboxMessageId = outer.OutboxMessageId });
+        }), nested);
+        Exception? nestedError = null;
+        nested.Run = async _ =>
+        {
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("nested"));
+            try { await SaveAsync(context, sync); }
+            catch (Exception ex) { nestedError = ex; }
+        };
+        context.Products.Add(new Product { Id = 99, Name = "committed" });
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, outer);
+
+        var error = await AssertFailsForAnEventWithoutARowAsync(() => SaveAsync(context, sync), 99);
+
+        Assert.IsType(defect == "id too old" ? typeof(ArgumentException) : typeof(InvalidOperationException), nestedError);
+        Assert.Same(nestedError, error.InnerException);
+    }
+
+    // The same on a save that replaces nothing: the save fails, so the entity added with the bad message is not written. A
+    // duplicate id is caught by EF's identity check when the row is added.
+    [Theory]
+    [InlineData("id too old", false)]
+    [InlineData("id too old", true)]
+    [InlineData("id of the outer message", false)]
+    [InlineData("id of the outer message", true)]
+    public async Task InvalidMessageAddedWhileRowsAreBuilt_FailsTheSave(string defect, bool sync)
+    {
+        await ResetAsync();
+        FirstMicroserviceDbContext? context = null;
+        var outer = Message("outer");
+        var added = false;
+        using var created = context = CreateContextWithSerializer(new ObservedSerializer(TestDataFactory.JsonOutboxSerializer, message =>
+        {
+            if (added || message is not ProductAddedEvent { Name: "outer" }) return;
+            added = true;
+            context!.Products.Add(new Product { Id = 99, Name = "added" });
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, defect == "id too old"
+                ? MessageWithAnIdTooOld("bad")
+                : Message("bad") with { OutboxMessageId = outer.OutboxMessageId });
+        }));
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, outer);
+
+        await Assert.ThrowsAsync(defect == "id too old" ? typeof(ArgumentException) : typeof(InvalidOperationException),
+            () => SaveAsync(context, sync));
+
+        AssertAtMostTheBlockingRowIsTracked(context);
+        using (var check = TestDbContextFactory.CreateDbContext())
+            Assert.False(await check.Products.AnyAsync(product => product.Id == 99));
+        Assert.Empty(await ReadNamesAsync());
+    }
+
+    // An event that a row's serializer enqueues on a later round enqueues another: every round is taken into the save.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task EventsAddedWhileTheRowsOfAddedEventsAreBuilt_AreAllWritten(bool sync)
+    {
+        await ResetAsync();
+        FirstMicroserviceDbContext? context = null;
+        using var created = context = CreateContextWithSerializer(new ObservedSerializer(TestDataFactory.JsonOutboxSerializer, message =>
+        {
+            if (message is not ProductAddedEvent { Name: var name }) return;
+            var (id, next) = name switch { "outer" => (98, "a1"), "a1" => (99, "a2"), _ => (0, null) };
+            if (next is null) return;
+            context!.Products.Add(new Product { Id = id, Name = next });
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, Message(next));
+        }));
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("outer"));
+
+        await SaveAsync(context, sync);
+        context.Dispose();
+
+        using (var check = TestDbContextFactory.CreateDbContext())
+            Assert.Equal(2, await check.Products.CountAsync(product => product.Id == 98 || product.Id == 99));
+        Assert.Equal(new[] { "a1", "a2", "outer" }, await ReadNamesAsync());
+    }
+
+    // The outer save has no event of its own. The innermost of one or two nested saves adds an entity and its event and
+    // fails, and each save around it swallows that. The outer save must fail instead of storing the entity without its
+    // event; once the cause is gone, a save on the same context stores both once. "bad ambient event": the outer save
+    // claimed the event and built its row, and the nested save's serializer refuses it.
+    [Theory]
+    [MemberData(nameof(SwallowedNestedFailures))]
+    public async Task NestedSaveFailsAndIsSwallowed_TheOuterSaveWithoutAnEventFails_ThenARetryStoresOnce(string failure, int levels, bool sync)
+    {
+        await ResetAsync();
+        var refuse = false;
+        var suppressor = new SuppressSave();
+        using var cancellation = new CancellationTokenSource();
+        var nested = Enumerable.Range(0, levels).Select(_ => new SaveInSavingChanges()).ToArray();
+        using var context = CreateContextWithSerializer(new ObservedSerializer(TestDataFactory.JsonOutboxSerializer, _ =>
+        {
+            if (refuse) throw new InvalidOperationException("The serializer refuses this message.");
+        }), [.. nested, suppressor, new FailFirstCommands(failure == "database" ? 1 : 0), new CancelFirstCommand(cancellation)]);
+        for (var level = 0; level < levels - 1; level++)
+            nested[level].Run = async _ => await Assert.ThrowsAsync<InvalidOperationException>(() => SaveAsync(context, sync));
+        Exception? nestedError = null;
+        nested[levels - 1].Run = async _ =>
+        {
+            context.Products.Add(new Product { Id = 97, Name = "nested" });
+            if (failure != "bad ambient event") OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("nested"));
+            refuse = failure.StartsWith("bad", StringComparison.Ordinal);
+            suppressor.Suppress = failure == "answered";
+            try
+            {
+                await (failure switch
+                {
+                    "canceled" => context.SaveChangesAsync(new CancellationToken(true)),
+                    "canceled in EF" => context.SaveChangesAsync(cancellation.Token),
+                    _ => SaveAsync(context, sync),
+                });
+            }
+            catch (Exception ex) { nestedError = ex; }
+            finally { refuse = false; suppressor.Suppress = false; }
+        };
+        if (failure == "bad ambient event") OutboxSaveChangesInterceptor.AddPendingMessage(Message("nested"));
+
+        var error = await AssertFailsForAnEventWithoutARowAsync(() => SaveAsync(context, sync), 97);
+
+        // An answered save failed nowhere, and EF reports its own cancellation without the exception, so the cause is EF's
+        // exception for the refused row.
+        if (failure is "answered" or "canceled in EF") Assert.IsType<DbUpdateException>(error.InnerException);
+        else Assert.Same(nestedError, error.InnerException);
+        await SaveAsync(context, sync);
+        await AssertWrittenOnceAsync(context, ["nested"], sync);
+    }
+
+    public static TheoryData<string, int, bool> SwallowedNestedFailures()
+    {
+        var cases = new TheoryData<string, int, bool>();
+        foreach (var failure in new[] { "bad event", "bad ambient event", "database", "canceled", "canceled in EF", "answered" })
+        {
+            foreach (var levels in new[] { 1, 2 })
+            {
+                cases.Add(failure, levels, false);
+                if (!failure.StartsWith("canceled", StringComparison.Ordinal)) cases.Add(failure, levels, true);
+            }
+        }
+        return cases;
+    }
+
+    // The defect as first reproduced: the serializer of the nested save's event adds an entity and enqueues an event with a
+    // bad id. The nested save fails and is swallowed; the outer save, with no event of its own, must not store the entity.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NestedSaveWhoseSerializerAddsAnEntityAndABadEvent_IsSwallowed_TheOuterSaveFails(bool sync)
+    {
+        await ResetAsync();
+        var nested = new SaveInSavingChanges();
+        FirstMicroserviceDbContext? context = null;
+        var added = false;
+        using var created = context = CreateContextWithSerializer(new ObservedSerializer(TestDataFactory.JsonOutboxSerializer, message =>
+        {
+            if (added || message is not ProductAddedEvent { Name: "nested" }) return;
+            added = true;
+            context!.Products.Add(new Product { Id = 97, Name = "added" });
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, MessageWithAnIdTooOld("bad"));
+        }), nested);
+        Exception? nestedError = null;
+        nested.Run = async _ =>
+        {
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("nested"));
+            try { await SaveAsync(context, sync); }
+            catch (Exception ex) { nestedError = ex; }
+        };
+
+        var error = await AssertFailsForAnEventWithoutARowAsync(() => SaveAsync(context, sync), 97);
+
+        Assert.IsType<ArgumentException>(nestedError);
+        Assert.Same(nestedError, error.InnerException);
+    }
+
+    // The same inside a transaction that the application commits after the outer save failed: nothing is stored.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task NestedSaveFailsAndIsSwallowed_InATransactionThatIsCommitted_NothingIsStored(bool transactionScope, bool sync)
+    {
+        await ResetAsync();
+        var nested = new SaveInSavingChanges();
+        using var context = CreateContextWithRefusingSerializer(nested);
+        nested.Run = async _ =>
+        {
+            context.Products.Add(new Product { Id = 97, Name = "nested" });
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, Message(Refused));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => SaveAsync(context, sync));
+        };
+
+        using (var scope = transactionScope ? new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled) : null)
+        {
+            await using var transaction = transactionScope ? null : await context.Database.BeginTransactionAsync();
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() => SaveAsync(context, sync));
+            Assert.Contains("without an outbox row", error.Message, StringComparison.Ordinal);
+            if (transaction is not null) await transaction.CommitAsync();
+            scope?.Complete();
+        }
+
+        using (var check = TestDbContextFactory.CreateDbContext())
+            Assert.False(await check.Products.AnyAsync(product => product.Id == 97));
+        Assert.Empty(await ReadNamesAsync());
+    }
+
+    // A nested save that fails leaves a block; a second nested save that succeeds removes it and writes the entity and its
+    // event, so the outer save succeeds and stores each once.
+    [Theory]
+    [InlineData("bad event", false)]
+    [InlineData("bad event", true)]
+    [InlineData("database", false)]
+    [InlineData("database", true)]
+    public async Task SecondNestedSaveSucceedsAfterAFailedOne_EverythingIsStoredOnce(string failure, bool sync)
+    {
+        await ResetAsync();
+        var refuse = false;
+        var nested = new SaveInSavingChanges();
+        using var context = CreateContextWithSerializer(new ObservedSerializer(TestDataFactory.JsonOutboxSerializer, _ =>
+        {
+            if (refuse) throw new InvalidOperationException("The serializer refuses this message.");
+        }), nested, new FailFirstCommands(failure == "database" ? 1 : 0));
+        nested.Run = async _ =>
+        {
+            context.Products.Add(new Product { Id = 97, Name = "nested" });
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("nested"));
+            refuse = failure == "bad event";
+            await Assert.ThrowsAnyAsync<Exception>(() => SaveAsync(context, sync));
+            refuse = false;
+            await SaveAsync(context, sync);
+        };
+
+        await SaveAsync(context, sync);
+
+        await AssertWrittenOnceAsync(context, ["nested"], sync);
+    }
+
+    // An application's ChangeTracker handler throws while the nested save replaces the outer save's rows: StateChanged when
+    // they are detached, Tracking or Tracked when the new rows are added. The nested save's caller swallows it; the outer
+    // save must fail rather than store its entity with an incomplete set of rows.
+    [Theory]
+    [InlineData("StateChanged", false)]
+    [InlineData("StateChanged", true)]
+    [InlineData("Tracking", false)]
+    [InlineData("Tracking", true)]
+    [InlineData("Tracked", false)]
+    [InlineData("Tracked", true)]
+    public async Task NestedSaveWhoseTrackerHandlerThrows_IsSwallowed_TheOuterSaveFails(string handler, bool sync)
+    {
+        await ResetAsync();
+        var nested = new SaveInSavingChanges();
+        using var context = CreateContext(nested);
+        var armed = false;
+        var thrown = new InvalidOperationException("The handler throws.");
+        void ThrowOnce(object entity)
+        {
+            if (!armed || entity is not OutboxMessageEntity) return;
+            armed = false;
+            throw thrown;
+        }
+        switch (handler)
+        {
+            case "StateChanged": context.ChangeTracker.StateChanged += (_, e) => ThrowOnce(e.Entry.Entity); break;
+            case "Tracking": context.ChangeTracker.Tracking += (_, e) => ThrowOnce(e.Entry.Entity); break;
+            default: context.ChangeTracker.Tracked += (_, e) => ThrowOnce(e.Entry.Entity); break;
+        }
+        Exception? nestedError = null;
+        nested.Run = async _ =>
+        {
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("nested"));
+            armed = true;
+            try { await SaveAsync(context, sync); }
+            catch (Exception ex) { nestedError = ex; }
+            armed = false;
+        };
+        context.Products.Add(new Product { Id = 95, Name = "committed" });
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("outer"));
+
+        var error = await AssertFailsForAnEventWithoutARowAsync(() => SaveAsync(context, sync), 95);
+
+        Assert.Same(thrown, nestedError);
+        Assert.Same(thrown, error.InnerException);
+    }
+
+    // A serializer that enqueues another event each time a row is built would never finish the save: it fails after the
+    // round limit, and a nested save that fails so fails the outer save too.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task EventEnqueuedEachTimeARowIsBuilt_FailsTheSaveAtTheRoundLimit(bool nestedSave, bool sync)
+    {
+        await ResetAsync();
+        var nested = new SaveInSavingChanges();
+        FirstMicroserviceDbContext? context = null;
+        var enqueued = 0;
+        // Bounded here, so a save without a round limit ends and fails the test instead of running forever.
+        using var created = context = CreateContextWithSerializer(new ObservedSerializer(TestDataFactory.JsonOutboxSerializer, message =>
+        {
+            if (message is ProductAddedEvent { Name: "loop" } && ++enqueued < 1000)
+                OutboxSaveChangesInterceptor.AddPendingMessage(context!, Message("loop"));
+        }), nested);
+        Exception? nestedError = null;
+        void AddEntityAndEvent()
+        {
+            context!.Products.Add(new Product { Id = 97, Name = "loop" });
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("loop"));
+        }
+        if (nestedSave)
+        {
+            nested.Run = async _ =>
+            {
+                AddEntityAndEvent();
+                try { await SaveAsync(context, sync); }
+                catch (Exception ex) { nestedError = ex; }
+            };
+        }
+        else
+        {
+            AddEntityAndEvent();
+        }
+
+        var limit = nestedSave
+            ? (await AssertFailsForAnEventWithoutARowAsync(() => SaveAsync(context, sync), 97)).InnerException
+            : await Assert.ThrowsAsync<InvalidOperationException>(() => SaveAsync(context, sync));
+
+        Assert.Contains("enqueues another event each time a row is built", Assert.IsType<InvalidOperationException>(limit).Message,
+            StringComparison.Ordinal);
+        if (nestedSave) Assert.Same(nestedError, limit);
+        using (var check = TestDbContextFactory.CreateDbContext())
+            Assert.False(await check.Products.AnyAsync(product => product.Id == 97));
+        Assert.Empty(await ReadNamesAsync());
+    }
+
+    // The token is checked before each round's rows are built: a cancellation while the first round is built stops the
+    // save before EF sends a command, and the retry writes each event once.
+    [Fact]
+    public async Task SaveCanceledBetweenRounds_ThenRetry_WritesEachEventOnce()
+    {
+        await ResetAsync();
+        using var cancellation = new CancellationTokenSource();
+        var recorder = new RecordCommands();
+        var addedSerialized = 0;
+        FirstMicroserviceDbContext? context = null;
+        using var created = context = CreateContextWithSerializer(new ObservedSerializer(TestDataFactory.JsonOutboxSerializer, message =>
+        {
+            if (message is ProductAddedEvent { Name: "added" }) addedSerialized++;
+            if (cancellation.IsCancellationRequested || message is not ProductAddedEvent { Name: "outer" }) return;
+            context!.Products.Add(new Product { Id = 97, Name = "added" });
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("added"));
+            cancellation.Cancel();
+        }), recorder);
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("outer"));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => context.SaveChangesAsync(cancellation.Token));
+
+        Assert.Empty(recorder.Commands);
+        Assert.Equal(0, addedSerialized);
+        await context.SaveChangesAsync();
+        await AssertWrittenOnceAsync(context, ["added", "outer"], sync: false);
+    }
+
+    // A blocked save releases its ambient claims at once, so another context writes the ambient event; the blocked context's
+    // next save removes the block and writes nothing again.
+    [Fact]
+    public async Task BlockedSave_ReleasesItsAmbientEvent_AnotherContextWritesIt()
+    {
+        await ResetAsync();
+        var suppressor = new SuppressSave { Suppress = true };
+        using var context = CreateContext(suppressor); // registered after the outbox interceptor
+        OutboxSaveChangesInterceptor.AddPendingMessage(Message("released"));
+        Assert.Equal(0, await context.SaveChangesAsync());
+
+        using (var other = CreateContext())
+            await other.SaveChangesAsync();
+        Assert.Equal(new[] { "released" }, await ReadNamesAsync());
+
+        suppressor.Suppress = false;
+        Assert.Equal(0, await context.SaveChangesAsync());
+        Assert.Equal(new[] { "released" }, await ReadNamesAsync());
+    }
+
+    // A pooled context returned while its save is blocked comes back clean: the next lease writes only its own event.
+    [Fact]
+    public async Task BlockedContext_OnPooledContext_NextLeaseIsClean()
+    {
+        await ResetAsync();
+        var nested = new SaveInSavingChanges();
+        var factory = new PooledDbContextFactory<FirstMicroserviceDbContext>(CreateOptions(nested), poolSize: 1);
+        var firstLease = factory.CreateDbContext();
+        nested.Run = async _ =>
+        {
+            firstLease.Products.Add(new Product { Id = 97, Name = "abandoned" });
+            OutboxSaveChangesInterceptor.AddPendingMessage(firstLease, MessageWithAnIdTooOld("abandoned"));
+            await Assert.ThrowsAsync<ArgumentException>(() => firstLease.SaveChangesAsync());
+        };
+        await AssertFailsForAnEventWithoutARowAsync(() => firstLease.SaveChangesAsync(), 97);
+        await firstLease.DisposeAsync();
+
+        await using var secondLease = factory.CreateDbContext();
+        Assert.Same(firstLease, secondLease);
+        Assert.Empty(secondLease.ChangeTracker.Entries<OutboxMessageEntity>());
+        OutboxSaveChangesInterceptor.AddPendingMessage(secondLease, Message("next"));
+        await secondLease.SaveChangesAsync();
+
+        Assert.Equal(new[] { "next" }, await ReadNamesAsync());
+    }
+
+    // A save on a blocked context that fails for another reason keeps EF's own exception: an error that is not PostgreSQL's,
+    // another SQLSTATE, and a NOT NULL violation on a column that is not the outbox content.
+    [Theory]
+    [InlineData("probe", false)]
+    [InlineData("probe", true)]
+    [InlineData("23505", false)]
+    [InlineData("23505", true)]
+    [InlineData("23502", false)]
+    [InlineData("23502", true)]
+    public async Task UnrelatedDatabaseErrorOnABlockedContext_KeepsEFsException(string failure, bool sync)
+    {
+        await ResetAsync();
+        var nested = new SaveInSavingChanges();
+        Exception own = failure == "probe"
+            ? new InvalidOperationException("probe")
+            : new Npgsql.PostgresException("own", "ERROR", "ERROR", failure, schemaName: "data", tableName: "products",
+                columnName: failure == "23502" ? "name" : null);
+        using var context = CreateContextWithRefusingSerializer(nested, new FailFirstCommands(1, own));
+        nested.Run = async _ =>
+        {
+            context.Products.Add(new Product { Id = 97, Name = "nested" });
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, Message(Refused));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => SaveAsync(context, sync));
+        };
+
+        var error = await Assert.ThrowsAsync<DbUpdateException>(() => SaveAsync(context, sync));
+
+        Assert.Same(own, error.InnerException);
+        Assert.Empty(await ReadNamesAsync());
+    }
+
+    // The application accepts the changes of a save that was answered without a write, which makes the blocking row
+    // Unchanged. A blocked attempt never counts as written, so the next save still writes the event.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ApplicationAcceptsTheChangesOfABlockedSave_TheNextSaveWritesTheEvent(bool sync)
+    {
+        await ResetAsync();
+        var suppressor = new SuppressSave { Suppress = true };
+        using var context = CreateContext(suppressor); // registered after the outbox interceptor
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("bound"));
+        await SaveAsync(context, sync);
+        context.ChangeTracker.AcceptAllChanges();
+
+        suppressor.Suppress = false;
+        await SaveAsync(context, sync);
+        Assert.Equal(new[] { "bound" }, await ReadNamesAsync());
+    }
+
+    // A swallowed nested failure blocks the context; a later interceptor then answers the outer save with a count and
+    // acceptAllChangesOnSuccess false. That count is no evidence for a blocked attempt, so the event stays for the next save.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BlockedSaveAnsweredWithACountWithoutAcceptingChanges_KeepsTheEvent(bool sync)
+    {
+        await ResetAsync();
+        var refuse = true;
+        var nested = new SaveInSavingChanges();
+        var suppressor = new SuppressSave { SuppressedCount = 5 };
+        using var context = CreateContextWithSerializer(new ObservedSerializer(TestDataFactory.JsonOutboxSerializer, _ =>
+        {
+            if (refuse) throw new InvalidOperationException("The serializer refuses this message.");
+        }), nested, suppressor);
+        nested.Run = async _ =>
+        {
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("nested"));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => SaveAsync(context, sync));
+            suppressor.Suppress = true;
+        };
+        Assert.Equal(5, sync ? context.SaveChanges(false) : await context.SaveChangesAsync(false));
+
+        refuse = false;
+        suppressor.Suppress = false;
+        await SaveAsync(context, sync);
+        Assert.Equal(new[] { "nested" }, await ReadNamesAsync());
+    }
+
+    // The token is canceled while the save's last round of rows is built. EF sees it in its own try, so the save is blocked:
+    // at most the blocking row stays tracked, another context can write the ambient event at once, and the retry writes the
+    // bound one once.
+    [Fact]
+    public async Task SaveCanceledWhileItsLastRoundIsBuilt_IsBlocked_AnotherContextWritesTheAmbientEvent()
+    {
+        await ResetAsync();
+        using var cancellation = new CancellationTokenSource();
+        using var context = CreateContextWithSerializer(new ObservedSerializer(TestDataFactory.JsonOutboxSerializer, _ => cancellation.Cancel()));
+        OutboxSaveChangesInterceptor.AddPendingMessage(Message("ambient"));
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("bound"));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => context.SaveChangesAsync(cancellation.Token));
+        AssertAtMostTheBlockingRowIsTracked(context);
+
+        using (var other = CreateContext())
+            await other.SaveChangesAsync();
+        Assert.Equal(new[] { "ambient" }, await ReadNamesAsync());
+        await context.SaveChangesAsync();
+        Assert.Equal(new[] { "ambient", "bound" }, await ReadNamesAsync());
+    }
+
+    [Fact]
+    public async Task SaveWithoutEvents_WithACanceledToken_StillThrows()
+    {
+        await ResetAsync();
+        using var context = CreateContext();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => context.SaveChangesAsync(new CancellationToken(true)));
+    }
+
+    // The save that replaces a blocked attempt fails too, so it blocks again and releases the ambient claim at once.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SaveFailsTwice_AnotherContextWritesTheAmbientEvent(bool sync)
+    {
+        await ResetAsync();
+        using var context = CreateContext(new FailFirstCommands(2));
+        OutboxSaveChangesInterceptor.AddPendingMessage(Message("ambient"));
+        await Assert.ThrowsAsync<DbUpdateException>(() => SaveAsync(context, sync));
+        await Assert.ThrowsAsync<DbUpdateException>(() => SaveAsync(context, sync));
+
+        using var other = CreateContext();
+        await SaveAsync(other, sync);
+        Assert.Equal(new[] { "ambient" }, await ReadNamesAsync());
+    }
+
+    // A Tracking handler throws for every outbox row after the first, so the block cannot add a marker row: it must keep
+    // the nested save's first row, which is still tracked, as the blocking one.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NestedSaveWhoseTrackingHandlerThrowsForEveryLaterRow_IsSwallowed_TheOuterSaveFails(bool sync)
+    {
+        await ResetAsync();
+        var nested = new SaveInSavingChanges();
+        using var context = CreateContext(nested);
+        var rows = 0;
+        context.ChangeTracker.Tracking += (_, e) =>
+        {
+            if (e.Entry.Entity is OutboxMessageEntity && ++rows > 1) throw new InvalidOperationException("The handler throws.");
+        };
+        nested.Run = async _ =>
+        {
+            context.Products.Add(new Product { Id = 97, Name = "nested" });
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("one"));
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("two"));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => SaveAsync(context, sync));
+        };
+
+        await AssertFailsForAnEventWithoutARowAsync(() => SaveAsync(context, sync), 97);
+    }
+
+    // A nested save that an earlier interceptor answers writes no row for the event it brought. An outer save with an event
+    // of its own writes that row too, as for a nested save that a later interceptor answers. Without one, the outer save
+    // must fail instead of storing the entity without that row, and the retry stores each once.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task NestedSaveAnsweredByAnEarlierInterceptor_TheOuterSaveFails_ThenARetryStoresOnce(bool outerEvent, bool sync)
+    {
+        await ResetAsync();
+        var suppressor = new SuppressSave();
+        var nested = new SaveInSavingChanges();
+        using var context = new FirstMicroserviceDbContext(new DbContextOptionsBuilder<FirstMicroserviceDbContext>()
+            .UseNpgsql(TestDbContextFactory.ConnectionString)
+            .AddInterceptors(suppressor, new OutboxSaveChangesInterceptor(TestDataFactory.JsonOutboxSerializer, TimeProvider.System), nested)
+            .Options);
+        nested.Run = async _ =>
+        {
+            context.Products.Add(new Product { Id = 97, Name = "nested" });
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("nested"));
+            suppressor.Suppress = true;
+            try { Assert.Equal(0, await SaveAsync(context, sync)); }
+            finally { suppressor.Suppress = false; }
+        };
+        if (outerEvent) OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("outer"));
+
+        if (outerEvent)
+        {
+            await SaveAsync(context, sync);
+        }
+        else
+        {
+            var error = await AssertFailsForAnEventWithoutARowAsync(() => SaveAsync(context, sync), 97);
+            Assert.IsType<DbUpdateException>(error.InnerException);
+            await SaveAsync(context, sync);
+        }
+        await AssertWrittenOnceAsync(context, outerEvent ? ["nested", "outer"] : ["nested"], sync);
+    }
+
+    // An ambient event enqueued while the rows are built belongs to that save. The save fails; by the retry the async flow
+    // that enqueued the event has ended, and the retry on the same context still writes it with its entity.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AmbientEventAddedWhileRowsAreBuilt_SaveFails_TheRetryWritesIt(bool sync)
+    {
+        await ResetAsync();
+        var added = false;
+        FirstMicroserviceDbContext? context = null;
+        using var created = context = CreateContextWithSerializer(new ObservedSerializer(TestDataFactory.JsonOutboxSerializer, message =>
+        {
+            if (added || message is not ProductAddedEvent { Name: "outer" }) return;
+            added = true;
+            context!.Products.Add(new Product { Id = 97, Name = "added" });
+            OutboxSaveChangesInterceptor.AddPendingMessage(Message("added"));
+        }), new FailFirstCommands(1));
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("outer"));
+
+        await Assert.ThrowsAsync<DbUpdateException>(() => SaveAsync(context, sync));
+        await SaveAsync(context, sync);
+
+        await AssertWrittenOnceAsync(context, ["added", "outer"], sync);
+    }
+
+    // The serializer of row "first" adds an entity and enqueues its ambient event; row "second" then fails in the same round.
+    // The event must stay with the context although its round never completed: an async save, or a nested save in an async
+    // hook, restores the flow that holds it. The retry on the same context writes it with its entity.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task AmbientEventEnqueuedInARoundThatFails_TheRetryWritesIt(bool nestedSave, bool sync)
+    {
+        await ResetAsync();
+        var refuse = true;
+        var added = false;
+        var nested = new SaveInSavingChanges();
+        FirstMicroserviceDbContext? context = null;
+        using var created = context = CreateContextWithSerializer(new ObservedSerializer(TestDataFactory.JsonOutboxSerializer, message =>
+        {
+            if (message is ProductAddedEvent { Name: "first" } && !added)
+            {
+                added = true;
+                context!.Products.Add(new Product { Id = 97, Name = "added" });
+                OutboxSaveChangesInterceptor.AddPendingMessage(Message("added"));
+            }
+            if (message is ProductAddedEvent { Name: "second" } && refuse) throw new InvalidOperationException("The serializer refuses this message.");
+        }), nested);
+        if (nestedSave)
+        {
+            nested.Run = async _ =>
+            {
+                OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("first"));
+                OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("second"));
+                await Assert.ThrowsAsync<InvalidOperationException>(() => SaveAsync(context, sync));
+            };
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("outer"));
+            await AssertFailsForAnEventWithoutARowAsync(() => SaveAsync(context, sync), 97);
+        }
+        else
+        {
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("first"));
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("second"));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => SaveAsync(context, sync));
+        }
+
+        refuse = false;
+        await SaveAsync(context, sync);
+        await AssertWrittenOnceAsync(context, nestedSave ? ["added", "first", "outer", "second"] : ["added", "first", "second"], sync);
+    }
+
+    // A nested save with a token that is already canceled, whose caller swallows the cancellation. When it brought an entity
+    // and an event of its own, answered by an earlier interceptor or not, that event would be left without a row: the outer
+    // save fails, and the retry stores everything once. Without an event of its own nothing is left without a row, so the
+    // outer save writes its event as usual.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task NestedSaveWithACanceledToken_IsSwallowed_TheOuterSaveFailsOnlyForAnEventWithoutARow(bool answered, bool nestedEvent)
+    {
+        await ResetAsync();
+        var suppressor = new SuppressSave();
+        var nested = new SaveInSavingChanges();
+        using var context = new FirstMicroserviceDbContext(new DbContextOptionsBuilder<FirstMicroserviceDbContext>()
+            .UseNpgsql(TestDbContextFactory.ConnectionString)
+            .AddInterceptors(suppressor, new OutboxSaveChangesInterceptor(TestDataFactory.JsonOutboxSerializer, TimeProvider.System), nested)
+            .Options);
+        nested.Run = async _ =>
+        {
+            context.Products.Add(new Product { Id = 97, Name = "nested" });
+            if (nestedEvent) OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("nested"));
+            suppressor.Suppress = answered;
+            try { await Assert.ThrowsAnyAsync<OperationCanceledException>(() => context.SaveChangesAsync(new CancellationToken(true))); }
+            finally { suppressor.Suppress = false; }
+        };
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("outer"));
+
+        if (nestedEvent)
+            await AssertFailsForAnEventWithoutARowAsync(() => context.SaveChangesAsync(), 97);
+        await context.SaveChangesAsync();
+        await AssertWrittenOnceAsync(context, nestedEvent ? ["nested", "outer"] : ["outer"], sync: false);
+    }
+
+    // An earlier interceptor answers a save with an event, with a count as large as its rows and without accepting the
+    // changes. The answer is no evidence of a write: the event is kept, the notifier is not signalled, and after the
+    // application accepts the changes the next save writes it.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SaveAnsweredByAnEarlierInterceptorWithACountWithoutAcceptingChanges_KeepsTheEvent(bool sync)
+    {
+        await ResetAsync();
+        var notifier = new CountingNotifier();
+        var suppressor = new SuppressSave { Suppress = true, SuppressedCount = 1 };
+        using var context = new FirstMicroserviceDbContext(new DbContextOptionsBuilder<FirstMicroserviceDbContext>()
+            .UseNpgsql(TestDbContextFactory.ConnectionString)
+            .AddInterceptors(suppressor, new OutboxSaveChangesInterceptor(TestDataFactory.JsonOutboxSerializer, TimeProvider.System, notifier: notifier))
+            .Options);
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("answered"));
+
+        Assert.Equal(1, sync ? context.SaveChanges(false) : await context.SaveChangesAsync(false));
+        Assert.Equal(0, notifier.Signals);
+        context.ChangeTracker.AcceptAllChanges();
+
+        suppressor.Suppress = false;
+        context.Products.Add(new Product { Id = 97, Name = "later" });
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("later"));
+        await SaveAsync(context, sync);
+        Assert.Equal(1, notifier.Signals);
+        await AssertWrittenOnceAsync(context, ["answered", "later"], sync);
+    }
+
+    // The outer save has an event. A nested save that an earlier interceptor answers has none; inside it, a second nested save
+    // with an event of its own fails in the database and is swallowed. The answered save still owes its callback, which must
+    // not end the second save's attempt as failed: the outer save can still write both events.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NestedFailureInsideAnAnsweredNestedSave_IsSwallowed_TheOuterSaveWritesEachEvent(bool sync)
+    {
+        await ResetAsync();
+        var suppressor = new SuppressSave();
+        var middle = new SaveInSavingChanges();
+        var inner = new SaveInSavingChanges();
+        using var context = new FirstMicroserviceDbContext(new DbContextOptionsBuilder<FirstMicroserviceDbContext>()
+            .UseNpgsql(TestDbContextFactory.ConnectionString)
+            .AddInterceptors(suppressor, new OutboxSaveChangesInterceptor(TestDataFactory.JsonOutboxSerializer, TimeProvider.System),
+                middle, inner, new FailFirstCommands(1))
+            .Options);
+        middle.Run = async _ =>
+        {
+            suppressor.Suppress = true;
+            try { Assert.Equal(0, await SaveAsync(context, sync)); }
+            finally { suppressor.Suppress = false; }
+        };
+        inner.Run = async _ =>
+        {
+            suppressor.Suppress = false;
+            context.Products.Add(new Product { Id = 97, Name = "inner" });
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("inner"));
+            await Assert.ThrowsAsync<DbUpdateException>(() => SaveAsync(context, sync));
+            suppressor.Suppress = true;
+        };
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("outer"));
+
+        await SaveAsync(context, sync);
+        await AssertWrittenOnceAsync(context, ["inner", "outer"], sync);
+    }
+
+    // Three contexts share one flow's ambient chain. While context c builds its rows, context b writes the ambient event that
+    // was the newest when c started, context a fails and releases an older one, and c's serializer enqueues a new ambient
+    // event with c's entity. c takes only the new event; the older one stays free, so a's retry writes it with a's entity.
+    [Fact]
+    public async Task AmbientEventEnqueuedWhileRowsAreBuilt_LeavesAnOlderEventReleasedMeanwhileToItsContext()
+    {
+        await ResetAsync();
+        using var entered = new SemaphoreSlim(0);
+        using var proceed = new SemaphoreSlim(0);
+        using var a = CreateContext(new FailFirstCommandAtAGate(entered, proceed));
+        a.Products.Add(new Product { Id = 97, Name = "older" });
+        OutboxSaveChangesInterceptor.AddPendingMessage(Message("older"));
+        var aSave = Task.Run(() => a.SaveChangesAsync());
+        Assert.True(await entered.WaitAsync(TimeSpan.FromSeconds(30)));
+
+        OutboxSaveChangesInterceptor.AddPendingMessage(Message("seen"));
+        using var b = CreateContext(new ThrowOnceInSavingChanges());
+        Assert.Throws<InvalidOperationException>(() => b.SaveChanges());
+
+        var gated = false;
+        FirstMicroserviceDbContext? c = null;
+        using var created = c = CreateContextWithSerializer(new ObservedSerializer(TestDataFactory.JsonOutboxSerializer, message =>
+        {
+            if (gated || message is not ProductAddedEvent { Name: "c" }) return;
+            gated = true;
+            b.SaveChanges();
+            proceed.Release();
+            if (!((IAsyncResult)aSave).AsyncWaitHandle.WaitOne(TimeSpan.FromSeconds(30))) throw new TimeoutException("a did not fail.");
+            c!.Products.Add(new Product { Id = 98, Name = "newer" });
+            OutboxSaveChangesInterceptor.AddPendingMessage(Message("newer"));
+        }), new FailFirstCommands(1));
+        OutboxSaveChangesInterceptor.AddPendingMessage(c, Message("c"));
+        Assert.Throws<DbUpdateException>(() => c.SaveChanges());
+        await Assert.ThrowsAsync<DbUpdateException>(() => aSave);
+
+        await a.SaveChangesAsync();
+        await AssertWrittenOnceAsync(a, ["older", "seen"], sync: false);
+    }
+
+    /// <summary>The first command signals <c>entered</c>, waits until <c>proceed</c> is released, then fails.</summary>
+    private sealed class FailFirstCommandAtAGate(SemaphoreSlim entered, SemaphoreSlim proceed) : DbCommandInterceptor
+    {
+        private int _gate = 1;
+
+        public override async ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (Interlocked.Exchange(ref _gate, 0) == 0)
+                return result;
+            entered.Release();
+            if (!await proceed.WaitAsync(TimeSpan.FromSeconds(30), CancellationToken.None))
+                throw new TimeoutException("The gate was not opened.");
+            throw new InvalidOperationException("probe");
+        }
+    }
+
+    // Breaks rule 4 (a save from a ChangeTracker handler): the nested save ends the attempt whose row is being tracked. The
+    // next attempt must not take that row's entry as its evidence, or its committed save is read as failed and written again.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SaveFromATrackedHandler_LaterSavesWriteEachEventOnce(bool sync)
+    {
+        await ResetAsync();
+        using var context = CreateContext();
+        var save = true;
+        context.ChangeTracker.Tracked += (_, e) =>
+        {
+            if (!save || e.Entry.Entity is not OutboxMessageEntity) return;
+            save = false;
+            context.SaveChanges();
+        };
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("first"));
+        await SaveAsync(context, sync);
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("second"));
+        await SaveAsync(context, sync);
+        await SaveAsync(context, sync);
+
+        Assert.Equal(new[] { "first", "second" }, await ReadNamesAsync());
+    }
+
+    // The id check of an event enqueued while rows are built reads the clock after it was enqueued: with no skew allowed, an
+    // id taken later than the save's first reading still passes.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task EventAddedWhileRowsAreBuilt_IsCheckedAgainstTheClockAfterItsEnqueue(bool nestedSave, bool sync)
+    {
+        await ResetAsync();
+        var clock = new SettableClock { Now = DateTimeOffset.UtcNow };
+        var nested = new SaveInSavingChanges();
+        var trigger = nestedSave ? "nested" : "outer";
+        var added = false;
+        FirstMicroserviceDbContext? context = null;
+        var serializer = new ObservedSerializer(TestDataFactory.JsonOutboxSerializer, message =>
+        {
+            if (added || message is not ProductAddedEvent { Name: var name } || name != trigger) return;
+            added = true;
+            clock.Now += TimeSpan.FromMinutes(1);
+            OutboxSaveChangesInterceptor.AddPendingMessage(context!, Message("added") with { OutboxMessageId = OutboxMessageIds.New(clock.Now) });
+        });
+        using var created = context = new FirstMicroserviceDbContext(new DbContextOptionsBuilder<FirstMicroserviceDbContext>()
+            .UseNpgsql(TestDbContextFactory.ConnectionString)
+            .AddInterceptors(new OutboxSaveChangesInterceptor(serializer, clock, maxIdClockSkew: TimeSpan.Zero), nested)
+            .Options);
+        if (nestedSave)
+        {
+            nested.Run = _ =>
+            {
+                OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("nested") with { OutboxMessageId = OutboxMessageIds.New(clock.Now) });
+                return SaveAsync(context, sync);
+            };
+        }
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("outer") with { OutboxMessageId = OutboxMessageIds.New(clock.Now) });
+
+        await SaveAsync(context, sync);
+
+        Assert.True(added);
+        Assert.Equal(nestedSave ? new[] { "added", "nested", "outer" } : new[] { "added", "outer" }, await ReadNamesAsync());
+    }
+
+    private sealed class SettableClock : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; }
+        public override DateTimeOffset GetUtcNow() => Now;
     }
 
     private sealed record UnregisteredEvent(Guid OutboxMessageId) : IOutboxEvent;
@@ -1310,7 +2273,7 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
         OutboxSaveChangesInterceptor.AddPendingMessage(Message("retry"));
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => context.SaveChangesAsync(cancellation.Token));
-        Assert.Empty(context.ChangeTracker.Entries<OutboxMessageEntity>());
+        AssertAtMostTheBlockingRowIsTracked(context);
 
         await context.SaveChangesAsync();
         await context.SaveChangesAsync();
@@ -1364,8 +2327,8 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
         Assert.True(perMessage < 8, $"Buffering a message allocated {perMessage:F1} B.");
     }
 
-    // M14: the save claims the context's entries by their count, so one added while the save runs stays pending for the next
-    // save, and a failed save keeps the claimed ones for its retry, in add order.
+    // M14: the save claims the context's entries by their count, so one added while EF runs the save's commands stays pending
+    // for the next save, and a failed save keeps the claimed ones for its retry, in add order.
     [Fact]
     public async Task ContextBoundMessage_AddedDuringSave_StaysForTheNextSave()
     {
@@ -1394,7 +2357,7 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
         OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("bound 2"));
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => context.SaveChangesAsync(cancellation.Token));
-        Assert.Empty(context.ChangeTracker.Entries<OutboxMessageEntity>());
+        AssertAtMostTheBlockingRowIsTracked(context);
 
         await context.SaveChangesAsync();
         await context.SaveChangesAsync();
@@ -1432,13 +2395,13 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
         }
     }
 
-    private sealed class FailFirstCommands(int count) : DbCommandInterceptor
+    private sealed class FailFirstCommands(int count, Exception? error = null) : DbCommandInterceptor
     {
         private int _remaining = count;
 
         public override InterceptionResult<DbDataReader> ReaderExecuting(
             DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result) =>
-            _remaining-- > 0 ? throw new InvalidOperationException("probe") : result;
+            _remaining-- > 0 ? throw error ?? new InvalidOperationException("probe") : result;
 
         public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
             DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result,

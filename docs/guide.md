@@ -268,9 +268,12 @@ commits itself, or when the context commits its explicit transaction through EF.
 
 ### EF Core save rules
 
-For a typical operation, make the business changes, call `AddPendingMessage(dbContext, message)` for each event,
-then call `SaveChangesAsync` once. The outbox interceptor takes a snapshot of pending events when its save callback
-runs. EF can still write business changes made after that snapshot without their events.
+For a typical operation, make the business changes, call `AddPendingMessage(dbContext, message)` for each event, then
+call `SaveChangesAsync` once. The outbox interceptor takes the pending events when its save callback runs, and again
+after each round of building rows, so an event enqueued while the rows are built (by a serializer, a `CorrelationId`
+getter or a `ChangeTracker` handler) is written by the same save. An ambient event enqueued then stays with that
+context, as if it had been added with the context-bound overload, also when building the rows fails. An event enqueued
+after that, for example by a later interceptor, waits for the next save, while EF can write the business changes now.
 
 1. **Enqueue every event for this save before the outbox interceptor's `SavingChanges` or `SavingChangesAsync` runs.**
 2. **Register the outbox interceptor after interceptors that generate domain events.** For example, use
@@ -281,8 +284,26 @@ runs. EF can still write business changes made after that snapshot without their
 5. **Propagate nested save failures.** Do not catch a failure and let the enclosing save continue. Roll back any
    transaction you own before retrying the operation.
 
-These are application responsibilities. Violations need not throw. For example, if a nested save adds an entity and
-an event and then fails, swallowing the failure can let the outer save commit the entity without its outbox row.
+These are application responsibilities. Violations need not throw, but the interceptor refuses a save that would
+leave an event without its outbox row. When a save fails inside the interceptor or inside EF (a row that cannot be
+built, a database error, a cancellation, a save that another interceptor answers) and no save around it can still
+write its events, the context is blocked: one outbox row without content stays tracked, or one is added. If the
+application swallows the failure and the save around it goes on, PostgreSQL refuses that row (SQLSTATE 23502), the
+save is rolled back, and the interceptor throws `InvalidOperationException`. Its inner exception is the failure that
+blocked the context, or EF's exception when there is none. This holds whether or not the outer save has events of its
+own, and inside a transaction that the application commits, nothing of the blocked save is stored. The next save on
+the same context ends the block and writes its context-bound events and the ambient events visible in its own flow
+once; a new lease of a pooled context ends the block too.
+
+Building the rows runs at most 64 rounds. A save in which every round enqueues another event fails with
+`InvalidOperationException` and blocks the context. `SaveChangesAsync` checks its cancellation token before each round.
+A nested `SaveChangesAsync` with a canceled token and no events of its own throws before it touches the save around it,
+which still writes its events.
+
+A save that an interceptor registered before the outbox interceptor answers writes nothing. When it brings events that
+no running save covers, top-level or nested, it still builds their rows, so it fails on an event that cannot be built.
+Since nothing writes those rows, the context is then blocked as described above, and the blocking row stays tracked:
+`ChangeTracker.HasChanges()` is true after the save returns. Its answered count is never read as a write.
 
 **Failure and retry limits.** Register the outbox interceptor after any interceptor that can throw in `SavingChanges`.
 EF provides no failure callback for a throw in `SavingChanges` or `DetectChanges`, so an open attempt can survive until
@@ -298,12 +319,18 @@ interceptor, subject to the `acceptAllChangesOnSuccess: false` limits below.
   attempt and retries the messages; save again on the same context instead of retrying on a new one.
 - Add ambient messages (`AddPendingMessage(message)`) from application code, not from inside an `async` interceptor or
   event handler: an `async` method restores the caller's `AsyncLocal` value when it returns, so the message is dropped.
-  Use the context-bound overload there.
+  The same holds for any `async` method that adds an ambient message and saves, when that save fails and its caller
+  saves again: the caller's save does not see the message and writes the entity without it. Use the context-bound
+  overload there.
+- A nested save that fails before it reaches the outbox interceptor, in an earlier interceptor's `SavingChanges`, is not
+  seen: its events wait for the next save, and the save around it can commit the nested code's business changes.
+- A `ChangeTracker.Tracking` handler that throws while the interceptor adds the blocking row leaves the context blocked
+  without that row, so a save around it can commit without the events.
 - With `SaveChanges(acceptAllChangesOnSuccess: false)`, a nested save re-inserts every entity EF left `Added`, outbox rows
   included, and fails with 23505: do not save again from `SavedChanges` in that mode.
-- With `acceptAllChangesOnSuccess: false`, a suppressor that returns a count at least as large as the outbox rows is read
-  as a save, and an interceptor that throws from `SavedChanges` after the write releases the ambient messages although
-  their rows were written.
+- With `acceptAllChangesOnSuccess: false`, a suppressor registered after the outbox interceptor that returns a count
+  at least as large as the outbox rows is read as a save, and an interceptor that throws from `SavedChanges` after the
+  write releases the ambient messages although their rows were written.
 
 ## Inbox transactions
 
