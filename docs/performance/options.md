@@ -20,7 +20,7 @@ Prepared statements remain attached to their owning connector. (The optional Com
 services.Configure<OutboxOptions>(options => options.CommitWithInsert = true);
 ```
 
-Off by default. The `Batch` and `Array` writers then send `COMMIT` in one batch with the insert, so a save waits on one round trip instead of two. PostgreSQL still flushes before replying, and a failed insert skips the `COMMIT`. A unit with no messages commits as before. `Copy` has no batch to carry it and is rejected, and the EF writer ignores the option.
+Off by default. The `Batch` and `Array` writers then send `COMMIT` in one batch with the insert, so a save waits on one round trip instead of two. PostgreSQL still flushes before replying, and a failed insert skips the `COMMIT`. A unit with no messages commits as before. `Copy` has no batch to carry it and is rejected, and the EF writer ignores the option; EF Core has [`UseCommitWithInsert()`](../../README.md#ef-core-usecommitwithinsert) instead.
 
 Use it when you accept this cost: the ambiguous window now covers the insert as well as the commit. If the client process dies, loses its connection, or gives up without a successful cancel while the insert waits on a lock, such as behind a migration's table lock, the transaction can still commit after the caller stopped waiting. The server has already received `COMMIT`. The save stays atomic and nothing is lost, but a caller that retries can repeat its business writes and message, so use this only where retries are idempotent.
 

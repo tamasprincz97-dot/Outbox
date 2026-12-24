@@ -115,6 +115,8 @@ configuration error, and the interceptor validates the ID limits when first reso
 on a `DbContextOptionsBuilder` attaches the interceptor. A context built
 without the interceptor drops its pending messages silently, so give every factory of an outbox context the same call.
 If another interceptor generates domain events, [register it before `UseOutbox`](#ef-core-save-rules).
+`options.UseCommitWithInsert()`, off unless called, lets a save that only inserts and runs without a transaction take one
+round trip instead of two; see [its limits](../README.md#ef-core-usecommitwithinsert).
 
 The interceptor works under a retrying execution strategy too; see [Retrying with EF Core](#retrying-with-ef-core).
 
@@ -368,6 +370,10 @@ interceptor, subject to the `acceptAllChangesOnSuccess: false` limits below.
   save throws in its `SavingChanges`, the save around it swallows that and then fails itself. The last case includes a
   failure of a save nested one level deeper that the middle save does not swallow. The context's next save ends the
   attempt and retries the messages; save again on the same context instead of retrying on a new one.
+- Under [`UseCommitWithInsert()`](../README.md#ef-core-usecommitwithinsert) the rule that the next save on the same
+  context writes the kept events once does not hold for an error raised after an insert-only batch ran (a lost
+  connection, a row a trigger dropped, a command interceptor that throws): the rows can already be committed, so that
+  save fails with a unique violation or writes the rows twice. Check what was stored before saving again.
 - Add ambient messages (`AddPendingMessage(message)`) from application code, not from inside an `async` interceptor or
   event handler: an `async` method restores the caller's `AsyncLocal` value when it returns, so the message is dropped.
   The same holds for any `async` method that adds an ambient message and saves, when that save fails and its caller

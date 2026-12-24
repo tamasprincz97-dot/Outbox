@@ -2,6 +2,16 @@
 
 Changes after the `v0.1.1` tag (`aadb59a`).
 
+- Added (EF Core): `UseCommitWithInsert()` on `DbContextOptionsBuilder`, off unless called. A `SaveChanges` that only inserts
+  and runs without a transaction sends its batch without `BEGIN` and `COMMIT`: one round trip instead of two, still atomic
+  because PostgreSQL runs the batch as one implicit transaction. p50 per commit with one business row and 1 to 5 events of
+  150 B: 1.41-1.52 ms without, 1.15-1.24 ms with; with 1 ms added per round trip 3.91-4.01 ms and 2.42-2.50 ms; 8 KB events
+  1.59 and 1.95 ms without, 1.31 and 1.65 ms with (shared WSL2 host, loopback, 6 alternating rounds, faster in all six).
+  Updates, deletes, several batches, explicit, ambient and `Always` transactions and retrying strategies keep EF's
+  transaction. An error raised after the batch ran (a row a trigger dropped, a command interceptor that throws) fails the
+  save with its rows committed, and a lost connection leaves the outcome unknown; check what was stored before saving
+  again on the same context. It relies on provider-internal Npgsql types. Tests: `EFCoreCommitWithInsertTests`. See README.md,
+  "EF Core: UseCommitWithInsert".
 - Changed (allocations): fewer bytes on five paths. All figures are allocated bytes from deterministic test programs; no timing is
   claimed. Tests: `PublisherBoxAllocationTests`, `InboxProcessingTests`, `NpgsqlBatchWriteBufferTests`, `OutboxDispatcherAllocationTests`.
   - The MassTransit and Wolverine publishers take the state of a suspended publish from the library's process-wide pool: up to

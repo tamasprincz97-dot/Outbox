@@ -83,9 +83,10 @@ public sealed class OutboxOptions
 
     /// <summary>
     /// Sends COMMIT in the same round trip as the outbox insert, for the Npgsql writers other than binary COPY. Default: false.
-    /// Saves stay atomic and durable, and the EF writer ignores this. The cost is a wider ambiguous window: if the client dies, loses its
-    /// connection, or gives up without a successful cancel while the insert waits on a lock, the transaction can still commit after the
-    /// caller stopped waiting. A caller that retries can repeat its business writes and message, so use this only where retries are idempotent.
+    /// Saves stay atomic and durable. The EF writer ignores this; EF Core has UseCommitWithInsert() instead.
+    /// The cost is a wider ambiguous window: if the client dies, loses its connection, or gives up without a successful
+    /// cancel while the insert waits on a lock, the transaction can still commit after the caller stopped waiting.
+    /// A caller that retries can repeat its business writes and message, so use this only where retries are idempotent.
     /// </summary>
     public bool CommitWithInsert { get; set; }
 

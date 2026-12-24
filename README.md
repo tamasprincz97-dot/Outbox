@@ -290,6 +290,7 @@ The defaults target messages of about 4-8 KB: a domain event that a MassTransit 
 | [Dispatch data source](#dispatch-data-source-no-reset-on-close) | the shared data source | Batches are small and the database is close: a separate source with `UseOutboxDispatchSettings` (No Reset On Close, a warm pool) saved 0.05-0.10 ms per one-message read without added network delay. No end-to-end gain is established |
 | [Async dispatch commits](#async-dispatch-commits) | off | Consumers are idempotent and dispatch commits are the bottleneck |
 | [`CommitWithInsert`](#commitwithinsert) | off | Single-message saves over a network, with idempotent retries |
+| [`UseCommitWithInsert()`](#ef-core-usecommitwithinsert) (EF Core) | off | Insert-only `SaveChanges` without a transaction, with idempotent retries |
 | [`ClaimWithSave`](#claimwithsave) | off | A backlog drains against a database 1.5 ms or more away |
 | [`PublishParallelism` and `ConcurrentBatches`](#publishparallelism-and-concurrentbatches) | 16 and 1 | The broker's confirm latency or a backlog is the limit, and consumers tolerate more duplicates |
 
@@ -535,6 +536,30 @@ It is not the default because it changes what a lost connection means for every 
 builder.Services.AddNpgsqlOutboxServices(dataSource, writerMode: OutboxWriterMode.Array); // or Batch, not Copy
 builder.Services.Configure<OutboxOptions>(o => o.CommitWithInsert = true);
 ```
+
+#### EF Core: UseCommitWithInsert
+
+An EF Core `SaveChanges` without a transaction sends `BEGIN` with its inserts, then `COMMIT`. With `UseCommitWithInsert()`, a save that only inserts (the business rows and the interceptor's event rows) sends its batch alone. PostgreSQL runs a batch with one Sync as one implicit transaction, so the save stays atomic.
+
+```csharp
+options.UseNpgsql(dataSource).UseOutbox(serviceProvider).UseCommitWithInsert();
+```
+
+| Events per commit, event size | Without | With |
+|---|---:|---:|
+| 1 to 5, 150 B | 1.41-1.52 ms | **1.15-1.24 ms** |
+| 1 to 5, 150 B, 1 ms added per round trip | 3.91-4.01 ms | **2.42-2.50 ms** |
+| 1 and 5, 2 KB | 1.53 and 1.69 ms | **1.23 and 1.40 ms** |
+| 1 and 5, 8 KB | 1.59 and 1.95 ms | **1.31 and 1.65 ms** |
+
+p50 per commit with one business row, 6 alternating rounds on a shared WSL2 host over loopback (`benchmarks/Experiments/e26-ef-unit`). The option was faster in 6 of 6 rounds in every row and allocated about 1 KB less per commit. The times come from a shared host, so read them as leads.
+
+Limits (behaviour pinned by `EFCoreCommitWithInsertTests`, except the last):
+
+- Inserts only. A batch with an update or a delete keeps EF's transaction, because EF checks their row counts after the batch.
+- No gain inside an explicit transaction (so none in the EF unit of work), a `TransactionScope`, `AutoTransactionBehavior.Always`, a save split into several batches, or under a retrying execution strategy such as `EnableRetryOnFailure()`: all of them keep the transaction.
+- PostgreSQL has committed before EF reads the results, so any error raised after that fails the save with its rows stored: a row a `BEFORE INSERT` trigger dropped (`DbUpdateConcurrencyException`), a generated value EF cannot read, a command interceptor that throws. A connection lost after the batch was sent leaves the outcome unknown. The interceptor still keeps the events, so do not save again on the same context after such an error: that save fails with a unique violation, or writes the business rows and events twice once the event rows were deleted after publishing. Check what was stored first, and retry only where retries are idempotent.
+- It replaces a provider-internal type of `Npgsql.EntityFrameworkCore.PostgreSQL`, so an update of that package can break it.
 
 ### ClaimWithSave
 
