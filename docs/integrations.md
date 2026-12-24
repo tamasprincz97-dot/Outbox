@@ -52,7 +52,8 @@ Disposing the unit of work without a commit rolls back the transaction. Register
 Point the worker at the same database and layout as the producers. Register the same type IDs with `MessageTypeHelper.Add`. Call `AddOutboxProcessorBackgroundService()` only in the host that dispatches.
 
 ```csharp
-// connection is the worker's open RabbitMQ.Client IConnection.
+// connection is the worker's open RabbitMQ.Client IConnection. listenDataSource is a direct connection, not PgBouncer
+// in transaction mode.
 var serializer = new SystemTextJsonOutboxSerializer(
     new JsonSerializerOptions(JsonSerializerDefaults.Web));
 builder.Services.AddSingleton<IOutboxSerializer>(serializer);
@@ -68,7 +69,10 @@ builder.Services.AddSingleton<IOutboxPublisher>(_ => publisher);
 builder.Services.AddNpgsqlOutboxServices(dataSource);
 builder.Services.AddOutboxProcessorBackgroundService();
 builder.Services.AddOutboxCleanupService();
+builder.Services.AddOutboxListenNotify(listenDataSource); // here and in every producer process
 ```
+
+Call `AddOutboxListenNotify` in every producer process as well, because the producers send the NOTIFY. Without it the dispatcher finds new messages only by its poll, every 5 s by default: p50 2,545 ms end to end against 4.5 ms with it (E7, Windows, small messages; [waking the dispatcher](../README.md#waking-the-dispatcher)).
 
 There is no default publisher. Without one the host fails at startup only when its service provider is validated on build (the default in Development); otherwise it starts, dispatches nothing, and its workers log the error and try again. Register one `IOutboxSerializer`. A second registration through `AddSystemTextJsonSerializer` or `AddOutboxSerializers` throws; use `AddOutboxSerializers` to give a type its own serializer. The publisher's `Serializer` maps custom stored formats to a content type.
 
@@ -114,7 +118,8 @@ For topology and compatibility rules, see [MassTransit and Wolverine consumers](
 - **MassTransit.** Register `AddInboxServices<TContext>()` or `AddNpgsqlInboxServices(dataSource)`, then derive the consumer from `InboxConsumer<T>`. Write business changes through the session's context or transaction. The [shipping sample](../samples/Shipping.Consumer) uses EF. The [billing sample](../samples/Billing.Service) uses Npgsql.
 - **MassTransit, keeping `IConsumer<T>`.** Register `AddInboxServices()` and add `InboxFilter<T>` to the consumer's message pipe with the consumer's ID. The consumer writes through the scoped `OutboxDbContext`. EF only. See [A MassTransit filter instead of the base class](guide.md#a-masstransit-filter-instead-of-the-base-class).
 - **Another transport.** Call `InboxProcessor.ProcessAsync` with the message ID and a stable consumer ID. Acknowledge the delivery when the processor returns, including when it skipped a duplicate.
-- **Several deliveries at once.** Derive from `InboxBatchConsumer<T>` on MassTransit, or call `InboxProcessor.ProcessBatchAsync` elsewhere. One transaction claims every marker and commits them with the handler's writes. See [Processing deliveries in groups](guide.md#processing-deliveries-in-groups).
+- **Several deliveries at once.** Derive from `InboxBatchConsumer<T>` on MassTransit, or call `InboxProcessor.ProcessBatchAsync` elsewhere. One transaction claims every marker and commits them with the handler's writes. On MassTransit set the batch options as well: by default a group that does not fill waits up to 1 s, and one group runs at a time. See [Processing deliveries in groups](guide.md#processing-deliveries-in-groups).
+- **Concurrency on RabbitMQ.Client.** `ConsumerDispatchConcurrency` defaults to 1, so one delivery runs at a time per channel. See the concurrency point in [Consumers on other transports](guide.md#consumers-on-other-transports).
 - **An existing transaction.** Call `TryClaimInboxAsync` on an EF Core context or `NpgsqlInbox.TryClaimAsync` on an Npgsql transaction. Commit the marker with the handler's database writes.
 
 Keep consumer IDs stable across deployments, so existing markers keep protecting the same handler. Keep the consumer's `InboxRetentionDuration` at least as long as the producer's `FailedRetentionDuration`, or a replayed dead letter is processed twice. See [Inbox transactions](guide.md#inbox-transactions) and [Consuming with the inbox](../README.md#consuming-with-the-inbox).

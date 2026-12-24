@@ -70,6 +70,7 @@ of it may still exist. EF writers can register them with `AddOutboxWriter(o => o
 ## Guarantees, ordering, tracing and correlation
 
 - **At-least-once, never exactly-once.** A message is published, then its outcome is saved; a crash or a lost reply in between publishes it again. Deduplicate in the consumer with the inbox (the message id is the key).
+- **Failover to an asynchronous standby** can lose the last commits. A lost producer transaction takes the outbox row and its business writes with it, even if the message already reached the broker. A lost consumer transaction takes the inbox marker and the handler's database writes with it, even if the broker already acknowledged the delivery. To protect confirmed commits, use synchronous replication with `synchronous_commit=on` or `remote_apply` for the business transactions and promote a standby that has flushed those commits. If consumer writes were lost, reconcile the affected messages and resend them with their original IDs. `ReplayAsync` handles dead letters. With `MarkProcessed`, an operator can put selected, retained successfully published rows back into the dispatch queue by clearing `processed_on_utc` in the layout's state table. Messages other consumers already processed may be delivered again. Lost producer rows require reconciliation with the source of the business data. [PostgreSQL synchronous replication](https://www.postgresql.org/docs/17/warm-standby.html#SYNCHRONOUS-REPLICATION).
 - **No per-entity ordering.** Batches publish concurrently and retries go to a separate lane, so two events of one aggregate can arrive in either order. Put an aggregate version in the event and let the consumer discard stale ones.
 - **Producer clocks.** The id carries the enqueue time, so a producer whose clock runs ahead has its messages claimed later under a backlog, shifts the oldest-pending gauge and the age histogram, and (with partitioning) lands in a later range. Every effect is bounded by `MaxIdClockSkew` (default 1 minute), which writers enforce. A writer reads the clock once per unit of work and accepts later ids up to that reading plus the skew, so a clock stepped backwards during a unit still admits ids by the size of the step; with `MaxIdAge` set, every id reads the clock.
 - **Run the dispatcher as its own deployment** when API replicas scale independently: call `AddOutboxProcessorBackgroundService()` only in the dispatcher's host, so scaling the API does not multiply claim queries and broker channels. A commit then cannot wake the dispatcher in-process, so it waits for its poll (`PollInterval`, default 5 s, sub-second allowed) unless you opt in to LISTEN/NOTIFY: call `AddOutboxListenNotify(listenDataSource)` in the dispatcher (one held LISTEN connection, reconnected with backoff while the poll carries on) and in the producers. After each commit the producers' writers signal the notifier, which sends `NOTIFY` on a pooled connection of `listenDataSource`, outside the producer's transaction: one NOTIFY covers every commit since the previous one. The EF writers, built by hand, take the notifier themselves: the `notifier` argument of `EFCoreOutboxUnitOfWorkProvider` and `OutboxSaveChangesInterceptor`. The interceptor signals right after a save that EF commits itself, or when a transaction started through the context commits. An enlisted `DbTransaction` committed outside EF gives no signal, so its messages wait for the poll; under a `TransactionScope` EF sees no transaction, so the signal comes at save, before the scope commits, and a worker woken then finds nothing yet (experiment E7: p50 2.5 s with the 5 s poll, 4.5 ms with NOTIFY).
@@ -424,6 +425,67 @@ external effects need the same idempotency that redelivery already requires. Use
 `InboxProcessor` rather than `BeginProcessingAsync`; code that calls `BeginProcessingAsync`
 directly must do so inside `ExecuteProcessingAsync`.
 
+### A database restart on a MassTransit endpoint
+
+An endpoint without a retry policy moves a delivery to its `_error` queue on the first exception, so while PostgreSQL
+restarts it moves healthy messages there as fast as their connections fail. Put this policy on the receive endpoint of
+every consumer, `InboxConsumer<T>`, `InboxBatchConsumer<T>` and the filter below alike:
+
+```csharp
+cfg.ReceiveEndpoint("order-placed", e =>
+{
+    e.UseMessageRetry(r =>
+    {
+        r.Interval(30, TimeSpan.FromSeconds(2)); // 30 retries, with two seconds between attempts
+        r.Handle<Exception>(DatabaseAway);
+    });
+    e.ConfigureConsumer<OrderPlacedConsumer>(context);
+});
+
+// The database is away: a socket or IO failure of its connection, or the server shutting down or starting (57P01 to
+// 57P03). The walk down InnerException finds it inside EF Core's RetryLimitExceededException and DbUpdateException.
+static bool DatabaseAway(Exception? exception) =>
+    exception is NpgsqlException { InnerException: SocketException or IOException }
+        or PostgresException { SqlState: "57P01" or "57P02" or "57P03" }
+    || exception?.InnerException is { } inner && DatabaseAway(inner);
+```
+
+- **The retry filter** covers connection socket or I/O errors and SQLSTATE 57P01 (admin shutdown), 57P02 (crash shutdown)
+  and 57P03 (cannot connect now). Npgsql also classifies deadlocks (40P01), serialization failures (40001),
+  `lock_not_available` (55P03), disk full (53100), too many connections (53300) and client timeouts as transient.
+  Choose their retry and backoff policies separately from this database restart policy. None of them ends when the
+  server is back: a deadlock or a serialization failure ends with the other transaction, so retry it at once, and the
+  others last as long as their cause.
+- **How long it covers.** The 30 waits add up to 60 seconds, plus the time of the attempts themselves. A longer interval
+  or more retries cover a longer outage.
+- **A timeout is not covered.** A server that does not answer at all (host lost, network cut, server frozen) fails with
+  a connection or command timeout. The policy does not retry it, and the delivery goes to the `_error` queue on the
+  first one, as deadlocks, a full disk and the other errors above do.
+- **With EF `EnableRetryOnFailure()`** the execution strategy retries first, inside one attempt, and then throws
+  `RetryLimitExceededException` with the last failure as `InnerException`. `DatabaseAway` looks inside it, so the endpoint
+  retries after EF gives up. With the default `EnableRetryOnFailure()` one attempt takes about a minute while the server
+  refuses connections, so the 31 attempts cover about half an hour. That is longer than RabbitMQ's default
+  acknowledgement timeout of 30 minutes. Use fewer retries here, or a smaller `maxRetryCount` and `maxRetryDelay` in EF.
+- **With `InboxFilter<T>`** a retried attempt publishes no fault. When the last attempt fails in the consumer,
+  MassTransit publishes `Fault<T>`. When it fails in the filter, before the consumer runs or at the commit, as in an
+  outage, MassTransit publishes `ReceiveFault` instead, so consume that too if you react to faults.
+- **After the last attempt** MassTransit's default error pipeline moves the failed delivery to the `_error` queue and
+  publishes the fault (`Fault<T>`, or `ReceiveFault` for a failure in `InboxFilter<T>`). Move those messages back once
+  the database is up.
+- **What a waiting delivery costs.** It keeps its prefetch slot and stays unacknowledged on the broker, so at most
+  `PrefetchCount` deliveries wait per consumer. RabbitMQ's acknowledgement timeout defaults to 30 minutes. Up to
+  RabbitMQ 4.2 it closes the channel, which returns all of its unacknowledged deliveries to the queue. From 4.3 it
+  applies only to quorum queues: the messages return to the queue, and the broker cancels the consumer if the client
+  announces `consumer_cancel_notify`, as RabbitMQ.Client 7 does, and otherwise closes the channel.
+  [RabbitMQ acknowledgement timeout](https://www.rabbitmq.com/docs/consumers#acknowledgement-timeout).
+- **The guarantee.** A retry can run the handler again. The inbox commits the marker and database writes together,
+  so a retry after a successful commit skips the handler while the marker exists. External effects need their own idempotency.
+
+Measured on RabbitMQ 4.4 with a quorum queue, 2,000 queued messages and PostgreSQL 17 stopped for 10 s after about a
+quarter was processed: without the policy 1,457 healthy messages (single messages) and 1,264 (groups of 8) went to the
+`_error` queue in one run each; with it none did in three runs each, every message was processed and no business row was
+written twice. `ConsumerOutageTests` repeats this with 400 messages.
+
 ### A MassTransit filter instead of the base class
 
 `InboxFilter<T>` (`Princz.Outbox.Transport.MassTransit`) gives a plain `IConsumer<T>` the same deduplication without
@@ -455,7 +517,7 @@ as for `InboxConsumer<T>`. Two things differ from `InboxConsumer<T>`:
 - A retrying execution strategy (`EnableRetryOnFailure()`) runs the consumer again after a transient failure, and
   MassTransit's consumer step publishes a `Fault<T>` for every failed attempt, also when a later attempt succeeds. Use
   MassTransit's `UseMessageRetry` with the filter instead: it holds back the faults of the attempts it retries and
-  publishes one only when the last attempt fails.
+  publishes one only when the last attempt fails. For an outage, use [the policy above](#a-database-restart-on-a-masstransit-endpoint).
 
 **Configure retries and redelivery on the receive endpoint, never on the consumer.** On the endpoint the retry is outside the filter: a
 failed attempt rolls back, and the next one claims the marker again in a new scope and transaction.
@@ -534,12 +596,22 @@ Guid[] ids = [.. deliveries.Select(static delivery => delivery.MessageId)];
 await InboxProcessor.ProcessBatchAsync(inbox, ids, InboxConsumerId.Of(typeof(ShipOrderHandler)),
     static async (deliveries, session, ct) =>
     {
-        foreach (var delivery in deliveries)
+        // Leave out committed duplicates and the second copy of a message that is in the group twice,
+        // then write the rest with one statement.
+        var remaining = new HashSet<Guid>(session.NewMessageIds);
+        Delivery[] fresh = [.. deliveries.Where(delivery => remaining.Remove(delivery.MessageId))];
+        var transaction = (NpgsqlTransaction)session.Transaction;
+        await using var insert = new NpgsqlCommand(
+            "INSERT INTO shipping.shipments (message_id, order_id) SELECT * FROM unnest($1, $2)",
+            transaction.Connection, transaction)
         {
-            if (!session.NewMessageIds.Contains(delivery.MessageId))
-                continue; // a duplicate: its marker is already committed
-            await ShipAsync(delivery, (NpgsqlTransaction)session.Transaction, ct);
-        }
+            Parameters =
+            {
+                new() { Value = fresh.Select(static delivery => delivery.MessageId).ToArray() },
+                new() { Value = fresh.Select(static delivery => delivery.OrderId).ToArray() },
+            }
+        };
+        await insert.ExecuteNonQueryAsync(ct);
     }, deliveries, ct);
 // Acknowledge every delivery of the group here (ack each, or store the last offset), after the commit.
 ```
@@ -547,13 +619,30 @@ await InboxProcessor.ProcessBatchAsync(inbox, ids, InboxConsumerId.Of(typeof(Shi
 `session.NewMessageIds` holds the ids the group claimed. The handler does not run when none is new. The group is atomic:
 when the handler or the commit throws, every marker and write rolls back, so acknowledge nothing and either let the
 broker redeliver the group or process its deliveries one at a time with `ProcessAsync` to get past the failing one.
-Write the group's business rows with one statement, or one `SaveChangesAsync`, where you can: a handler that sends one
-statement per delivery, as this example does, gives back most of the round trips that the group saves.
+Write the group's business rows with one statement, as above, or with tracked entities, which the session saves when it
+commits. A handler that sends one statement per delivery needs 18 round trips
+for a group of 16 instead of 3. A handler that calls `SaveChangesAsync` itself adds a savepoint, which costs more round
+trips. The [Shipping sample](../samples/Shipping.Consumer/OrderPlacedConsumer.cs) has the EF form.
 Markers are claimed in id order, so overlapping groups wait for each other and do not deadlock. A group holds its
 markers until it commits: keep it small enough to commit quickly, 8 to 32 deliveries is a good start.
 
 With MassTransit, derive from `InboxBatchConsumer<T>` (an `IConsumer<Batch<T>>`) and override `ConsumeMessages`; it
-receives only the new messages. On a transaction of your own, `NpgsqlInbox.TryClaimManyAsync(connection, transaction, ids,
+receives only the new messages. Set the batch options as well. In MassTransit 8.5.12 they default to 10 messages, a wait
+of up to 1 s for a group that does not fill, and one group at a time:
+
+```csharp
+x.AddConsumer<ShipOrdersConsumer>(c => c.Options<BatchOptions>(o => o
+    .SetMessageLimit(16)                          // default 10
+    .SetTimeLimit(TimeSpan.FromMilliseconds(10))  // default 1 s
+    .SetConcurrencyLimit(8)));                    // default 1: one group at a time
+```
+
+These values are a starting point, not measured with MassTransit. The endpoint needs a prefetch of at least size times
+groups, here 128. MassTransit 8.5.12 raises the endpoint's `PrefetchCount` to that itself, so set it only to go higher.
+Groups run at the same time, so messages lose their order. When `ConsumeMessages` throws, every message of the group
+faults, not only the bad one: after the endpoint's retries, the whole group goes to the error queue.
+
+On a transaction of your own, `NpgsqlInbox.TryClaimManyAsync(connection, transaction, ids,
 consumerId, ct)` returns the new ids.
 
 Use groups when one consumer service has to keep up with more than about 2,500 messages per second. The default stays
@@ -605,20 +694,58 @@ flow of `InboxConsumer<T>` for any client (RabbitMQ.Client, Confluent.Kafka, NAT
 - **No closure.** Pass what the handler needs as `state` and make the handler a static lambda. The
   handler writes through `session.Transaction` (or `session.DbContext` for EF) and never commits.
 - **Acknowledge after the task completes**, a duplicate included (the handler did not run and the
-  task completes). On an exception, nack it (RabbitMQ, NATS) so the broker redelivers it. On Kafka
+  task completes). On an exception, let the broker redeliver it: on RabbitMQ reject or nack it (the
+  last two bullets say which), on NATS nak it. On Kafka
   an offset covers the whole partition: seek back to the failed message
   (`consumer.Seek(result.TopicPartitionOffset)`) before storing any later offset, because storing a
   later one skips it.
-- **A message that always fails** comes back on every requeue. Give the queue a delivery limit and
-  a dead-letter exchange (a quorum queue with `x-delivery-limit` and `x-dead-letter-exchange`), so
-  it moves aside after a few attempts instead of looping.
+- **Concurrency.** RabbitMQ.Client runs one callback at a time per channel (`ConsumerDispatchConcurrency` defaults to
+  1). In the [table above](#processing-deliveries-in-groups) (one Windows workstation) one consumer reached 531
+  messages/s and eight concurrent ones 2,671/s (eight workers behind one callback, not this setting). For more, set
+  `new ConnectionFactory { ConsumerDispatchConcurrency = 8 }` and
+  `await channel.BasicQosAsync(prefetchSize: 0, prefetchCount: 16, global: false)`. Messages then lose their order, the
+  handler must be thread-safe, and the callbacks share the channel for their acknowledgements. Acknowledge each delivery
+  alone (`multiple: false`), because `multiple: true` also acknowledges deliveries that are still running. A channel
+  created with `new CreateChannelOptions(...)` does not take the factory's value: pass `consumerDispatchConcurrency: 8`
+  there.
 - **With EF `EnableRetryOnFailure()`**, a transient failure that outlasts the retries surfaces as
   `RetryLimitExceededException` with the last failure as `InnerException`; unwrap it if you sort
   failures by type.
+- **Reject a failed message, so the delivery limit counts it.** Use a quorum queue with `x-delivery-limit` and
+  `x-dead-letter-exchange` to route it to a dead-letter queue. From RabbitMQ 4.3 a `basic.nack` with
+  requeue no longer counts towards a quorum queue's delivery limit, so a message that always fails and
+  is nacked comes back for ever; `BasicRejectAsync(requeue: true)` still counts. Before 4.3 both count.
+  From 4.0 a quorum queue has a limit of 20 when none is set, and without a dead-letter exchange a
+  message over the limit is dropped. Until the limit, requeued messages come back ahead of the untried
+  ones, so as many always-failing messages as the prefetch count stop the queue (with a prefetch of 16,
+  the same 16 looped and 184 others were never tried). From 4.3 make a redelivery wait, so the untried
+  messages go first, with `x-delayed-retry-type` and `x-delayed-retry-min` (and optionally
+  `x-delayed-retry-max`, both in
+  milliseconds): `failed` delays the returns that count (a reject), `returned` those that do not (a
+  nack), `all` both. A counting failure increases the delay up to the configured maximum. Delayed
+  retry and the delivery limit are quorum queue features; on a classic queue a message that always fails
+  loops until it is removed. The arguments of an existing queue cannot be changed, but a policy can set the same:
+  `delivery-limit`, `dead-letter-exchange`, `delayed-retry-type`, `delayed-retry-min` and `delayed-retry-max`. When a
+  queue argument sets the value too, the lower one applies for the limit and the two delays, the policy's for
+  `delayed-retry-type`, and the argument's for `dead-letter-exchange`. [RabbitMQ delayed retry and poison message handling](https://www.rabbitmq.com/docs/quorum-queues#delayed-retry).
+- **Nack only while the database is away.** During a PostgreSQL restart every delivery fails; rejecting
+  those would dead-letter healthy messages once they reach the limit. `DatabaseAway` below accepts only
+  a socket or IO failure of the connection and SQLSTATE 57P01, 57P02 or 57P03, and it walks down
+  `InnerException`, which unwraps `RetryLimitExceededException`. Keep it that narrow: a timeout, a
+  deadlock or a full disk is rejected, so a handler that always times out still reaches the dead-letter
+  queue. The second before the nack keeps the message from coming straight back, and the delivery holds
+  its prefetch slot meanwhile. Before 4.3 the nack counts as well, so there the limit times the delay
+  must cover a restart. The handler can run again, and the inbox skips deliveries with a retained committed marker.
+  Measured with the handler below on RabbitMQ 4.4 (quorum queue, `x-delivery-limit` 5, delayed retry
+  `all`): a 10 s PostgreSQL stop dead-lettered none of 2,000 messages in three runs, each
+  processed once in 2,088 deliveries, and a message that timed out on every delivery reached the
+  dead-letter queue after exactly 6 deliveries, while the same message nacked was still circulating after
+  50. `ConsumerOutageTests` repeats these.
 
 ```csharp
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using System.Net.Sockets;
 using Npgsql;
 using Princz.Outbox;
 using RabbitMQ.Client;
@@ -658,16 +785,30 @@ public sealed class OrderPlacedHandler(IChannel channel, IServiceScopeFactory sc
                     await insert.ExecuteNonQueryAsync(ct);
                 }, order, logger, delivery.CancellationToken);
         }
+        catch (Exception exception) when (DatabaseAway(exception))
+        {
+            // Not the message's failure: from RabbitMQ 4.3 a nack does not count towards the delivery limit.
+            logger.LogWarning(exception, "Message {MessageId} waits for the database", messageId);
+            await Task.Delay(TimeSpan.FromSeconds(1));
+            await channel.BasicNackAsync(delivery.DeliveryTag, multiple: false, requeue: true);
+            return;
+        }
         catch (Exception exception)
         {
-            // Redelivered until the queue's delivery limit moves it to the dead-letter exchange.
+            // A reject counts: the queue's delivery limit moves the message to the dead-letter exchange.
             logger.LogError(exception, "Message {MessageId} failed; the broker redelivers it", messageId);
-            await channel.BasicNackAsync(delivery.DeliveryTag, multiple: false, requeue: true);
+            await channel.BasicRejectAsync(delivery.DeliveryTag, requeue: true);
             return;
         }
 
         await channel.BasicAckAsync(delivery.DeliveryTag, multiple: false);
     }
+
+    // The database is away: a socket or IO failure of its connection, or the server shutting down or starting.
+    private static bool DatabaseAway(Exception? exception) =>
+        exception is NpgsqlException { InnerException: SocketException or IOException }
+            or PostgresException { SqlState: "57P01" or "57P02" or "57P03" }
+        || exception?.InnerException is { } inner && DatabaseAway(inner);
 
     private static OrderPlaced? Decode(ReadOnlySpan<byte> body)
     {
@@ -676,6 +817,44 @@ public sealed class OrderPlacedHandler(IChannel channel, IServiceScopeFactory sc
     }
 }
 ```
+
+## Retention at a high rate
+
+Kept rows cost disk, and purging them costs WAL. Size both before a service runs at a high rate for days.
+
+**Disk.** A table holds `rate × 86,400 × days × bytes per row`: the outbox for `ProcessedRetentionDuration` (default 7
+days), the inbox for `InboxRetentionDuration` (default 30 days), once per consumer. Bytes per row, TOAST and indexes
+included, from [E22](../benchmarks/Experiments/e22-row-life/run.sh) (exact sizes, PostgreSQL 17, SingleTable):
+
+| Row | Bytes |
+|---|---:|
+| Outbox, 8 KB of JSON order lines | 4,293 |
+| Outbox, 8 KB of random text | 8,715 |
+| Inbox marker | 135 |
+
+For example, 3,000 JSON messages per second are 259 million rows a day: 1.1 TB a day, and 7.8 TB after the default 7
+days. The inbox of one consumer adds 35 GB a day, about 1 TB after 30 days.
+
+**WAL.** In E22, the purge after a checkpoint logged full-page images of old data pages, which included their payload
+bytes. The experiment counted 7,495 B (JSON) and 18,725 B (random text) per message with mark and purge, and 3,870 B
+and 9,728 B with `DeleteMessage`. The counts come from SingleTable on PostgreSQL 17 with the experiment's checkpoint
+and payload settings.
+
+**Three ways out.**
+
+| Way | Gain | Cost |
+|---|---|---|
+| Hours instead of days for `ProcessedRetentionDuration` | Less disk for retained rows | Less history. The purge can still log full-page images when rows outlive a checkpoint |
+| `AddOutboxCompletion(OutboxCompletion.DeleteMessage)` | No processed rows, and about half the WAL per message in E22 | Resending published messages after [failover](#guarantees-ordering-tracing-and-correlation) requires another retained source. A slower save for rows stored out of line: 2.6 against 1.8 ms per 100 at 8 KB ([completion mode](../README.md#completion-mode), quiet Linux KVM) |
+| [Partitions](storage-layouts.md) | An expired partition is dropped without WAL per row | Experimental and not measured. Only on a new, empty database, with no way back. Not for the inbox. A pending message or an unexpired dead letter keeps its partition, whose rows are then purged one by one |
+
+**The inbox must outlive replays.** `ReplayAsync` can resend a dead letter as long as the producer keeps it, which is
+`FailedRetentionDuration` (default 30 days). If the consumer's marker is gone by then, the message is processed twice.
+So keep the consumer's `InboxRetentionDuration` at least as long as the producer's `FailedRetentionDuration`
+([inbox transactions](#inbox-transactions)). To shrink the inbox, shorten the producer's setting first, then the
+consumer's, to no less. With partitions, a dead letter also stays until its partition passes
+`ProcessedRetentionDuration`. So keep `InboxRetentionDuration` also at least as long as `ProcessedRetentionDuration`
+plus one `Interval` and one cleanup period.
 
 ## Faster dispatch commits
 

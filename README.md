@@ -268,8 +268,10 @@ Details: [Guarantees, ordering, tracing and correlation](docs/guide.md#guarantee
 
 - **Connections.** Size the dispatch pool for `ConcurrentBatches` + 1 connections (the extra one is the retry lane's), ideally on a separate `dispatchDataSource`.
 - **Timeouts.** Keep PostgreSQL's `idle_in_transaction_session_timeout` above `PublishBatchTimeout` (30 s) plus the 30 s save. Otherwise the server ends the batch's transaction and its messages are published again.
+- **Hosts that vanish.** When a host or its network disappears without closing its connections, PostgreSQL keeps that session's transaction and row locks until TCP keepalive notices, after more than two hours with the usual Linux defaults. Set `tcp_keepalives_idle = 15`, `tcp_keepalives_interval = 5` and `tcp_keepalives_count = 3` on the server, or with `ALTER ROLE <role> SET ...` for the dispatch, producer and inbox roles: the rows are free again after about 30 s. Behind PgBouncer, set its own `tcp_keepidle`, `tcp_keepintvl` and `tcp_keepcnt` as well.
 - **Vacuum.** A batch keeps its transaction open while it publishes, which holds back vacuum in every table. Alert on the `outbox.transaction_duration` histogram when it nears that limit.
-- **Retention.** Register `AddOutboxCleanupService()` in one host (see the quick start).
+- **Retention.** Register `AddOutboxCleanupService()` in one host (see the quick start). At a high rate, size the disk first: [Retention at a high rate](docs/guide.md#retention-at-a-high-rate).
+- **WAL size.** Measure the database's WAL rate, including cleanup. For an initial `max_wal_size`, multiply the WAL generated during one `checkpoint_timeout` (5 minutes by default) by about 1.9 at the default `checkpoint_completion_target` of 0.9. This allows for WAL generated while a checkpoint runs. Monitor requested checkpoints and set `min_wal_size` high enough to keep segments available for reuse. E22's counts at 8 KB and 3,000 messages/s imply about 13 GB for JSON or 32 GB for random text with `MarkProcessed` (decimal GB), and about half with `DeleteMessage`. Larger checkpoints can increase WAL replay time after a crash. [PostgreSQL WAL configuration](https://www.postgresql.org/docs/17/wal-configuration.html).
 - **PgBouncer in transaction mode.** LISTEN/NOTIFY does not work through it (the poll still delivers), and the WAL watcher needs a direct connection. Connection-string `Options` such as `synchronous_commit=off` may be dropped: set them with `ALTER ROLE <dispatch role> SET ...` instead.
 - **Type ids.** Register every type id in the dispatching host, and alert on `outbox.unknown_type` if it keeps rising.
 - **Probes.** `AddHealthChecks().AddOutboxChecks()` gives a liveness check for a stalled worker, a broker-outage check to alert on and a backlog check ([health checks](docs/guide.md#health-checks)).
@@ -373,6 +375,15 @@ After a batch publishes, its save either marks each message processed or deletes
 For a message kept in the row, a mark rewrites the whole row, payload included, so deleting wins. For a message stored out of line, a mark rewrites only the small row and the payload is not copied, while a delete must also delete its TOAST chunks, so marking wins. With realistic envelope-sized JSON the crossover is around 4.5 KB of bare JSON (see the table above). `DeleteInline` follows that rule per row, but it has only one Windows lead.
 
 Drawbacks: `MarkProcessed` keeps rows for 7 days, so the table is larger and the cleanup service must run, or the table grows without bound; it writes more WAL for rows kept in the row. `DeleteMessage` keeps no history. `DeleteInline`'s 2,000-byte limit approximates "stored in the row" under the default TOAST settings.
+
+In E22, the purge after a checkpoint recorded full-page images that included the payload. Over a message's whole life, E22 counted these bytes of WAL for 8 KB messages (SingleTable, PostgreSQL 17, [script](benchmarks/Experiments/e22-row-life/run.sh)):
+
+| 8 KB payload | `MarkProcessed`, purged later | `DeleteMessage` |
+|---|---:|---:|
+| JSON order lines | 7,495 B | **3,870** B |
+| Random text | 18,725 B | **9,728** B |
+
+E4 (Windows) saw almost none of this, 4% less WAL with delete at 8 KiB, because it purged seconds after the insert. Weigh it against the faster completion of marking. Disk and WAL at a high rate: [Retention at a high rate](docs/guide.md#retention-at-a-high-rate).
 
 ```csharp
 // Default: no call needed. Run cleanup in one host, or published rows are never deleted.
@@ -516,7 +527,7 @@ A producer's save normally takes two round trips: the insert, then `COMMIT`. Wit
 
 One workstation, OS not recorded, localhost, so one saved round trip is about 0.28 ms; the gain grows with the distance to the database. 4 KB and a remote database are not measured.
 
-The price is a wider ambiguous window: if the caller's connection drops while the insert waits on a lock, the transaction may still commit after the caller gave up, and a caller that retries can then write its business change and its message twice. That case has no integration test yet. The Copy writer cannot carry the commit and is rejected at start-up, and the EF Core writer ignores the option. Business SQL must run on `INpgsqlOutboxUnitOfWork.Connection` and `.Transaction` before `CommitAsync`.
+The ambiguous outcome window begins when the insert and commit are sent together. In `OneTrip_ConnectionLostDuringBlockedInsert_CallerFailsButTheRowCommits`, the proxy cuts the connection while the insert waits for a table lock. `CommitAsync` throws and the row commits after the lock is released. Retrying the whole operation can duplicate a business write and an event if each attempt uses a new event ID. Reuse an application idempotency key verified in the same transaction, or verify the outcome before retrying. An outbox message ID can only guard against re-insertion while its row remains present. The Copy writer is rejected at start-up, and the EF Core writer ignores the option. Business SQL must run on `INpgsqlOutboxUnitOfWork.Connection` and `.Transaction` before `CommitAsync`.
 
 It is not the default because it changes what a lost connection means for every caller's retries, and it would make the Copy writer fail at start-up with default options.
 
@@ -692,13 +703,32 @@ Types without a format go to `Exchange` as before. Once `WireFormats` is set, re
 **MassTransit consumer**, deduplicated by the inbox:
 
 ```csharp
+using System.Net.Sockets;
+using Npgsql;
+
 builder.Services.AddNpgsqlInboxServices(dataSource);
 builder.Services.AddMassTransit(x =>
 {
     x.AddConsumer<OrderPlacedConsumer>();
     x.UsingRabbitMq((context, cfg) =>
-        cfg.ReceiveEndpoint("order-placed", e => e.ConfigureConsumer<OrderPlacedConsumer>(context)));
+        cfg.ReceiveEndpoint("order-placed", e =>
+        {
+            // Allow up to 30 retries during a database restart, with two seconds between attempts.
+            e.UseMessageRetry(r =>
+            {
+                r.Interval(30, TimeSpan.FromSeconds(2));
+                r.Handle<Exception>(DatabaseAway);
+            });
+            e.ConfigureConsumer<OrderPlacedConsumer>(context);
+        }));
 });
+
+// The database is away: a socket or IO failure of its connection, or the server shutting down or starting (57P01 to
+// 57P03). The walk down InnerException finds it inside EF Core's RetryLimitExceededException and DbUpdateException.
+static bool DatabaseAway(Exception? exception) =>
+    exception is NpgsqlException { InnerException: SocketException or IOException }
+        or PostgresException { SqlState: "57P01" or "57P02" or "57P03" }
+    || exception?.InnerException is { } inner && DatabaseAway(inner);
 
 public sealed class OrderPlacedConsumer(IInboxRepository inbox, ILogger<InboxConsumer<OrderPlaced>> logger)
     : InboxConsumer<OrderPlaced>(inbox, logger)
@@ -714,6 +744,8 @@ public sealed class OrderPlacedConsumer(IInboxRepository inbox, ILogger<InboxCon
     }
 }
 ```
+
+Use the policy on MassTransit endpoints that depend on PostgreSQL. With the default error pipeline, an unhandled database failure sends the delivery to the `_error` queue. [A database restart on a MassTransit endpoint](docs/guide.md#a-database-restart-on-a-masstransit-endpoint).
 
 **Wolverine listener** for the `shipments` queue:
 

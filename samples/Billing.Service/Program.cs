@@ -98,6 +98,7 @@ builder.Services.AddMassTransit(bus =>
                 binding.ExchangeType = "topic";
                 binding.RoutingKey = OrderTopology.OrderPlacedRoutingKey;
             });
+            endpoint.UseMessageRetry(DatabaseOutageRetry.Configure);
             endpoint.ConfigureConsumer<OrderPlacedPaymentConsumer>(context);
         });
     });

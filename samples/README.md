@@ -89,7 +89,7 @@ run arms against the same apps; the defaults are what the smoke run and the docs
 | `Worker:ConcurrentBatches` | Orders.Worker | `1`; `1`–`16` | Controls the dispatcher's overlapping PostgreSQL claim transactions. `4` is an example for draining a backlog while the inbox batches deliveries. |
 | `Billing:CommitWithInsert` | Billing.Service | `false`; `true` | Sets `OutboxOptions.CommitWithInsert`: the capture's COMMIT goes in the outbox insert's round trip. For `Billing:WriterMode` `Array` or `Batch` only: binary COPY cannot carry the COMMIT, so `Copy` with `true` stops Billing.Service at startup with an `InvalidOperationException`. See the option's remarks for the wider ambiguous window on a lost connection. |
 | `Samples:PooledDbContextFactory` | Orders.Api, Shipping.Consumer | `false`; `true` | `AddPooledDbContextFactory` instead of `AddDbContextFactory`, so contexts are reused from a pool. Orders.Api then registers its scoped `OrdersDbContext` from the pooled factory. |
-| `Samples:OrderPlacedInboxBatch` | Shipping.Consumer | `1`; larger values enable batching | `16` caps each inbox transaction at 16 deliveries. The endpoint allows a partial batch to start after 10 ms from its first delivery. The batch claims inbox markers together and inserts shipments in one SQL statement. Both modes use the same queue and inbox consumer ID. MassTransit settles the batch after the inbox transaction commits. |
+| `Samples:OrderPlacedInboxBatch` | Shipping.Consumer | `1`; larger values enable batching | `16` caps each inbox transaction at 16 deliveries. The endpoint allows a partial batch to start after 10 ms from its first delivery, and runs up to 8 batches at a time. The batch claims inbox markers together and inserts shipments in one SQL statement. Both modes use the same queue and inbox consumer ID. MassTransit settles the batch after the inbox transaction commits. |
 | `Billing:WriterMode`, `Billing:Serializer`, `Billing:WalWatcher` | Billing.Service | `Array`, `zstd-memorypack`, `true` | As described in the table above. |
 
 ## At least once, and what the inbox does
@@ -100,6 +100,10 @@ again, so delivery is at least once and never exactly once. The consumers' inbox
 message is skipped and acknowledged without running the handler. Otherwise the handler's writes commit together with the
 marker. If the handler fails, both roll back and the redelivery runs it again. The handler must not commit or save itself.
 Effects outside the consumer's database, such as an e-mail, need their own idempotency.
+
+Billing and Shipping use the same MassTransit endpoint retry policy for PostgreSQL restarts. The policy allows 30 retries
+with two seconds between attempts for connection failures and PostgreSQL shutdown or startup errors.
+[A database restart on a MassTransit endpoint](../docs/guide.md#a-database-restart-on-a-masstransit-endpoint).
 
 Delivery has no per-entity order either: batches publish concurrently and retries take their own lane. The order events
 carry the order's version, and the shipping consumer drops an event older than the one it applied. Its two order

@@ -7,6 +7,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../Shared/*.cs" LinkBase="Shared" />
+    <Compile Include="../Shared/MassTransit/*.cs" LinkBase="Shared/MassTransit" />
     <ProjectReference Include="../Contracts/Samples.Contracts.csproj" />
     <ProjectReference Include="../../Princz.Outbox/Princz.Outbox.csproj" />
     <ProjectReference Include="../../Princz.Outbox.Persistence.Npgsql/Princz.Outbox.Persistence.Npgsql.csproj" />
