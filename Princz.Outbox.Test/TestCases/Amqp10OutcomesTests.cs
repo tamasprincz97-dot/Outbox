@@ -20,13 +20,18 @@ public sealed class Amqp10OutcomesTests
     {
         //  outcome                                                                 alone  open   only   status                           linkDead
         { new PublishOutcome(OutcomeState.Accepted, null),                          false, true,  true,  OutboxPublishStatus.Published,   false },
+        // The broker took it; a connection that dropped since then does not change that.
+        { new PublishOutcome(OutcomeState.Accepted, null),                          false, false, true,  OutboxPublishStatus.Published,   false },
         { new PublishOutcome(OutcomeState.Released, null),                          false, true,  true,  OutboxPublishStatus.Unavailable, false },
         // Released by the close of a link whose connection went down or was replaced: nothing to charge.
         { new PublishOutcome(OutcomeState.Released, null),                          false, false, true,  OutboxPublishStatus.Outage,      false },
         { Rejected("amqp:resource-limit-exceeded", by: "q", reason: "maxlen"),      false, true,  true,  OutboxPublishStatus.Failed,      false },
         { Rejected("amqp:resource-limit-exceeded", by: "q", reason: "unavailable"), false, true,  true,  OutboxPublishStatus.Unavailable, false },
         { Rejected("amqp:internal-error"),                                          false, false, true,  OutboxPublishStatus.Outage,      false },
-        { Rejected("amqp:link:message-size-exceeded"),                              false, false, true,  OutboxPublishStatus.Outage,      false },
+        // The broker's answer about the size is the message's own, also when another send closed the connection meanwhile.
+        { Rejected("amqp:link:message-size-exceeded"),                              false, false, true,  OutboxPublishStatus.Interrupted, true  },
+        { Rejected("amqp:link:message-size-exceeded"),                              true,  false, true,  OutboxPublishStatus.Rejected,    true  },
+        { Rejected("amqp:link:detach-forced"),                                      true,  false, true,  OutboxPublishStatus.Outage,      false },
         { Rejected("amqp:link:message-size-exceeded"),                              false, true,  true,  OutboxPublishStatus.Interrupted, true  },
         { Rejected("amqp:link:message-size-exceeded"),                              true,  true,  true,  OutboxPublishStatus.Rejected,    true  },
         { Rejected("amqp:link:detach-forced"),                                      false, true,  true,  OutboxPublishStatus.Interrupted, true  },
@@ -44,6 +49,7 @@ public sealed class Amqp10OutcomesTests
         { Refused("amqp:illegal-state"),                                            true,  true,  true,  OutboxPublishStatus.Unavailable, true  },
         { Refused("amqp:precondition-failed"),                                      false, true,  false, OutboxPublishStatus.Interrupted, true  },
         { Refused("amqp:link:message-size-exceeded"),                               true,  true,  true,  OutboxPublishStatus.Unavailable, true  },
+        { Refused("amqp:link:message-size-exceeded"),                               true,  false, true,  OutboxPublishStatus.Outage,      false },
         { Refused("amqp:illegal-state"),                                            false, false, true,  OutboxPublishStatus.Outage,      false },
         { Rejected("amqp:internal-error"),                                          false, true,  true,  OutboxPublishStatus.Outage,      false },
         { Rejected("amqp:connection:forced"),                                       false, true,  true,  OutboxPublishStatus.Outage,      false },
@@ -58,6 +64,20 @@ public sealed class Amqp10OutcomesTests
 
         Assert.Equal(status, result.Status);
         Assert.Equal(linkDead, dead);
+    }
+
+    /// <summary>A message alone sent beside a send that passed its deadline: a link error may be that send's.</summary>
+    [Theory]
+    [InlineData("amqp:link:message-size-exceeded", true, OutboxPublishStatus.Outage)]
+    [InlineData("amqp:link:detach-forced", true, OutboxPublishStatus.Outage)]
+    [InlineData("amqp:link:message-size-exceeded", false, OutboxPublishStatus.Interrupted)]
+    [InlineData("amqp:precondition-failed", true, OutboxPublishStatus.Failed)]
+    public void ALinkError_OfAMessageAloneBesideAnAbandonedSend_IsNotItsOwn(string code, bool alone, OutboxPublishStatus status)
+    {
+        var result = Amqp10Outcomes.Classify(Rejected(code), alone, open: true, onlyTarget: true, null, out var dead, abandonedBeside: true);
+
+        Assert.Equal(status, result.Status);
+        Assert.Equal(code.StartsWith("amqp:link:", StringComparison.Ordinal), dead);
     }
 
     [Fact]

@@ -58,6 +58,41 @@ Changes after the `v0.1.1` tag (`aadb59a`).
     ("An open data reader exists for this command") and closed it. A batch is now kept only when its whole answer was
     read, so a claim that failed or timed out builds a new one next time. Tests:
     `GroupClaimThatLosesItsAnswerAmongTheIds_DoesNotBreakTheNextClaimOnAHealthyConnection`, `Claim_ReturnsItsBatchToThePool`.
+- Fixed (AMQP 1.0): a row over the broker's `max_message_size` could stall the dispatcher, or get healthy rows charged, on
+  a host with `MaxMessageBytes = null` or above the broker's limit. The broker ends the session over such a row, for every
+  link of the connection, and each attempt needs a new connection, which the publisher replaced at most once per second.
+  Five causes, each fixed:
+  - When another send had closed the connection to replace it before the broker's answer arrived, the large row was an
+    outage and was never sent alone, so the round released every row and the next round could repeat this. The answer
+    `amqp:link:message-size-exceeded` is now the message's own also then: `Interrupted` when shared, `Rejected` alone.
+  - A message alone that met an ended session needed a replacement within the second of the last one, was refused, and
+    reported an outage, which ended every round the same way. A message sent alone now replaces an ended session at once,
+    and does not take another send's recent failure of that kind as its answer.
+  - With `RoutingKeyForType`, a message alone on another link was refused by the client with the error of the ended
+    session and reported `Unavailable`, which the dispatcher charged when another row was published. It is now sent once
+    more on a new link.
+  - A message alone sent while a send that had passed its deadline was still with the client could be dead-lettered for
+    that send's link error. Such a link error is now an outage for the message alone.
+  - Shared sends that met the ended session within the second of the last replacement were an outage. The round released
+    its rows and the dispatcher's pause doubled after each large row, up to 30 s. Such a send is now `Interrupted` and
+    sent alone, which replaces the session at once.
+
+  In a test of 1,000 rows with 10 over the limit, 549 and 648 rows were still in the outbox after 150 s without these
+  fixes (one run per layout). With them, all rows were done in 1.4 to 1.5 s.
+
+  Shared sends still replace the connection at most once per second, and a missing target, a broker that cannot be
+  reached and a disposed publisher behave as before. A wire format's exchange closed to the user, whose link open the
+  broker does not answer, looks like an ended session: its shared rows are now sent alone, and the round ends at the
+  outage of the first of them, after one more open of about 10 s.
+  Tests: `AnOversizedAnswer_ThatArrivesAfterTheConnectionWasReplaced_IsStillTheMessages`,
+  `AMessageAlone_OnALinkWhoseSessionAnotherLinkEnded_IsSentOnANewLink`,
+  `AMessageAlone_BesideAnAbandonedSend_IsNotChargedWithALinkError` (on the same link, another routing key's link and a
+  wire format's link), `ASharedSend_ThatFindsTheSessionEnded_RightAfterAReplacement_IsInterrupted_AndPublishedAlone`,
+  `MessagesAlone_RightAfterAReplacement_ReplaceTheEndedSessionAtOnce_AndTheOversizedOneIsRejected`,
+  `Dispatch_WithTwoOversizedRowsAndNoLocalLimit_DeadLettersBoth_AndCompletesTheRest`,
+  `SharedSendsThatEndTheSession_ReplaceTheConnectionAtMostOncePerRetryOpenAfter`,
+  `AMessageAlone_ToAMissingTarget_ReplacesNoConnection`, an alone case of
+  `AReplacementThatCannotConnect_IsAnOutage_AndIsTriedAgainAfterRetryOpenAfter` and rows of `Amqp10OutcomesTests`.
 - Fixed (AMQP 1.0): a row whose id carries the first millisecond after year 9999 threw instead of going out without a
   creation time, because the limit was computed as a double and rounded up. Tests: `Amqp10MessagesTests`.
 - Fixed (Split startup check): any constraint in the database named `FK_outbox_message_state_outbox_message_records_id`

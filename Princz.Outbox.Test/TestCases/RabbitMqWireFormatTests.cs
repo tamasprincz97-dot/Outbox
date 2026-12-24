@@ -305,12 +305,32 @@ namespace Princz.Outbox.Test.TestCases
             finally { await setup.ExchangeDeleteAsync(unbound); }
         }
 
-        [Fact]
-        public async Task AMissingFormatExchange_InterruptsItsBatch_FailsAlone_IsMarked_AndIsFoundOnceDeclaredAndTheMarkExpired()
+        /// <summary>
+        /// With <paramref name="leakAfterClose"/>, a publish the client wrote after its close-ok reaches the broker, which closes
+        /// the connection (504). The client can do that by itself: it checks that the channel is open before it writes, and the
+        /// broker's close can be handled in between. The batch then cannot replace its channel, so what it has not sent is an
+        /// outage, which the dispatcher reads again later: here once the connection has recovered.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AMissingFormatExchange_InterruptsItsBatch_FailsAlone_IsMarked_AndIsFoundOnceDeclaredAndTheMarkExpired(bool leakAfterClose)
         {
-            await using var inner = await fixture.ConnectAmqp091Async();
+            await using var proxy = leakAfterClose ? CloseOkLeakProxy.Start(new Uri(fixture.ConnectionString)) : null;
+            await using var inner = await new RabbitMQ.Client.ConnectionFactory
+            {
+                Uri = proxy?.Uri ?? new Uri(fixture.ConnectionString), NetworkRecoveryInterval = TimeSpan.FromMilliseconds(100),
+            }.CreateConnectionAsync();
+            RabbitMQ.Client.Events.ShutdownEventArgs? lost = null;
+            inner.ConnectionShutdownAsync += (_, reason) =>
+            {
+                lost ??= reason;
+                return Task.CompletedTask;
+            };
             var connection = CountingConnection.Wrap(inner);
-            await using var reader = await inner.CreateChannelAsync();
+            // On a connection of its own, so its queue outlives the publisher's connection.
+            await using var readerConnection = await fixture.ConnectAmqp091Async();
+            await using var reader = await readerConnection.CreateChannelAsync();
             var queue = await QueueAsync(reader);
             var exchange = $"wire-late-{Guid.NewGuid():N}";
             await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new RabbitMqOutboxPublisherOptions
@@ -323,16 +343,34 @@ namespace Princz.Outbox.Test.TestCases
             var batch = new[] { Json(QueuedId), Json(RawJsonId), Json(RawJsonId), Json(RawJsonId) };
             var results = Unset(batch.Length);
 
-            await publisher.PublishBatchAsync(batch, results, maxInFlight: 4);
+            // With the leak, two in flight: the batch replaces its channel after the close, when the connection is lost.
+            await publisher.PublishBatchAsync(batch, results, maxInFlight: leakAfterClose ? 2 : 4);
 
             // The close names no message. With others in flight on the channel, every one of them is interrupted and republished
             // alone, as the dispatcher does; a message armed after the close went out on a new channel. Which messages were in
             // flight when the broker's close arrived is a race, so the missing type's own message may have been alone already.
-            Assert.Contains(results[0].Status, new[] { OutboxPublishStatus.Interrupted, OutboxPublishStatus.Failed });
-            Assert.All(results[1..], r => Assert.Contains(r.Status, new[] { OutboxPublishStatus.Interrupted, OutboxPublishStatus.Published }));
+            // Only a lost connection makes any of them an outage.
+            var outage = OutboxPublishStatus.Outage;
+            if (leakAfterClose) Assert.Equal([outage, outage], results[2..].Select(r => r.Status));
+            Assert.Contains(results[0].Status, new[] { OutboxPublishStatus.Interrupted, OutboxPublishStatus.Failed, outage });
+            Assert.All(results[1..], r => Assert.Contains(r.Status, new[] { OutboxPublishStatus.Interrupted, OutboxPublishStatus.Published, outage }));
             var final = results.ToArray();
+            var outages = 0;
+            var deadline = DateTime.UtcNow + Patience;
             for (var i = 0; i < batch.Length; i++)
-                if (final[i].Status == OutboxPublishStatus.Interrupted) final[i] = await publisher.PublishAloneAsync(batch[i]);
+            {
+                while (final[i].Status is OutboxPublishStatus.Interrupted or OutboxPublishStatus.Outage)
+                {
+                    Assert.True(DateTime.UtcNow < deadline, $"Message {i} is still {final[i].Status}: {final[i].Error}");
+                    if (final[i].Status == outage)
+                    {
+                        outages++;
+                        await Task.Delay(50);
+                    }
+                    final[i] = await publisher.PublishAloneAsync(batch[i]);
+                }
+            }
+            if (outages > 0) Assert.Equal(RabbitMQ.Client.Constants.ChannelError, (int?)lost?.ReplyCode);
             Assert.Equal([OutboxPublishStatus.Failed, OutboxPublishStatus.Published, OutboxPublishStatus.Published, OutboxPublishStatus.Published],
                 final.Select(r => r.Status));
             Assert.Contains("404", final[0].Error);

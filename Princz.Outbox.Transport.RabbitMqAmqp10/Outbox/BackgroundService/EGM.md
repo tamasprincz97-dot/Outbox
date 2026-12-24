@@ -83,11 +83,18 @@ Links and connection:
   [RabbitMqAmqp10OutboxPublisher.cs:RetryOpenAfter]
 - RabbitMQ 4.4 ends the session shared by all links when a message exceeds the broker's size limit.
   RabbitMQ.AMQP.Client 1.4.1 cannot open a new link on that connection. The first send and the isolated retry
-  can each end a session, requiring two connection replacements. Publishes during replacement report `Outage`.
+  can each end a session, requiring two connection replacements, often within one second. A shared publish that meets
+  the ended session before the replacement is `Interrupted`; other publishes during replacement report `Outage`.
   [RabbitMqAmqp10OutboxPublisherOptions.cs:MaxMessageBytes]
 - A connection is replaced by one caller at a time and at most once per second. This happens when the client reports it
   closed, or when a link open fails on an open connection without naming a fault of the link or its target.
   [RabbitMqAmqp10OutboxPublisher.cs:ReplaceConnectionAsync]
+- A message sent alone replaces such an ended session at once, also within that second, and does not take another send's
+  recent failure of that kind as its answer. Otherwise the dispatcher's round would end at its outage, every later round
+  the same way, and an oversized row would never be dead-lettered. Only the first
+  replacement of a message alone skips the limit; a second one, when the new connection opens no link either, keeps it.
+  A missing target, a broker that cannot be reached and a closed connection keep the limit.
+  [RabbitMqAmqp10OutboxPublisher.cs:OpenAsync]
 - When the connection leaves the open state, each sender must be marked `ConnectionLost` before it is dropped. Otherwise its
   sends would be read as link errors and not as an outage. [RabbitMqAmqp10OutboxPublisher.cs:ConnectionLost]
 - The close of a sender must not be awaited in the state-change handler, because the handler runs on the client's thread and
@@ -116,13 +123,23 @@ Outcomes:
   format chose the address. [Amqp10Outcomes.cs:Released]
 - A full queue (`maxlen`) is `Failed` with `QueueFullRetryDelay`, and an unavailable queue is `Unavailable`. Both hold
   whether or not the link is still open. [Amqp10Outcomes.cs:ReasonQueueFull]
-- Other outcomes are `Outage` while the connection or the link is not open, so that no message is charged. The one
+- Other outcomes are `Outage` while the connection or the link is not open, so that no message is charged. One
   exception is an address that a wire format chose and that does not exist, was deleted or is closed to the user. Under
   an open connection it is `Failed` with the format's retry delay, also when its link cannot be opened. The AMQP 0.9.1
   publisher reports `Outage` when access to a format's exchange is refused. [Amqp10Outcomes.cs:Classify]
+- The other exception is the broker's answer `amqp:link:message-size-exceeded`. It is about the message, so it follows the
+  rule for link errors also when another send has closed the connection meanwhile to replace the session that this answer
+  ended. As `Outage`, the large row would end the dispatcher's round before it is sent alone, and later rounds could end
+  the same way. A client refusal with that code keeps the rule for refusals. [Amqp10Outcomes.cs:Classify]
 - A link that cannot be opened is `Outage`, also when the broker refused only that one link. The exception is an error
   that says, under an open connection, that the target does not exist, was deleted or is closed to the user; the rules
   for such targets then apply. [RabbitMqAmqp10OutboxPublisher.cs:OpenFailed]
+- A shared send whose link cannot be opened because the session has ended (the open failed under an open connection
+  without naming a fault of the link or its target) was not sent and is `Interrupted`, so that the dispatcher sends it
+  alone, which replaces the session at once. As `Outage` it would end the dispatcher's round within a second of each
+  replacement, and the dispatcher's pause would grow with each large row. An exchange closed to the user whose attach the
+  broker does not answer looks the same, so its round also spends the open of one message alone.
+  [RabbitMqAmqp10OutboxPublisher.cs:PublishCoreAsync]
 - A link that the publisher itself dropped after a link error still counts as open for the messages in flight on it.
   [RabbitMqAmqp10OutboxPublisher.cs:IsOpen]
 - A target of the publisher's own that does not exist, was deleted or is closed to the user is `Outage` when it is the only
@@ -130,8 +147,16 @@ Outcomes:
 - A link error is `Interrupted` for a message that was not sent alone, because the error cannot name its message. For a
   message sent alone it is `Failed`, or `Rejected` when the message is over the broker's size limit.
   [Amqp10Outcomes.cs:MessageSizeExceeded]
+- A send that passed its deadline is not counted as in flight, so a message alone can be sent while it is still with the
+  client, and a link error or an ended session reaches both. A message alone sent while such a send was on any link of the
+  same connection, of any routing key or wire format, reports a link error as `Outage`: it must never be dead-lettered or
+  charged for another send's error. [RabbitMqAmqp10OutboxPublisher.cs:AbandonedOn]
 - A send that the client itself refused was never sent, so it is `Interrupted`, or `Unavailable` when sent alone. The code
-  recognises it by an error without an exception. [Amqp10Outcomes.cs:Interrupted]
+  recognises it by an error without an exception. [Amqp10Outcomes.cs:Refused]
+- The client refuses a send on a link whose session a message on another link ended, and goes on reporting that link
+  open. A message alone that the client refused on a sender opened before it is therefore sent once more, on a new link,
+  before the refusal counts; otherwise a healthy row would be `Unavailable`, which the dispatcher charges when another row
+  was published. [RabbitMqAmqp10OutboxPublisher.cs:PublishCoreAsync]
 - With a wire format registry, a row whose type id is not registered in `MessageTypeHelper` is `UnknownType`. A row of a
   formatted type is `Rejected` when it is not stored as JSON without an encoding, or when the format uses the MassTransit
   envelope and the JSON is not an object. None of these rows is sent. [RabbitMqAmqp10OutboxPublisher.cs:_wires]
