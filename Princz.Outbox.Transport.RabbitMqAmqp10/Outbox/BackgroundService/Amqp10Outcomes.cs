@@ -28,9 +28,12 @@ internal static class Amqp10Outcomes
     /// link error is its own. <paramref name="open"/>: the connection and the link both report open.
     /// <paramref name="onlyTarget"/>: the publisher sends everything to this link's target, so without it no message can
     /// be sent. <paramref name="linkDead"/>: the link must be replaced before the next send.
+    /// <paramref name="abandonedBeside"/>: a message alone was sent while a send that passed its deadline was still with the
+    /// client on the same connection, so a link error may be that send's.
     /// </summary>
     internal static OutboxPublishResult Classify(PublishOutcome outcome, bool alone, bool open, bool onlyTarget,
-        TimeSpan? queueFullRetryDelay, out bool linkDead, Amqp10WireFormat? destination = null, bool connectionOpen = true)
+        TimeSpan? queueFullRetryDelay, out bool linkDead, Amqp10WireFormat? destination = null, bool connectionOpen = true,
+        bool abandonedBeside = false)
     {
         linkDead = false;
         switch (outcome.State)
@@ -60,8 +63,10 @@ internal static class Amqp10Outcomes
             linkDead = true;
             return destination.Missing(text);
         }
-        // No message can be sent, whatever the broker said about this one, so this must not charge it.
-        if (!open) return OutboxPublishResult.Outage(text);
+        // No message can be sent, whatever the broker said about this one, so this must not charge it. The broker's answer
+        // that a message is over its size limit is the exception: it is about the message, also when another send has closed
+        // the connection meanwhile to replace the session that this answer ended.
+        if (!open && !(code == MessageSizeExceeded && outcome.Exception is not null)) return OutboxPublishResult.Outage(text);
         if (IsTargetGone(code))
         {
             linkDead = true;
@@ -70,7 +75,7 @@ internal static class Amqp10Outcomes
         // The client refused the send itself: the broker detached the link earlier, and the client goes on reporting it
         // open and answers every send with the link's old error. An answer of the broker comes with an exception; this
         // one has none. The message was not sent, so the error is not its own, whatever its code.
-        if (outcome is { Error: not null, Exception: null })
+        if (Refused(outcome))
         {
             linkDead = true;
             // Alone there is nobody to republish it; Unavailable is charged only when the broker took another message.
@@ -82,12 +87,20 @@ internal static class Amqp10Outcomes
             // A link error cannot name its culprit: every message on the link gets it. Alone, it is this message's own, and
             // a message over the broker's size limit can never succeed, while each retry would close another link.
             if (!alone) return OutboxPublishResult.Interrupted(text);
+            // A send that passed its deadline is not counted as in flight, and its link error reaches this message too.
+            if (abandonedBeside) return OutboxPublishResult.Outage(text);
             return code == MessageSizeExceeded ? OutboxPublishResult.Rejected(text) : OutboxPublishResult.Failed(text);
         }
         // What messages in flight get when the broker closes the connection.
         if (code == InternalError || code.StartsWith(ConnectionPrefix, StringComparison.Ordinal)) return OutboxPublishResult.Outage(text);
         return OutboxPublishResult.Failed(text);
     }
+
+    /// <summary>
+    /// Whether the client refused the send itself, with the old error of a link the broker detached or whose session ended:
+    /// the message was not sent. An answer of the broker comes with an exception.
+    /// </summary>
+    internal static bool Refused(PublishOutcome outcome) => outcome is { Error: not null, Exception: null };
 
     /// <summary>The result of an exception that is not a cancellation. <paramref name="open"/> as for an outcome.</summary>
     internal static OutboxPublishResult Classify(Exception error, bool open) =>

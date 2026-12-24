@@ -1073,10 +1073,15 @@ publisher sent a message. A message with a delivery delay also carries the heade
 - It needs RabbitMQ 4.0 or later, 4.3 for the queue name and reason, 4.4 for delays.
 - **A message over the broker's size limit costs two connections.** RabbitMQ 4.4 answers it by ending the AMQP session, which
   `RabbitMQ.AMQP.Client` 1.4.1 shares between all links of a connection and does not replace. The publisher then replaces the
-  connection, at most once a second; the messages in flight with the large one are interrupted and sent again alone, and the
-  large one, sent alone, is dead-lettered and ends the new session too. `MaxMessageBytes` dead-letters a larger row without
-  sending it, which saves both replacements, counting the MassTransit envelope when used. Its default, 16 MiB less 64 KiB, fits a
-  broker with the default `max_message_size`. Set it a little below your broker's limit when that differs.
+  connection, at most once a second, but at once for a message sent alone; the messages in flight with the large one, and
+  the ones that meet the ended session before the replacement, are interrupted and sent again alone, and the large one, sent
+  alone, is dead-lettered and ends the new session too. The session ends for every link of the connection: with
+  `RoutingKeyForType`, a message alone on another link is sent once more on a new link and is not charged. A message alone
+  sent while a send that passed its deadline is still with the client reports a link error as an outage, because the error
+  may be that send's.
+  `MaxMessageBytes` dead-letters a larger row without sending it, which saves both replacements, counting the MassTransit
+  envelope when used. Its default, 16 MiB less 64 KiB, fits a broker with the default `max_message_size`. Set it a little
+  below your broker's limit when that differs.
 - When the connection goes down, the publisher closes its links and publishes are an outage. The client recovers the connection,
   and the next send on each link opens a new one.
 - A target that is deleted under the publisher (the exchange, or the queue of an empty exchange) is an outage while it is

@@ -15,6 +15,9 @@ namespace Princz.Outbox.Test.TestCases;
 
 public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqPublisherFixture fixture) : IClassFixture<RabbitMqPublisherFixture>
 {
+    // The ids RabbitMqAmqp10WireFormatTests registers for the same types.
+    private const int NativeType = 9762, PlainType = 9763;
+
     private static OutboxStoredMessage Message(int typeId = 1, byte[]? content = null) =>
         new(OutboxMessageIds.New(), typeId, content ?? [1, 2, 3], 0, OutboxContentFormat.Raw, OutboxContentEncoding.None);
 
@@ -577,10 +580,235 @@ public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqPublisherFixture 
             seconds: (int)RabbitMqAmqp10OutboxPublisher.RetryOpenAfter.TotalSeconds + 10, delayMilliseconds: 100);
 
         // Nothing is charged while the connection is replaced.
-        Assert.All(earlier, result => AssertStatus(OutboxPublishStatus.Outage, result));
+        Assert.All(earlier, result => Assert.True(result.Status is OutboxPublishStatus.Outage or OutboxPublishStatus.Interrupted, result.ToString()));
         Assert.Equal(new byte[] { 1 }, (await broker.GetAsync(queue)).Body.ToArray());
         Assert.NotSame(before, publisher.Connection);
         Assert.Equal(Amqp10.State.Closed, before.State);
+    }
+
+    /// <summary>
+    /// The dispatcher's round after a session ended: the shared send of the large message is interrupted, the connection was
+    /// replaced moments ago, and the new session has ended too. Each message alone must replace the ended session at once: an
+    /// outage would end the round, and the next round would be the same, so the large row would never be dead-lettered and
+    /// every row behind it would wait.
+    /// </summary>
+    /// <remarks>
+    /// The replacement hands over a connection whose session the test ended beforehand, so the message alone meets the ended
+    /// session milliseconds after the replacement, and the once-per-second limit refuses it however slow the machine is.
+    /// </remarks>
+    [Fact]
+    public async Task MessagesAlone_RightAfterAReplacement_ReplaceTheEndedSessionAtOnce_AndTheOversizedOneIsRejected()
+    {
+        var (broker, queue, options) = await OpenWithQueueAsync();
+        await using var _1 = broker;
+        options.MaxMessageBytes = null;
+        var bytes = new byte[RabbitMqPublisherFixture.OversizedBytes];
+        Amqp10.IConnection? ended = null;
+        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(
+            ct => Interlocked.Exchange(ref ended, null) is { } connection ? Task.FromResult(connection) : broker.ConnectAsync(ct), options);
+        var big = Message(content: bytes);
+        var small = Message(content: [4]);
+
+        var interrupted = await publisher.PublishAsync(big);
+        var next = await broker.ConnectAsync(default);
+        await EndSessionAsync(next, queue, bytes);
+        ended = next;
+        await publisher.ReplaceConnectionAsync(publisher.Connection, alone: false, default);
+        Assert.Same(next, publisher.Connection);
+        var bigAlone = await publisher.PublishAloneAsync(big);
+        // The large one ended this session too; the next row of the round is sent alone as well.
+        var smallAlone = await publisher.PublishAloneAsync(small);
+
+        AssertStatus(OutboxPublishStatus.Interrupted, interrupted);
+        AssertStatus(OutboxPublishStatus.Rejected, bigAlone);
+        Assert.Contains("message-size-exceeded", bigAlone.Error, StringComparison.Ordinal);
+        AssertStatus(OutboxPublishStatus.Published, smallAlone);
+        Assert.Equal(small.Id.ToString("D"), (await broker.GetAsync(queue)).BasicProperties.MessageId);
+    }
+
+    /// <summary>
+    /// A shared send that finds the session ended within <see cref="RabbitMqAmqp10OutboxPublisher.RetryOpenAfter"/> of the last
+    /// replacement sent nothing. As an outage it would end the dispatcher's round, and the next round after each large row
+    /// could end the same way, with a longer pause each time. Interrupted, it is sent alone, which replaces the session at once.
+    /// </summary>
+    [Fact]
+    public async Task ASharedSend_ThatFindsTheSessionEnded_RightAfterAReplacement_IsInterrupted_AndPublishedAlone()
+    {
+        var (broker, queue, options) = await OpenWithQueueAsync();
+        await using var _1 = broker;
+        Amqp10.IConnection? ended = null;
+        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(
+            ct => Interlocked.Exchange(ref ended, null) is { } connection ? Task.FromResult(connection) : broker.ConnectAsync(ct), options);
+        var next = await broker.ConnectAsync(default);
+        await EndSessionAsync(next, queue, new byte[RabbitMqPublisherFixture.OversizedBytes]);
+        ended = next;
+        await publisher.ReplaceConnectionAsync(publisher.Connection, alone: false, default);
+        Assert.Same(next, publisher.Connection);
+        var small = Message(content: [8]);
+
+        var shared = await publisher.PublishAsync(small);
+        var alone = await publisher.PublishAloneAsync(small);
+
+        AssertStatus(OutboxPublishStatus.Interrupted, shared);
+        AssertStatus(OutboxPublishStatus.Published, alone);
+        Assert.Equal(small.Id.ToString("D"), (await broker.GetAsync(queue)).BasicProperties.MessageId);
+    }
+
+    /// <summary>Ends the session of <paramref name="connection"/> the way the broker does it: with a message over its size limit.</summary>
+    private static async Task EndSessionAsync(Amqp10.IConnection connection, string queue, byte[] oversized)
+    {
+        var sender = await connection.PublisherBuilder().Queue(queue).BuildAsync();
+        // The send ends with the session, by an exception or an outcome; either will do.
+        try { await sender.PublishAsync(new Amqp10.Impl.AmqpMessage(oversized)); }
+        catch (Exception) { }
+        var deadline = DateTime.UtcNow + Amqp10TestBroker.Patience;
+        while (true)
+        {
+            // Once the client has the broker's end, no link opens on the connection.
+            try { await (await connection.PublisherBuilder().Queue(queue).BuildAsync()).CloseAsync(); }
+            catch (Exception) { return; }
+            Assert.True(DateTime.UtcNow < deadline, "The session did not end.");
+            await Task.Delay(20);
+        }
+    }
+
+    /// <summary>
+    /// The broker's answer that a message is over its size limit is about the message, also when another send has closed the
+    /// connection meanwhile to replace it. As an outage it would end the dispatcher's round before the message is sent alone,
+    /// and the next round could end the same way.
+    /// </summary>
+    [Theory]
+    [InlineData(false, OutboxPublishStatus.Interrupted)]
+    [InlineData(true, OutboxPublishStatus.Rejected)]
+    public async Task AnOversizedAnswer_ThatArrivesAfterTheConnectionWasReplaced_IsStillTheMessages(bool alone, OutboxPublishStatus expected)
+    {
+        var (broker, _, options) = await OpenWithQueueAsync();
+        await using var _1 = broker;
+        var held = new TaskCompletionSource<Amqp10.PublishResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(broker.ConnectAsync, options, (link, message) =>
+            Interlocked.Increment(ref calls) == 1 ? held.Task : link.PublishAsync(message));
+        var publish = (alone ? publisher.PublishAloneAsync(Message()) : publisher.PublishAsync(Message())).AsTask();
+        await WaitUntil(() => Volatile.Read(ref calls) == 1, "the send reaches the client");
+
+        await publisher.ReplaceConnectionAsync(publisher.Connection, alone: false, default);
+        held.SetResult(RejectedWith("amqp:link:message-size-exceeded"));
+
+        AssertStatus(expected, await publish);
+        AssertStatus(OutboxPublishStatus.Published, await publisher.PublishAsync(Message()));
+    }
+
+    /// <summary>
+    /// A message over the size limit on one link ends the session of every link of the connection, and the client goes on
+    /// reporting the other links open. A message alone on such a link is refused by the client without being sent; it must
+    /// be sent on a new link, not reported Unavailable, which the dispatcher charges when another row was published.
+    /// </summary>
+    [Fact]
+    public async Task AMessageAlone_OnALinkWhoseSessionAnotherLinkEnded_IsSentOnANewLink()
+    {
+        var (broker, queue, options) = await OpenWithQueueAsync();
+        await using var _1 = broker;
+        var other = await broker.DeclareQueueAsync();
+        options.MaxMessageBytes = null;
+        options.RoutingKeyForType = typeId => typeId == 2 ? other : null;
+        var connects = 0;
+        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(ct =>
+        {
+            Interlocked.Increment(ref connects);
+            return broker.ConnectAsync(ct);
+        }, options);
+        AssertStatus(OutboxPublishStatus.Published, await publisher.PublishAsync(Message(typeId: 2)));
+        AssertStatus(OutboxPublishStatus.Interrupted, await publisher.PublishAsync(Message(content: new byte[RabbitMqPublisherFixture.OversizedBytes])));
+        var small = Message(typeId: 2, content: [6]);
+
+        AssertStatus(OutboxPublishStatus.Published, await publisher.PublishAloneAsync(small));
+
+        // The first connect is the one CreateAsync made; the message alone replaced the ended session once.
+        Assert.Equal(2, Volatile.Read(ref connects));
+        await broker.GetAsync(other);
+        Assert.Equal(small.Id.ToString("D"), (await broker.GetAsync(other)).BasicProperties.MessageId);
+        Assert.Null(await broker.Channel.BasicGetAsync(queue, autoAck: true));
+    }
+
+    /// <summary>
+    /// A send that passed its deadline stays with the client. When it is over the size limit, the broker ends the session
+    /// under a message sent alone after it, so a link error that message gets may be the abandoned send's: the message must
+    /// be neither dead-lettered nor charged. The session is shared by every link of the connection, so this holds also when
+    /// the abandoned send went on another routing key's link or on a wire format's link.
+    /// </summary>
+    [Theory]
+    [InlineData("same link")]
+    [InlineData("routing key")]
+    [InlineData("wire format")]
+    public async Task AMessageAlone_BesideAnAbandonedSend_IsNotChargedWithALinkError(string abandonedOn)
+    {
+        var (broker, queue, options) = await OpenWithQueueAsync();
+        await using var _1 = broker;
+        var other = await broker.DeclareQueueAsync();
+        var large = Message();
+        var small = Message(content: [7]);
+        if (abandonedOn == "routing key")
+        {
+            options.RoutingKeyForType = typeId => typeId == 2 ? other : null;
+            large = Message(typeId: 2);
+        }
+        else if (abandonedOn == "wire format")
+        {
+            MessageTypeHelper.Add(NativeType, typeof(AmqpNativeOrder));
+            MessageTypeHelper.Add(PlainType, typeof(AmqpPlainOrder));
+            options.WireFormats = new OutboxWireFormats().Wolverine<AmqpNativeOrder>(w => w.SendToQueue(other));
+            large = new(OutboxMessageIds.New(), NativeType, """{"Number":1}"""u8.ToArray(), 0, OutboxContentFormat.Json, OutboxContentEncoding.None);
+            small = Message(typeId: PlainType, content: [7]);
+        }
+        var held = new TaskCompletionSource<Amqp10.PublishResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(broker.ConnectAsync, options, (link, message) =>
+            Interlocked.Increment(ref calls) switch
+            {
+                // The large send, which the broker has not answered yet.
+                1 => held.Task,
+                // The broker ends the session over the large one while the message alone is in flight.
+                2 => Task.FromResult(RejectedWith("amqp:link:message-size-exceeded")),
+                _ => link.PublishAsync(message),
+            });
+        using var deadline = new CancellationTokenSource();
+        var abandoned = publisher.PublishAsync(large, deadline.Token).AsTask();
+        await WaitUntil(() => Volatile.Read(ref calls) == 1, "the large send reaches the client");
+        await deadline.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => abandoned);
+
+        var alone = await publisher.PublishAloneAsync(small);
+        held.SetResult(RejectedWith("amqp:link:message-size-exceeded"));
+
+        // Released without a retry; the next round sends it again.
+        AssertStatus(OutboxPublishStatus.Outage, alone);
+        AssertStatus(OutboxPublishStatus.Published, await publisher.PublishAloneAsync(small));
+        Assert.Equal(small.Id.ToString("D"), (await broker.GetAsync(queue)).BasicProperties.MessageId);
+    }
+
+    /// <summary>Shared sends that each end the session replace the connection at most once per <see cref="RabbitMqAmqp10OutboxPublisher.RetryOpenAfter"/>.</summary>
+    [Fact]
+    public async Task SharedSendsThatEndTheSession_ReplaceTheConnectionAtMostOncePerRetryOpenAfter()
+    {
+        var (broker, _, options) = await OpenWithQueueAsync();
+        await using var _1 = broker;
+        options.MaxMessageBytes = null;
+        var connects = 0;
+        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(ct =>
+        {
+            Interlocked.Increment(ref connects);
+            return broker.ConnectAsync(ct);
+        }, options);
+        var big = Message(content: new byte[RabbitMqPublisherFixture.OversizedBytes]);
+        var results = new List<OutboxPublishResult>();
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+
+        while (clock.Elapsed < TimeSpan.FromSeconds(3)) results.Add(await publisher.PublishAsync(big));
+
+        Assert.All(results, result => Assert.True(result.Status is OutboxPublishStatus.Interrupted or OutboxPublishStatus.Outage, result.ToString()));
+        // The first connect is the one CreateAsync made.
+        var limit = (int)Math.Ceiling(clock.Elapsed / RabbitMqAmqp10OutboxPublisher.RetryOpenAfter) + 1;
+        Assert.InRange(Volatile.Read(ref connects) - 1, 1, limit);
     }
 
     /// <summary>A send can end in an exception or, for a delivery still queued on the closed link, with Released.</summary>
@@ -602,7 +830,7 @@ public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqPublisherFixture 
         var publishes = Enumerable.Range(0, InFlight).Select(_ => publisher.PublishAsync(Message()).AsTask()).ToArray();
         await WaitUntil(() => Volatile.Read(ref sent) == InFlight, "every send is in flight");
 
-        await publisher.ReplaceConnectionAsync(publisher.Connection, default);
+        await publisher.ReplaceConnectionAsync(publisher.Connection, alone: false, default);
         if (released) held.SetResult(new Amqp10.PublishResult(null!, new Amqp10.PublishOutcome(Amqp10.OutcomeState.Released, null)));
         else held.SetException(new InvalidOperationException("The link is closed."));
 
@@ -611,8 +839,11 @@ public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqPublisherFixture 
             Assert.True(result.Status is OutboxPublishStatus.Outage or OutboxPublishStatus.Interrupted, result.ToString()));
     }
 
-    [Fact]
-    public async Task AReplacementThatCannotConnect_IsAnOutage_AndIsTriedAgainAfterRetryOpenAfter()
+    /// <summary>A message alone gets past the limit only for a session that ended, not for a broker that cannot be reached.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AReplacementThatCannotConnect_IsAnOutage_AndIsTriedAgainAfterRetryOpenAfter(bool alone)
     {
         var (broker, _, options) = await OpenWithQueueAsync();
         await using var _1 = broker;
@@ -626,7 +857,7 @@ public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqPublisherFixture 
 
         while (clock.Elapsed < TimeSpan.FromSeconds(3))
         {
-            results.Add(await publisher.PublishAsync(Message()));
+            results.Add(await (alone ? publisher.PublishAloneAsync(Message()) : publisher.PublishAsync(Message())));
             await Task.Delay(50);
         }
 
@@ -652,7 +883,7 @@ public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqPublisherFixture 
             return connection;
         }, options);
 
-        var replacing = publisher.ReplaceConnectionAsync(publisher.Connection, default).AsTask();
+        var replacing = publisher.ReplaceConnectionAsync(publisher.Connection, alone: false, default).AsTask();
         var disposing = publisher.DisposeAsync().AsTask();
         release.SetResult();
         await replacing;
@@ -988,6 +1219,34 @@ public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqPublisherFixture 
     }
 
     [Fact]
+    public async Task AMessageAlone_ToAMissingTarget_ReplacesNoConnection()
+    {
+        var (broker, _, options) = await OpenWithQueueAsync();
+        await using var _1 = broker;
+        var missing = Amqp10TestBroker.NewName();
+        options.RoutingKeyForType = typeId => typeId == 2 ? missing : null;
+        var connects = 0;
+        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(ct =>
+        {
+            Interlocked.Increment(ref connects);
+            return broker.ConnectAsync(ct);
+        }, options);
+        var results = new List<OutboxPublishResult>();
+
+        // At once and past the time a failed open is remembered.
+        for (var i = 0; i < 3; i++)
+        {
+            results.Add(await publisher.PublishAloneAsync(Message(typeId: 2)));
+            results.Add(await publisher.PublishAloneAsync(Message(typeId: 2)));
+            await Task.Delay(RabbitMqAmqp10OutboxPublisher.RetryOpenAfter + TimeSpan.FromMilliseconds(100));
+        }
+
+        Assert.All(results, result => AssertStatus(OutboxPublishStatus.Unavailable, result));
+        // The one CreateAsync made.
+        Assert.Equal(1, Volatile.Read(ref connects));
+    }
+
+    [Fact]
     public async Task ALinkThatCannotBeOpened_IsNotTriedAgainAtOnce_AndOpensOnceItsQueueExists()
     {
         var (broker, _, options) = await OpenWithQueueAsync();
@@ -1268,15 +1527,26 @@ public sealed class RabbitMqAmqp10DispatchTests(TestDbInDockerFixture database, 
     /// publisher replaces the connection, the row is dead-lettered when it is sent alone, and the others are completed.
     /// </summary>
     [Fact]
-    public async Task Dispatch_WithOneOversizedRowAndNoLocalLimit_DeadLettersIt_AndCompletesTheRest()
+    public Task Dispatch_WithOneOversizedRowAndNoLocalLimit_DeadLettersIt_AndCompletesTheRest() => DispatchWithNoLocalLimitAsync(7);
+
+    /// <summary>
+    /// Two such rows: a round can then begin with a session the other one ended. Before the change the publisher could not
+    /// replace it in time for the rows sent alone, and every round ended in an outage.
+    /// </summary>
+    [Fact]
+    public Task Dispatch_WithTwoOversizedRowsAndNoLocalLimit_DeadLettersBoth_AndCompletesTheRest() => DispatchWithNoLocalLimitAsync(7, 13);
+
+    /// <summary>Twenty rows, those at <paramref name="oversized"/> above the broker's size limit, and no <c>MaxMessageBytes</c>.</summary>
+    private async Task DispatchWithNoLocalLimitAsync(params int[] oversized)
     {
-        const int Rows = 20, Oversized = 7;
+        const int Rows = 20;
         await using var session = await Amqp10TestBroker.OpenAsync(broker.ConnectionString);
         var queue = await session.DeclareQueueAsync();
         await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(session.Settings,
             new RabbitMqAmqp10OutboxPublisherOptions { RoutingKey = queue, MaxMessageBytes = null });
         var ids = await SeedAsync(IdSpacing, Enumerable.Range(0, Rows)
-            .Select(i => i == Oversized ? new byte[RabbitMqPublisherFixture.OversizedBytes] : new[] { (byte)i }).ToArray());
+            .Select(i => oversized.Contains(i) ? new byte[RabbitMqPublisherFixture.OversizedBytes] : new[] { (byte)i }).ToArray());
+        var small = Rows - oversized.Length;
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
         var dispatcher = Dispatcher(store, publisher, PublishTimeout);
@@ -1284,21 +1554,38 @@ public sealed class RabbitMqAmqp10DispatchTests(TestDbInDockerFixture database, 
         // An outage leaves rows for a later round, which comes once a replacement is allowed again.
         var results = new List<OutboxDispatchResult>();
         var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
-        while (results.Sum(result => result.Acknowledged) < Rows - 1 && DateTime.UtcNow < deadline)
+        while (results.Sum(result => result.Acknowledged) < small && DateTime.UtcNow < deadline)
         {
             results.AddRange(await DispatchAllAsync(dispatcher, rounds: 5));
             await Task.Delay(RabbitMqAmqp10OutboxPublisher.RetryOpenAfter);
         }
 
-        Assert.True(results.Sum(result => result.Acknowledged) == Rows - 1, "Dispatched: " + string.Join("; ", results));
-        var dead = Assert.Single(await store.GetDeadLettersAsync(10));
-        Assert.Equal(ids[Oversized], dead.Id);
-        Assert.Contains("message-size-exceeded", dead.Error, StringComparison.Ordinal);
+        Assert.True(results.Sum(result => result.Acknowledged) == small, "Dispatched: " + string.Join("; ", results));
+        var dead = await store.GetDeadLettersAsync(10);
+        Assert.Equal(oversized.Select(i => ids[i]).Order(), dead.Select(letter => letter.Id).Order());
+        Assert.All(dead, letter => Assert.Contains("message-size-exceeded", letter.Error, StringComparison.Ordinal));
         // No retry is spent on a row that was only caught in the interruption.
         await using (var db = TestDbContextFactory.CreateDbContext())
-            Assert.Equal(Rows - 1, await db.OutboxMessages.CountAsync(message => message.ProcessedOnUtc != null && message.RetryCount == 0));
-        for (var i = 0; i < Rows - 1; i++) await session.GetAsync(queue);
-        Assert.Null(await session.Channel.BasicGetAsync(queue, autoAck: true));
+            Assert.Equal(small, await db.OutboxMessages.CountAsync(message => message.ProcessedOnUtc != null && message.RetryCount == 0));
+        await AssertEachRowArrivedAsync(session, queue, ids.Where((_, i) => !oversized.Contains(i)));
+    }
+
+    /// <summary>
+    /// Every row of <paramref name="rows"/> arrived at least once and nothing else did. A row the broker had queued but not
+    /// yet confirmed when it ended the session is sent again, so it may arrive twice: delivery is at least once.
+    /// </summary>
+    private static async Task AssertEachRowArrivedAsync(Amqp10TestBroker session, string queue, IEnumerable<Guid> rows)
+    {
+        var expected = rows.Select(id => id.ToString("D")).ToHashSet();
+        var missing = expected.ToHashSet();
+        while (missing.Count > 0)
+        {
+            var id = (await session.GetAsync(queue)).BasicProperties.MessageId!;
+            Assert.True(expected.Contains(id), $"{id} is not one of the rows.");
+            missing.Remove(id);
+        }
+        while (await session.Channel.BasicGetAsync(queue, autoAck: true) is { } again)
+            Assert.True(expected.Contains(again.BasicProperties.MessageId!), $"{again.BasicProperties.MessageId} is not one of the rows.");
     }
 
     [Fact]
