@@ -856,8 +856,8 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         Assert.Throws<ObjectDisposedException>(() => factory.Context.Products.Add(new() { Name = "after-failure" }));
     }
 
-    // The caller owns this transaction's lifetime, so the provider can't run it as one retriable
-    // unit. The README states this limit; this test shows if EF's behaviour ever changes.
+    // A unit created outside the strategy began its transaction there, so EF cannot retry it as one unit. The guide
+    // says to create the unit inside the strategy; this test shows if EF's behaviour ever changes.
     [Fact]
     public async Task EFProvider_RetryingStrategy_RejectsTheCommitAndSavesNothing()
     {

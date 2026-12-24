@@ -114,6 +114,10 @@ changes now. [OutboxSaveChangesInterceptor.cs:AddPendingMessages] [OutboxSaveCha
   again. With `acceptAllChangesOnSuccess: false` they stay `Added` until accepted, so saving again inserts them
   without another enqueue. Re-adding a tracked id conflicts in either mode; a new id can duplicate an `Added` row.
   [OutboxSaveChangesInterceptor.cs:EndSave]
+- Under a retrying execution strategy, `ExecuteInTransactionAsync` with `SaveChangesAsync(acceptAllChangesOnSuccess:
+  false)` on one context and `AcceptAllChanges()` after success writes each row once, also after a failed first attempt,
+  provided `verifySucceeded` reports a lost answer to `COMMIT` as committed. A later save of that context writes nothing.
+  [Princz.Outbox.Test/TestCases/EFCoreRetryTests.cs:Interceptor_WithTheEventRowCheck_SavesOnce]
 - An ambient message is claimed by at most one save at a time and is consumed once.
   [OutboxSaveChangesInterceptor.cs:TryClaim]
 - Ambient messages flow from a parent to its child flows, but a message added in a child flow is not visible to the

@@ -12,7 +12,7 @@ OutboxSaveChangesInterceptor.AddPendingMessage(db, order.Placed());
 await db.SaveChangesAsync(ct);
 ```
 
-The [orders API](../samples/Orders.Api/Program.cs) shows a context-bound save, a bulk save and explicit transaction ownership. With a retrying EF execution strategy, create a fresh context and stage the event again inside each attempt, keeping its ID. See [Durable processing](guide.md#durable-processing) for the retry example.
+The [orders API](../samples/Orders.Api/Program.cs) shows a context-bound save, a bulk save and explicit transaction ownership. With a retrying EF execution strategy, run the whole transaction inside the strategy and check the commit's outcome after a lost answer; see [Retrying with EF Core](guide.md#retrying-with-ef-core).
 
 ## Write with plain Npgsql
 
