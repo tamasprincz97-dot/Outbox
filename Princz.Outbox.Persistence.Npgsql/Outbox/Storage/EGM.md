@@ -58,6 +58,10 @@ Schema and partitioning:
 
 - `OutboxSchema.PostCreateSql(layout)` (public) returns the statements that complete a schema created by EF Core.
   [OutboxSchema.cs:PostCreateSql]
+- `OutboxSchema.PayloadCompressionSql(layout)` (public) returns the idempotent statement that puts the payload column
+  (`content` of `outbox_messages`, or of `outbox_message_records` under Split) and its partitions on lz4. `PostCreateSql`
+  includes it, and the EF migrations `OutboxPayloadCompression` and `OutboxSplitPayloadCompression` run it on older
+  databases. [OutboxSchema.cs:PayloadCompressionSql]
 - `OutboxSchema.ChurnFillFactorSql(layout, fillFactor)` (public) returns an optional statement that sets the heap fillfactor;
   `PostCreateSql` does not include it. The extra space can help updates, including retries, but not rows deleted on
   completion. [OutboxSchema.cs:ChurnFillFactorSql]
@@ -157,6 +161,17 @@ SQL text and schema:
 - Repeat `PostCreateSql` only while the tables are plain. PostgreSQL rejects its storage parameters on partitioned
   indexes and, for Split, on the partitioned state table. `ChurnFillFactorSql` likewise fails on a partitioned parent.
   [OutboxSchema.cs:ALTER INDEX] [OutboxSchema.cs:ChurnFillFactorSql]
+- `PayloadCompressionSql` alone works on partitioned tables too: PostgreSQL does not pass `SET COMPRESSION` from a
+  partitioned parent to its existing partitions, so it sets the parent first and then each attached partition. Partitions
+  that `create_partitions` makes later copy the parent's method (`LIKE ... INCLUDING COMPRESSION`); ATTACH does not copy it.
+  [OutboxSchema.cs:PayloadCompressionOf] [OutboxPartitioning.cs:INCLUDING COMPRESSION]
+- `PayloadCompressionSql` reads only the catalog before its ALTER, so it takes no lock on a server without lz4 or on a
+  column (and partitions) already on lz4. Otherwise its ALTERs wait for their ACCESS EXCLUSIVE locks at most 5 s in all,
+  parent and partitions together (the parent stays locked while each partition waits), or the caller's `lock_timeout`
+  when that is shorter. The caller's `lock_timeout` is restored afterwards, also inside a transaction, or by the rollback
+  when the wait fails with 55P03. [OutboxSchema.cs:v_limit_ms]
+  [Princz.Outbox.Test/TestCases/OutboxPhysicalSchemaTests.cs:PayloadCompressionSql_OnAPartitionedTable_HasOneLockLimitForAllPartitions]
+  [Princz.Outbox.Test/TestCases/OutboxPhysicalSchemaTests.cs:PayloadCompressionSql_Blocked_KeepsAShorterLockTimeoutOfTheCaller]
 - `ReplayAsync` commits with `synchronous_commit = on` even when the data source turns it off, because a lost replay would
   leave the message dead-lettered without a trace. [NpgsqlOutboxStore.cs:synchronous_commit]
 - The dead-letter count in the backlog stops at 10,001. [OutboxStorageLayout.cs:DeadLetterCountCap]
@@ -224,6 +239,8 @@ Partitioning:
   and at Error by maintenance. [NpgsqlOutboxStore.cs:LogPartitionHeadroomCritical]
 - The startup check also logs at Critical when the tables are partitioned and the process registers neither the cleanup
   service nor `AddOutboxPartitioning`. [NpgsqlOutboxStore.cs:LogPartitionsNotMaintained]
+- `PayloadCompressionSql` affects only rows written after it; stored rows keep their compression and bytes.
+  [OutboxSchema.cs:PayloadCompressionSql]
 - The SQL returned by `PostCreateSql` and `EnableSql` has no effect until the caller executes it. `EnableSql` then takes
   ACCESS EXCLUSIVE locks and recreates the outbox tables. [OutboxPartitioning.cs:EXCLUSIVE]
 

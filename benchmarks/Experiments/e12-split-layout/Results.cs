@@ -272,9 +272,10 @@ internal static class Results
             md.AppendLine($"| {payload} | {wal} | {claim} | {(all.Pass ? "**recommend DeleteState**" : all.Insufficient ? "insufficient" : "keep MarkProcessed")} |");
         }
         md.AppendLine();
-        md.AppendLine("### fillfactor and lz4 as documented options (win >= 10% WAL or drain throughput, claim p99 regression <= 10%)").AppendLine();
+        md.AppendLine("### fillfactor as a documented option, lz4 against pglz (win >= 10% WAL or drain throughput, claim p99 regression <= 10%)").AppendLine();
         md.AppendLine("| option | payload | WAL | drain | claim p99 | verdict |").AppendLine("|---|---|---|---|---|---|");
-        foreach (var (option, baseline) in new[] { ("L1-UF", "L1-U"), ("S-UF", "S-U"), ("L1-U-lz4", "L1-U"), ("S-U-lz4", "S-U") })
+        // L1-U and S-U use lz4 (the default since 2026-12-24); the -pglz arms are the baseline of that comparison.
+        foreach (var (option, baseline) in new[] { ("L1-UF", "L1-U"), ("S-UF", "S-U"), ("L1-U", "L1-U-pglz"), ("S-U", "S-U-pglz") })
             foreach (var payload in Arms.AllPayloads.Where(p => d.Has(option, p) && d.Has(baseline, p)))
             {
                 var wal = Ratio(d.V(option, payload, "wal_bytes_per_msg"), d.V(baseline, payload, "wal_bytes_per_msg"), .90, "WAL/msg");
@@ -282,6 +283,7 @@ internal static class Results
                 var claim = Ratio(d.V(option, payload, "claim_p99_ms"), d.V(baseline, payload, "claim_p99_ms"), 1.10, "claim p99");
                 var win = wal.Pass || drain.Pass;
                 var verdict = claim.Insufficient || (wal.Insufficient && drain.Insufficient) ? "insufficient"
+                    : baseline.EndsWith("-pglz") ? (win && claim.Pass ? "**lz4 wins**" : "lz4 does not win")
                     : win && claim.Pass ? $"**document {option} as an option**" : "not an option";
                 md.AppendLine($"| {option} vs {baseline} | {payload} | {wal} | {drain} | {claim} | {verdict} |");
             }

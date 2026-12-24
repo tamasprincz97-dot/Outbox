@@ -280,7 +280,7 @@ The targets are `Wolverine` (in `producer`, `read` and `complete`), `Wolverine-s
 dotnet Outbox.Comparisons.dll --serialization --samples 3 --iterations 20 --output artifacts/serialization
 ```
 
-This is not in `run-ci.sh`. It saves and dispatches one structured event in each storage format and writes each format's size and decode rate to `footprint.json`. Compare within one run, and read the spread of the `json`, `json-column-lz4` and `json-column-uncompressed` rows at 512 B as the noise floor, because they store identical bytes there. It leaves the column at PostgreSQL's defaults when it finishes.
+This is not in `run-ci.sh`. It saves and dispatches one structured event in each storage format and writes each format's size and decode rate to `footprint.json`. Compare within one run, and read the spread of the `json`, `json-column-lz4` and `json-column-uncompressed` rows at 512 B as the noise floor, because they store identical bytes there. It leaves the column on the library's setting (lz4) when it finishes.
 
 ## Crash test
 

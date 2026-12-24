@@ -3,10 +3,11 @@ using CommunityToolkit.Diagnostics;
 namespace Princz.Outbox.Persistence.Npgsql;
 
 /// <summary>
-/// The part of the outbox schema EF cannot express in the model: the SQL functions, primary-key fillfactor 100, and under
-/// Split the fresh index on <c>(id)</c>, the state table's autovacuum parameters and the removal of EF's linking foreign key. Each
-/// migration set runs it as its last (hand-written) migration. A database made by <c>EnsureCreated</c> must run
-/// <see cref="PostCreateSql"/> once afterwards, or it keeps EF's foreign key and lacks the Split fresh index. Idempotent.
+/// The part of the outbox schema EF cannot express in the model: the SQL functions, primary-key fillfactor 100, lz4 for the
+/// payload column, and under Split the fresh index on <c>(id)</c>, the state table's autovacuum parameters and the removal of
+/// EF's linking foreign key. Each migration set runs it in a hand-written migration. A database made by
+/// <c>EnsureCreated</c> must run <see cref="PostCreateSql"/> once afterwards, or it keeps EF's foreign key and lacks the
+/// Split fresh index. Idempotent.
 /// </summary>
 public static class OutboxSchema
 {
@@ -54,7 +55,7 @@ public static class OutboxSchema
         $"RETURN {IdUpperBoundSql("t")};\n";
 
     private static readonly string SingleSql = FunctionsSql +
-        "ALTER INDEX outbox.\"PK_outbox_messages\" SET (fillfactor = 100);\n";
+        "ALTER INDEX outbox.\"PK_outbox_messages\" SET (fillfactor = 100);\n" + PayloadCompressionOf("outbox_messages");
 
     private static readonly string SplitSql = FunctionsSql + $"""
         ALTER TABLE outbox.outbox_message_state DROP CONSTRAINT IF EXISTS "FK_outbox_message_state_outbox_message_records_id";
@@ -63,7 +64,7 @@ public static class OutboxSchema
         ALTER INDEX outbox."PK_outbox_message_records" SET (fillfactor = 100);
         ALTER INDEX outbox."PK_outbox_message_state" SET (fillfactor = 100);
 
-        """;
+        """ + PayloadCompressionOf("outbox_message_records");
 
     /// <summary>
     /// Opt-in and not part of <see cref="PostCreateSql"/>: sets the heap fillfactor of the churn table (outbox_messages, or
@@ -91,6 +92,56 @@ public static class OutboxSchema
         };
         return $"ALTER TABLE outbox.{table} SET (fillfactor = {fillFactor});\n";
     }
+
+    /// <summary>
+    /// Puts the payload column (<c>content</c> of outbox_messages, or outbox_message_records under Split) and every partition of
+    /// it on lz4 TOAST compression. It affects rows written afterwards; stored rows keep their bytes, and rows below about 2 KB
+    /// are not compressed at all. A no-op, taking no lock, on a server built without lz4 and on a column already on lz4. The
+    /// ALTERs take ACCESS EXCLUSIVE locks, the parent's held until commit, and wait behind open transactions at most 5 s in
+    /// all, parent and partitions together, or the caller's lock_timeout when that is shorter (restored afterwards); after
+    /// that it fails with 55P03 and changes nothing. The limit is per run: a retrying execution strategy runs it again.
+    /// Part of <see cref="PostCreateSql"/>. Contains no '{' or '}'.
+    /// </summary>
+    public static string PayloadCompressionSql(OutboxStorageLayout layout) => layout switch
+    {
+        OutboxStorageLayout.SingleTable => PayloadCompressionOf("outbox_messages"),
+        OutboxStorageLayout.Split => PayloadCompressionOf("outbox_message_records"),
+        _ => ThrowHelper.ThrowArgumentOutOfRangeException<string>(nameof(layout)),
+    };
+
+    // SET COMPRESSION on a partitioned parent does not reach its existing partitions (PostgreSQL 14 to 18); partitions made
+    // later copy it (LIKE ... INCLUDING COMPRESSION), and ATTACH does not. So the parent goes first, which also blocks
+    // partition maintenance until commit, and then every attached partition. Catalog reads only: no lock on the tables.
+    private static string PayloadCompressionOf(string table) => $"""
+        DO $lz4$
+        DECLARE
+            v_table regclass := 'outbox.{table}'::regclass;
+            v_lock_timeout text := current_setting('lock_timeout');
+            -- One limit for the whole block, as the parent stays locked while each partition waits: 5 s, or the caller's
+            -- lock_timeout when that is shorter.
+            v_limit_ms int := (SELECT CASE WHEN setting::int BETWEEN 1 AND 5000 THEN setting::int ELSE 5000 END
+                FROM pg_catalog.pg_settings WHERE name = 'lock_timeout');
+            v_start timestamptz := clock_timestamp();
+            v_part regclass;
+        BEGIN
+            IF NOT (SELECT 'lz4' = ANY (enumvals) FROM pg_catalog.pg_settings WHERE name = 'default_toast_compression')
+               OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a WHERE a.attname = 'content' AND a.attcompression <> 'l'
+                   AND (a.attrelid = v_table
+                        OR a.attrelid IN (SELECT inhrelid FROM pg_catalog.pg_inherits WHERE inhparent = v_table))) THEN
+                RETURN;
+            END IF;
+            PERFORM set_config('lock_timeout', v_limit_ms::text, true);
+            ALTER TABLE outbox.{table} ALTER COLUMN content SET COMPRESSION lz4;
+            FOR v_part IN SELECT inhrelid FROM pg_catalog.pg_inherits WHERE inhparent = v_table LOOP
+                PERFORM set_config('lock_timeout',
+                    greatest(1, v_limit_ms - (extract(epoch FROM clock_timestamp() - v_start) * 1000)::int)::text, true);
+                EXECUTE format('ALTER TABLE %s ALTER COLUMN content SET COMPRESSION lz4', v_part);
+            END LOOP;
+            PERFORM set_config('lock_timeout', v_lock_timeout, true);
+        END
+        $lz4$;
+
+        """;
 
     /// <summary>The statements that complete a schema EF created (migrations run it; run it after EnsureCreated). Idempotent.</summary>
     public static string PostCreateSql(OutboxStorageLayout layout) => layout switch

@@ -204,12 +204,14 @@ Which layout to pick per payload size and completion mode is E12's question (`be
 
 PostgreSQL compresses a payload when the row is larger than about 2 KB. Its default method, `pglz`, is slow: for JSON it takes most of the time of the outbox insert, which the producer waits for. `lz4` needs far less and stores the payload slightly larger.
 
-```sql
--- SingleTable. Under Split the column is outbox.outbox_message_records.content.
-ALTER TABLE outbox.outbox_messages ALTER COLUMN content SET COMPRESSION lz4;
-```
+Since 2026-12-24 the payload column (`outbox.outbox_messages.content`, or `outbox.outbox_message_records.content` under Split) uses `lz4` in databases created or upgraded with this version: `OutboxSchema.PayloadCompressionSql(layout)` is part of `PostCreateSql`, and the migrations `OutboxPayloadCompression` and `OutboxSplitPayloadCompression` run it on existing databases. `outbox.sql` and `outbox-split.sql` contain both, so running the current script again upgrades a database. The setting:
 
-The statement changes new rows only and rewrites nothing; old rows stay readable. It takes an `ACCESS EXCLUSIVE` lock for a moment, so set `lock_timeout` on a busy table. The server must be built with lz4, or the statement fails with an error. `default_toast_compression = lz4` does the same for every table of the server.
+- affects rows written afterwards. Stored rows keep their bytes and stay readable, and rows below about 2 KB are not compressed at all, so nothing changes for them;
+- is skipped on a server built without lz4, which keeps its default without an error (not tested: every official image checked, `postgres:14-alpine` to `18-alpine`, has lz4);
+- needs an `ACCESS EXCLUSIVE` lock on the table, and on a partitioned table on each partition while the parent stays locked. It is brief, but it waits behind open transactions and everything else queues behind it, so the statement waits at most 5 s in all, parent and partitions together, or the caller's `lock_timeout` when that is shorter (`lock_timeout` for this statement only, restored afterwards). After that the migration fails with 55P03 and changes nothing; run the deployment again. The 5 s apply to one attempt: `EnableRetryOnFailure()` treats 55P03 as transient, so with its defaults a blocked upgrade tries 7 times and fails after about 92 s (measured), stalling writers for up to 5 s each time. Run this migration with a context without a retrying execution strategy, or through the script. A second run on a column already on `lz4` takes no lock;
+- reaches every partition of a partitioned table. `SET COMPRESSION` on a partitioned parent does not change its existing partitions (PostgreSQL 14 to 18), so the statement sets them one by one; partitions created later copy it from the parent.
+
+An application with its own `DbContext` ran `PostCreateSql` once in its own migration, so an existing one adds a migration that runs `OutboxSchema.PayloadCompressionSql(layout)` (see the [guide](../guide.md)). Benchmark results from databases created before and after this change differ in this setting; check `pg_attribute.attcompression` (`l` is lz4) or `pg_column_compression(content)` when comparing them.
 
 Measured on 2026-12-22 with E20 (`benchmarks/Experiments/e20-toast-compression/run.sh`): PostgreSQL 17.11, data directory in memory, one session, 4,000 rows per statement, medians of three rounds after a warm-up round. A second run of the script gave the same insert times within about 3%.
 

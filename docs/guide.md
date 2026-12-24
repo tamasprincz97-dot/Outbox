@@ -101,6 +101,16 @@ idempotent deployment scripts; a test compares them with the migrations. Postgre
 is required, and the tests run against 17. Bring-your-own contexts call `modelBuilder.AddOutboxEntities(layout)`
 (the entity no longer carries `[EntityTypeConfiguration]`), need the corresponding model migration in
 their own migration assembly, and run `OutboxSchema.PostCreateSql(layout)` once after it.
+Upgrading to the version with `lz4` for the payload column: the library's migrations and the deployment scripts switch an
+existing database themselves. A bring-your-own context ran `PostCreateSql` before that statement was part of it, so add
+one migration that calls `migrationBuilder.Sql(OutboxSchema.PayloadCompressionSql(layout))`. It affects only rows written
+afterwards and keeps the default on a server without lz4. It waits behind open transactions at most 5 s in all for its
+exclusive locks, the parent table and its partitions together (or the caller's `lock_timeout` when that is shorter), and
+the parent stays locked meanwhile; then the migration fails, is not recorded, and the next deployment runs it again
+([payload column compression](performance/options.md#payload-column-compression)). The 5 s apply to one attempt:
+`EnableRetryOnFailure()` treats the timeout (55P03) as transient, so with its defaults a blocked upgrade tries 7 times
+and fails only after about 92 s (measured), stalling writers for up to 5 s each time. Run this migration with a context
+without a retrying execution strategy, or through the script.
 With a retrying execution strategy such as `EnableRetryOnFailure()`, create the EF unit of work inside the strategy,
 new in each attempt; see [Retrying with EF Core](#retrying-with-ef-core).
 The unit tracks each message as an entity of its context. A `SaveChanges` of your own inside the unit therefore writes the

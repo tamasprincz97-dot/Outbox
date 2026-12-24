@@ -12,6 +12,24 @@ Changes after the `v0.1.1` tag (`aadb59a`).
   save with its rows committed, and a lost connection leaves the outcome unknown; check what was stored before saving
   again on the same context. It relies on provider-internal Npgsql types. Tests: `EFCoreCommitWithInsertTests`. See README.md,
   "EF Core: UseCommitWithInsert".
+- Changed (schema, databases created or upgraded with this version): the payload column (`outbox.outbox_messages.content`,
+  or `outbox.outbox_message_records.content` under Split) uses `lz4` TOAST compression instead of the server default, `pglz`.
+  New databases get it through `OutboxSchema.PostCreateSql`, and existing ones through the new migrations
+  `OutboxPayloadCompression` and `OutboxSplitPayloadCompression` or by running `outbox.sql` / `outbox-split.sql` again. It
+  affects only rows written afterwards; stored rows keep their bytes, and rows below about 2 KB are not compressed at all.
+  Measured with 8 KB JSON (E20): insert 84.6 µs per row with `pglz` and 32.0 µs with `lz4`, WAL 3,987 and 4,114 B per row,
+  dispatcher read 17.2 and 11.7 µs per row. The statement takes `ACCESS EXCLUSIVE` locks, on a partitioned table also on
+  each partition while the parent stays locked, and waits behind open transactions at most 5 s in all, or the caller's
+  shorter `lock_timeout` (for that statement only, restored afterwards); then the migration fails with 55P03, is not
+  recorded, changes nothing, and the next deployment runs it again. The 5 s apply to one attempt: `EnableRetryOnFailure()`
+  treats 55P03 as transient, so with its defaults a blocked upgrade tries 7 times and fails after about 92 s, stalling
+  writers for up to 5 s each time; run this migration without a retrying strategy, or through the script. Reverting the
+  migration has the same limit. A second run takes no lock. Partitioned
+  tables get it on the parent and every existing partition, and later partitions copy it. On a server built without lz4 the
+  column keeps the default. An application with its own `DbContext` adds one migration that runs
+  `OutboxSchema.PayloadCompressionSql(layout)`. Benchmark results from databases created before and after this change differ
+  in this setting. Tests: `OutboxPhysicalSchemaTests`; the scripts also ran once on `postgres:14-alpine` and
+  `postgres:18-alpine`. The fallback for a server without lz4 is not tested.
 - Changed (allocations): fewer bytes on five paths. All figures are allocated bytes from deterministic test programs; no timing is
   claimed. Tests: `PublisherBoxAllocationTests`, `InboxProcessingTests`, `NpgsqlBatchWriteBufferTests`, `OutboxDispatcherAllocationTests`.
   - The MassTransit and Wolverine publishers take the state of a suspended publish from the library's process-wide pool: up to

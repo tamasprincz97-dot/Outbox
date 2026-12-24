@@ -163,7 +163,7 @@ to move the target.
 | 3 | [10. Consumer settings](#10-consumer-settings-that-decide-the-throughput) | Yes, for readers who copy them | Documentation | Hours |
 | 4 | [13. Retention and completion](#13-retention-and-completion-at-the-target-rate) | Holding the rate | A guide section | Hours |
 | 5 | [14. The inbox purge](#14-the-inbox-purge-at-the-target-rate) | Holding the rate | A small code change and a test | Hours |
-| 6 | [7. `lz4` for the payload](#7-lz4-for-the-payload-column) | 0.1 ms per producer transaction, JSON only; server CPU | A decision | A migration |
+| 6 | [7. `lz4` for the payload](#7-lz4-for-the-payload-column) | 0.1 ms per producer transaction, JSON only; server CPU | Done: new and existing databases (owner, 2026-12-24) | A migration |
 | 7 | [2. What slow producer transactions wait for](#2-what-slow-producer-transactions-wait-for) | Diagnosis of the dropped offers | One run on disk; the sampler exists | An hour |
 | 8 | [17. A test server with a fixed sync cost](#17-a-test-server-with-a-fixed-sync-cost) | Needed for ideas 21 and 22 | A compose file and a build script, five runs | Hours |
 | 9 | [21. `CommitWithInsert` where a retry is safe](#21-commitwithinsert-where-a-retry-is-safe) | 0.25 to 0.8 ms per producer transaction, in memory | A test, ten pairs | A day |
@@ -266,11 +266,10 @@ run that settles the question is still open.
 run shows a difference.
 
 **Change.** `ALTER TABLE outbox.outbox_messages ALTER COLUMN content SET COMPRESSION lz4`, or `outbox_message_records`
-in the Split layout. It affects new rows only. It is documented as an option. The open question is whether new databases
-get it. That would change `outbox.sql`, `outbox-split.sql` and `OutboxSchema.PostCreateSql`, in a `DO` block that keeps
-`pglz` when the server lacks lz4; the EF model cannot express that fallback. New databases need no further migration,
-because the existing `OutboxPostCreate` migrations run that SQL. A new migration per layout would also switch existing
-databases at their next upgrade, with the lock described under Risk. That is a separate decision.
+in the Split layout. It affects new rows only. It was documented as an option until 2026-12-24. Giving it to new
+databases changed `outbox.sql`, `outbox-split.sql` and `OutboxSchema.PostCreateSql`, in a `DO` block that keeps the
+default when the server lacks lz4; the EF model cannot express that fallback. A new migration per layout switches
+existing databases at their next upgrade, with the lock described under Risk.
 
 **Expected.** In the model of the commits, with 1.08 ms per sync and five rows of 8 KB JSON, the producer's p50 was 2.36
 to 2.40 ms with `pglz` and 2.27 to 2.29 ms with `lz4`, lower in 5 of 5 rounds (`run.sh lz4`). That is 0.1 ms, not the
@@ -283,7 +282,13 @@ back to `pglz` there, and databases would then differ silently by age and server
 switching back. Two older pages advise against lz4: [a tuning note](session-data-2026-12-03/raw/readme-tuning.md) and
 [the compression research](session-data-2026-12-03/research/compression.md). They looked at size, not at the insert.
 
-**Settle.** Measured. What remains is an [owner decision](#decisions-that-only-the-owner-can-make).
+**Settle.** Measured, and settled by the [owner decision](#decisions-that-only-the-owner-can-make) of 2026-12-24.
+
+**Status.** Done. The owner decided on 2026-12-24 for new and existing databases. `OutboxSchema.PayloadCompressionSql`
+is part of `PostCreateSql`, and a new migration per layout (`OutboxPayloadCompression`, `OutboxSplitPayloadCompression`)
+switches existing databases, partitions included. On a server without lz4 it keeps the default. The `ALTER`s wait at
+most 5 s in all for their locks, parent and partitions together; then the migration fails, is not recorded, and the next
+deployment tries again. With `EnableRetryOnFailure()` that repeats at once: 7 attempts over about 92 s with its defaults.
 
 ### 8. EF Core: pooled contexts and groups
 
@@ -892,7 +897,7 @@ These were open and are answered now.
 3. How long must processed messages be kept at 3,000/s? The answer chooses between marking, deleting and partitions (new
    databases only).
 4. Should new databases get `lz4` for the payload column, with `pglz` on servers that lack it? And should a migration
-   switch existing databases?
+   switch existing databases? Decided on 2026-12-24: yes to both ([idea 7](#7-lz4-for-the-payload-column)).
 5. Can your producers repeat a save safely after a lost connection? If so, `CommitWithInsert` suits them.
 6. May the registered gate for two dispatcher batches be replaced, and what happens to PR 36? The
    [plan](performance-plan-2026-12-22.md#the-seven-items-in-their-new-order) has the recommendation.

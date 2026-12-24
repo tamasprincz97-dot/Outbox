@@ -177,7 +177,13 @@ internal static class SerializationComparison
         }
         finally
         {
-            if (!databaseLz4) await Prepare(db, original);
+            if (!databaseLz4)
+            {
+                await Prepare(db, original);
+                // The shared database goes back to the library's setting (lz4), which later comparisons in it expect.
+                await using var restore = db.CreateCommand(OutboxSchema.PayloadCompressionSql(OutboxStorageLayout.SingleTable));
+                await restore.ExecuteNonQueryAsync();
+            }
             await reader.QueueDeleteAsync(queue);
         }
     }

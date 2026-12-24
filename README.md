@@ -285,7 +285,7 @@ The defaults target messages of about 4-8 KB: a domain event that a MassTransit 
 | Option | Default | Change it when |
 |---|---|---|
 | [Completion mode](#completion-mode) | `MarkProcessed` | Messages are small (under about 4 KB of JSON) and you need no history: `DeleteMessage` |
-| [Compression](#compression) | none in the app; PostgreSQL's pglz above about 2 KB | Repetitive text bodies over RabbitMQ: MessagePack LZ4. Stable schemas where bytes matter: Zstd with a dictionary |
+| [Compression](#compression) | none in the app; PostgreSQL's lz4 above about 2 KB (pglz in databases not yet upgraded to this version, or on a server without lz4) | Repetitive text bodies over RabbitMQ: MessagePack LZ4. Stable schemas where bytes matter: Zstd with a dictionary |
 | [Waking the dispatcher](#waking-the-dispatcher) | in-process signal, plus a 5 s poll | The dispatcher runs in its own process: `AddOutboxListenNotify`, or the WAL watcher |
 | [Dispatch data source](#dispatch-data-source-no-reset-on-close) | the shared data source | Batches are small and the database is close: a separate source with `UseOutboxDispatchSettings` (No Reset On Close, a warm pool) saved 0.05-0.10 ms per one-message read without added network delay. No end-to-end gain is established |
 | [Async dispatch commits](#async-dispatch-commits) | off | Consumers are idempotent and dispatch commits are the bottleneck |
@@ -414,7 +414,7 @@ LZ4 pays off only for compressible bodies: on random or already compressed data 
 
 A direct RabbitMQ consumer must understand the `x-msgpack-lz4blockarray` or `x-zstd-dictionary` content encoding. Through `MassTransitOutboxPublisher` the dispatcher decodes the row and the bus sends its usual envelope, so consumers need nothing. A wire format (`.MassTransit<T>()`) needs JSON rows, so it cannot use either.
 
-On the PostgreSQL side, `SET COMPRESSION lz4` stores JSON slightly larger than the default pglz (1.90x against 2.06x at 16 KB) but compresses it much faster: for 8 KB JSON one insert statement took 32 instead of 85 µs per row. See [payload column compression](docs/performance/options.md#payload-column-compression). `SET STORAGE EXTERNAL` (no server compression) cut the dispatch WAL of 3 KB JSON under `MarkProcessed` from 3,555 to 418 B per message, but doubled the table and the insert WAL. It helps only rows whose compressed size is 2-4 KB; larger rows are out of line already.
+On the PostgreSQL side, the payload column uses `lz4` in databases created or upgraded with the current migrations or scripts (on a server without lz4 it keeps the default, pglz). lz4 stores JSON slightly larger than pglz (1.90x against 2.06x at 16 KB) but compresses it much faster: for 8 KB JSON one insert statement took 32.0 instead of 84.6 µs per row. Only rows written afterwards change, and rows below about 2 KB are not compressed at all. See [payload column compression](docs/performance/options.md#payload-column-compression). `SET STORAGE EXTERNAL` (no server compression) cut the dispatch WAL of 3 KB JSON under `MarkProcessed` from 3,555 to 418 B per message, but doubled the table and the insert WAL. It helps only rows whose compressed size is 2-4 KB; larger rows are out of line already.
 
 ```csharp
 // MessagePack with LZ4 for bodies from 1 KB (Princz.Outbox.Serialization.MessagePack)
