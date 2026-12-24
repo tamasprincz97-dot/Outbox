@@ -7,4 +7,5 @@ declared in the Princz.Outbox.Abstractions project.
 
 ## Subdirectories & Boundaries
 - EFCore: [./EFCore/EGM.md](./EFCore/EGM.md) - The public unit of work and its provider. A unit owns a `DbContext` and
-  a transaction, adds outbox messages to the context, and saves and commits once.
+  a transaction, buffers outbox messages for one array insert on the context's connection, and saves, inserts and
+  commits once.

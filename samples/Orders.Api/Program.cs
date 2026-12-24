@@ -78,7 +78,7 @@ app.MapPost("/orders/bulk", async (PlaceOrder[] requests, OrdersDbContext db, Ca
 
 // 3. An explicit unit of work over a context and transaction this endpoint owns. EFCoreOutboxUnitOfWorkProvider would
 // open its own context, which the business update could not join, so the unit of work is built by hand around ours.
-// CommitAsync saves the context (the order update and the outbox row) and commits; disposing it disposes the context.
+// CommitAsync inserts the outbox row, saves the context (the order update) and commits; disposing it disposes the context.
 app.MapPost("/orders/{id:guid}/cancel", async (Guid id, CancelOrder request, IDbContextFactory<OrdersDbContext> factory,
     IOutboxSerializer serializer, IOutboxNotifier notifier, CancellationToken ct) =>
 {

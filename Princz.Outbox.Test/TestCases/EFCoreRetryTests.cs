@@ -133,6 +133,26 @@ public sealed class EFCoreRetryTests(TestDbInDockerFixture fixture) : IClassFixt
         await AssertSavedOnceAsync(fault, attempts, name, messageId);
     }
 
+    // The unit inserts its messages itself, before EF saves: the strategy must see that failure as transient too.
+    [Fact]
+    public async Task UnitOfWork_ConnectionLostBeforeTheOutboxInsert_SavesOnce()
+    {
+        var (name, messageId, attempts) = ($"unit-insert-{Guid.NewGuid()}", OutboxMessageIds.New(), 0);
+        await using var strategyContext = Retrying();
+        await strategyContext.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
+        {
+            var db = Retrying();
+            await using var unit = new EFCoreOutboxUnitOfWork<FirstMicroserviceDbContext>(db,
+                await db.Database.BeginTransactionAsync(), TestDataFactory.JsonOutboxSerializer, TimeProvider.System);
+            db.Products.Add(new Product { Name = name });
+            unit.AddOutboxMessage(Event(messageId));
+            if (++attempts == 1) await KillAsync((NpgsqlConnection)db.Database.GetDbConnection(), CancellationToken.None);
+            await unit.CommitAsync();
+        });
+
+        await AssertSavedOnceAsync(Fault.ConnectionLostBeforeCommit, attempts, name, messageId);
+    }
+
     [Fact]
     public async Task UnitOfWorkProvider_CreatedInsideTheStrategy_Commits()
     {
@@ -188,7 +208,7 @@ public sealed class EFCoreRetryTests(TestDbInDockerFixture fixture) : IClassFixt
 
     private IInterceptor Inject(Fault fault, Guid id) => fault switch
     {
-        Fault.ConnectionLostBeforeCommit => new KillBeforeCommit(fixture.TestDbInDocker.TestDbContextFactory.ConnectionString),
+        Fault.ConnectionLostBeforeCommit => new KillBeforeCommit(KillAsync),
         Fault.CommitAnswerLost => new LoseCommitAnswer(() => Task.CompletedTask),
         // A dispatcher with a deleting completion mode publishes the event before the answer would have arrived.
         _ => new LoseCommitAnswer(async () =>
@@ -199,8 +219,16 @@ public sealed class EFCoreRetryTests(TestDbInDockerFixture fixture) : IClassFixt
         }),
     };
 
+    private async Task KillAsync(NpgsqlConnection victim, CancellationToken ct)
+    {
+        await using var admin = new NpgsqlConnection(fixture.TestDbInDocker.TestDbContextFactory.ConnectionString);
+        await admin.OpenAsync(ct);
+        await using var kill = new NpgsqlCommand($"SELECT pg_terminate_backend({victim.ProcessID}, 5000)", admin);
+        await kill.ExecuteNonQueryAsync(ct);
+    }
+
     // Ends the first attempt's connection just before its COMMIT, so the transaction is rolled back.
-    private sealed class KillBeforeCommit(string connectionString) : DbTransactionInterceptor
+    private sealed class KillBeforeCommit(Func<NpgsqlConnection, CancellationToken, Task> kill) : DbTransactionInterceptor
     {
         private bool _done;
 
@@ -209,11 +237,7 @@ public sealed class EFCoreRetryTests(TestDbInDockerFixture fixture) : IClassFixt
         {
             if (_done) return result;
             _done = true;
-            await using var admin = new NpgsqlConnection(connectionString);
-            await admin.OpenAsync(ct);
-            await using var kill = new NpgsqlCommand(
-                $"SELECT pg_terminate_backend({((NpgsqlConnection)transaction.Connection!).ProcessID}, 5000)", admin);
-            await kill.ExecuteNonQueryAsync(ct);
+            await kill((NpgsqlConnection)transaction.Connection!, ct);
             return result;
         }
     }

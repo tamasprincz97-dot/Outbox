@@ -115,8 +115,8 @@ If another interceptor generates domain events, [register it before `UseOutbox`]
 The interceptor works under a retrying execution strategy too; see [Retrying with EF Core](#retrying-with-ef-core).
 
 With the Npgsql writer, enlist business commands on `INpgsqlOutboxUnitOfWork.Connection` and `.Transaction`; that ties
-the business code to Npgsql. The EF paths allocate one exact `byte[]` per message, so payloads near or above 85 KB (the
-large object heap) belong on the Npgsql writers, which serialize into a pooled buffer.
+the business code to Npgsql. The EF interceptor allocates one exact `byte[]` per message, so payloads near or above 85 KB
+(the large object heap) belong on the Npgsql writers or the EF unit of work, which serialize into a pooled buffer.
 
 Both normal registrations use `OutboxDispatcher`. Each batch is one PostgreSQL transaction:
 `SELECT … FOR NO KEY UPDATE SKIP LOCKED` takes up to `BatchSize` rows, the batch
