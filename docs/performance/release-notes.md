@@ -35,6 +35,11 @@ Changes after the `v0.1.1` tag (`aadb59a`).
   inside the unit's own save has no savepoint either, so when it fails on the database, the unit's commit fails too, even if
   the interceptor swallows the error. See
   [the measurement](ef-2026-12-22.md#unit-of-work-commit). Tests: `OutboxWriterPerformanceContractTests`.
+- Changed (retention): the inbox purge walks `processed_on_utc` in order, and each batch starts at the largest time the
+  batch before it deleted. Before, every batch started from the beginning and walked over the index entries of the rows
+  already deleted, until a vacuum removed them. One behaviour difference: an expired row that another session had locked, or
+  that commits behind the position, now waits for the next cleanup pass, even if its lock is released during this pass.
+  Defaults and the public API are the same. See [the measurement](inbox-purge-2026-12-23.md). Tests: `RetentionTests`.
 - Changed (inbox): a claim with a lock-wait timeout takes one round trip instead of up to four. The limit, the insert and
   the restore of `lock_timeout` run as one batch, and the claim no longer reads the `pg_settings` view. Measured on one WSL
   host over loopback: p50 1,754 to 497 µs and 5,524 to 1,236 B per claim. Claims without a timeout run the same code

@@ -145,6 +145,12 @@ SQL text and schema:
   [OutboxStorageLayout.cs:Split] [OutboxStorageLayout.cs:CROSS JOIN LATERAL]
 - The outbox purge walks by id. Each batch must pass the largest id it deleted as the next start, otherwise the purge scans
   the rows it keeps again for every batch. [OutboxStorageLayout.cs:PurgeProcessed]
+- The inbox purge walks by `processed_on_utc`. Each batch must pass the largest time it deleted as the next start, otherwise
+  it walks over the index entries of the rows that earlier batches deleted. The start is inclusive because times are not
+  unique: rows of one time can span batches, so only a short batch ends the pass, not an unchanged time.
+  [OutboxStorageLayout.cs:InboxPurgeSql]
+- A purge position lives only inside one pass and must never be stored. Rows that were locked, or that committed behind the
+  position, are found by the next pass, which starts from the beginning. [NpgsqlOutboxStore.cs:PurgeAsync]
 - After `EnsureCreated`, run `PostCreateSql` on plain tables **before** `EnableSql` copies their indexes. Otherwise
   Split retains EF's linking foreign key and lacks the fresh index, and startup rejects the incomplete schema.
   [OutboxSchema.cs:PostCreateSql] [OutboxPartitioning.cs:EnableSql]

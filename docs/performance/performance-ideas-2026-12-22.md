@@ -631,8 +631,9 @@ are 1 ms apart, turn autovacuum off on the server and sequential scans off in th
 size of 1,000 and `inboxBefore` 500, 1,000 and 1,500 s after the first marker. Each call purges 500 batches. The third
 may take at most 15% longer than the first; today it takes about 47% longer.
 
-**Status, 2026-12-23.** A version that keeps the position within a pass was measured: over four passes the last took
-2% longer than the first. It failed two of its own, stricter rules and is not part of the library.
+**Status, 2026-12-24.** Done. A version that keeps the position within a pass was
+[measured](inbox-purge-2026-12-23.md): over four passes the last took 2% longer than the first. It failed two of its own,
+stricter rules, and the owner adopted it nevertheless.
 
 ### 15. Recovery after an outage
 
