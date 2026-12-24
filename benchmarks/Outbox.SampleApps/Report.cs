@@ -115,14 +115,14 @@ internal static class Report
         md.AppendLine("\n## Inside the library, per process\n");
         md.AppendLine("The library's own histograms, cut by phase (from the phase start until its events drained) and pooled over rounds. " +
                       "`read`, `publish`, `save` and `transaction` are per dispatch batch (`read` includes polls that found nothing); " +
-                      "`message_age_at_publish` is per message, from its id's time to the end of its batch's publish; `inbox.handler_duration` is per delivery.\n");
+                      "`message_age_at_publish` is per message, from its id's time to the end of its batch's publish; `inbox.handler_duration` is per delivery; `inbox.message_age_at_handler` is per message, from its id's time to the start of its handler.\n");
         md.AppendLine("| Phase | App | Instrument | n | p50 | p95 | p99 | max |\n|---|---|---|---|---|---|---|---|");
         foreach (var name in names)
         {
             var windows = measured.Where(p => p.Name == name).Select(p => (p.Start, p.Drained)).ToList();
             foreach (var g in telemetry.Where(t => windows.Any(w => t.At >= w.Start && t.At <= w.Drained)).GroupBy(t => (t.App, t.Name)).OrderBy(g => g.Key))
             {
-                var scale = g.Key.Name == "outbox.message_age_at_publish" ? 1000 : 1;
+                var scale = g.Key.Name is "outbox.message_age_at_publish" or "inbox.message_age_at_handler" ? 1000 : 1; // seconds
                 var v = g.Select(t => t.Value * scale).Order().ToArray();
                 md.AppendLine($"| {name} | {g.Key.App} | {g.Key.Name} | {v.Length} | {P(v, .5):F2} | {P(v, .95):F2} | {P(v, .99):F2} | {v[^1]:F2} |");
             }

@@ -19,14 +19,14 @@ measured the figure.
    but mixed in five pairs with 8 ([21](#21-commitwithinsert-where-a-retry-is-safe)). `lz4` saves 0.1 ms with the syncs
    included ([7](#7-lz4-for-the-payload-column)).
 3. **Five rounds on the test disk can show a difference of 1 ms in the mean transaction, not of 0.2 ms**
-   ([3](#3-rules-that-can-decide)). In the model, a server in memory with a fixed sync time showed 0.1 ms; the harness
-   does not have that server yet ([17](#17-a-test-server-with-a-fixed-sync-cost)).
-4. At 3,000 events/s and with the default retention, 8 KB messages fill a 1 TB disk in 11 to 30 hours
+   ([3](#3-rules-that-can-decide)). In the model, a server in memory with a fixed sync time showed 0.1 ms;
+   `benchmarks/compose.syncdelay.yml` gives the harness such a server ([17](#17-a-test-server-with-a-fixed-sync-cost)).
+4. At 3,000 events/s and with the default retention, the measured storage sizes for 8 KB messages imply roughly 11 to 22 hours on a 1 TB disk
    ([13](#13-retention-and-completion-at-the-target-rate)), and every pass of the inbox purge is slower than the last
    until a vacuum runs ([14](#14-the-inbox-purge-at-the-target-rate)).
-5. Several recipes leave out the setting that decides their speed. A dispatcher in its own process, set up from the
-   recipe in integrations.md, has a p50 of 2.5 s instead of 4.5 ms
-   ([10](#10-consumer-recipes-that-leave-out-the-deciding-setting)).
+5. The recipes now include consumer settings and dispatcher wakeups. In E7, a standalone dispatcher with the default
+   poll had an end-to-end p50 of 2.5 s. LISTEN/NOTIFY brought it to 4.5 ms
+   ([10](#10-consumer-settings-that-decide-the-throughput)).
 
 ## The target, in parts
 
@@ -160,7 +160,7 @@ to move the target.
 |---:|---|---|---|---|
 | 1 | [1. The production disk, and who shares it](#1-the-production-disk-and-who-shares-it) | Decides whether the disk is a problem at all | Four answers and one command | Minutes |
 | 2 | [18. Server GC in every run](#18-server-gc-in-every-run) | Validity of every later run | One variable | Minutes |
-| 3 | [10. Consumer recipes](#10-consumer-recipes-that-leave-out-the-deciding-setting) | Yes, for readers who copy them | Documentation | Hours |
+| 3 | [10. Consumer settings](#10-consumer-settings-that-decide-the-throughput) | Yes, for readers who copy them | Documentation | Hours |
 | 4 | [13. Retention and completion](#13-retention-and-completion-at-the-target-rate) | Holding the rate | A guide section | Hours |
 | 5 | [14. The inbox purge](#14-the-inbox-purge-at-the-target-rate) | Holding the rate | A small code change and a test | Hours |
 | 6 | [7. `lz4` for the payload](#7-lz4-for-the-payload-column) | 0.1 ms per producer transaction, JSON only; server CPU | A decision | A migration |
@@ -322,8 +322,8 @@ about 2 KB per commit instead of 9.4 KB per row, for one more round trip. Item B
 
 ### 9. Prepared statements for EF and handler SQL
 
-**Today.** The library prepares its own statements. EF commands and a handler's `NpgsqlCommand` are parsed and planned
-each time. Neither the guide nor the samples mention `Max Auto Prepare`.
+**Today.** The library explicitly prepares selected statements. With Npgsql's default `Max Auto Prepare=0`, EF commands
+and typical handler commands are parsed and planned on each execution.
 
 **Change.** `Max Auto Prepare=20;Auto Prepare Min Usages=2` in the connection string. No library code.
 
@@ -331,11 +331,16 @@ each time. Neither the guide nor the samples mention `Max Auto Prepare`.
 `lockWaitTimeout`, 363 µs prepared against 505 µs unprepared, on a host that was not quiet
 ([results](inbox-lock-wait-2026-12-22.md)).
 
-**Risk.** Prepared statements need care behind a pooler in transaction mode and after schema changes. That claim is
-unprepared on purpose, so its table-lock test must pass with the setting on.
+**Risk.** Verify prepared statement support in the deployed transaction-mode pooler and rerun after representative
+schema changes. The lock-limited inbox claim deliberately skips explicit preparation. With automatic preparation
+enabled, a planning failure can leave a half-prepared statement on that connection in Npgsql 10.0.3. Exercise a
+table-lock timeout and subsequent reuse before recommending the setting for that data source.
 
-**Settle.** The end-to-end harness has no EF producer. Use E18 with two connection strings and six alternating rounds.
-Recommend it if the save's p50 falls in 6 of 6; two equal arms do that by chance in 1.6% of cases.
+**Settle.** The end-to-end harness has no EF producer. `benchmarks/Experiments/e18-ef-save/prepare.sh 6 1000 8192 one`
+compares the two connection strings on one build in six alternating pairs, with one event through the interceptor per
+save. Run it with `unit` as well if the recommendation should cover the EF unit of work. Recommend the setting for the
+measured arm if save p50 falls in all six pairs (1 in 64 under a symmetric, independent null with no ties). Measure
+handler SQL separately.
 
 ### 21. `CommitWithInsert` where a retry is safe
 
@@ -380,37 +385,36 @@ commit to handler is higher in at most 7. Otherwise the result is "no advice", n
 
 ## Consumers
 
-### 10. Consumer recipes that leave out the deciding setting
+### 10. Consumer settings that decide the throughput
 
-**Today.** These recipes work, but a reader who copies them gets a fraction of the speed.
+**Done.** The guide, the integration recipes and the Shipping sample now set these. The defaults cost:
 
-| Where | What is missing | Price |
+| Where | Setting and its default | Price |
 |---|---|---|
 | `InboxBatchConsumer` in the [guide](../guide.md) and [integrations](../integrations.md) | The MassTransit settings. The defaults in 8.5.12 are 10 messages, **one group at a time** and a wait of up to **1 second** | A group that does not fill waits 1 s. For scale: in the harness, without MassTransit, one worker drained a burst at 1,778/s, four at 4,962/s and eight at 6,366/s ([one Windows run each](e2e-performance-research-2026-12-04.md)) |
 | `samples/Shipping.Consumer/Program.cs` | `SetConcurrencyLimit`, and a prefetch for more than one group. Its batch mode, off by default, sets the size, the 10 ms wait and a prefetch of at least one group | One group at a time |
-| The RabbitMQ.Client consumer in the guide | `ConsumerDispatchConcurrency`, whose default is 1, and the prefetch count | 531/s with one consumer against 2,671/s with eight, by the guide's own table |
+| The RabbitMQ.Client consumer in the guide | `ConsumerDispatchConcurrency`, whose default is 1, and the prefetch count | The harness measured 531/s with one worker and 2,671/s with eight workers behind one callback. The client setting was outside that comparison |
 | The group example in the guide | It sends one statement per delivery | 18 round trips for a group of 16 instead of 3 |
-| "or one `SaveChangesAsync`" in the guide's group section | The inbox session saves when it commits. A handler that saves too adds a savepoint | Two round trips per group |
+| "or one `SaveChangesAsync`" in the guide's group section | The inbox session saves when it commits. A handler that saves too adds a savepoint | Extra round trips per group |
 | The standalone dispatcher in integrations | `AddOutboxListenNotify`, in the dispatcher **and in every producer process**. Without it the dispatcher finds new messages by polling every 5 s | p50 of 2,545 ms instead of 4.5 ms ([README](../../README.md#waking-the-dispatcher), Windows, small messages) |
 
-**Change.** Documentation and one sample; no library code.
+**What the recipes show.** Documentation and one sample; no library code.
 
-- MassTransit: show all four values and what their defaults cost. Start with 16 messages, 10 ms, 8 groups at a time and
-  a prefetch of at least size × groups, marked as a starting point that was not measured with MassTransit. Say that a
-  failing message sends its group to the error queue.
-- Shipping sample: the same concurrency limit and prefetch.
-- RabbitMQ.Client: show a dispatch concurrency of 8 and a prefetch of 16. Say what that costs: messages lose their
+- MassTransit: a starting configuration of 16 messages, 10 ms and eight concurrent groups. In 8.5.12
+  the endpoint raises prefetch to at least `MessageLimit × ConcurrencyLimit` (128 here). That product must stay
+  within RabbitMQ's 16-bit prefetch field. The starting values came from the raw-client harness and need a MassTransit
+  performance run. A failed group goes to the error queue after the endpoint exhausts its retries.
+- Shipping sample: the same concurrency limit and automatic prefetch. With eight groups, the configured batch size
+  is limited to 8,191.
+- RabbitMQ.Client: a dispatch concurrency of 8 and a prefetch of 16, with what that costs: messages lose their
   order, the handler must be thread-safe, and acknowledgements share a channel.
 - Group example: one `unnest` insert on `session.Transaction`, as `WriteInboxBusinessGroupAsync` in
   `benchmarks/Outbox.EndToEnd/Persistence.cs` does. The Shipping sample (`OrderPlacedConsumer.cs`) has the EF form.
-- Group section: replace "or one `SaveChangesAsync`" with "or tracked entities, which the session saves when it
-  commits".
-- Standalone dispatcher: add `AddOutboxListenNotify` to the recipe, and say that every producer process needs it too.
-- Guarantees: say what a failover to an asynchronous standby loses. An outbox row and its business row disappear
-  together, but a message that was already published stays published. On the consumer side the marker and the business
-  write are lost although the message was acknowledged, so the broker does not send it again. Only a synchronous standby
-  closes that gap, or sending the messages of the last seconds again. The library has no call for that, because
-  `ReplayAsync` accepts dead letters only: it takes SQL that clears `processed_on_utc`, and the rows must still exist.
+- Group section: "or tracked entities, which the session saves when it commits".
+- Standalone dispatcher: `AddOutboxListenNotify` in the recipe, and every producer process needs it too.
+- Guarantees: which commits can be lost when an asynchronous standby is promoted, when synchronous replication
+  protects confirmed commits, and how to reconcile and resend selected retained messages. See
+  [Guarantees, ordering, tracing and correlation](../guide.md#guarantees-ordering-tracing-and-correlation).
 
 **Risk.** Concurrency changes ordering, so the text must say so beside the setting.
 
@@ -465,8 +469,8 @@ transaction. The group form also saves commits:
 ```sql
 WITH msg AS (
     SELECT DISTINCT ON (id) id, order_id
-    FROM unnest($1::uuid[], $2::bigint[]) AS m (id, order_id)
-    ORDER BY id
+    FROM unnest($1::uuid[], $2::bigint[]) WITH ORDINALITY AS m (id, order_id, ord)
+    ORDER BY id, ord
 ), claim AS (
     INSERT INTO outbox.inbox_messages (message_id, consumer_id)
     SELECT id, $3 FROM msg ORDER BY id
@@ -497,14 +501,16 @@ statement is lower by at least one round trip in 5 of 6 alternating rounds; othe
 
 ### 12. WAL size and checkpoints
 
-**Today.** The harness leaves out runs with a checkpoint. With PostgreSQL's default `max_wal_size` of 1 GB, 8 KB
-messages at 3,000/s force a checkpoint about every 19 s with random text and 37 s with JSON (estimated). The production
-checklist does not mention the setting.
+**Today.** The harness marks checkpoints inside a timing window as a disturbance. PostgreSQL's default `max_wal_size`
+is 1 GiB. Using E22 insert WAL alone at 3,000 messages/s and a threshold near 1 GiB / 1.9 gives roughly 21 seconds
+for random text and 53 seconds for JSON. Including the whole-life WAL at the same rate gives roughly 10 and 25 seconds.
+These are steady-rate estimates. Actual checkpoint intervals depend on segments, full-page images and other writes.
 
-**Change.** One line in the checklist: make `max_wal_size` large enough that checkpoints start on time
-(`checkpoint_timeout`, 5 minutes) and not on volume. At the target rate that is about 33 GB for random text and 14 GB
-for JSON once the purge of idea 13 runs, and about half of that with `DeleteMessage` (estimated: 1.9 times the WAL of 5
-minutes). Set `min_wal_size` so that segments are reused instead of created.
+**Change.** The [production checklist](../../README.md#production-checklist) gives a sizing starting point:
+1.9 times the WAL generated during a five-minute `checkpoint_timeout` at the default `checkpoint_completion_target`
+of 0.9. Based on E22's whole-life WAL at 3,000 messages/s, that is about 32 GB (decimal) for random text or 13 GB for
+JSON with `MarkProcessed`, and about half with `DeleteMessage`. Measure the whole database's WAL rate, including cleanup,
+to choose a setting. Tune `min_wal_size` to retain reusable segments when generation dips.
 
 **Expected.** Unknown for the real system. In the model, checkpoints caused by the default size left the time per sync
 at 0.70 to 0.75 ms, doubled the bytes written, and made one transaction take 34 ms. That is a mild effect on a table
@@ -530,10 +536,12 @@ the checkpoints, which is expected here.
 ### 13. Retention and completion at the target rate
 
 **Today.** Nothing is deleted unless a host registers `AddOutboxCleanupService()`. With it, the defaults keep processed
-messages for 7 days. At 3,000/s that is 1.8 billion rows: about 15 TB of random text or 5 TB of JSON at 8 KB. A 1 TB
-disk is full in about 11 or 30 hours. The inbox keeps its markers for 30 days: 7.8 billion rows, about 1 TB with both
-indexes. About 2,050 writing transactions per second also use up 200 million transaction ids in about 27 hours, after
-which PostgreSQL forces a freeze of every table (all estimated).
+messages for 7 days. At 3,000/s that is about 1.8 billion rows. E22 measured 8,715 B per stored random-text row,
+4,293 B per JSON row and 135 B per inbox marker, including TOAST and indexes. Those sizes imply 15.8 TB of random
+text or 7.8 TB of JSON after seven days. The outbox alone would fill a 1 TB disk in about 11 or 22 hours, respectively.
+One consumer retaining its markers for 30 days would keep 7.8 billion markers, about 1 TB.
+At 2,050 writing transactions per second, a relation's unfrozen XID age could grow by 200 million in about 27 hours.
+PostgreSQL schedules anti-wraparound vacuum for individual relations as they reach their age threshold.
 
 E22 counted the WAL of a message over its whole life, with 20,000 messages of 8 KB:
 
@@ -544,19 +552,19 @@ E22 counted the WAL of a message over its whole life, with 20,000 messages of 8 
 | Random text | Mark, purge later | 9,161 | 270 | 8,955 | 339 | **18,725** |
 | Random text | Delete | 9,161 | 342 | 0 | 225 | **9,728** |
 
-The purge writes the payload to the WAL a second time. It touches pages that no checkpoint has seen for days, and
-PostgreSQL logs the whole page on the first change after a checkpoint. The README recommends marking for 8 KB messages,
-because the completion itself is faster (1.8 against 2.6 ms per 100). Its table shows the time of the cleanup (1,356
-against 27 ms) but not its WAL, and the advice does not weigh it. E4 found only 4% less WAL with delete at 8 KB, because
-it purged seconds after the insert, before a checkpoint. With a retention of hours or days the saving is about half.
+The purge after a checkpoint logs full-page images that include payload bytes. The [README](../../README.md#completion-mode)
+reports both the completion cost (1.8 ms per 100 for mark, 2.6 ms for delete in the 8 KB test) and the E22 whole-life WAL.
+E4 measured 4% less WAL with delete at 8 KB when the purge ran seconds after insert, before a checkpoint. E22 measured
+about half the WAL when the mark-and-purge arm ran a checkpoint before purging. These counts apply to the measured
+SingleTable workload and checkpoint sequence.
 
 [E4](experiments-2026-11-08.md) also points to the latency. With marking, 8 KB messages at 1,000/s and a cleanup every
 10 s, the producer stalled in 2 of 3 runs by up to 2.8 s, and the median p99 was 733 ms against 31.7 ms with delete (a
 Windows host). So the purge may cost latency as well as WAL.
 
-**Change.** A guide section on retention at a high rate, with the disk size per day, and three ways out: hours instead
-of days for `ProcessedRetentionDuration`, `DeleteMessage` when no history is needed, or partitions. In the README's
-completion section, add the WAL over the whole life of a message and link to the new section.
+**Change.** [Retention at a high rate](../guide.md#retention-at-a-high-rate) gives the disk sizing formula and compares
+shorter `ProcessedRetentionDuration`, `DeleteMessage` and partitioning. The README completion section links to it and
+includes the E22 whole-life WAL measurements.
 
 **Expected.** About half of the WAL per message with `DeleteMessage`. Partitions keep the history and drop an expired
 day without WAL per row, as long as that day has no pending message and no unexpired dead letter.
@@ -575,9 +583,9 @@ day without WAL per row, as long as that day has no pending message and no unexp
   `ProcessedRetentionDuration`. So keep the consumer's `InboxRetentionDuration` also at least as long as that setting
   plus one partition interval and one cleanup period.
 
-**Settle.** The WAL is settled by E22; it is an exact count. The slower delete costs 0.9 ms per 100 messages, which is
-26 ms per second at 3,000/s for the whole dispatcher, so it needs no run. The choice follows from how long the history
-is needed, which is an [owner decision](#decisions-that-only-the-owner-can-make).
+**Settle.** E22 counted WAL for its payloads, layout and checkpoint sequence. Use those counts for sizing estimates.
+The choice follows from the required history and performance on the deployed workload
+([owner decision](#decisions-that-only-the-owner-can-make)).
 
 ### 14. The inbox purge at the target rate
 
@@ -623,16 +631,15 @@ are 1 ms apart, turn autovacuum off on the server and sequential scans off in th
 size of 1,000 and `inboxBefore` 500, 1,000 and 1,500 s after the first marker. Each call purges 500 batches. The third
 may take at most 15% longer than the first; today it takes about 47% longer.
 
-**Status, 2026-12-23.** Built and measured as E25 on the local branch `perf/inbox-purge-cursor`
-(`docs/performance/inbox-purge-2026-12-23.md` at `9438d9df`). Over four passes the last took 2% longer than the first. Two of
-its own, stricter rules failed, so the owner decides about adoption.
+**Status, 2026-12-23.** A version that keeps the position within a pass was measured: over four passes the last took
+2% longer than the first. It failed two of its own, stricter rules and is not part of the library.
 
 ### 15. Recovery after an outage
 
 **Today.** Recovery was measured only at 200/s or after short pauses, and always with small messages
 ([results](experiments-2026-11-08.md)):
 
-| Run | Broker pause | Setting | Backlog gone after |
+| Run | Broker pause | Setting | Reported relay drain after |
 |---|---:|---|---:|
 | E2, 200/s, 4 publishes in flight | 60 s | 1 or 4 dispatcher batches | 4.8 or 1.8 s |
 | E2, the same | 300 s | 1 or 4 dispatcher batches | 22.8 or 6.8 s |
@@ -640,14 +647,14 @@ its own, stricter rules failed, so the owner decides about adoption.
 
 **Change.** Start the ordinary `pg`, then pause the broker with E2:
 `dotnet run -c Release --project benchmarks/Experiments/e2-broker-stall -- --stalls 60 --cbs 1,4 --rate 1500 --post 120 --output artifacts/e2-outage`.
-Its code fixes the payload at 512 B, the batch at 100 and the publishes in flight at 4. Add `--payload`, `--batch-size`
-and `--publish-parallelism` (which also sets the channel count). Fill the payload with random text, as `MakeText` in the
-end-to-end harness does: today it is one repeated letter, which PostgreSQL would compress to about 100 B. Then run 8,192
-B with batches of 100 and 500 and with 16 and 64 publishes in flight. It measures how fast the outbox empties:
-`recovery_s` in `runs.csv`. In a row with a pause, an empty cell means that the backlog was still there 120 s after it;
-the rows without a pause are always empty. Use a run only if its `shed` is 0, otherwise raise `--pool`. Its single
-consumer cannot follow 1,500/s, so the rest of the backlog then waits in RabbitMQ, and it does not report p99 to the
-handler.
+The default event contains 512 repeated characters plus JSON overhead, below the usual PostgreSQL TOAST threshold.
+Use `--payload 8192`, `--batch-size 100` or `500` and `--publish-parallelism 16` or `64` to compare 8,192 B of encoded
+random text with batches of 100 and 500 and with 16 and 64 publishes in flight. E2 measures `recovery_s` from unpause to the
+first sample when pending rows are at or below the larger of 100 rows and the highest pre-pause backlog.
+`recovery.csv` also reports `consumer_done_s`, when the consumer has committed every message the producer committed
+before unpause, including messages committed during the outage. An empty value in a paused run means the milestone
+was not observed before the scheduled end of the measured window. Require `shed=0`. The current single consumer may fall behind at 1,500/s, in
+which case the run can show relay drain while consumer completion remains unmeasured.
 
 **Expected.** The time is `backlog / (capacity − rate)`, counted from the moment the dispatcher resumes. Before that it
 may wait for up to 30 s, while the backlog grows. With 5,000/s capacity and 3,000/s arriving, one minute of outage takes
@@ -694,14 +701,11 @@ With it, `cpu.allocatedBytesPerMessage` of the control must not rise by more tha
 this page whose saving has repeated saves less.
 
 **Change.** Keep the data in memory and let each WAL sync wait a fixed time. E21 does this with a small preloaded
-library that replaces `fdatasync` with a sleep; it builds with `as` and `ld` alone, but into a temporary file. For the
-end-to-end harness:
+library that replaces `fdatasync` with a sleep, built with `as` and `ld` alone.
 
-- Move the build from `e21-commit-traffic/run.sh` into `benchmarks/build-syncdelay.sh <microseconds> <output.so>`, which
-  both use. It works on x86-64 Linux only.
-- Add `benchmarks/compose.syncdelay.yml`, loaded after `compose.tmpfs.yml`, which mounts the library from
-  `${SYNC_DELAY_SO}` and sets `LD_PRELOAD`. Do not change `compose.tmpfs.yml`, because other phases and idea 18 need a
-  server without a sync cost.
+Done: `benchmarks/build-syncdelay.sh <microseconds> <output.so>` builds the library and `benchmarks/compose.syncdelay.yml`,
+loaded after `compose.tmpfs.yml`, mounts it. x86-64 Linux only. `compose.tmpfs.yml` stays without a sync cost, because
+other phases and idea 18 need such a server.
 
 `commit_delay` cannot do this job: a commit that arrives during the delay still joins the flush, while a real sync makes
 it wait for the next one.

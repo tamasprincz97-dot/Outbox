@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # What a row costs after the publish. Both parts read exact counters, so any host will do.
 #   run.sh wal      WAL bytes per message for insert, completion, purge and vacuum: mark and purge later against delete.
+#                   First the disk bytes of one stored row, table, TOAST and indexes, for each payload.
 #   run.sh inbox    Time and buffers of one inbox purge batch while deleted entries collect in the index.
+#                   First the disk bytes of one marker, table and indexes.
 # Without an argument both run at the same time, in about 60 s. Each starts its own PostgreSQL container in memory.
 set -euo pipefail
 cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
@@ -23,6 +25,7 @@ CREATE TABLE start AS SELECT now() - interval '31 days' AS at;
 INSERT INTO outbox.inbox_messages (message_id, consumer_id, processed_on_utc)
 SELECT gen_random_uuid(), 7, at + n * interval '1 ms' FROM start, generate_series(1, 3000000) n;
 VACUUM ANALYZE outbox.inbox_messages;
+SELECT round(pg_total_relation_size('outbox.inbox_messages') / 3000000.0) AS disk_bytes_per_marker;
 CREATE TABLE batch (variant text, k int, ms numeric, buffers bigint);
 -- 'library' is InboxPurgeSql with its batch size of 1,000. 'resume' starts at the last deleted time: row k was processed
 -- k ms after the start, so batch k begins at (k - 1) * 1,000 ms.
@@ -60,6 +63,13 @@ SELECT n, (lpad(to_hex(1766400000000 + n / 3), 12, '0') || '7' || substr(md5(n::
     convert_to(left('{"order":' || n || ',' || (SELECT t FROM lines), 8000), 'UTF8') AS order_lines
 FROM generate_series(1, 20000) n;
 CREATE UNIQUE INDEX ON src (n);
+CREATE TABLE stored (payload text, bytes numeric);
+INSERT INTO outbox.outbox_messages (id, type_id, content_format, content_encoding, content) SELECT id, 1, 0, 0, random FROM src;
+INSERT INTO stored SELECT 'random', pg_total_relation_size('outbox.outbox_messages') / 20000.0;
+TRUNCATE outbox.outbox_messages;
+INSERT INTO outbox.outbox_messages (id, type_id, content_format, content_encoding, content) SELECT id, 1, 0, 0, order_lines FROM src;
+INSERT INTO stored SELECT 'order_lines', pg_total_relation_size('outbox.outbox_messages') / 20000.0;
+SELECT payload, round(bytes) AS disk_bytes_per_row FROM stored;
 CREATE TABLE result (payload text, completion text, step int, wal numeric);
 CREATE PROCEDURE life(payload text, completion text) LANGUAGE plpgsql AS $$
 DECLARE lsn pg_lsn;

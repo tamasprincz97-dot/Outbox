@@ -1,9 +1,17 @@
 // E2: row lock while the broker stalls.
 // Run: dotnet run -c Release --project benchmarks/Experiments/e2-broker-stall [-- --reps 3 --stalls 10,60 --cbs 1,4 --rate 200 --pool 10 --skip-fsync]
 //   --completion mark|delete|inline: AddOutboxCompletion(MarkProcessed | DeleteMessage | DeleteInline); default mark, as every run before 2026-12-02.
+//   --payload N: each event serializes to exactly N bytes of random text, as MakeText in Outbox.EndToEnd makes it (at least 128).
+//     Without it the text is 512 copies of one letter, too small for PostgreSQL to compress; a larger payload of one letter would compress to almost nothing.
+//   --batch-size N: OutboxOptions.BatchSize, 1 to 1000, default 100. --publish-parallelism N: OutboxOptions.PublishParallelism and the
+//     publisher's channel count, default 4.
+// recovery_s ends when the outbox backlog is back to its level before the pause (100 rows or the highest earlier backlog). That is not the end of recovery: the backlog may only have moved to RabbitMQ
+// and the consumer. recovery.csv adds consumer_done_s, the time from the unpause until the consumer had committed the last
+// message that the producers committed before it. Both recovery figures stop observing at the scheduled end of the measured
+// window. The unpause timestamp is when the harness observes a successful docker unpause exit on the run clock.
 // The 300 s extension (about 66 min): -- --reps 5 --stalls 300 --post 45 --output benchmarks/Experiments/e2-broker-stall/results/stall300
 // Needs Docker and the PostgreSQL 17 at OUTBOX_COMPARISON_CONNECTION (default: the Outbox.Tuning server on 127.0.0.1:55432); it truncates the outbox tables.
-// Writes results/results.md, runs.csv, timeseries.csv, environment.json, pg_test_fsync.txt and raw/run-NN.json.
+// Writes results/results.md, runs.csv, timeseries.csv, recovery.csv, environment.json, pg_test_fsync.txt and raw/run-NN.json.
 // The parent process prepares the database, starts a private RabbitMQ container, then runs every (ConcurrentBatches, stall) arm
 // as a fresh child process (this same executable with --child), interleaved per repetition, and aggregates the results.
 using CommunityToolkit.Diagnostics;
@@ -37,7 +45,8 @@ public sealed class Event : IOutboxEvent
 }
 
 internal sealed record Settings(int Reps, int[] Stalls, int[] Cbs, int Rate, int Pool, int Accounts, int Warmup, int Pre,
-    int BaselineWindow, int Seed, string Output, string Connection, bool SkipFsync, int StallPost, OutboxCompletion Completion)
+    int BaselineWindow, int Seed, string Output, string Connection, bool SkipFsync, int StallPost, OutboxCompletion Completion,
+    int Payload, int BatchSize, int PublishParallelism)
 {
     /// <summary>--completion mark|delete|inline (default mark: MarkProcessed, as every run before 2026-12-02).</summary>
     internal static OutboxCompletion ParseCompletion(string value) => value switch
@@ -80,6 +89,19 @@ internal static class Program
 
     public static async Task<int> Main(string[] args)
     {
+        if (args.Contains("--help"))
+        {
+            Console.WriteLine("""
+                E2: dotnet run -c Release --project benchmarks/Experiments/e2-broker-stall -- [--reps 3] [--stalls 10,60] [--cbs 1,4] [--rate 200]
+                    [--pool 10] [--post seconds] [--completion mark|delete|inline] [--payload bytes] [--batch-size 100]
+                    [--publish-parallelism 4] [--output dir] [--skip-fsync]
+                Pauses a private RabbitMQ container and writes runs.csv, recovery.csv and results.md to --output (default: results
+                beside the source, whose earlier contents it deletes). --batch-size takes 1 to 1000. recovery_s ends when the outbox
+                backlog is back to its level before the pause (100 rows or the highest earlier backlog). That is not the end of
+                recovery; recovery.csv adds consumer_done_s, when the consumer had committed the last message from before the unpause.
+                """);
+            return 0;
+        }
         string Arg(string name, string fallback) => Array.IndexOf(args, name) is var i && i >= 0 ? args[i + 1] : fallback;
         int[] Ints(string name, string fallback) => Arg(name, fallback).Split(',', StringSplitOptions.RemoveEmptyEntries).Select(int.Parse).ToArray();
         var settings = new Settings(
@@ -90,7 +112,11 @@ internal static class Program
             Connection: Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_CONNECTION") ??
                 "Host=127.0.0.1;Port=55432;Database=outbox_compare;Username=postgres;Password=outbox_compare",
             SkipFsync: args.Contains("--skip-fsync"), StallPost: int.Parse(Arg("--post", "0")),
-            Completion: Settings.ParseCompletion(Arg("--completion", "mark")));
+            Completion: Settings.ParseCompletion(Arg("--completion", "mark")),
+            Payload: int.Parse(Arg("--payload", "0")), BatchSize: int.Parse(Arg("--batch-size", "100")),
+            PublishParallelism: int.Parse(Arg("--publish-parallelism", "4")));
+        if (settings.Payload is not 0 and < 128 || settings.BatchSize is < 1 or > OutboxOptions.MaxBatchSize || settings.PublishParallelism < 1)
+            throw new ArgumentException("--payload takes at least 128 bytes; --batch-size 1 to 1000; --publish-parallelism at least 1.");
         if (args.Contains("--child"))
         {
             var summary = await Child(settings, int.Parse(Arg("--run", "0")), int.Parse(Arg("--rep", "0")), int.Parse(Arg("--cb", "1")),
@@ -107,13 +133,16 @@ internal static class Program
     private static async Task Parent(Settings s, string[] args)
     {
         Directory.CreateDirectory(s.Output);
-        foreach (var stale in new[] { "results.md", "runs.csv", "timeseries.csv", "environment.json", "pg_test_fsync.txt", "statements.csv", "relations.csv", "monitor.csv" })
+        foreach (var stale in new[] { "results.md", "runs.csv", "timeseries.csv", "recovery.csv", "environment.json", "pg_test_fsync.txt", "statements.csv", "relations.csv", "monitor.csv" })
             File.Delete(Path.Combine(s.Output, stale));
         if (Directory.Exists(Path.Combine(s.Output, "raw"))) Directory.Delete(Path.Combine(s.Output, "raw"), recursive: true);
         Directory.CreateDirectory(Path.Combine(s.Output, "raw"));
         await File.WriteAllTextAsync(Path.Combine(s.Output, "timeseries.csv"),
             "run,rep,arm,cb,stall_s,t_s,phase,xmin_age,xid_age,idle_in_tx,idle_in_tx_max_s,lock_waiters,dead_outbox,dead_inbox,dead_accounts,pending," +
             "produced,commit_p99_ms,commit_max_ms,pool_wait_max_ms,biz_read_p99_ms,claim_read_p99_ms,tx_hold_max_ms,received\n");
+        // recovery_s (outbox backlog back to its level before the pause) beside consumer_done_s (the consumer committed the last message committed before the unpause).
+        await File.WriteAllTextAsync(Path.Combine(s.Output, "recovery.csv"),
+            "run,rep,arm,cb,stall_s,recovery_s,consumer_done_s,committed_before_unpause,not_received\n");
 
         await using (var admin = Source(s.Connection, "e2-setup", 1)) await PrepareDatabase(admin);
 
@@ -196,7 +225,7 @@ internal static class Program
             ["rabbitContainer"] = await Try(() => Exec("docker", "inspect", "--format", "{{.Name}} {{.Config.Image}} NanoCpus={{.HostConfig.NanoCpus}} Memory={{.HostConfig.Memory}}", rabbitId)),
             ["rabbitClient"] = "ConnectionFactory defaults: RequestedHeartbeat 60 s, AutomaticRecoveryEnabled true, NetworkRecoveryInterval 5 s",
             ["settings"] = s with { Connection = new NpgsqlConnectionStringBuilder(s.Connection) { Password = null }.ConnectionString },
-            ["outboxOptions"] = $"BatchSize 100, PublishParallelism 4, PublishBatchTimeout 30 s, BatchReadTimeout 30 s, poll 5 s, completion {s.Completion}, other defaults; dispatch shares the producer data source (library default registration)",
+            ["outboxOptions"] = $"BatchSize {s.BatchSize}, PublishParallelism {s.PublishParallelism}, PublishBatchTimeout 30 s, BatchReadTimeout 30 s, poll 5 s, completion {s.Completion}, other defaults; dispatch shares the producer data source (library default registration)",
         };
         await using (var admin = Source(s.Connection, "e2-setup", 1))
         {
@@ -274,6 +303,8 @@ internal static class Program
         await consumerChannel.QueueDeclareAsync(queue, durable: true, exclusive: false, autoDelete: false);
         await consumerChannel.BasicQosAsync(0, 200, false);
         var seen = new HashSet<string>();
+        var consumerCommitted = new ConcurrentDictionary<Guid, double>(); // first inbox commit per message, run clock
+        var producerCommitted = new ConcurrentBag<(Guid Id, double Done)>();
         var consumer = new AsyncEventingBasicConsumer(consumerChannel);
         consumer.ReceivedAsync += async (_, delivery) =>
         {
@@ -289,6 +320,7 @@ internal static class Program
                     insert.Parameters.Add(new NpgsqlParameter<string> { TypedValue = id });
                     await insert.ExecuteNonQueryAsync();
                 }
+                if (Guid.TryParse(id, out var guid)) consumerCommitted.TryAdd(guid, T());
                 received.Add(T(), 1);
                 await consumerChannel.BasicAckAsync(delivery.DeliveryTag, false);
             }
@@ -298,25 +330,26 @@ internal static class Program
 
         await using var publisherConnection = await factory.CreateConnectionAsync("e2-publisher");
         await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(publisherConnection,
-            new RabbitMqOutboxPublisherOptions { RoutingKey = queue, ChannelCount = 4, ContentType = "application/json" });
+            new RabbitMqOutboxPublisherOptions { RoutingKey = queue, ChannelCount = s.PublishParallelism, ContentType = "application/json" });
 
         // The real worker: OutboxBackgroundService over OutboxPipeline, with the library's default Npgsql registration.
         var services = new ServiceCollection();
         services.AddLogging(b => b.SetMinimumLevel(LogLevel.Warning));
-        services.AddSingleton<IOutboxSerializer>(new SystemTextJsonOutboxSerializer(new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+        var serializer = new SystemTextJsonOutboxSerializer(new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        services.AddSingleton<IOutboxSerializer>(serializer);
         services.AddSingleton<IOutboxPublisher>(publisher);
         services.AddNpgsqlOutboxServices(producerSource);
         services.AddOutboxCompletion(s.Completion); // --completion; MarkProcessed by default, as every run before 2026-12-02.
         services.AddOutboxProcessorBackgroundService();
         services.Configure<OutboxOptions>(o =>
         {
-            o.BatchSize = 100; o.PublishParallelism = 4; o.ConcurrentBatches = cb;
+            o.BatchSize = s.BatchSize; o.PublishParallelism = s.PublishParallelism; o.ConcurrentBatches = cb;
         });
         await using var provider = services.BuildServiceProvider();
         var units = provider.GetRequiredService<IOutboxUnitOfWorkProvider>();
         var hosted = provider.GetServices<IHostedService>().ToArray();
 
-        var payload = new string('x', 512);
+        var payload = s.Payload == 0 ? new string('x', 512) : MakeText(serializer, s.Payload);
         async Task ProduceOne(double scheduled)
         {
             var start = T();
@@ -330,9 +363,11 @@ internal static class Program
                     update.Parameters.Add(new NpgsqlParameter<int> { TypedValue = Random.Shared.Next(1, s.Accounts + 1) });
                     await update.ExecuteNonQueryAsync();
                 }
-                unit.AddOutboxMessage(new Event { OutboxMessageId = Guid.CreateVersion7(), Text = payload });
+                var id = Guid.CreateVersion7();
+                unit.AddOutboxMessage(new Event { OutboxMessageId = id, Text = payload });
                 await unit.CommitAsync();
                 var done = T();
+                if (stall > 0) producerCommitted.Add((id, done));
                 commit.Add(scheduled, (done - scheduled) * 1000); // from the intended start: no coordinated omission
                 service.Add(start, (done - start) * 1000);
             }
@@ -426,7 +461,11 @@ internal static class Program
             await Exec("docker", "pause", container);
             pausedAt = T();
             try { await Task.Delay(TimeSpan.FromSeconds(Math.Max(0, s.Pre + stall - T()))); }
-            finally { await Exec("docker", "unpause", container); unpausedAt = T(); }
+            finally
+            {
+                await Exec("docker", "unpause", container);
+                unpausedAt = T(); // client-observed command completion on the same clock as producer and consumer commits
+            }
         }
 
         var statements = await PgDiagnostics.ResetStatementsAsync(observer); // includes the warm-up: it shares the run's clock
@@ -504,7 +543,7 @@ internal static class Program
         // Seconds from unpause until the backlog is back to the pre-stall level (at least 100 rows, half a second of production).
         var threshold = Math.Max(100, samples.Where(x => x.T >= 0 && x.T < stallStart).Select(x => x.Pending).DefaultIfEmpty(0).Max());
         m["recovery_s"] = stall == 0 || double.IsNaN(unpausedAt) ? double.NaN
-            : samples.Where(x => x.T >= unpausedAt && x.Pending <= threshold).Select(x => x.T - unpausedAt).DefaultIfEmpty(double.NaN).First();
+            : measuredSamples.Where(x => x.T >= unpausedAt && x.Pending <= threshold).Select(x => x.T - unpausedAt).DefaultIfEmpty(double.NaN).First();
         m["pause_actual_s"] = unpausedAt - pausedAt;
         m["produced"] = In(c, 0, end).Length;
         m["received"] = In(rc, 0, double.MaxValue).Length;
@@ -526,9 +565,26 @@ internal static class Program
             }.Select(v => v is IFormattable f ? f.ToString(null, CultureInfo.InvariantCulture) : v.ToString())));
         }
         await File.AppendAllTextAsync(Path.Combine(s.Output, "timeseries.csv"), csv.ToString());
+        // Use the recorded completion times for cohort membership and stop observing recovery at the measured window's end.
+        var before = producerCommitted.Where(x => x.Done <= unpausedAt && x.Done < end).ToArray();
+        var notReceived = 0;
+        var lastConsumerCommit = double.NegativeInfinity;
+        foreach (var (id, _) in before)
+        {
+            if (consumerCommitted.TryGetValue(id, out var done) && done < end)
+                lastConsumerCommit = Math.Max(lastConsumerCommit, done);
+            else
+                notReceived++;
+        }
+        var consumerDone = notReceived > 0 || before.Length == 0 || unpausedAt >= end
+            ? double.NaN : Math.Max(0, lastConsumerCommit - unpausedAt);
+        await File.AppendAllTextAsync(Path.Combine(s.Output, "recovery.csv"), string.Join(',', run, rep, arm, cb, stall, F(m["recovery_s"]),
+            F(consumerDone), stall == 0 ? "" : $"{before.Length}", stall == 0 ? "" : $"{notReceived}") + "\n");
         if (lastError is not null) Console.WriteLine($"  last producer error: {lastError}");
         Console.WriteLine($"  {arm}: produced {m["produced"]}, xmin age max {m["xmin_age_max"]}, idle-in-tx max {m["idle_in_tx_max_s"]:N1} s, " +
-                          $"commit p99 stall {m["commit_p99_stall_ms"]:N1} ms, recovery {m["recovery_s"]:N1} s");
+                          $"commit p99 stall {m["commit_p99_stall_ms"]:N1} ms, outbox drained after {m["recovery_s"]:N1} s (not the end of recovery), " +
+                          (stall == 0 ? "no pause" : notReceived > 0 ? $"consumer still missing {notReceived} of {before.Length} messages from before the unpause"
+                              : double.IsNaN(consumerDone) ? "consumer recovery unavailable" : $"consumer done after {consumerDone:N1} s"));
         return new RunSummary(run, rep, cb, stall, arm, m, error);
     }
 
@@ -574,8 +630,8 @@ internal static class Program
             md.AppendLine($"- {key}: `{environment.GetValueOrDefault(key)}`");
         md.AppendLine();
         md.AppendLine("## Method").AppendLine();
-        md.AppendLine($"- Fixed-rate open-loop producers at {s.Rate} tx/s; each transaction updates one of {s.Accounts} rows in `e2.accounts` and inserts one 512-char JSON outbox message through the library's Npgsql unit of work, sharing a {s.Pool}-connection pool with dispatch.");
-        md.AppendLine("- The real `OutboxBackgroundService` dispatches through `RabbitMqOutboxPublisher` (confirms, 4 channels). A consumer on its own connection inserts each delivery into `outbox.inbox_messages` and acks.");
+        md.AppendLine($"- Fixed-rate open-loop producers at {s.Rate} tx/s; each transaction updates one of {s.Accounts} rows in `e2.accounts` and inserts one {(s.Payload == 0 ? "512-char" : $"{s.Payload}-byte random-text")} JSON outbox message through the library's Npgsql unit of work, sharing a {s.Pool}-connection pool with dispatch.");
+        md.AppendLine($"- The real `OutboxBackgroundService` dispatches through `RabbitMqOutboxPublisher` (confirms, {s.PublishParallelism} channels). A consumer on its own connection inserts each delivery into `outbox.inbox_messages` and acks.");
         md.AppendLine($"- Timeline per run: {s.Warmup} s warm-up (discarded), {s.Pre} s pre, then `docker pause` of a private RabbitMQ container for the stall (baseline: a {s.BaselineWindow} s window with no pause), then 10 s + window/3 recovery.");
         md.AppendLine("- 1 Hz samples of pg_stat_activity and pg_stat_user_tables. Every 5 s the harness deletes inbox rows older than 5 s and VACUUMs the three tables (stand-in for autovacuum, whose default naptime outlasts a run), so n_dead_tup shows what VACUUM could not remove.");
         md.AppendLine($"- {s.Reps} fresh processes per arm, arm order shuffled per repetition (seed {s.Seed}). Cells: median [min-max] over runs; every run is in `runs.csv`, the 1 Hz shape in `timeseries.csv`.");
@@ -609,6 +665,7 @@ internal static class Program
         md.AppendLine($"- The baseline window is {s.BaselineWindow} s, so stall rows compare against a shorter clean run; compare rates and maxima, not totals.");
         md.AppendLine("- The RabbitMQ container is shared across runs (each run uses a fresh queue); the client's 60 s heartbeat can close connections during pauses of 60 s or more.");
         md.AppendLine("- `received` under-counts when the queue is deleted before the consumer catches up; no budget line depends on it.");
+        md.AppendLine("- `recovery s` ends when the outbox backlog is back to its level before the pause (100 rows or the highest earlier backlog). The backlog may still be in RabbitMQ or with the consumer. `recovery.csv` has `consumer_done_s`, the time to the last consumer inbox commit for messages whose producer commit completed by the unpause. Both figures use the run clock, with unpause measured when the harness observes successful `docker unpause` completion. Consumer recovery is zero if complete by that instant. Recovery observations at or after the scheduled end of the measured window are excluded.");
         await File.WriteAllTextAsync(Path.Combine(s.Output, "results.md"), md.ToString());
         Console.WriteLine($"Wrote {Path.Combine(s.Output, "results.md")}");
     }
@@ -652,15 +709,35 @@ internal static class Program
         md.AppendLine();
     }
 
+    // Median and range of the runs with a value; "k of n" when some runs have none, as a milestone not reached in the window.
     private static string Cell(IEnumerable<double> values)
     {
-        var v = values.Where(x => !double.IsNaN(x)).Order().ToArray();
+        var all = values.ToArray();
+        var v = all.Where(x => !double.IsNaN(x)).Order().ToArray();
         if (v.Length == 0) return "-";
         var median = v.Length % 2 == 1 ? v[v.Length / 2] : (v[v.Length / 2 - 1] + v[v.Length / 2]) / 2;
-        return v.Length == 1 ? N(median) : $"{N(median)} [{N(v[0])}-{N(v[^1])}]";
+        var reached = v.Length < all.Length ? $", {v.Length} of {all.Length}" : "";
+        return (v.Length == 1 ? N(median) : $"{N(median)} [{N(v[0])}-{N(v[^1])}]") + reached;
     }
 
     // ---------------------------------------------------------------- helpers
+
+    // Random text whose event serializes to exactly targetBytes, as MakeText in Outbox.EndToEnd/Program.cs.
+    private static string MakeText(IOutboxSerializer serializer, int targetBytes)
+    {
+        var entropy = new byte[targetBytes];
+        new Random(0xBEEF).NextBytes(entropy);
+        var text = Convert.ToBase64String(entropy).Replace('+', '-').Replace('/', '_').TrimEnd('=');
+        var length = targetBytes;
+        for (var attempt = 0; attempt < 4; attempt++)
+        {
+            var candidate = text[..length];
+            var encoded = serializer.Serialize(new Event { OutboxMessageId = Guid.CreateVersion7(), Text = candidate }).Content.Length;
+            if (encoded == targetBytes) return candidate;
+            length += targetBytes - encoded;
+        }
+        throw new InvalidOperationException($"Could not create an encoded event of exactly {targetBytes} bytes.");
+    }
 
     private static double Pct(double[] values, double p)
     {

@@ -87,8 +87,8 @@ internal static partial class Program
     private static async Task WriteReportAsync(Workload workload, Settings settings, string resourceName, long startedAt,
         ProducerRun producerRun, string dispatchSynchronousCommit, DispatchCapture? dispatchTrace, PostgresDisk postgresDisk,
         ScopeBoundary start, ScopeBoundary afterDatabaseCheck, ScopeBoundary verificationEnd,
-        DispatchBatchSizeCapture dispatchBatchSizes, string? statementsNote, ProducerDiagnosticsSummary? producerDiagnostics,
-        CancellationToken ct)
+        DispatchBatchSizeCapture dispatchBatchSizes, InboxMetricsCapture inboxMetrics, string? statementsNote,
+        ProducerDiagnosticsSummary? producerDiagnostics, CancellationToken ct)
     {
         // The headline cpu, gc and boxPools figures cover load and drain only (measurementScope). Older reports have no
         // measurementScope and ended after the database check; the ...IncludingVerification values reproduce that window.
@@ -254,6 +254,8 @@ internal static partial class Program
             inboxBatch = settings.InboxBatch,
             inboxGroupHistogram = workload.InboxGroupSizes.Select((count, size) => new { size, count }).Where(static group => group.count > 0),
             inboxMeanGroup,
+            // From the library's inbox instruments.
+            inboxMetrics,
             inboxLingerMs = settings.InboxLingerMilliseconds,
             inboxLockTimeoutMs = settings.InboxLockTimeoutMilliseconds,
             prefetch = settings.Prefetch,

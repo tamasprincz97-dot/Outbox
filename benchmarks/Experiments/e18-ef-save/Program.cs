@@ -101,7 +101,13 @@ async Task MeasureAsync(NpgsqlDataSource source, string arm)
     if (!await reader.ReadAsync() || reader.GetInt64(0) != warmup + saves || reader.GetInt64(1) != ids.Length
         || reader.GetInt64(2) != ids.Length || nested.Calls != (arm == "nested" ? warmup + saves : 0))
         throw new InvalidOperationException($"{arm}: wrong committed rows or nested save count");
-    Console.WriteLine(JsonSerializer.Serialize(new { round, interceptor = args[3], arm, bytes, events, warmup, saves,
+    await reader.DisposeAsync();
+    // Statements prepared on the saves' connection: shows that the prepared arm did prepare (one physical connection when serial).
+    await using var prepared = source.CreateCommand("SELECT count(*) FROM pg_prepared_statements");
+    var preparedOnServer = (long)(await prepared.ExecuteScalarAsync())!;
+    // interceptor is the label the caller gave: a revision in compare.sh, the connection arm in prepare.sh.
+    Console.WriteLine(JsonSerializer.Serialize(new { round, interceptor = args[3], maxAutoPrepare = target.MaxAutoPrepare,
+        autoPrepareMinUsages = target.AutoPrepareMinUsages, preparedOnServer, arm, bytes, events, warmup, saves,
         allocated, saveP50Us = Us(.50), saveP95Us = Us(.95), saveP99Us = Us(.99) }));
 }
 
