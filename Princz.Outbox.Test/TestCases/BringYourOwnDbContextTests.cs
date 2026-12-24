@@ -85,9 +85,8 @@ public class BringYourOwnDbContextTests(TestDbInDockerFixture testDbInDockerFixt
         await using (var unitOfWork = new EFCoreOutboxUnitOfWork<BringYourOwnDbContext>(writeContext,
             await writeContext.Database.BeginTransactionAsync(), TestDataFactory.JsonOutboxSerializer, TimeProvider.System))
         {
-            // The unit buffers its rows instead of tracking them; CreateOutboxMessageObject builds the same row.
-            written = unitOfWork.CreateOutboxMessageObject(evt);
             unitOfWork.AddOutboxMessage(evt);
+            written = writeContext.OutboxMessages.Local.Single();
             await unitOfWork.CommitAsync();
         }
 

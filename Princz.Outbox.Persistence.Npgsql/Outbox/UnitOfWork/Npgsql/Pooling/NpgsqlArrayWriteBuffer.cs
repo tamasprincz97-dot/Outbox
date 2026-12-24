@@ -1,6 +1,5 @@
 ﻿using System.Buffers;
 using System.Runtime.InteropServices;
-using System.Runtime.CompilerServices;
 using DotNext.Buffers;
 using Npgsql;
 using NpgsqlTypes;
@@ -71,19 +70,6 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
     }
 
     /// <summary>
-    /// Serializes <paramref name="message"/> into <see cref="Payload"/> and adds its row. A serializer or type lookup that
-    /// throws adds no row; the bytes it wrote stay unreferenced until the reset.
-    /// </summary>
-    internal void Add<T>(T message, Guid id, IOutboxSerializer serializers) where T : IOutboxEvent
-    {
-        var offset = Payload.WrittenCount;
-        var serializer = serializers.For(typeof(T));
-        var encoding = serializer.Serialize(message, Payload);
-        Add(id, MessageTypeHelper.GetIdFromType<T>(),
-            offset, Payload.WrittenCount - offset, encoding, serializer.Format, OutboxEventId.CurrentTraceParent(), OutboxEventId.CorrelationOf(message));
-    }
-
-    /// <summary>
     /// Binds the insert to this unit's connection and payloads. With <paramref name="end"/>, one Sync covers the insert and
     /// the COMMIT, so a failed insert skips the COMMIT.
     /// </summary>
@@ -106,21 +92,6 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
                 : _insertFormats ??= Create(sql.InsertUnnestFormatsPositional, named: false, perRowFormat: true);
         }
         return _bound.Bind(connection, transaction);
-    }
-
-    /// <summary>
-    /// Inserts the rows on <paramref name="connection"/>, preparing the statement there first. A null
-    /// <paramref name="commandTimeout"/> leaves the command's own.
-    /// </summary>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    internal async ValueTask InsertAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, bool end, int? commandTimeout,
-        CancellationToken ct)
-    {
-        var command = Bind(connection, transaction, Payload.WrittenMemory, end);
-        if (commandTimeout is { } seconds) command.CommandTimeout = seconds;
-        await command.EnsurePreparedAsync(ct);
-        // The insert and any combined COMMIT return no rows, so Npgsql reads both before returning the reader.
-        await using (await command.ExecuteReaderAsync(ct)) { }
     }
 
     public bool TryReset()

@@ -5,7 +5,7 @@ using Xunit;
 namespace Princz.Outbox.Test.TestCases;
 
 /// <summary>
-/// The array overloads feed the interceptor and CreateOutboxMessageObject, whose column is a byte[]: a warm call
+/// The array overloads feed the EF writers (the unit of work and the interceptor), whose column is a byte[]: a warm call
 /// allocates that array and nothing else, for every built-in serializer.
 /// </summary>
 public sealed class SerializerAllocationTests

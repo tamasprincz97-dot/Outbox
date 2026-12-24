@@ -133,9 +133,9 @@ public sealed class EFCoreRetryTests(TestDbInDockerFixture fixture) : IClassFixt
         await AssertSavedOnceAsync(fault, attempts, name, messageId);
     }
 
-    // The unit inserts its messages itself, before EF saves: the strategy must see that failure as transient too.
+    // The connection is lost before the unit's save, not at its COMMIT: the strategy must see that failure as transient too.
     [Fact]
-    public async Task UnitOfWork_ConnectionLostBeforeTheOutboxInsert_SavesOnce()
+    public async Task UnitOfWork_ConnectionLostBeforeTheSave_SavesOnce()
     {
         var (name, messageId, attempts) = ($"unit-insert-{Guid.NewGuid()}", OutboxMessageIds.New(), 0);
         await using var strategyContext = Retrying();

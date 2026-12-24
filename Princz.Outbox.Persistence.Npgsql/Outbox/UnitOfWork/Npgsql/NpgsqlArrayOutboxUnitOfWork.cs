@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using DotNext.Buffers;
 using Microsoft.Extensions.ObjectPool;
 using Npgsql;
 
@@ -10,6 +11,8 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
     private readonly NpgsqlConnection _connection;
     private readonly NpgsqlTransaction _transaction;
     private readonly IOutboxSerializer _serializer;
+    // The pooled buffer's: it holds the payloads, so a unit allocates no writer of its own.
+    private readonly BufferWriter<byte> _writer;
     private readonly TimeProvider _timeProvider;
     private readonly IOutboxNotifier? _notifier;
     private readonly TimeSpan _maxIdClockSkew;
@@ -41,6 +44,7 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
         _maxIdAge = maxIdAge;
         // The pool, when given, builds buffers for the same layout.
         _buffer = pool?.Get() ?? new NpgsqlArrayWriteBuffer(sql);
+        _writer = _buffer.Payload;
     }
 
     public void AddOutboxMessage<T>(T message) where T : IOutboxEvent
@@ -48,7 +52,11 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
         _lifetime.EnsureActive();
         MessageTypeHelper.EnsureExactType(message);
         var id = OutboxEventId.ForEnqueue(message, _timeProvider, _maxIdClockSkew, _maxIdAge, ref _idUpperMs);
-        _buffer.Add(message, id, _serializer);
+        var offset = _writer.WrittenCount;
+        var serializer = _serializer.For(typeof(T));
+        var encoding = serializer.Serialize(message, _writer);
+        _buffer.Add(id, MessageTypeHelper.GetIdFromType<T>(),
+            offset, _writer.WrittenCount - offset, encoding, serializer.Format, OutboxEventId.CurrentTraceParent(), OutboxEventId.CorrelationOf(message));
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
@@ -59,7 +67,13 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
         _lifetime.BeginCommit();
         try
         {
-            if (_buffer.Count > 0) await _buffer.InsertAsync(_connection, _transaction, CommitWithInsert, commandTimeout: null, ct);
+            if (_buffer.Count > 0)
+            {
+                var command = _buffer.Bind(_connection, _transaction, _writer.WrittenMemory, CommitWithInsert);
+                await command.EnsurePreparedAsync(ct);
+                // The insert and any combined COMMIT return no rows, so Npgsql reads both before returning the reader.
+                await using (await command.ExecuteReaderAsync(ct)) { }
+            }
             if (!CommitWithInsert || _buffer.Count == 0) await _transaction.CommitAsync(ct);
             _lifetime.Committed(_notifier, _buffer.Count);
         }

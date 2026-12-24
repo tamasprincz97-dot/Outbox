@@ -1,6 +1,5 @@
 using System.Buffers;
 using System.Data.Common;
-using System.Diagnostics;
 using DotNext.Buffers;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
@@ -782,7 +781,6 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
 
     [Theory]
     [InlineData("v1")]
-    [InlineData("ef")]
     [InlineData("array")]
     [InlineData("v1-onetrip")]
     [InlineData("array-onetrip")]
@@ -920,14 +918,13 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
     }
 
     // A unit created outside the strategy began its transaction there, so EF cannot retry it as one unit. The guide
-    // says to create the unit inside the strategy; this test shows if EF's behaviour ever changes. The outbox insert runs
-    // before the save, so the context maps this layout's tables.
+    // says to create the unit inside the strategy; this test shows if EF's behaviour ever changes.
     [Fact]
     public async Task EFProvider_RetryingStrategy_RejectsTheCommitAndSavesNothing()
     {
         await ResetAsync();
-        var factory = new OutboxContentColumnsTests.Factory<FirstMicroserviceDbContext>(() =>
-            TestDbContextFactory.CreateDbContext(static options => options.UseNpgsql(static postgres => postgres.EnableRetryOnFailure())));
+        var factory = new FailingTransactionFactory(new DbContextOptionsBuilder<FirstMicroserviceDbContext>()
+            .UseNpgsql(TestDbContextFactory.ConnectionString, npgsql => npgsql.EnableRetryOnFailure()).Options);
         var provider = new EFCoreOutboxUnitOfWorkProvider<FirstMicroserviceDbContext>(factory,
             TestDataFactory.JsonOutboxSerializer, TimeProvider.System);
         await using var unitOfWork = await provider.CreateUnitOfWorkAsync();
@@ -985,37 +982,10 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
     private static ProductAddedEvent Stored(OutboxMessageEntity row) => (ProductAddedEvent)TestDataFactory.JsonOutboxSerializer
         .Deserialize(row.Content, typeof(ProductAddedEvent), row.ContentFormat, row.ContentEncoding)!;
 
-    // The messages wait in the unit's buffer, not in the change tracker, until the commit inserts them: a save that the
-    // caller makes during the unit writes the business rows only, and the context reads none of the unit's outbox rows.
+    // An OutboxSaveChangesInterceptor on the context adds its pending messages in the unit's own save, beside the unit's
+    // rows. One signal, after both are committed.
     [Fact]
-    public async Task EFUnitOfWork_Messages_StayUntracked_UntilTheCommitInsertsThem()
-    {
-        await ResetAsync();
-        var name = $"caller-save-{OutboxMessageIds.New()}";
-        var context = TestDbContextFactory.CreateDbContext();
-        await using (var unit = await UnitAsync(context))
-        {
-            context.Products.Add(new Product { Name = name });
-            unit.AddOutboxMessage(Message(1));
-            Assert.Empty(context.ChangeTracker.Entries<OutboxMessageEntity>());
-
-            await context.SaveChangesAsync();
-            Assert.Equal(1, await context.Products.CountAsync(x => x.Name == name));
-            Assert.Equal(0, await context.OutboxMessages.CountAsync());
-
-            unit.AddOutboxMessage(Message(2));
-            await unit.CommitAsync();
-        }
-
-        await using var observer = TestDbContextFactory.CreateDbContext();
-        Assert.Equal(new[] { 1, 2 }, (await observer.OutboxMessages.ToListAsync()).Select(row => Stored(row).Id).Order());
-        Assert.Equal(1, await observer.Products.CountAsync(x => x.Name == name));
-    }
-
-    // The commit saves even when nothing is tracked: an OutboxSaveChangesInterceptor on the context adds its pending
-    // messages in that save, beside the unit's insert. One signal, after both are committed.
-    [Fact]
-    public async Task EFUnitOfWork_InterceptorMessagesWithoutTrackedChanges_AreSavedWithTheUnitsMessages()
+    public async Task EFUnitOfWork_InterceptorMessages_AreSavedWithTheUnitsMessages()
     {
         await ResetAsync();
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
@@ -1040,7 +1010,7 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         public string Value => throw new InvalidOperationException("Not serializable.");
     }
 
-    // A serializer that throws part way adds no row, and the bytes it wrote do not shift the payloads of later messages.
+    // A serializer that throws part way adds no row and does not touch the payloads of later messages.
     [Fact]
     public async Task EFUnitOfWork_SerializerThrows_AddsNoRow_AndLaterPayloadsStayIntact()
     {
@@ -1058,7 +1028,7 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         Assert.Equal(new[] { new string('a', 300), new string('b', 300) }, stored.Select(message => message.Name));
     }
 
-    // A failed outbox insert throws what a failed save of tracked rows threw, and the business rows saved before it roll back.
+    // A refused outbox row fails the commit, and the business rows of the same save roll back.
     [Fact]
     public async Task EFUnitOfWork_FailedOutboxInsert_ThrowsDbUpdateException_AndRollsBackTheBusinessRows()
     {
@@ -1084,8 +1054,8 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         Assert.Equal(1, await observer.OutboxMessages.CountAsync());
     }
 
-    // The insert runs before the save, so a failed insert never reaches OutboxSaveChangesInterceptor: its pending message
-    // stays pending, and the next unit in the same flow writes it once.
+    // A refused outbox row fails the save, so OutboxSaveChangesInterceptor keeps its pending message, and the next unit in the
+    // same flow writes it once.
     [Fact]
     public async Task EFUnitOfWork_FailedOutboxInsert_KeepsTheInterceptorsPendingMessageForTheNextUnit()
     {
@@ -1110,10 +1080,10 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         Assert.Equal(new[] { 1, 2 }, (await observer.OutboxMessages.ToListAsync()).Select(row => Stored(row).Id).Order());
     }
 
-    // A message added to the unit is sent when the unit commits, also when the caller saved it with business rows and then
-    // rolled those back to a savepoint: the rollback cannot reach the unit's buffer.
+    // The unit's rows are tracked entities, so a save that the caller makes writes them, and a rollback to a savepoint before
+    // that save undoes the message together with the business rows. The guide says to add the message again.
     [Fact]
-    public async Task EFUnitOfWork_RollbackToSavepoint_StillSendsTheUnitsMessage()
+    public async Task EFUnitOfWork_RollbackToSavepoint_AlsoUndoesTheMessageSavedAfterIt()
     {
         await ResetAsync();
         var name = $"savepoint-{OutboxMessageIds.New()}";
@@ -1126,78 +1096,13 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
             unit.AddOutboxMessage(Message(1));
             await context.SaveChangesAsync();
             await transaction.RollbackToSavepointAsync("work");
+            unit.AddOutboxMessage(Message(2));
             await unit.CommitAsync();
         }
 
         await using var observer = TestDbContextFactory.CreateDbContext();
         Assert.Equal(0, await observer.Products.CountAsync(x => x.Name == name));
-        Assert.Equal(new[] { 1 }, (await observer.OutboxMessages.ToListAsync()).Select(row => Stored(row).Id));
-    }
-
-    // The outbox insert is an Npgsql command, so it takes the context's command timeout by hand, as EF's own commands do.
-    // SHARE mode blocks the insert but not its prepare.
-    [Fact]
-    public async Task EFUnitOfWork_BlockedOutboxInsert_TimesOutAfterTheContextsCommandTimeout()
-    {
-        await ResetAsync();
-        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        await using var blocker = await source.OpenConnectionAsync();
-        await using var blockTransaction = await blocker.BeginTransactionAsync();
-        await using (var command = new NpgsqlCommand($"LOCK TABLE {Tables.FirstInsert} IN SHARE MODE", blocker, blockTransaction))
-            await command.ExecuteNonQueryAsync();
-        var context = TestDbContextFactory.CreateDbContext();
-        context.Database.SetCommandTimeout(1);
-        var watch = Stopwatch.StartNew();
-        await using (var unit = await UnitAsync(context))
-        {
-            unit.AddOutboxMessage(Message(1));
-            var error = await Assert.ThrowsAsync<DbUpdateException>(() => unit.CommitAsync().AsTask());
-            Assert.IsAssignableFrom<NpgsqlException>(error.InnerException);
-        }
-        // The connection's default is 30 s.
-        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(15), $"The insert waited {watch.Elapsed}.");
-    }
-
-    // Tracked rows cost several KB each (B18). The array insert writes the payloads into the pooled buffer, so past warm-up a
-    // message more costs next to nothing.
-    [Fact]
-    public async Task EFUnitOfWork_SteadyState_AllocatesLittlePerMessage()
-    {
-        await ResetAsync();
-        const int Small = 1, Large = 65, Rounds = 6, Limit = 300;
-        var next = 0;
-        var messages = new Queue<ProductAddedEvent>();
-
-        async Task<long> CommitAsync(int count)
-        {
-            var context = TestDbContextFactory.CreateDbContext();
-            var before = GC.GetTotalAllocatedBytes(precise: true);
-            await using (var unit = await UnitAsync(context))
-            {
-                context.Products.Add(new Product { Name = "steady" });
-                for (var i = 0; i < count; i++) unit.AddOutboxMessage(messages.Dequeue());
-                await unit.CommitAsync();
-            }
-            return GC.GetTotalAllocatedBytes(precise: true) - before;
-        }
-
-        var perMessage = await WarmAllocation.MeasureAsync(async () =>
-        {
-            for (var i = 0; i < (Small + Large) * (Rounds + 1); i++) messages.Enqueue(Message(next++));
-            await CommitAsync(Large);
-            await CommitAsync(Small);
-            var small = new List<long>();
-            var large = new List<long>();
-            for (var round = 0; round < Rounds; round++)
-            {
-                small.Add(await CommitAsync(Small));
-                large.Add(await CommitAsync(Large));
-            }
-            small.Sort();
-            large.Sort();
-            return (large[Rounds / 2] - small[Rounds / 2]) / (double)(Large - Small);
-        }, Limit);
-        Assert.True(perMessage < Limit, $"Each message beyond the first allocated {perMessage:F0} bytes.");
+        Assert.Equal(new[] { 2 }, (await observer.OutboxMessages.ToListAsync()).Select(row => Stored(row).Id));
     }
 
     [Fact]

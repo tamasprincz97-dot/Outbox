@@ -9,7 +9,7 @@ namespace Princz.Outbox.Benchmark.Outbox.OutboxDatabase;
 
 /// <summary>
 /// One <c>SaveChanges</c> that inserts <see cref="Rows"/> outbox rows of 150 B through EF and commits, on a pooled context,
-/// as the interceptor does. ReadBack is the mapping before fcb2f73: retry_count is
+/// as the interceptor and the EF unit of work do. ReadBack is the mapping before fcb2f73: retry_count is
 /// store-generated, so EF reads every row's value back with RETURNING. Sent is the shipped mapping, which leaves the five
 /// dispatch-state columns out of the INSERT (O-6) and reads nothing. SentState is the mapping before O-6, which sends those
 /// five columns with every row. All run in one build against one table, so each pair differs in one mapping setting. Every

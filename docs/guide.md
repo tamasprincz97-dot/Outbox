@@ -103,6 +103,9 @@ is required, and the tests run against 17. Bring-your-own contexts call `modelBu
 their own migration assembly, and run `OutboxSchema.PostCreateSql(layout)` once after it.
 With a retrying execution strategy such as `EnableRetryOnFailure()`, create the EF unit of work inside the strategy,
 new in each attempt; see [Retrying with EF Core](#retrying-with-ef-core).
+The unit tracks each message as an entity of its context. A `SaveChanges` of your own inside the unit therefore writes the
+messages added so far, and a rollback to a savepoint set before it removes their rows again, although EF Core still
+counts them as saved: add those messages again after such a rollback. `ChangeTracker.Clear()` drops messages not saved yet.
 
 `services.AddOutboxWriter(o => { o.Serializer = ...; o.AddType<OrderPlaced>(1); })` registers the serializer, the type
 ids (through `MessageTypeHelper`, at once, so a conflicting id throws at startup) and one
@@ -116,8 +119,8 @@ If another interceptor generates domain events, [register it before `UseOutbox`]
 The interceptor works under a retrying execution strategy too; see [Retrying with EF Core](#retrying-with-ef-core).
 
 With the Npgsql writer, enlist business commands on `INpgsqlOutboxUnitOfWork.Connection` and `.Transaction`; that ties
-the business code to Npgsql. The EF interceptor allocates one exact `byte[]` per message, so payloads near or above 85 KB
-(the large object heap) belong on the Npgsql writers or the EF unit of work, which serialize into a pooled buffer.
+the business code to Npgsql. The EF paths allocate one exact `byte[]` per message, so payloads near or above 85 KB (the
+large object heap) belong on the Npgsql writers, which serialize into a pooled buffer.
 
 Both normal registrations use `OutboxDispatcher`. Each batch is one PostgreSQL transaction:
 `SELECT … FOR NO KEY UPDATE SKIP LOCKED` takes up to `BatchSize` rows, the batch
