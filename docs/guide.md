@@ -100,9 +100,8 @@ idempotent deployment scripts; a test compares them with the migrations. Postgre
 is required, and the tests run against 17. Bring-your-own contexts call `modelBuilder.AddOutboxEntities(layout)`
 (the entity no longer carries `[EntityTypeConfiguration]`), need the corresponding model migration in
 their own migration assembly, and run `OutboxSchema.PostCreateSql(layout)` once after it.
-`EFCoreOutboxUnitOfWorkProvider` doesn't work with a retrying execution strategy such as
-`EnableRetryOnFailure()`: EF rejects the commit because the transaction was opened outside
-the strategy. Register a context without one for producing, use the Npgsql writer, or use the interceptor as below.
+With a retrying execution strategy such as `EnableRetryOnFailure()`, create the EF unit of work inside the strategy,
+new in each attempt; see [Retrying with EF Core](#retrying-with-ef-core).
 
 `services.AddOutboxWriter(o => { o.Serializer = ...; o.AddType<OrderPlaced>(1); })` registers the serializer, the type
 ids (through `MessageTypeHelper`, at once, so a conflicting id throws at startup) and one
@@ -113,44 +112,8 @@ on a `DbContextOptionsBuilder` attaches the interceptor. A context built
 without the interceptor drops its pending messages silently, so give every factory of an outbox context the same call.
 If another interceptor generates domain events, [register it before `UseOutbox`](#ef-core-save-rules).
 
-**The interceptor under a retrying execution strategy.** `OutboxSaveChangesInterceptor` works with
-`EnableRetryOnFailure()` when each attempt creates a fresh context, adds its messages again and saves and commits
-inside the strategy:
+The interceptor works under a retrying execution strategy too; see [Retrying with EF Core](#retrying-with-ef-core).
 
-```csharp
-// orderId is assigned by the caller before entering the retry loop.
-var messageId = Guid.CreateVersion7();
-var placedAt = DateTimeOffset.UtcNow;
-await using var strategyContext = await factory.CreateDbContextAsync(ct);
-var strategy = strategyContext.Database.CreateExecutionStrategy();
-await strategy.ExecuteAsync(async ct =>
-{
-    await using var db = await factory.CreateDbContextAsync(ct);
-    await using var transaction = await db.Database.BeginTransactionAsync(ct);
-    db.Orders.Add(new Order { Id = orderId, Customer = customer, Total = total, PlacedAt = placedAt });
-    OutboxSaveChangesInterceptor.AddPendingMessage(db, new OrderPlaced
-    {
-        OutboxMessageId = messageId,
-        OrderId = orderId,
-        Customer = customer,
-        Total = total,
-    });
-    await db.SaveChangesAsync(ct);
-    await transaction.CommitAsync(ct);
-}, ct);
-```
-
-Inside a transaction that you began, EF Core puts a savepoint around `SaveChangesAsync`, which costs two more round trips.
-Here a failed save ends the whole transaction, so nothing uses that savepoint. Set `db.Database.AutoSavepointsEnabled = false`
-after you create the context to save them. Leave it on when your code catches a failed save and goes on in the same
-transaction: without the savepoint PostgreSQL rejects every later command of that transaction.
-
-When a transaction rolls back, the next attempt creates a new entity and adds the message again on its own context.
-An ambient message (`AddPendingMessage(message)`) added outside the lambda is consumed by the first successful save,
-even if that transaction later rolls back. If the connection drops during commit, the execution strategy retries the
-operation even if the first commit succeeded. In this example the stable IDs make a repeated insert hit a duplicate key.
-For transparent recovery, make the write idempotent or verify the committed outcome before retrying. EF Core provides
-`ExecuteInTransactionAsync` with `verifySucceeded` for the verification pattern.
 With the Npgsql writer, enlist business commands on `INpgsqlOutboxUnitOfWork.Connection` and `.Transaction`; that ties
 the business code to Npgsql. The EF paths allocate one exact `byte[]` per message, so payloads near or above 85 KB (the
 large object heap) belong on the Npgsql writers, which serialize into a pooled buffer.
@@ -265,6 +228,90 @@ replay preserves identity/content while resetting retry state.
 Npgsql producer units of work signal the worker after successful commit. Periodic
 polling recovers missed notifications and externally written rows. The EF interceptor signals after a save that EF
 commits itself, or when the context commits its explicit transaction through EF.
+
+### Retrying with EF Core
+
+A retrying execution strategy such as `EnableRetryOnFailure()` rejects a transaction that was begun outside it: the
+save throws `InvalidOperationException`. Run the whole transaction inside the strategy, so that a transient failure
+repeats all of it. There are two ways:
+
+- **The interceptor**, when the context writes events through `OutboxSaveChangesInterceptor`: one context and
+  `ExecuteInTransactionAsync`. Save with `acceptAllChangesOnSuccess: false`, so that a retry inserts the same entities
+  and outbox rows again, and call `AcceptAllChanges()` after success.
+- **The unit of work**, when you write through `EFCoreOutboxUnitOfWork`: a new context, transaction and unit in each
+  attempt, inside `ExecuteAsync`. `EFCoreOutboxUnitOfWorkProvider.CreateUnitOfWorkAsync` works the same way when it is
+  called inside the strategy.
+
+**Why a check is needed.** If the connection drops while `COMMIT` is in progress, the outcome is unknown, and the
+strategy retries as if the transaction had rolled back. If it had committed, the retry fails with a duplicate key
+(23505) on the event's id although everything was saved. If the dispatcher had already published and deleted the
+event, the retry writes the business rows and the event a second time. `verifySucceeded` runs after such a failure; when
+it returns true, the strategy does not retry.
+
+**Which check.** Look for the event's own row when published rows are kept, as under `MarkProcessed` (the default)
+until `ProcessedRetentionDuration`. Under `DeleteMessage` and `DeleteInline` the row can be gone because it was already
+published, so read `pg_current_xact_id()` inside the transaction, which costs one more round trip, and ask
+`pg_xact_status` in the check. PostgreSQL keeps the commit status only of recent transactions; for an older one
+`pg_xact_status` returns NULL. NULL means unknown, not failed, so the check below throws instead of retrying.
+
+The interceptor with the event row check:
+
+```csharp
+await using var db = await factory.CreateDbContextAsync(ct);
+db.Orders.Add(new Order { Id = orderId, Customer = customer, Total = total });
+OutboxSaveChangesInterceptor.AddPendingMessage(db, new OrderPlaced { OutboxMessageId = messageId, OrderId = orderId });
+
+var strategy = db.Database.CreateExecutionStrategy();
+await strategy.ExecuteInTransactionAsync(db,
+    (context, ct) => context.SaveChangesAsync(acceptAllChangesOnSuccess: false, ct),
+    (context, ct) => context.OutboxMessages.AsNoTracking().AnyAsync(m => m.Id == messageId, ct),
+    ct);
+db.ChangeTracker.AcceptAllChanges();
+```
+
+The unit of work with the transaction status check:
+
+```csharp
+await using var strategyContext = await factory.CreateDbContextAsync(ct);
+string? transactionId = null;
+var strategy = strategyContext.Database.CreateExecutionStrategy();
+await strategy.ExecuteAsync(messageId,
+    async (_, messageId, ct) =>
+    {
+        transactionId = null;
+        var db = await factory.CreateDbContextAsync(ct);
+        await using var unit = new EFCoreOutboxUnitOfWork<ShopDbContext>(db,
+            await db.Database.BeginTransactionAsync(ct), serializer, timeProvider);
+        db.Orders.Add(new Order { Id = orderId, Customer = customer, Total = total });
+        unit.AddOutboxMessage(new OrderPlaced { OutboxMessageId = messageId, OrderId = orderId });
+        transactionId = await db.Database
+            .SqlQuery<string>($"SELECT pg_current_xact_id()::text AS \"Value\"").SingleAsync(ct);
+        await unit.CommitAsync(ct);
+        return true;
+    },
+    async (context, _, ct) => new ExecutionResult<bool>(await CommittedAsync(context, transactionId, ct), true),
+    ct);
+
+static async Task<bool> CommittedAsync(DbContext db, string? transactionId, CancellationToken ct)
+{
+    if (transactionId is null)
+        return false; // The attempt failed before it read the id, so before its COMMIT.
+    var status = await db.Database.SqlQuery<string?>($"SELECT pg_xact_status({transactionId}::xid8) AS \"Value\"")
+        .SingleAsync(ct);
+    return status switch
+    {
+        "committed" => true,
+        "aborted" => false,
+        _ => throw new InvalidOperationException($"The outcome of transaction {transactionId} is unknown ({status ?? "NULL"})."),
+    };
+}
+```
+
+Either check fits either recipe. Assign the business ids and the event's id before the strategy runs, so that every
+attempt writes the same rows. The unit owns its context and transaction and disposes both. Inside
+`ExecuteInTransactionAsync`, EF Core puts a savepoint around `SaveChangesAsync`, which costs two more round trips; a
+failed save ends the attempt there, so set `db.Database.AutoSavepointsEnabled = false` after you create the context.
+The unit of work turns them off for its own save.
 
 ### EF Core save rules
 

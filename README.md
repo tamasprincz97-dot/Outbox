@@ -249,7 +249,7 @@ builder.Services.AddDbContextFactory<OrdersDbContext>((sp, options) => options.U
 builder.Services.AddOutboxServices<OrdersDbContext>(); // the store, for the dispatcher and the admin calls
 ```
 
-If an interceptor generates domain events, register it before `UseOutbox`. See the [EF Core save rules](docs/guide.md#ef-core-save-rules).
+If an interceptor generates domain events, register it before `UseOutbox`. See the [EF Core save rules](docs/guide.md#ef-core-save-rules). With a retrying execution strategy such as `EnableRetryOnFailure()`, follow [Retrying with EF Core](docs/guide.md#retrying-with-ef-core).
 The [samples](samples/README.md) show both paths end to end.
 
 ## Guarantees at a glance

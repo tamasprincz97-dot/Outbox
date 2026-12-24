@@ -37,9 +37,15 @@ registration for the provider, so the application constructs or registers it its
   open. [EFCoreOutboxUnitOfWork.cs:ThrowIfCancellationRequested]
 - `AddOutboxMessage` is allowed only while the unit is active. Once a commit has started it throws
   `InvalidOperationException`, and after disposal `ObjectDisposedException`. [EFCoreOutboxUnitOfWork.cs:EnsureActive]
-- The context must not use a retrying execution strategy such as `EnableRetryOnFailure`. EF does not allow a save in a
-  transaction that the unit began itself, so `CommitAsync` throws `InvalidOperationException` and saves nothing.
+- Under a retrying execution strategy such as `EnableRetryOnFailure`, the context, its transaction and the unit must be
+  created inside the strategy's `ExecuteAsync`, new in each attempt; the provider's `CreateUnitOfWorkAsync` too. A unit
+  whose transaction began outside the strategy fails `CommitAsync` with `InvalidOperationException` and saves nothing.
   [Princz.Outbox.Test/TestCases/OutboxWriterPerformanceContractTests.cs:EFProvider_RetryingStrategy_RejectsTheCommitAndSavesNothing]
+  [Princz.Outbox.Test/TestCases/EFCoreRetryTests.cs:UnitOfWorkProvider_CreatedInsideTheStrategy_Commits]
+- After a lost answer to `COMMIT` the strategy retries as if the transaction had rolled back, so a retry without
+  `verifySucceeded` can write the business rows and the event twice, or fail with 23505 although everything was saved.
+  The check is the caller's: docs/guide.md, "Retrying with EF Core".
+  [Princz.Outbox.Test/TestCases/EFCoreRetryTests.cs:UnitOfWork_WithTheTransactionStatusCheck_SavesOnce]
 - `CommitAsync` turns off the context's automatic savepoints for its own save and then restores the setting. A failed
   save ends the unit, so a savepoint would only add two round trips. Saves that the caller makes keep the context's
   setting. A save that an interceptor starts inside the unit's save has no savepoint, so its database error fails the
