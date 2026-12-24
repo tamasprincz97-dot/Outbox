@@ -356,6 +356,11 @@ Changes after the `v0.1.1` tag (`aadb59a`).
   `OutboxOptions.MaxRetentionDuration`, 36,500 days (`TimeSpan.MaxValue` made every cleanup cycle throw, so nothing was
   purged and partitions were not maintained). `ChargeUnavailableAfter` must be positive when set (zero charged a retry to
   every unavailable fresh batch after the first).
+- Docs (Npgsql writer retries, autovacuum): the guide's [Retrying with the Npgsql writer](../guide.md#retrying-with-the-npgsql-writer)
+  gives a retry loop for `INpgsqlOutboxUnitOfWork`, with a unique business key or the transaction status. It also holds with
+  `CommitWithInsert` when the first transaction commits after the caller lost its connection. Tests: `NpgsqlRetryTests`, both
+  layouts, Array and Batch writers. `docs/monitoring.md` says that the table's vacuum thresholds act only once per
+  `autovacuum_naptime` and how to shorten it; the effect is not measured.
 
 # 0.1.1 (2026-12-03)
 

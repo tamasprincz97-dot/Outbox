@@ -1,8 +1,9 @@
 # Performance ideas in detail, 2026-12-22
 
 This page describes the open performance ideas so that someone who did not follow the work can judge them, run them or
-reject them. Two runs are ready to start: C (EF inbox pooling), then B (`ClaimWithSave`, low expected value). They are
-in [performance-plan-2026-12-22.md](performance-plan-2026-12-22.md), beside run A, which should not start now. Older
+reject them. One run is ready to start: C (EF inbox pooling). The owner dropped run B (`ClaimWithSave` on disk) on
+2026-12-24; the option stays. Both are in [performance-plan-2026-12-22.md](performance-plan-2026-12-22.md), beside run A,
+which should not start now. Older
 open items are in [remaining-ideas.md](remaining-ideas.md).
 
 Code was read at `bd20ce8` plus the changes on this branch. Numbers keep their source. "Estimated" means that nobody has
@@ -37,11 +38,12 @@ ways, and they need different ideas:
 | Part | Condition | State on the disk host |
 |---|---|---|
 | Admission | 3,000/s accepted without dropped offers | The control missed in 30 of 41 recorded rounds, each time with dropped offers. In the phase that also ran a longer producer queue (`queue2048`) it missed in 4 of 5, and the longer queue dropped nothing in 5 of 5 |
-| Wait before the commit | A bound on the time from offer to commit | The screen used here sets no bound. The raw JSON of newer runs also has `durableScreen`: p99 from the offer to the inbox's commit and to the acknowledgement under 100 ms, without drops. With `queue2048` the median p99 of that wait was 356 ms, and 1,238 ms in one round |
+| Wait before the commit | A separate limit on the time from offer to commit, not set yet (owner, 2026-12-24) | The screen used here sets no bound. The raw JSON of newer runs also has `durableScreen`: p99 from the offer to the inbox's commit and to the acknowledgement under 100 ms, without drops. With `queue2048` the median p99 of that wait was 356 ms, and 1,238 ms in one round |
 | Commit to handler | p99 under 100 ms | Met in every `queue2048` round, median 53.6 ms |
 
-So the target is met or missed depending on whether the wait before the commit counts. That is an
-[open decision](#decisions-that-only-the-owner-can-make).
+So the target is met or missed depending on whether the wait before the commit counts. **Decided 2026-12-24**
+([decision 1](#decisions-that-only-the-owner-can-make)): the 100 ms run from the producer's commit to the handler, and
+the wait before the commit gets a separate limit, not set yet.
 
 Offers are dropped because the harness has only 4 producers that each run one transaction at a time, and they are busy
 about 75% of the time. With 16 producers the median p99 from offer to commit was 40 ms instead of 671 ms, but only 3 of
@@ -153,28 +155,29 @@ little or needs no run.
 
 Ideas 2, 17, 21 and 22 wait for idea 1 and for [decision 1](#decisions-that-only-the-owner-can-make). If the production
 disk is fast enough, or the wait before the commit does not count and the producer queue holds 2,048, the target does
-not need them. Runs C and B are not ranked: they are ready, need about an hour on a quiet host, and neither is expected
-to move the target.
+not need them. Decision 1 is made: the wait does not count toward the 100 ms; its own limit is not set yet. Run C is not
+ranked: it is ready, needs about half an hour on a quiet host, and is not expected to move the target. Run B was
+dropped.
 
 | Rank | Idea | Main measure | Needs | Effort |
 |---:|---|---|---|---|
 | 1 | [1. The production disk, and who shares it](#1-the-production-disk-and-who-shares-it) | Decides whether the disk is a problem at all | Four answers and one command | Minutes |
 | 2 | [18. Server GC in every run](#18-server-gc-in-every-run) | Validity of every later run | One variable | Minutes |
-| 3 | [10. Consumer settings](#10-consumer-settings-that-decide-the-throughput) | Yes, for readers who copy them | Documentation | Hours |
-| 4 | [13. Retention and completion](#13-retention-and-completion-at-the-target-rate) | Holding the rate | A guide section | Hours |
+| Done | [10. Consumer settings](#10-consumer-settings-that-decide-the-throughput) | Yes, for readers who copy them | Documentation | Hours |
+| Done | [13. Retention and completion](#13-retention-and-completion-at-the-target-rate) | Holding the rate | A guide section | Hours |
 | 5 | [14. The inbox purge](#14-the-inbox-purge-at-the-target-rate) | Holding the rate | A small code change and a test | Hours |
 | 6 | [7. `lz4` for the payload](#7-lz4-for-the-payload-column) | 0.1 ms per producer transaction, JSON only; server CPU | Done: new and existing databases (owner, 2026-12-24) | A migration |
 | 7 | [2. What slow producer transactions wait for](#2-what-slow-producer-transactions-wait-for) | Diagnosis of the dropped offers | One run on disk; the sampler exists | An hour |
 | 8 | [17. A test server with a fixed sync cost](#17-a-test-server-with-a-fixed-sync-cost) | Needed for ideas 21 and 22 | A compose file and a build script, five runs | Hours |
-| 9 | [21. `CommitWithInsert` where a retry is safe](#21-commitwithinsert-where-a-retry-is-safe) | 0.25 to 0.8 ms per producer transaction, in memory | A test, ten pairs | A day |
+| 9 | [21. `CommitWithInsert` where a retry is safe](#21-commitwithinsert-where-a-retry-is-safe) | 0.25 to 0.8 ms per producer transaction, in memory | Ten pairs | A day |
 | 10 | [22. Two RabbitMQ publisher settings](#22-two-rabbitmq-publisher-settings) | A lead: 6 to 10 ms less p99 at 6,000/s in memory | Ten pairs each | An hour |
-| 11 | [16. Metrics for the consumer side](#16-metrics-for-the-consumer-side) | Makes it visible | Code | A day |
+| Done | [16. Metrics for the consumer side](#16-metrics-for-the-consumer-side) | Makes it visible | Code | A day |
 | 12 | [15. Recovery after an outage](#15-recovery-after-an-outage) | Holding the rate | E2 with three options | Hours |
 | 13 | [12. WAL size and checkpoints](#12-wal-size-and-checkpoints) | Holding the rate | Two runs of 5 minutes | Hours |
 | 14 | [8. EF Core: pooled contexts and groups](#8-ef-core-pooled-contexts-and-groups) | Allocation, commits | Three commands | An hour |
 | 15 | [9. Prepared statements](#9-prepared-statements-for-ef-and-handler-sql) | Server CPU | E18 | An hour |
 | 16 | [11. One statement per handler](#11-claim-and-business-write-in-one-statement) | Only with a remote database | A guide section | Hours |
-| 17 | [19. Small allocation changes](#19-small-allocation-changes) | No | A benchmark each | Hours |
+| Done | [19. Small allocation changes](#19-small-allocation-changes) | No | A benchmark each | Hours |
 | 18 | [20. AMQP 1.0 client buffers](#20-amqp-10-client-buffers) | No | Two upstream reports | Hours |
 | Parked | [4. Larger inbox groups](#4-larger-inbox-groups) | Groups are needed at 3,000/s with 8 workers; three rounds showed no gain from a cap above 4 | Nothing now | None |
 | Done | [3. Rules that can decide](#3-rules-that-can-decide) | Shows what a run on disk can find | | |
@@ -187,6 +190,9 @@ Ideas 5 and 6 were [rejected](#considered-and-rejected).
 
 **Today.** The 41 recorded control rounds on disk come from one virtual disk whose idle `fdatasync` takes 0.63 ms. The
 guide says "measure your own commit rate" and gives no number.
+
+**Status 2026-12-24.** Production will be the owner's own Linux server. Its disk is still to be measured with
+`pg_test_fsync` (question 1).
 
 **Change.** Answer four questions about production.
 
@@ -324,6 +330,8 @@ consumer that cannot use groups, [run C](performance-plan-2026-12-22.md#runs-for
 **Related.** `EFCoreOutboxUnitOfWork` could insert its outbox rows with the array insert instead of tracked entities,
 about 2 KB per commit instead of 9.4 KB per row, for one more round trip. Item B18 of the
 [measurement plan](measurement-plan-2026-12-02.md) has the rule. Add to it that the commit's p50 must not rise.
+**Tried and undone:** with 1 to 5 events per commit it was 0.24 to 0.41 ms slower on loopback, because of the third
+round trip.
 
 ### 9. Prepared statements for EF and handler SQL
 
@@ -375,14 +383,15 @@ handler was 53.6 ms against 47.1 ms. In the tuning phase of that day it was lowe
 ([results](wsl-inmemory-results-2026-12-15.md)).
 
 `ClaimWithSave` showed more on disk, 0.7 to 3.1 ms in 3 of 3 pairs. Rounds vary there by more than that, so it can be
-chance. In memory it changed nothing outside bursts, because only about 6% of the batches were full. Run B in the plan
-tests it on disk but would probably miss a moderate gain.
+chance. In memory it changed nothing outside bursts, because only about 6% of the batches were full. Run B would have
+tested it on disk; the owner dropped it on 2026-12-24.
 
 **Risk.** A connection that is lost during `COMMIT` always leaves open whether the transaction committed. The option
 widens that window to the whole insert, including any wait for a lock: the transaction may still commit after the caller
 gave up. A caller that retries then writes its business change and its message twice. So it suits only producers whose
-retry is safe, for example with a unique key. That case has no integration test yet. The Copy writer rejects the option
-and the EF Core writer ignores it.
+retry is safe, for example with a unique key. `NpgsqlRetryTests` covers that case
+([guide, Retrying with the Npgsql writer](../guide.md#retrying-with-the-npgsql-writer)). The Copy writer rejects the
+option and the EF Core writer ignores it.
 
 **Settle.** On the server of idea 17: the control command with `-CompareOption commit-with-insert`, and `-Rounds 10` in
 place of `-Rounds 5`. Recommend it if `producerTransactionMeanMs` is lower in at least 9 of 10 rounds and p99 from
@@ -540,6 +549,9 @@ the checkpoints, which is expected here.
 
 ### 13. Retention and completion at the target rate
 
+**Done.** The guide section below exists. How long processed messages must be kept is not decided yet
+([decision 3](#decisions-that-only-the-owner-can-make)).
+
 **Today.** Nothing is deleted unless a host registers `AddOutboxCleanupService()`. With it, the defaults keep processed
 messages for 7 days. At 3,000/s that is about 1.8 billion rows. E22 measured 8,715 B per stored random-text row,
 4,293 B per JSON row and 135 B per inbox marker, including TOAST and indexes. Those sizes imply 15.8 TB of random
@@ -675,6 +687,8 @@ state, so test them here. More publishes in flight should shorten it too; their 
 
 ### 16. Metrics for the consumer side
 
+**Done.** Both instruments and the monitoring table shipped (release notes, "inbox metrics").
+
 **Today.** The target ends at the consumer, but the library measures the age of a message only up to the publish
 (`outbox.message_age_at_publish`). For the inbox it has the handler's duration and a count of duplicates. An operator
 cannot see the size of inbox groups or how old a message is when its handler starts.
@@ -767,7 +781,7 @@ a gain of 1 ms in 48 to 87% of cases.
 Runs that follow each other directly differ as much as independent ones (1.04 and 1.06 ms), so pairs do not help. To
 find 0.2 ms on this disk would take about 170 pairs. So "no advice" from a run on disk does not mean "no gain".
 
-**Risk.** None. Run B keeps the rule that was registered for it.
+**Risk.** None.
 
 **Settle.** Settled: `python3 benchmarks/Experiments/e23-rule-check/check.py` repeats the check in a few seconds.
 
@@ -823,6 +837,8 @@ Recommend a setting if that is lower in at least 9 of 10 rounds, by at least 10%
 ## Small changes
 
 ### 19. Small allocation changes
+
+**Done.** Both changes shipped, with their bytes in the release notes ("allocations").
 
 None of these moves the target. Each is a few lines and needs its own measurement first.
 
@@ -882,23 +898,28 @@ These were open and are answered now.
 | No session reset for the inbox data source | About 16 µs of roughly 2 ms per message, under 1%, and a handler's session state would leak to the next message |
 | Removing or replacing the inbox index on `processed_on_utc` | It saves 40 to 67 B of WAL per marker, and the purge needs it |
 | Keeping compressed payloads in the row with a higher `toast_tuple_target` | Rows below the target are not compressed at all, so the WAL about doubles |
+| A wake grace of 10 ms instead of 50 ms | Measured with injected stalls only. It helps only while the disk stalls, and in one loaded round batches shrank from 40 to 27 rows. Dropped by the owner on 2026-12-24 |
 | Checking the payload in the harness without deserializing it | The harness already reports that cost separately, and a real consumer does deserialize |
 
 ## Decisions that only the owner can make
 
-1. Does the wait before the producer's commit count toward the 100 ms? If not, a producer queue of 2,048 met the target
-   in 5 of 5 recorded rounds of 60 s on the test disk, and ideas 2, 17, 21 and 22 are not needed for it. If it does
-   count, `durableScreen` is the pass condition. Read it from each run's raw JSON, because `summary.csv` and the
-   script's final count use the other screen. The recorded runs at 3,000/s on disk are older than that field. In memory
-   at 6,000/s, with 5 events per transaction, the control and the queue of 2,048 each passed it in 3 of 5 rounds of one
-   phase, and 8 or 16 producers in 5 of 5. Over all phases of that day the setting with 8 producers passed in 23 of 31.
-2. In production: what disk is it, how many producer transactions run at the same time, how many events does each write,
+1. **Decided 2026-12-24:** no. The 100 ms run from the producer's commit to the handler; the wait before the commit gets
+   a separate limit, not set yet. The question was: does the wait before the producer's commit count toward the 100 ms?
+   If not, a producer queue of 2,048 met the target in 5 of 5 recorded rounds of 60 s on the test disk, and ideas 2, 17,
+   21 and 22 are not needed for it. If it does count, `durableScreen` is the pass condition. Read it from each run's raw
+   JSON, because `summary.csv` and the script's final count use the other screen. The recorded runs at 3,000/s on disk
+   are older than that field. In memory at 6,000/s, with 5 events per transaction, the control and the queue of 2,048
+   each passed it in 3 of 5 rounds of one phase, and 8 or 16 producers in 5 of 5. Over all phases of that day the
+   setting with 8 producers passed in 23 of 31.
+2. **Partly answered 2026-12-24:** an own Linux server, whose disk is still to be measured with `pg_test_fsync`.
+   In production: what disk is it, how many producer transactions run at the same time, how many events does each write,
    how large is a stored message and is it JSON, and do producer and consumer share a PostgreSQL server?
-3. How long must processed messages be kept at 3,000/s? The answer chooses between marking, deleting and partitions (new
+3. **Not decided yet (2026-12-24).** How long must processed messages be kept at 3,000/s? The answer chooses between marking, deleting and partitions (new
    databases only).
 4. Should new databases get `lz4` for the payload column, with `pglz` on servers that lack it? And should a migration
    switch existing databases? Decided on 2026-12-24: yes to both ([idea 7](#7-lz4-for-the-payload-column)).
 5. Can your producers repeat a save safely after a lost connection? If so, `CommitWithInsert` suits them.
-6. May the registered gate for two dispatcher batches be replaced, and what happens to PR 36? The
+6. **Decided 2026-12-24:** the registered gate (Readiness, pilot and `DispatchCheck` at 1,500/s) stays. The question
+   was: may the registered gate for two dispatcher batches be replaced, and what happens to PR 36? The
    [plan](performance-plan-2026-12-22.md#the-seven-items-in-their-new-order) has the recommendation.
 7. May the two AMQP 1.0 reports go to the maintainers of AMQPNetLite and RabbitMQ.AMQP.Client?

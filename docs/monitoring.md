@@ -110,6 +110,17 @@ ALTER TABLE outbox.outbox_messages SET (
 
 The shipped values are defaults, not measured recommendations (experiment E5 still needs a rerun; E12 measures them per layout, results pending). Autovacuum cannot help while a long transaction from section 1 pins the horizon.
 
+The thresholds only take effect when the autovacuum launcher looks at the database, once every `autovacuum_naptime` (60 s by default; with several databases the launcher divides that interval between them, so each one is still visited once per interval). At 3,000 messages/s that is up to 180,000 completions between two vacuums. In a count on a small table on PostgreSQL 17, a claim that found nothing read 785 buffers after 180,000 completions without a vacuum under `MarkProcessed`, 1,250 under `DeleteMessage`, and 1 after a manual vacuum. On a server with a high message rate, try 5 to 15 s:
+
+```sql
+ALTER SYSTEM SET autovacuum_naptime = '10s';
+SELECT pg_reload_conf();
+```
+
+The setting is server-wide and takes a reload, not a restart; it cannot be set per database or per table. On a managed service, set it in the server's parameter settings. More frequent vacuums cost I/O. Neither the effect on claim latency nor the extra I/O has been measured.
+
+After a large backlog the table keeps its size, because `vacuum_truncate` is off. PostgreSQL also skips cleaning the indexes when fewer than 2% of the table's pages hold dead rows, so run `VACUUM (INDEX_CLEANUP ON) outbox.outbox_messages;` (`outbox.outbox_message_state` under Split) once to clean them.
+
 ## 3. Pending work by lane
 
 ```sql

@@ -1,4 +1,4 @@
-# Outbox performance: handover and next experiments, 2026-12-23
+# Outbox performance: next experiments, 2026-12-23
 
 **Start here.** This is the operator and implementation guide for
 `feature/performance-improvements-2026-12-22`. The branch contains benchmark code, tests,
@@ -14,13 +14,13 @@ library change, the EF unit-of-work change of `31d6e705` (no automatic savepoint
 
 | Priority | Who / where | Next action | Deliverable or stop condition |
 |---|---|---|---|
-| 0 | Owner | Define the latency clock, retention requirement and typical production transaction | Written workload and success criteria before changing settings |
+| 0 | Owner | Define the latency clock, retention requirement and typical production transaction | 2026-12-24: the clock runs from the producer's commit to the handler, and the wait before the commit gets a separate limit, not set yet. Retention is not decided. Production is an own Linux server whose disk is still to be measured with `pg_test_fsync` |
 | 1 | Developer, this branch | Check the evidence offline; run the Release smoke checks on disposable services | 4 timeline tests, 10 producer stage tests, 9 harness tests; no missing effects, duplicate business writes or false passes |
 | 2 | Built and measured as E25 on the local branch `perf/inbox-purge-cursor` (`9438d9df`). Two of its rules failed, so the owner decides about adoption | Was: extend the **row cursor** to an aged, partly expired inbox with concurrent work | Correctness first, then pass time, buffer visits and impact on live traffic; see §6 |
 | 3 | Operator, this branch | Repeat the grouped SQL pilot with 60 s offer windows | Eight reports per session. A second independent session is needed for a timing decision; see §5 |
 | 4 | Operator, this branch | The instrumentation is built: `--producer-diagnostics 1`. Run `producer-stages.sh` for 60 s per run on a disk host | Attribute completion deficits, not just individual slow calls; see §7 |
 | 5 | Developer, recovery fixture | Measure outage recovery through the last consumer commit | No success on faster outbox drain alone; see §8 |
-| Separate queue | Operator, `perf/resume-2026-12-22` | Run C, then B, on a quiet host. Leave A parked | Pinned harness revision and its own decision rules; see §9 |
+| Separate queue | Operator, `perf/resume-2026-12-22` | Run C on a quiet host; the owner dropped B on 2026-12-24. Leave A parked | Pinned harness revision and its own decision rules; see §9 |
 
 Do not overlap work on a measurement host. Pick **one** sequence at a time. If the owner wants the
 previously registered measurements first, use §9 before starting §5 or §6. No run in this branch
@@ -28,14 +28,17 @@ replaces the existing dispatcher gate or changes its threshold.
 
 ### Questions to settle before the next decision run
 
-1. Does 100 ms begin at the scheduled offer, or after the producer sees commit return? End at handler
+1. **Decided 2026-12-24:** from the producer's commit to the handler; the wait before the commit gets a separate limit,
+   not set yet. Does 100 ms begin at the scheduled offer, or after the producer sees commit return? End at handler
    entry, business commit, or settlement? Record **both** scheduled-to-business-commit and
    scheduled-to-settlement, even when the product target starts later. Give producer waiting its own
    budget if excluded. Never call a dropped offer a fast response.
 2. How many producer transactions actually run concurrently? How many events and business rows per
    transaction? What sizes, payload formats, broker, disk, and shared PostgreSQL traffic are normal?
-3. How long do replay protection and processed messages have to survive? What outage length and
-   recovery time must the system tolerate? Do not shorten deduplication retention to make cleanup faster.
+   **2026-12-24:** production is an own Linux server; its disk is still to be measured with `pg_test_fsync`.
+3. **Retention not decided yet (2026-12-24).** How long do replay protection and processed messages
+   have to survive? What outage length and recovery time must the system tolerate? Do not shorten
+   deduplication retention to make cleanup faster.
 4. Can a business operation safely be retried if the client loses the commit response? Until that
    is demonstrable, do not recommend `CommitWithInsert` as a general optimization.
 
@@ -55,11 +58,11 @@ replaces the existing dispatcher gate or changes its threshold.
 
 | Revision | Purpose |
 |---|---|
-| `3777217` | Base for this work. Not the latest `main` at handover. |
+| `3777217` | Base for this work. Not the latest `main` on 2026-12-23. |
 | `f117e8f` | EF pilots, inbox controls, grouped SQL, dequeue timestamps and replay/rollback checks |
 | `84b3d23` | Tail reconstruction, queue and burst analysis, unit tests |
 | `7cd3df9` | E24 purge experiment, pilot evidence and measured results |
-| `bd20ce81` | `main` at handover; already includes #62 EF measurements and #63 lock-wait work |
+| `bd20ce81` | `main` on 2026-12-23; already includes #62 EF measurements and #63 lock-wait work |
 | `31d6e705` | Separate `perf/resume-2026-12-22` branch; extended EF runner, unit-of-work change, E20–E23, previous plan |
 | `35f24c48` | Merge of `92968cfe` into `31d6e705` on `perf/producer-stages-2026-12-23` |
 
@@ -379,7 +382,7 @@ Compare factories within handler, round, rate and batch size. Empty handlers sti
 marker. Raw SQL must use the inbox transaction. Allocation is whole process per admitted message;
 it is not the allocation of the factory alone. Do not remove payload validation from only one arm.
 
-### Registered runs at the pinned revision: C then B, not A
+### Registered run at the pinned revision: C (B dropped, A parked)
 
 Use the [pinned plan at 31d6e705](https://github.com/tamasprincz97-dot/Outbox/blob/31d6e7057087bd48a974d9400466d38f7dad3a4b/docs/performance/performance-plan-2026-12-22.md#runs-for-a-quiet-host)
 for the authoritative commands and rules. `origin/feature/performance-improvements-2026-12-22` has an older
@@ -418,8 +421,9 @@ half p99s too. Pooling is still an application choice: reuse must be safe and al
 that must be atomic with the marker must share the inbox transaction. See the
 [pooled context requirements](options.md#pooled-ef-inbox-context).
 
-**B, about 35 minutes.** Only after C. In PowerShell 7.2+ from the other checkout, after ensuring
-its Compose services can be managed without disturbing any other session:
+**B, about 35 minutes.** Dropped by the owner on 2026-12-24; `ClaimWithSave` stays as an option.
+Was: only after C. In PowerShell 7.2+ from the other checkout, after ensuring its Compose services
+can be managed without disturbing any other session:
 
 ```powershell
 $env:DOTNET_gcServer = '1'
@@ -429,7 +433,8 @@ $env:DOTNET_gcServer = '1'
 Preserve the registered one-sided Fisher exact test on screen passes (`p < 0.05` in favor of
 `ClaimWithSave`). Do not use a nicer median instead. **A remains parked**: the modeled producer
 effect is too small for that test. Idea 23 changes SQL at a fixed group limit; it does not revive A.
-The 1,500/s dispatcher readiness and `DispatchCheck` rule remains separate until the owner changes it.
+The 1,500/s dispatcher readiness and `DispatchCheck` rule remains separate until the owner changes it. On 2026-12-24
+the owner kept it.
 
 ## 10. Integration, regression checks and handoff
 

@@ -55,7 +55,8 @@ coordinates commit and dispose, and the EF Core writer shares it.
 - An exception from `CommitAsync` caused by cancellation, a timeout or a lost connection does not prove a rollback,
   because `COMMIT` may already have reached the server. With `commitWithInsert` this window covers the whole insert, so
   use it only where a retry by the caller is idempotent. See [Options](../../../../Princz.Outbox/Outbox/Options/EGM.md).
-  [NpgsqlArrayOutboxUnitOfWork.cs:CommitWithInsert]
+  The check is the caller's: docs/guide.md, "Retrying with the Npgsql writer".
+  [NpgsqlArrayOutboxUnitOfWork.cs:CommitWithInsert] [Princz.Outbox.Test/TestCases/NpgsqlRetryTests.cs:BusinessKey_SavesOnce]
 - A dispose that arrives during a commit waits for the commit to end, because the commit still uses the payloads. Only the
   first dispose releases resources. [OutboxWriterLifetime.cs:BeginDisposeAsync]
 - Only commit and dispose are coordinated. `AddOutboxMessage` has no lock, so one unit must not be filled from several

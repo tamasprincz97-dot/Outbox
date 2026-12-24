@@ -22,7 +22,8 @@ rule below is met.
 - **The default compression of PostgreSQL is a producer cost that had not been measured.** For 8 KB JSON the outbox insert takes
   85 µs per row with `pglz` and 32 µs with `lz4`. The harness sends random text, which does not compress, so no
   end-to-end run could show it.
-- **Of the seven items, two need nothing more, two are of low value, and one waits for a decision about its gate.**
+- **Of the seven items, three need nothing more, two are of low value, one waits for run C, and one for its registered
+  gate, which the owner kept on 2026-12-24.**
 
 ## Changed on this branch
 
@@ -42,11 +43,11 @@ rule below is met.
 |---:|---:|---|---|---|
 | 1 | 7 | Npgsql inbox batching | Shipped. A claim of 100 ids allocates 4.6 KB, a claim of one id 1.1 KB. The group size hardly matters for the producers on disk. The read buffer was measured on 2026-11-27: 64 KiB allocated less in three of six runs and more in three, so the default stays | Nothing. Run A cannot see the expected effect |
 | 2 | 2 | Pooled against ordinary EF inbox | Allocation is settled: 74,945 to 31,051 B, 58.6% less, with all requested controls. Missing: a rate that both factories sustain | Run C |
-| 3 | 3 | Dispatch and concurrency on disk | Open. The defaults will probably stay (below) | A decision on the registered gate; run B |
+| 3 | 3 | Dispatch and concurrency on disk | Open. The defaults will probably stay (below). Run B dropped on 2026-12-24 | The registered gate, which the owner kept on 2026-12-24 |
 | 4 | 1 | EF Core save interceptor | Answered in #62 and #63: the correctness fix costs an ordinary save nothing. The gaps, the unit of work and unpooled producer contexts, are measured now | Nothing |
 | 5 | 4 | AMQP 1.0 encoding buffer | The array belongs to AMQPNetLite. RabbitMQ.AMQP.Client has no hook for it, and a buffer manager alone makes it worse, because the client never returns the buffer. At most 8.4 KB of the 8.6 KB could go | An upstream change; a decision whether to propose one |
 | 6 | 5 | Kafka inbox pool misses | The cause is fan-out from one thread, not Kafka. At most 680 B per delivery, so the sampled 737 to 752 B was too high | A 1-minute probe, only if someone needs the bytes |
-| 7 | 6 | JetStream trace with aligned windows | The mismatch came from an external script, and that run dropped 40,600 of 200,000 offers. The dispatch path is 7.7% of the sampled bytes, the receive side 88.8%, and no library decision waits for the split | Recommendation: drop it. A new trace must offer less than 2,000/s |
+| 7 | 6 | JetStream trace with aligned windows | The mismatch came from an external script, and that run dropped 40,600 of 200,000 offers. The dispatch path is 7.7% of the sampled bytes, the receive side 88.8%, and no library decision waits for the split | Nothing: dropped by the owner on 2026-12-24 |
 
 **Why item 3 is unlikely to change a default.** A second dispatcher batch acts when a claim comes back full (100 rows)
 or when a wake has waited 50 ms, and `ClaimWithSave` acts only from the second full claim in a row. In the recorded
@@ -56,10 +57,10 @@ ms). There is one lead the other way: a single short run at 3,000/s had 29 ms p9
 one. The dispatcher makes 2 to 14% of the commits that write WAL, so neither option can relieve the disk much.
 
 The gate for the default of two batches is registered: Readiness, pilot and `DispatchCheck` at 1,500/s
-([rules](quiet-session-wsl-2026-12-07.md#12-next-measurements)). It stays in force until the owner replaces it. The
-recommendation is to replace it, because at 1,500/s the two settings almost never behave differently, so the gate
-mostly measures the disk's noise. If it is replaced, keep the default of one batch and decide what to do with PR 36.
-Its branch `origin/bench/wsl-followup` holds the only remote copy of commit `ef0675ea`, so do not delete it.
+([rules](quiet-session-wsl-2026-12-07.md#12-next-measurements)). It stays in force until the owner replaces it; on
+2026-12-24 the owner decided to keep it. The recommendation was to replace it, because at 1,500/s the two settings
+almost never behave differently, so the gate mostly measures the disk's noise. If it is replaced, keep the default of one
+batch and decide what to do with PR 36. Its branch `origin/bench/wsl-followup` holds the only remote copy of commit `ef0675ea`, so do not delete it.
 
 ## Runs for a quiet host
 
@@ -99,6 +100,8 @@ The control against `cap16` is the comparison of cap 4 and cap 16 at a fixed wor
 - The payload arm does not test `lz4`, because both of its sides use the same method (`lz4` since 2026-12-24, `pglz` before).
 
 ### Run B: `ClaimWithSave`, as registered on 2026-12-07 (about 35 minutes)
+
+**Dropped** by the owner on 2026-12-24. `ClaimWithSave` stays as an option. The description is kept for the record.
 
 ```powershell
 $env:DOTNET_gcServer = '1'   # production uses Server GC
