@@ -16,8 +16,10 @@ internal sealed class PausableTcpProxy : IAsyncDisposable
     private readonly int _port;
     private readonly Lock _gate = new();
     private readonly List<Task> _running = [];
+    private readonly List<TcpClient> _clients = [];
     private volatile TaskCompletionSource? _paused;
     private long _serverBytesLeft = long.MaxValue;
+    private long _refuseUntil;
 
     private PausableTcpProxy(string host, int port) => (_host, _port) = (host, port);
 
@@ -49,6 +51,18 @@ internal sealed class PausableTcpProxy : IAsyncDisposable
     /// counted position instead of a timed one.</summary>
     public void CutServerAfter(long bytes) => Interlocked.Exchange(ref _serverBytesLeft, bytes);
 
+    /// <summary>Closes the connections open now, as a lost network would. New ones are closed at once for
+    /// <paramref name="refuseFor"/>, as while a server restarts, and accepted again after it.</summary>
+    public void Cut(TimeSpan refuseFor = default)
+    {
+        Interlocked.Exchange(ref _refuseUntil, Environment.TickCount64 + (long)refuseFor.TotalMilliseconds);
+        lock (_gate)
+        {
+            foreach (var client in _clients) client.Dispose();
+            _clients.Clear();
+        }
+    }
+
     private void Track(Task task)
     {
         lock (_gate) _running.Add(task);
@@ -61,6 +75,13 @@ internal sealed class PausableTcpProxy : IAsyncDisposable
             while (true)
             {
                 var client = await _listener.AcceptTcpClientAsync(_stop.Token);
+                if (Environment.TickCount64 < Interlocked.Read(ref _refuseUntil))
+                {
+                    client.Dispose();
+                    continue;
+                }
+
+                lock (_gate) _clients.Add(client);
                 Track(ServeAsync(client));
             }
         }

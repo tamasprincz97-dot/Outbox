@@ -21,6 +21,8 @@ ownership details are in [options.md](options.md).
 
 ## 1. Improve the measurement baseline
 
+Status 2026-12-24: production will be the owner's own Linux server; its disk is still to be measured with `pg_test_fsync`.
+
 The current harness waits for each transaction group to be dispatched and received before starting the next. Keep that useful configuration comparison, and add a separate producer with a controlled arrival rate. Measure below capacity, near saturation, overload, and backlog drain after load stops. Include sparse traffic as well as continuously full batches.
 
 Run long enough to observe multiple checkpoints, cleanup passes and autovacuum cycles; start with at least an hour and extend until the database reaches a repeatable steady state. Exercise a large processed history (with `MarkProcessed`), retries and dead letters. Do not extrapolate a short peak rate to messages per day.
@@ -68,6 +70,8 @@ Profile cold and warm database reads separately: TOAST access/decompression, byt
 The `SharedArrayPool` retention finding of [copy-commandpool-comparison-2026-11-04.md](copy-commandpool-comparison-2026-11-04.md) came from the lease-era store; the store now keeps one slab per batch (`OutboxMessageBatch.cs`). Whether it is closed is owner decision O11.
 
 ## 6. Tune PostgreSQL maintenance before changing the schema
+
+Status 2026-12-24: the retention that production needs is not decided yet.
 
 Use sustained load to evaluate per-table autovacuum/analyze thresholds, fillfactor, cleanup batch size/frequency and their effects on WAL, HOT updates, visibility, index reuse and foreground latency. Correlate settings with plans, dead tuples, checkpoint pressure and pool waits; do not copy an article's fixed row thresholds into production. Fillfactor helps only rows the save updates ([storage-layouts.md](../storage-layouts.md); measurement plan A6).
 
@@ -134,3 +138,5 @@ Decided and not carried over: K1 (owner decision O5), K2 (keep ULID, decided 202
 ## Acceptance rule
 
 Before each experiment, choose a representative workload, the latency/recovery objective, and a memory/connection budget. Adopt a change only when repeated comparisons show a useful improvement outside normal variation and it meets those constraints with the delivery contract intact. Include failure/recovery evidence where the design changes ownership or coordination. Keep the smallest successful change and retain raw measurements outside source control.
+
+Status 2026-12-24: the latency objective is p99 under 100 ms from the producer's commit to the handler at 3,000 events/s. The wait before the commit gets a separate limit, which is not set yet.

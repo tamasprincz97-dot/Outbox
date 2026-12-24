@@ -113,7 +113,8 @@ on a `DbContextOptionsBuilder` attaches the interceptor. A context built
 without the interceptor drops its pending messages silently, so give every factory of an outbox context the same call.
 If another interceptor generates domain events, [register it before `UseOutbox`](#ef-core-save-rules).
 
-The interceptor works under a retrying execution strategy too; see [Retrying with EF Core](#retrying-with-ef-core).
+The interceptor works under a retrying execution strategy too; see [Retrying with EF Core](#retrying-with-ef-core). For the
+Npgsql writer, see [Retrying with the Npgsql writer](#retrying-with-the-npgsql-writer).
 
 With the Npgsql writer, enlist business commands on `INpgsqlOutboxUnitOfWork.Connection` and `.Transaction`; that ties
 the business code to Npgsql. The EF interceptor allocates one exact `byte[]` per message, so payloads near or above 85 KB
@@ -313,6 +314,143 @@ attempt writes the same rows. The unit owns its context and transaction and disp
 `ExecuteInTransactionAsync`, EF Core puts a savepoint around `SaveChangesAsync`, which costs two more round trips; a
 failed save ends the attempt there, so set `db.Database.AutoSavepointsEnabled = false` after you create the context.
 The unit of work turns them off for its own save.
+
+### Retrying with the Npgsql writer
+
+With `INpgsqlOutboxUnitOfWork` the retry loop is yours. Fix the business ids and the event's id before the first attempt,
+run the business SQL on `unit.Connection` and `unit.Transaction`, and after a lost connection find out how the attempt
+ended, on a new connection, before you repeat it. Wait between attempts, since a restart or a failover takes a while.
+An exception from either recipe below means the outcome is unknown: call it again with the same ids, never with new
+ones. With `OutboxOptions.CommitWithInsert` the insert and `COMMIT` travel together, so the server can still be waiting
+for a lock when the caller has lost the connection, and commit afterwards. A check made in that moment finds no row yet,
+or `in progress` from `pg_xact_status`. Neither means "not saved".
+
+**Which check.**
+
+- **A unique business key** fits every completion mode, with or without `CommitWithInsert`, and costs no round trip:
+  insert the order with `ON CONFLICT DO NOTHING` in the same transaction and skip the event when no row was inserted.
+  While the first attempt still runs, the insert waits for it (up to the command timeout), then inserts nothing if it
+  committed, or the row if it was rolled back. Prefer it with `CommitWithInsert`.
+- **The transaction status**, when the business write has no such key, for example a stock decrement: read
+  `pg_current_xact_id()` in the transaction and ask `pg_xact_status` after a failure. Ask again while it says
+  `in progress`, for a bounded time. NULL means unknown, not failed. A `SELECT` of its own costs one more round trip,
+  which cancels the gain of `CommitWithInsert`, so the recipe reads the id with `RETURNING` in the business statement.
+- **The event's own row**, the first check of [Retrying with EF Core](#retrying-with-ef-core), is not enough with
+  `CommitWithInsert`: a row that is missing now can still commit. Under `DeleteMessage` and `DeleteInline` it can also
+  be gone because it was already published.
+
+The business key:
+
+```csharp
+// Fixed before the first attempt, so that every attempt writes the same order and the same event.
+var orderId = Guid.CreateVersion7();
+var messageId = OutboxMessageIds.New();
+await PlaceOrderAsync(provider, orderId, customer, messageId, ct);
+
+static async Task PlaceOrderAsync(IOutboxUnitOfWorkProvider provider, Guid orderId, string customer,
+    Guid messageId, CancellationToken ct)
+{
+    for (var attempt = 1; ; attempt++)
+    {
+        try
+        {
+            await using var unit = (INpgsqlOutboxUnitOfWork)await provider.CreateUnitOfWorkAsync(ct);
+            await using var insert = new NpgsqlCommand(
+                "INSERT INTO orders (id, customer) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING",
+                unit.Connection, unit.Transaction);
+            insert.Parameters.AddWithValue(orderId);
+            insert.Parameters.AddWithValue(customer);
+            // No row: an earlier attempt saved the order and its event. While that attempt still runs, the insert
+            // waits for it.
+            if (await insert.ExecuteNonQueryAsync(ct) == 0)
+                return;
+            unit.AddOutboxMessage(new OrderPlaced { OutboxMessageId = messageId, OrderId = orderId });
+            await unit.CommitAsync(ct);
+            return;
+        }
+        catch (NpgsqlException e) when (e.IsTransient && attempt < 3)
+        {
+            // A restart or a failover takes a while; the next attempt is the check.
+            await Task.Delay(TimeSpan.FromSeconds(attempt), ct);
+        }
+    }
+}
+```
+
+The transaction status:
+
+```csharp
+static async Task TakeFromStockAsync(NpgsqlDataSource dataSource, IOutboxUnitOfWorkProvider provider,
+    string product, int quantity, Guid messageId, CancellationToken ct)
+{
+    for (var attempt = 1; ; attempt++)
+    {
+        string? transactionId = null;
+        try
+        {
+            await using var unit = (INpgsqlOutboxUnitOfWork)await provider.CreateUnitOfWorkAsync(ct);
+            // RETURNING reads the transaction id in the business statement's round trip.
+            await using var take = new NpgsqlCommand(
+                "UPDATE stock SET quantity = quantity - $2 WHERE product = $1 RETURNING pg_current_xact_id()::text",
+                unit.Connection, unit.Transaction);
+            take.Parameters.AddWithValue(product);
+            take.Parameters.AddWithValue(quantity);
+            // No row: nothing was taken, so no event either.
+            transactionId = (string?)await take.ExecuteScalarAsync(ct)
+                ?? throw new InvalidOperationException($"No stock row for {product}.");
+            unit.AddOutboxMessage(new StockTaken { OutboxMessageId = messageId, Product = product, Quantity = quantity });
+            await unit.CommitAsync(ct);
+            return;
+        }
+        catch (NpgsqlException e) when (e.IsTransient)
+        {
+            // Asked after the last attempt too: its COMMIT may have reached the server.
+            if (await CommittedAsync(dataSource, transactionId, ct))
+                return;
+            if (attempt == 3)
+                throw;
+            await Task.Delay(TimeSpan.FromSeconds(attempt), ct);
+        }
+    }
+}
+
+static async Task<bool> CommittedAsync(NpgsqlDataSource dataSource, string? transactionId, CancellationToken ct)
+{
+    if (transactionId is null)
+        return false; // The attempt failed before it read the id, so before its COMMIT was sent.
+    for (var check = 0; check < 100; check++)
+    {
+        try
+        {
+            await using var status = dataSource.CreateCommand("SELECT pg_xact_status($1::xid8)");
+            status.Parameters.AddWithValue(transactionId);
+            switch (await status.ExecuteScalarAsync(ct) as string)
+            {
+                case "committed":
+                    return true;
+                case "aborted":
+                    return false;
+                case null:
+                    throw new InvalidOperationException($"The outcome of transaction {transactionId} is unknown.");
+            }
+            // "in progress": with CommitWithInsert the server can still be running it, waiting for a lock.
+        }
+        catch (NpgsqlException e) when (e.IsTransient)
+        {
+            // The server cannot be reached yet: ask again.
+        }
+        await Task.Delay(100, ct);
+    }
+    throw new TimeoutException($"The outcome of transaction {transactionId} was still unknown after 10 s.");
+}
+```
+
+`NpgsqlRetryTests` runs both recipes in both layouts, with `CommitWithInsert` and the Array and Batch writers. A proxy
+cuts the first connection while its insert waits for a table lock; the first transaction then commits or is rolled
+back. Every case ends with one order, or one stock decrement, and one event, also when the proxy then refuses new
+connections for 500 ms. A product without a stock row throws and stores no event. Without the check, the second attempt
+took the stock again, and only the event's reused id stopped it: the caller got a duplicate key error (23505) although
+the first attempt had saved everything.
 
 ### EF Core save rules
 
