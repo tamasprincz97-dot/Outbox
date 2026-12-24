@@ -7,11 +7,9 @@ serves the Array writer mode: it collects one value list per column and sends a 
 `INSERT ... SELECT FROM unnest(...)`. `NpgsqlBatchWriteBuffer` serves the Batch writer mode: it keeps one prepared insert
 command per message inside one `NpgsqlBatch`. The Copy writer mode uses neither.
 
-Each provider owns one pool of each buffer. The EF Core unit of work also writes through the Array buffer, from one pool per
-layout for each context type. A buffer follows the cycle rent, fill, `Bind`, (the caller prepares and executes),
-`TryReset`, return. The Batch buffer only builds commands and attaches them to a connection; the units of work in the
-parent directory do its database calls. The Array buffer's `InsertAsync` binds, prepares and executes its insert for both
-of its units of work. The SQL text comes from `OutboxLayoutSql` in the Storage directory, so the same
+Each provider owns one pool of each buffer. A buffer follows the cycle rent, fill, `Bind`, (the caller prepares and
+executes), `TryReset`, return. The buffers only build commands and attach them to a connection; the units of work in the
+parent directory do the database calls. The SQL text comes from `OutboxLayoutSql` in the Storage directory, so the same
 buffer code serves both table layouts.
 
 ## Interface
@@ -19,13 +17,7 @@ buffer code serves both table layouts.
 Both types are internal. This directory declares no public type.
 
 - `NpgsqlArrayWriteBuffer(OutboxLayoutSql sql)` holds the Array writer's value lists, payload buffer and insert commands.
-  `NpgsqlArrayOutboxUnitOfWork` holds one for its whole life; `EFCoreOutboxUnitOfWork` rents one at its first message and
-  returns it on disposal. [NpgsqlArrayWriteBuffer.cs:NpgsqlArrayWriteBuffer]
-- `Add<T>(message, id, serializers)` serializes the message into `Payload` and records its row. A serializer or type lookup
-  that throws records no row; the bytes it wrote stay unreferenced until the reset. [NpgsqlArrayWriteBuffer.cs:Add]
-- `InsertAsync(connection, transaction, end, commandTimeout, ct)` binds the insert to `Payload`, prepares it on the
-  connection and executes it. A non-null `commandTimeout` is set on the pooled command first.
-  [NpgsqlArrayWriteBuffer.cs:InsertAsync]
+  `NpgsqlArrayOutboxUnitOfWork` holds one for its whole life. [NpgsqlArrayWriteBuffer.cs:NpgsqlArrayWriteBuffer]
 - `Payload` is the `PoolingArrayBufferWriter<byte>` that the unit of work serializes into directly.
   [NpgsqlArrayWriteBuffer.cs:Payload]
 - `Add(id, typeId, offset, length, encoding, format, traceParent, correlationId)` records one row. The payload is stored
@@ -90,9 +82,8 @@ Both types are internal. This directory declares no public type.
 
 - The Array payload buffer rents from `ArrayPool<byte>.Shared`, and returns its array on `TryReset` and `Dispose`.
   [NpgsqlArrayWriteBuffer.cs:ArrayPool]
-- `Bind` sets the connection and the transaction on a pooled command or batch. Only the Array buffer's `InsertAsync`
-  performs I/O: a prepare on a connection that lacks the statement, and the insert. Neither class starts tasks, takes
-  locks, logs or emits metrics. [NpgsqlBatchWriteBuffer.cs:Bind] [NpgsqlArrayWriteBuffer.cs:InsertAsync]
+- `Bind` sets the connection and the transaction on a pooled command or batch. Neither class performs I/O, starts tasks,
+  takes locks, logs or emits metrics. [NpgsqlBatchWriteBuffer.cs:Bind]
 - When the caller executes the bound command, it inserts into `outbox.outbox_messages`, or into
   `outbox.outbox_message_records` and `outbox.outbox_message_state` under the Split layout.
   [Princz.Outbox.Persistence.Npgsql/Outbox/Storage/OutboxStorageLayout.cs:InsertUnnest]

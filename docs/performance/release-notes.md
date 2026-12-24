@@ -2,19 +2,34 @@
 
 Changes after the `v0.1.1` tag (`aadb59a`).
 
-- Changed (EF Core unit of work, behaviour): `EFCoreOutboxUnitOfWork` writes its outbox rows with the Npgsql array insert instead
-  of tracked entities. Per commit, with 150-byte events and one business row on a pooled context, it allocates about 11 KB at 1
-  to 100 messages, against 21 KB at 1, 115 KB at 10 and 1.08 MB at 100 before
-  ([script](../../benchmarks/Experiments/e26-ef-unit)). No timing is claimed. Tests: `OutboxWriterPerformanceContractTests`.
-  - `CommitAsync` inserts the outbox rows, saves the context, then commits. With both business changes and messages that is three
-    round trips instead of two; with messages only it stays at two.
-  - The messages are no longer in the change tracker or in `OutboxMessages.Local`, and a `SaveChanges` during the unit does not
-    write them. A message added to the unit is sent if the unit commits, also after a rollback to a savepoint or
-    `ChangeTracker.Clear()`. To drop it, dispose the unit without a commit.
-  - Two messages with the same id fail at the commit, with a unique violation inside `DbUpdateException`, instead of at the second
-    add. The exception's `Entries` list is empty, and EF command interceptors and logging do not see the insert.
-  - The context's data source must not use multiplexing, because the insert is prepared explicitly, and the unit's transaction must
-    expose its `NpgsqlTransaction`, as EF's own do.
+- Added (EF Core): `UseCommitWithInsert()` on `DbContextOptionsBuilder`, off unless called. A `SaveChanges` that only inserts
+  and runs without a transaction sends its batch without `BEGIN` and `COMMIT`: one round trip instead of two, still atomic
+  because PostgreSQL runs the batch as one implicit transaction. p50 per commit with one business row and 1 to 5 events of
+  150 B: 1.41-1.52 ms without, 1.15-1.24 ms with; with 1 ms added per round trip 3.91-4.01 ms and 2.42-2.50 ms; 8 KB events
+  1.59 and 1.95 ms without, 1.31 and 1.65 ms with (shared WSL2 host, loopback, 6 alternating rounds, faster in all six).
+  Updates, deletes, several batches, explicit, ambient and `Always` transactions and retrying strategies keep EF's
+  transaction. An error raised after the batch ran (a row a trigger dropped, a command interceptor that throws) fails the
+  save with its rows committed, and a lost connection leaves the outcome unknown; check what was stored before saving
+  again on the same context. It relies on provider-internal Npgsql types. Tests: `EFCoreCommitWithInsertTests`. See README.md,
+  "EF Core: UseCommitWithInsert".
+- Changed (schema, databases created or upgraded with this version): the payload column (`outbox.outbox_messages.content`,
+  or `outbox.outbox_message_records.content` under Split) uses `lz4` TOAST compression instead of the server default, `pglz`.
+  New databases get it through `OutboxSchema.PostCreateSql`, and existing ones through the new migrations
+  `OutboxPayloadCompression` and `OutboxSplitPayloadCompression` or by running `outbox.sql` / `outbox-split.sql` again. It
+  affects only rows written afterwards; stored rows keep their bytes, and rows below about 2 KB are not compressed at all.
+  Measured with 8 KB JSON (E20): insert 84.6 µs per row with `pglz` and 32.0 µs with `lz4`, WAL 3,987 and 4,114 B per row,
+  dispatcher read 17.2 and 11.7 µs per row. The statement takes `ACCESS EXCLUSIVE` locks, on a partitioned table also on
+  each partition while the parent stays locked, and waits behind open transactions at most 5 s in all, or the caller's
+  shorter `lock_timeout` (for that statement only, restored afterwards); then the migration fails with 55P03, is not
+  recorded, changes nothing, and the next deployment runs it again. The 5 s apply to one attempt: `EnableRetryOnFailure()`
+  treats 55P03 as transient, so with its defaults a blocked upgrade tries 7 times and fails after about 92 s, stalling
+  writers for up to 5 s each time; run this migration without a retrying strategy, or through the script. Reverting the
+  migration has the same limit. A second run takes no lock. Partitioned
+  tables get it on the parent and every existing partition, and later partitions copy it. On a server built without lz4 the
+  column keeps the default. An application with its own `DbContext` adds one migration that runs
+  `OutboxSchema.PayloadCompressionSql(layout)`. Benchmark results from databases created before and after this change differ
+  in this setting. Tests: `OutboxPhysicalSchemaTests`; the scripts also ran once on `postgres:14-alpine` and
+  `postgres:18-alpine`. The fallback for a server without lz4 is not tested.
 - Changed (allocations): fewer bytes on five paths. All figures are allocated bytes from deterministic test programs; no timing is
   claimed. Tests: `PublisherBoxAllocationTests`, `InboxProcessingTests`, `NpgsqlBatchWriteBufferTests`, `OutboxDispatcherAllocationTests`.
   - The MassTransit and Wolverine publishers take the state of a suspended publish from the library's process-wide pool: up to
@@ -48,6 +63,11 @@ Changes after the `v0.1.1` tag (`aadb59a`).
   inside the unit's own save has no savepoint either, so when it fails on the database, the unit's commit fails too, even if
   the interceptor swallows the error. See
   [the measurement](ef-2026-12-22.md#unit-of-work-commit). Tests: `OutboxWriterPerformanceContractTests`.
+- Changed (retention): the inbox purge walks `processed_on_utc` in order, and each batch starts at the largest time the
+  batch before it deleted. Before, every batch started from the beginning and walked over the index entries of the rows
+  already deleted, until a vacuum removed them. One behaviour difference: an expired row that another session had locked, or
+  that commits behind the position, now waits for the next cleanup pass, even if its lock is released during this pass.
+  Defaults and the public API are the same. See [the measurement](inbox-purge-2026-12-23.md). Tests: `RetentionTests`.
 - Changed (inbox): a claim with a lock-wait timeout takes one round trip instead of up to four. The limit, the insert and
   the restore of `lock_timeout` run as one batch, and the claim no longer reads the `pg_settings` view. Measured on one WSL
   host over loopback: p50 1,754 to 497 µs and 5,524 to 1,236 B per claim. Claims without a timeout run the same code

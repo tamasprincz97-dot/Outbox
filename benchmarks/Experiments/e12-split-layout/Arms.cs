@@ -61,8 +61,10 @@ internal static class Arms
     // ---- REVISION 6 item 8.
     // S-DS, S-DS-P and the -gen arms went with the library's DeleteState mode and GenericPlans switch.
     public static readonly Arm SUF = new("S-UF", Sp, U, [OutboxSchema.ChurnFillFactorSql(Sp, 70)]);
-    public static readonly Arm L1ULz4 = new("L1-U-lz4", S1, U, [$"ALTER TABLE {L1} ALTER COLUMN content SET COMPRESSION lz4"]);
-    public static readonly Arm SULz4 = new("S-U-lz4", Sp, U, [$"ALTER TABLE {Records} ALTER COLUMN content SET COMPRESSION lz4"]);
+    // The templates come from MigrateAsync, which puts content on lz4 since 2026-12-24, so L1-U and S-U are the lz4 side
+    // and these arms the pglz side (the L1-U-lz4 and S-U-lz4 arms before compared lz4 with a pglz baseline).
+    public static readonly Arm L1UPglz = new("L1-U-pglz", S1, U, [$"ALTER TABLE {L1} ALTER COLUMN content SET COMPRESSION pglz"]);
+    public static readonly Arm SUPglz = new("S-U-pglz", Sp, U, [$"ALTER TABLE {Records} ALTER COLUMN content SET COMPRESSION pglz"]);
 
     // ---- REVISION 5 N11: vacuum_index_cleanup = on on the churn table (default AUTO).
     public static readonly Arm L1UIc = new("L1-U-IC", S1, U, [$"ALTER TABLE {L1} SET (vacuum_index_cleanup = on)"]);
@@ -87,7 +89,7 @@ internal static class Arms
     public static readonly Arm L1LP = new("L1-LP", S1, U, [], ListPartitioned: true);
 
     public static readonly Arm[] All =
-        [L1U, L1UF, L1UF60, L1UF70, L1D, SU, SD, L1T, SUE, SUF, L1ULz4, SULz4, L1UIc, SUIc, L1UP, SUP, L1DP, SDP, L1UP25, SUP25, L1UP38, SUP38,
+        [L1U, L1UF, L1UF60, L1UF70, L1D, SU, SD, L1T, SUE, SUF, L1UPglz, SUPglz, L1UIc, SUIc, L1UP, SUP, L1DP, SDP, L1UP25, SUP25, L1UP38, SUP38,
          L1UPDl, SUPDl, L1UDl, SUDl, L1LP];
 
     public static readonly string[] AllPayloads = ["256", "1k", "4kj", "16kj", "64k", "M"];
@@ -115,7 +117,7 @@ internal static class Arms
         foreach (var rate in full ? new[] { 0.05, 0.20 } : [0.05])
             foreach (var arm in new[] { L1U, SU }) Add(arm, full ? ["1k", "M"] : ["M"], rate);
         Add(SUF, full ? sizes : ["M"]);
-        foreach (var arm in new[] { L1ULz4, SULz4 }) Add(arm, full ? ["4kj", "16kj", "M"] : ["4kj", "M"]);
+        foreach (var arm in new[] { L1UPglz, SUPglz }) Add(arm, full ? ["4kj", "16kj", "M"] : ["4kj", "M"]);
         // N11 soak arm (also run long on the diagnostics image with --soak).
         foreach (var arm in new[] { L1UIc, SUIc }) Add(arm, ["M"]);
         // REVISION 4 4.12.

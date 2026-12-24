@@ -193,6 +193,177 @@ public abstract class RetentionTests(LayoutDatabases databases, OutboxStorageLay
         var remaining = await assertContext.InboxMessages.CountAsync();
         Assert.Equal(1, remaining);
     }
+
+    private static readonly DateTime InboxCutoff = new(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+
+    /// <summary>25 expired times, one minute apart, oldest first: three batches of <see cref="PurgeInboxAsync"/>.</summary>
+    private static readonly DateTime[] ExpiredTimes = [.. Enumerable.Range(0, 25).Select(i => InboxCutoff.AddMinutes(i - 60))];
+
+    [Fact]
+    public async Task InboxPurge_EqualTimesSpanBatches_DeletesExactlyTheExpiredRows()
+    {
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        var same = InboxCutoff.AddHours(-1);
+        // Newest first, so the table order is not the time order.
+        var ids = await SeedInboxAsync(source,
+        [
+            InboxCutoff.AddMinutes(1), InboxCutoff,
+            .. Enumerable.Range(1, 4).Select(i => InboxCutoff.AddMinutes(-i)),
+            .. Enumerable.Repeat(same, 25),
+            .. Enumerable.Range(1, 3).Select(i => same.AddMinutes(-i)),
+        ]);
+
+        Assert.Equal(32, await PurgeInboxAsync(store));
+        Assert.Equal([ids[1], ids[0]], await InboxIdsAsync(source));
+    }
+
+    [Fact]
+    public async Task InboxPurge_RowCommittedBehindThePosition_WaitsForTheNextPass()
+    {
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        await SeedInboxAsync(source, ExpiredTimes);
+        // 15 rows are left only after the first batch.
+        await CreateInboxDeleteTriggerAsync(source, """
+            IF (SELECT count(*) FROM outbox.inbox_messages) = 15 THEN
+                INSERT INTO outbox.inbox_messages (message_id, consumer_id, processed_on_utc)
+                VALUES (gen_random_uuid(), 1, '2025-12-01Z');
+            END IF;
+            """);
+        try
+        {
+            Assert.Equal(25, await PurgeInboxAsync(store));
+            Assert.Single(await InboxIdsAsync(source));
+            Assert.Equal(1, await PurgeInboxAsync(store));
+            Assert.Empty(await InboxIdsAsync(source));
+        }
+        finally
+        {
+            await DropInboxDeleteTriggerAsync(source);
+        }
+    }
+
+    [Fact]
+    public async Task InboxPurge_OldestRowLocked_DeletesTheOthersWithoutWaiting()
+    {
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        var ids = await SeedInboxAsync(source, ExpiredTimes);
+        await using (var holder = await source.OpenConnectionAsync())
+        await using (var transaction = await holder.BeginTransactionAsync())
+        {
+            await using (var hold = new NpgsqlCommand("SELECT 1 FROM outbox.inbox_messages WHERE message_id = $1 FOR UPDATE", holder, transaction))
+            {
+                hold.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = ids[0] });
+                await hold.ExecuteNonQueryAsync();
+            }
+            Assert.Equal(24, await PurgeInboxAsync(store).WaitAsync(TimeSpan.FromSeconds(10)));
+            Assert.Equal([ids[0]], await InboxIdsAsync(source));
+        }
+
+        Assert.Equal(1, await PurgeInboxAsync(store));
+        Assert.Empty(await InboxIdsAsync(source));
+    }
+
+    [Fact]
+    public async Task InboxPurge_TwoStoresAtOnce_DeleteEveryExpiredRowOnce()
+    {
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var first = PooledStore(source);
+        using var second = PooledStore(source);
+        await SeedInboxAsync(source, Enumerable.Range(0, 1000).Select(i => InboxCutoff.AddSeconds(i / 25 - 60)));
+
+        var counts = await Task.WhenAll(Task.Run(() => PurgeInboxAsync(first)), Task.Run(() => PurgeInboxAsync(second)));
+        // A pass skips the rows the other has locked, so a batch can come back short and end that pass early. Only the total
+        // is guaranteed, after one more pass that runs alone.
+        var rest = await PurgeInboxAsync(first);
+
+        Assert.Equal(1000, counts.Sum() + rest);
+        Assert.Empty(await InboxIdsAsync(source));
+    }
+
+    [Fact]
+    public async Task InboxPurge_CanceledInALaterBatch_KeepsTheFirstBatchAndANewPassDeletesTheRest()
+    {
+        const long key = 20251223;
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        var ids = await SeedInboxAsync(source, ExpiredTimes);
+        // 5 rows are left inside the second batch, which then waits for the test's lock.
+        await CreateInboxDeleteTriggerAsync(source, $"""
+            IF (SELECT count(*) FROM outbox.inbox_messages) = 5 THEN
+                PERFORM pg_advisory_xact_lock({key});
+            END IF;
+            """);
+        try
+        {
+            await using (var holder = await source.OpenConnectionAsync())
+            await using (var transaction = await holder.BeginTransactionAsync())
+            {
+                await using (var hold = new NpgsqlCommand($"SELECT pg_advisory_xact_lock({key})", holder, transaction))
+                    await hold.ExecuteNonQueryAsync();
+                using var cancellation = new CancellationTokenSource();
+                var purge = PurgeInboxAsync(store, cancellation.Token);
+                using (var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10)))
+                {
+                    while (await CountAsync(source, $"pg_locks WHERE locktype = 'advisory' AND objid = {key} AND NOT granted") == 0)
+                        await Task.Delay(20, limit.Token);
+                }
+
+                await cancellation.CancelAsync();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => purge.WaitAsync(TimeSpan.FromSeconds(10)));
+                Assert.Equal(ids[10..], await InboxIdsAsync(source));
+            }
+
+            Assert.Equal(15, await PurgeInboxAsync(store));
+            Assert.Empty(await InboxIdsAsync(source));
+        }
+        finally
+        {
+            await DropInboxDeleteTriggerAsync(source);
+        }
+    }
+
+    /// <summary>One pass in batches of 10; returns the inbox rows deleted.</summary>
+    private static async Task<int> PurgeInboxAsync(NpgsqlPooledOutboxStore store, CancellationToken ct = default) =>
+        (await store.PurgeAsync(InboxCutoff, InboxCutoff, InboxCutoff, batchSize: 10, ct)).Inbox;
+
+    /// <summary>Replaces the inbox rows with one per time, and returns their message ids in the same order.</summary>
+    private static async Task<Guid[]> SeedInboxAsync(NpgsqlDataSource source, IEnumerable<DateTime> times)
+    {
+        var processed = times.ToArray();
+        var ids = Array.ConvertAll(processed, _ => Guid.NewGuid());
+        await ExecuteAsync(source, "TRUNCATE outbox.inbox_messages");
+        await using var command = source.CreateCommand(
+            "INSERT INTO outbox.inbox_messages (message_id, consumer_id, processed_on_utc) SELECT id, 1, t FROM unnest($1, $2) AS u(id, t)");
+        command.Parameters.Add(new NpgsqlParameter<Guid[]> { TypedValue = ids });
+        command.Parameters.Add(new NpgsqlParameter<DateTime[]> { TypedValue = processed });
+        await command.ExecuteNonQueryAsync();
+        return ids;
+    }
+
+    /// <summary>The message ids left in the inbox, oldest first.</summary>
+    private static async Task<Guid[]> InboxIdsAsync(NpgsqlDataSource source)
+    {
+        await using var command = source.CreateCommand("SELECT ARRAY(SELECT message_id FROM outbox.inbox_messages ORDER BY processed_on_utc)");
+        return (Guid[])(await command.ExecuteScalarAsync())!;
+    }
+
+    private static Task CreateInboxDeleteTriggerAsync(NpgsqlDataSource source, string body) => ExecuteAsync(source, $"""
+        CREATE FUNCTION outbox.test_inbox_deleted() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN {body} RETURN NULL; END $$;
+        CREATE TRIGGER test_inbox_deleted AFTER DELETE ON outbox.inbox_messages
+            FOR EACH STATEMENT EXECUTE FUNCTION outbox.test_inbox_deleted();
+        """);
+
+    private static Task DropInboxDeleteTriggerAsync(NpgsqlDataSource source) =>
+        ExecuteAsync(source, "DROP FUNCTION outbox.test_inbox_deleted() CASCADE");
+
+    private static async Task ExecuteAsync(NpgsqlDataSource source, string sql)
+    {
+        await using var command = source.CreateCommand(sql);
+        await command.ExecuteNonQueryAsync();
+    }
 }
 
 [Collection(Name)]

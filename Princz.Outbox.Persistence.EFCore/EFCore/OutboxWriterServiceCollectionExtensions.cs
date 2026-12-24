@@ -1,7 +1,11 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Storage;
+using Microsoft.EntityFrameworkCore.Update;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
+using Npgsql.EntityFrameworkCore.PostgreSQL.Update.Internal;
 
 namespace Princz.Outbox.Persistence.EFCore;
 
@@ -69,4 +73,65 @@ public static class OutboxWriterServiceCollectionExtensions
     /// <summary>Adds the interceptor that <see cref="AddOutboxWriter"/> registered to this context's options.</summary>
     public static DbContextOptionsBuilder UseOutbox(this DbContextOptionsBuilder builder, IServiceProvider serviceProvider) =>
         builder.AddInterceptors(serviceProvider.GetRequiredService<OutboxSaveChangesInterceptor>());
+
+    /// <summary>
+    /// Lets a <c>SaveChanges</c> that only inserts, outside a transaction, run in one round trip: EF sends its batch without
+    /// <c>BEGIN</c> and <c>COMMIT</c>, and PostgreSQL runs a batch with one Sync as one implicit transaction, so the save
+    /// stays atomic. Off unless called; the same idea as <see cref="OutboxOptions.CommitWithInsert"/> for the Npgsql writers.
+    /// A batch with an update or a delete, more than one batch, an explicit, ambient or <c>Always</c> transaction and a
+    /// retrying execution strategy keep EF's transaction. PostgreSQL has committed before EF reads the results, so any error
+    /// raised after that (a row a trigger dropped, a generated value EF cannot read, a command interceptor that throws) fails
+    /// the save with its rows stored, and a connection lost after the batch was sent leaves the outcome unknown. Do not save
+    /// again on the same context after such an error; check what was stored first. It replaces the provider-internal
+    /// <c>NpgsqlModificationCommandBatchFactory</c>, so a provider update can break it.
+    /// </summary>
+    public static DbContextOptionsBuilder UseCommitWithInsert(this DbContextOptionsBuilder builder) =>
+        builder.ReplaceService<IModificationCommandBatchFactory, CommitWithInsertBatchFactory>();
 }
+
+// EF1001: Npgsql's batch types are internal API; UseCommitWithInsert says a provider update can break it. IDE0290: a primary
+// constructor would keep the dependencies twice, here and in the base (CS9107).
+#pragma warning disable EF1001, IDE0290
+/// <summary>Npgsql's batches, of which an insert-only one needs no transaction unless a retrying strategy runs the save.</summary>
+internal sealed class CommitWithInsertBatchFactory : NpgsqlModificationCommandBatchFactory
+{
+    private const int DefaultMaxBatchSize = 1000;
+    private readonly ModificationCommandBatchFactoryDependencies _dependencies;
+    private readonly IExecutionStrategy _strategy;
+    private readonly int _maxBatchSize;
+
+    public CommitWithInsertBatchFactory(ModificationCommandBatchFactoryDependencies dependencies, IDbContextOptions options,
+        IExecutionStrategy strategy) : base(dependencies, options)
+    {
+        _dependencies = dependencies;
+        _strategy = strategy;
+        // The limit NpgsqlModificationCommandBatchFactory reads; its constructor has validated it.
+        _maxBatchSize = RelationalOptionsExtension.Extract(options).MaxBatchSize ?? DefaultMaxBatchSize;
+    }
+
+    // A caller's strategy around the save is ExecutionStrategy.Current; a retrying one would repeat a batch whose outcome a
+    // lost connection left unknown. Read per batch: one AsyncLocal read and a virtual call.
+    public override ModificationCommandBatch Create() =>
+        ((IExecutionStrategy?)ExecutionStrategy.Current ?? _strategy).RetriesOnFailure
+            ? base.Create()
+            : new InsertOnlyBatch(_dependencies, _maxBatchSize);
+
+    private sealed class InsertOnlyBatch(ModificationCommandBatchFactoryDependencies dependencies, int maxBatchSize)
+        : NpgsqlModificationCommandBatch(dependencies, maxBatchSize)
+    {
+        // EF checks the row count of an UPDATE or DELETE after the batch, which would then be committed already.
+        public override bool RequiresTransaction
+        {
+            get
+            {
+                var commands = ModificationCommands;
+                for (var i = 0; i < commands.Count; i++)
+                {
+                    if (commands[i].EntityState != EntityState.Added) return base.RequiresTransaction;
+                }
+                return false;
+            }
+        }
+    }
+}
+#pragma warning restore EF1001, IDE0290

@@ -51,6 +51,10 @@ public enum OutboxCompletion
 /// first). They walk the primary key by id range (below <see cref="OutboxSchema.IdUpperBoundSql"/> of the cutoff: a message
 /// is processed or dead-lettered after its id time) in id order, and return one row (the id) per message deleted; the caller
 /// passes the largest as the next $4, so a purge run walks the rows it keeps once, not once per batch.</item>
+/// <item>InboxPurgeSql (both layouts): $1 cutoff timestamptz (exclusive), $2 limit int, $3 resume-from time timestamptz
+/// (inclusive, because times are not unique; the earliest time first). It walks processed_on_utc in order and returns one row
+/// (the time) per marker deleted; the caller passes the largest as the next $3, so a batch does not walk the index entries
+/// that earlier batches of the pass deleted. An unchanged largest time does not end the pass; a short batch does.</item>
 /// <item>Retry and the Split DeleteMessage carry a redundant <c>id = ANY(...)</c> qual, so a custom plan prunes partitions.</item>
 /// <item>No foreign keys: every statement that removes a message deletes both tables explicitly, state, then records. A record
 /// row is deleted only by a statement that first deleted or holds its state row.</item>
@@ -102,8 +106,9 @@ internal sealed class OutboxLayoutSql
     // again and delete rows it never locked.
     internal const string InboxPurgeSql =
         "WITH picked AS MATERIALIZED (SELECT ctid FROM outbox.inbox_messages " +
-        "WHERE processed_on_utc < $1 LIMIT $2 FOR UPDATE SKIP LOCKED) " +
-        "DELETE FROM outbox.inbox_messages i USING picked WHERE i.ctid = picked.ctid";
+        "WHERE processed_on_utc < $1 AND processed_on_utc >= $3 " +
+        "ORDER BY processed_on_utc LIMIT $2 FOR UPDATE SKIP LOCKED) " +
+        "DELETE FROM outbox.inbox_messages i USING picked WHERE i.ctid = picked.ctid RETURNING i.processed_on_utc";
 
     // One claim per lane, each over its own partial index (IX_outbox_messages_fresh, IX_outbox_messages_due). NO KEY UPDATE
     // is enough for the UPDATE outcomes, which never change the key. With DeleteMessage the save's DELETE upgrades the

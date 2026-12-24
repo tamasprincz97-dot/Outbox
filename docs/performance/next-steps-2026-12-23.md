@@ -231,9 +231,9 @@ and broker health. Start a **new** session after correcting the cause; record wh
 
 ## 6. Advance the inbox purge cursor (ideas 14 and 26)
 
-**Status.** The aged and partly expired inbox below was built as E25 on the local branch `perf/inbox-purge-cursor`
-(`docs/performance/inbox-purge-2026-12-23.md` at `9438d9df`). Open from step 4: autovacuum during the purge, and the business
-and settlement p99 of a live consumer. The owner decides about adoption, because two rules failed.
+**Status.** The aged and partly expired inbox below was built as E25 ([results](inbox-purge-2026-12-23.md)). Two of its rules
+failed; the owner adopted the change on 2026-12-24. Open from step 4: autovacuum during the purge, and the business and
+settlement p99 of a live consumer.
 
 ### Reproduce what is implemented
 

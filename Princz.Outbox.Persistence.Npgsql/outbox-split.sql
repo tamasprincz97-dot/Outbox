@@ -118,6 +118,33 @@ BEGIN
     ALTER TABLE outbox.outbox_message_state SET (vacuum_truncate = off, autovacuum_vacuum_scale_factor = 0, autovacuum_vacuum_threshold = 1000, autovacuum_vacuum_insert_scale_factor = 0, autovacuum_vacuum_insert_threshold = 1000, autovacuum_vacuum_cost_delay = 0, autovacuum_analyze_scale_factor = 0, autovacuum_analyze_threshold = 1000);
     ALTER INDEX outbox."PK_outbox_message_records" SET (fillfactor = 100);
     ALTER INDEX outbox."PK_outbox_message_state" SET (fillfactor = 100);
+    DO $lz4$
+    DECLARE
+        v_table regclass := 'outbox.outbox_message_records'::regclass;
+        v_lock_timeout text := current_setting('lock_timeout');
+        -- One limit for the whole block, as the parent stays locked while each partition waits: 5 s, or the caller's
+        -- lock_timeout when that is shorter.
+        v_limit_ms int := (SELECT CASE WHEN setting::int BETWEEN 1 AND 5000 THEN setting::int ELSE 5000 END
+            FROM pg_catalog.pg_settings WHERE name = 'lock_timeout');
+        v_start timestamptz := clock_timestamp();
+        v_part regclass;
+    BEGIN
+        IF NOT (SELECT 'lz4' = ANY (enumvals) FROM pg_catalog.pg_settings WHERE name = 'default_toast_compression')
+           OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a WHERE a.attname = 'content' AND a.attcompression <> 'l'
+               AND (a.attrelid = v_table
+                    OR a.attrelid IN (SELECT inhrelid FROM pg_catalog.pg_inherits WHERE inhparent = v_table))) THEN
+            RETURN;
+        END IF;
+        PERFORM set_config('lock_timeout', v_limit_ms::text, true);
+        ALTER TABLE outbox.outbox_message_records ALTER COLUMN content SET COMPRESSION lz4;
+        FOR v_part IN SELECT inhrelid FROM pg_catalog.pg_inherits WHERE inhparent = v_table LOOP
+            PERFORM set_config('lock_timeout',
+                greatest(1, v_limit_ms - (extract(epoch FROM clock_timestamp() - v_start) * 1000)::int)::text, true);
+            EXECUTE format('ALTER TABLE %s ALTER COLUMN content SET COMPRESSION lz4', v_part);
+        END LOOP;
+        PERFORM set_config('lock_timeout', v_lock_timeout, true);
+    END
+    $lz4$;
 
     END IF;
 END $EF$;
@@ -127,6 +154,51 @@ BEGIN
     IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261109204416_OutboxSplitPostCreate') THEN
     INSERT INTO "__EFMigrationsHistory" ("MigrationId", "ProductVersion")
     VALUES ('20261109204416_OutboxSplitPostCreate', '10.0.8');
+    END IF;
+END $EF$;
+COMMIT;
+
+START TRANSACTION;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261224000001_OutboxSplitPayloadCompression') THEN
+    DO $lz4$
+    DECLARE
+        v_table regclass := 'outbox.outbox_message_records'::regclass;
+        v_lock_timeout text := current_setting('lock_timeout');
+        -- One limit for the whole block, as the parent stays locked while each partition waits: 5 s, or the caller's
+        -- lock_timeout when that is shorter.
+        v_limit_ms int := (SELECT CASE WHEN setting::int BETWEEN 1 AND 5000 THEN setting::int ELSE 5000 END
+            FROM pg_catalog.pg_settings WHERE name = 'lock_timeout');
+        v_start timestamptz := clock_timestamp();
+        v_part regclass;
+    BEGIN
+        IF NOT (SELECT 'lz4' = ANY (enumvals) FROM pg_catalog.pg_settings WHERE name = 'default_toast_compression')
+           OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a WHERE a.attname = 'content' AND a.attcompression <> 'l'
+               AND (a.attrelid = v_table
+                    OR a.attrelid IN (SELECT inhrelid FROM pg_catalog.pg_inherits WHERE inhparent = v_table))) THEN
+            RETURN;
+        END IF;
+        PERFORM set_config('lock_timeout', v_limit_ms::text, true);
+        ALTER TABLE outbox.outbox_message_records ALTER COLUMN content SET COMPRESSION lz4;
+        FOR v_part IN SELECT inhrelid FROM pg_catalog.pg_inherits WHERE inhparent = v_table LOOP
+            PERFORM set_config('lock_timeout',
+                greatest(1, v_limit_ms - (extract(epoch FROM clock_timestamp() - v_start) * 1000)::int)::text, true);
+            EXECUTE format('ALTER TABLE %s ALTER COLUMN content SET COMPRESSION lz4', v_part);
+        END LOOP;
+        PERFORM set_config('lock_timeout', v_lock_timeout, true);
+    END
+    $lz4$;
+
+    END IF;
+END $EF$;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261224000001_OutboxSplitPayloadCompression') THEN
+    INSERT INTO "__EFMigrationsHistory" ("MigrationId", "ProductVersion")
+    VALUES ('20261224000001_OutboxSplitPayloadCompression', '10.0.8');
     END IF;
 END $EF$;
 COMMIT;

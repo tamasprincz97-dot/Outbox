@@ -96,7 +96,7 @@ The control against `cap16` is the comparison of cap 4 and cap 16 at a fixed wor
 - **Change the harness default payload** only if the compressible payload changes a verdict. Otherwise report it as a
   second payload.
 - Do not judge by p99 alone. On this disk the time per sync varied about twofold between runs.
-- The payload arm does not test `lz4`, because both of its sides use `pglz`.
+- The payload arm does not test `lz4`, because both of its sides use the same method (`lz4` since 2026-12-24, `pglz` before).
 
 ### Run B: `ClaimWithSave`, as registered on 2026-12-07 (about 35 minutes)
 

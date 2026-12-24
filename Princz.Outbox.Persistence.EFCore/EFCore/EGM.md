@@ -15,6 +15,9 @@ messages the context claimed and which rows it added. Nested saves can replace a
   [OutboxWriterServiceCollectionExtensions.cs:AddOutboxWriter]
 - `UseOutbox(builder, serviceProvider)` is a public extension that attaches the registered interceptor to the options
   of one context. [OutboxWriterServiceCollectionExtensions.cs:UseOutbox]
+- `UseCommitWithInsert(builder)` is a public extension, off unless called and independent of `UseOutbox`. It replaces
+  EF's `IModificationCommandBatchFactory` with `CommitWithInsertBatchFactory`, which derives from Npgsql's
+  provider-internal factory and batch. [OutboxWriterServiceCollectionExtensions.cs:UseCommitWithInsert]
 - `OutboxWriterOptions` is public and sealed. `Serializer` sets an explicit serializer, where null uses the one from
   DI. `AddType<T>(id)` registers a message type id. [OutboxWriterServiceCollectionExtensions.cs:OutboxWriterOptions]
 - `OutboxSaveChangesInterceptor` is public and sealed. It derives from `SaveChangesInterceptor` and implements
@@ -208,6 +211,41 @@ changes now. [OutboxSaveChangesInterceptor.cs:AddPendingMessages] [OutboxSaveCha
 - One id belongs to one type. Repeating the same pair in `AddType` is allowed, and a different pairing throws
   `InvalidOperationException`. [OutboxWriterServiceCollectionExtensions.cs:AddType]
 
+### One round trip for insert-only saves
+- With `UseCommitWithInsert`, a batch whose every command inserts reports that it needs no transaction, so EF sends it
+  without `BEGIN` and `COMMIT`. PostgreSQL runs a batch with one Sync as one implicit transaction: a refused row leaves
+  nothing of the save stored, and the interceptor keeps its events for the next save.
+  [OutboxWriterServiceCollectionExtensions.cs:RequiresTransaction]
+  [Princz.Outbox.Test/TestCases/EFCoreCommitWithInsertTests.cs:InsertOnlySave_StartsATransactionOnlyWithoutTheOption]
+  [Princz.Outbox.Test/TestCases/EFCoreCommitWithInsertTests.cs:RefusedRow_StoresNothing_ThenACorrectedSaveOnTheSameContextStoresTheEventsOnce]
+- A batch with an update or a delete keeps EF's transaction, because EF checks their row counts after the batch.
+  [OutboxWriterServiceCollectionExtensions.cs:RequiresTransaction]
+  [Princz.Outbox.Test/TestCases/EFCoreCommitWithInsertTests.cs:UpdateOrDeleteBesideInserts_UsesATransaction_AndAConflictStoresNothing]
+- EF itself keeps its transaction for several batches, an explicit or ambient transaction and
+  `AutoTransactionBehavior.Always`. Under a retrying strategy, the save's own or a caller's `ExecutionStrategy.Current`,
+  the factory builds Npgsql's own batch. [OutboxWriterServiceCollectionExtensions.cs:Create]
+  [Princz.Outbox.Test/TestCases/EFCoreCommitWithInsertTests.cs:MoreCommandsThanOneBatch_ALaterBatchFails_StoresNothing]
+  [Princz.Outbox.Test/TestCases/EFCoreCommitWithInsertTests.cs:EnclosingTransaction_BehavesAsWithoutTheOption]
+  [Princz.Outbox.Test/TestCases/EFCoreCommitWithInsertTests.cs:RetryingStrategy_KeepsEFsTransaction]
+- The notifier is signalled once, after the rows are visible to other connections, and a blocked context still stores
+  nothing.
+  [Princz.Outbox.Test/TestCases/EFCoreCommitWithInsertTests.cs:Notifier_IsSignalledOnce_AfterTheRowsAreVisibleToAnotherConnection]
+  [Princz.Outbox.Test/TestCases/EFCoreCommitWithInsertTests.cs:BlockedContext_OuterInsertOnlySave_StoresNothing]
+- A lone update or delete keeps Npgsql's own decision, which starts no transaction.
+  [OutboxWriterServiceCollectionExtensions.cs:RequiresTransaction]
+  [Princz.Outbox.Test/TestCases/EFCoreCommitWithInsertTests.cs:LoneUpdateOrDelete_StartsNoTransaction]
+- A retrying strategy that does not derive from `ExecutionStrategy` sets no `ExecutionStrategy.Current`; the context's
+  own strategy still keeps EF's transaction. [OutboxWriterServiceCollectionExtensions.cs:Create]
+  [Princz.Outbox.Test/TestCases/EFCoreCommitWithInsertTests.cs:RetryingStrategyOfItsOwnType_KeepsEFsTransaction]
+- Known limits: PostgreSQL has committed before EF reads the results, so any error raised after that (an insert that a
+  `BEFORE INSERT` trigger drops, reported as `DbUpdateConcurrencyException`, a generated value EF cannot read, a command
+  interceptor that throws) fails the save with its rows stored, and a connection lost after the batch was sent leaves
+  the outcome unknown. The interceptor keeps the events, so the next save on the same context fails with a unique
+  violation instead of writing them once. A provider update can break the derived internal types.
+  [Princz.Outbox.Test/TestCases/EFCoreCommitWithInsertTests.cs:ConnectionLostWhileTheBatchWaitsForALock_CallerFails_TheRowsCommitOnlyWithTheOption]
+  [Princz.Outbox.Test/TestCases/EFCoreCommitWithInsertTests.cs:TriggerThatDropsARow_RollsBackOnlyWithoutTheOption]
+  [Princz.Outbox.Test/TestCases/EFCoreCommitWithInsertTests.cs:CommandInterceptorThrowsAfterTheBatch_TheRowsCommitOnlyWithTheOption]
+
 ## Side Effects
 - A save adds `OutboxMessageEntity` rows to the context, and EF inserts them into the tables of the context's layout.
   See [Database](../Outbox/Database/EGM.md). This directory issues no SQL itself.
@@ -233,6 +271,6 @@ changes now. [OutboxSaveChangesInterceptor.cs:AddPendingMessages] [OutboxSaveCha
 
 ## Verification
 - Run:
-  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~OutboxInterceptorLifecycleTests|FullyQualifiedName~OutboxWriterRegistrationTests|FullyQualifiedName~OutboxWriterOptionsTests|FullyQualifiedName~OutboxWriterPerformanceContractTests|FullyQualifiedName~MessageIdentityTests|FullyQualifiedName~OutboxMessageIdTimeTests"`
+  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~OutboxInterceptorLifecycleTests|FullyQualifiedName~OutboxWriterRegistrationTests|FullyQualifiedName~OutboxWriterOptionsTests|FullyQualifiedName~OutboxWriterPerformanceContractTests|FullyQualifiedName~MessageIdentityTests|FullyQualifiedName~OutboxMessageIdTimeTests|FullyQualifiedName~EFCoreCommitWithInsertTests"`
 - Full suite: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release`
 - Run both from the repository root. They need Docker (Testcontainers).

@@ -120,7 +120,7 @@ Housekeeping, owner only, do not touch from automation. Already merged or supers
 - Completion mode "mark processed and drop inline payload": not worth it. No WAL gain, and the default deletes rows.
 - Unpushed df3522e needed for C5: evidence wrong. It is on three origin branches.
 - PrinczDispatcher row over MassTransitOutboxPublisher in the broker lane: superseded by the 2026-11-27 publishers lane.
-- Inbox purge resume key: not worth it. Cleanup-only, bounded by an index, and inbox ids are not time-ordered.
+- Inbox purge resume key: not worth it. Cleanup-only, bounded by an index, and inbox ids are not time-ordered. Reversed on 2026-12-24 with `processed_on_utc` as the key, see [inbox-purge-2026-12-23.md](inbox-purge-2026-12-23.md).
 - Gate and E12 work on bench/undecided-in-ci as a whole: superseded. Only item 42 is kept.
 - Dekaf broker range and the two traceparent headers: already done (`guide.md:867-869`).
 - Samples cover only RabbitMQ and MassTransit; about 59 warnings: superseded and stale (folded into O5).

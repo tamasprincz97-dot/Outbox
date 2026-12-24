@@ -285,11 +285,12 @@ The defaults target messages of about 4-8 KB: a domain event that a MassTransit 
 | Option | Default | Change it when |
 |---|---|---|
 | [Completion mode](#completion-mode) | `MarkProcessed` | Messages are small (under about 4 KB of JSON) and you need no history: `DeleteMessage` |
-| [Compression](#compression) | none in the app; PostgreSQL's pglz above about 2 KB | Repetitive text bodies over RabbitMQ: MessagePack LZ4. Stable schemas where bytes matter: Zstd with a dictionary |
+| [Compression](#compression) | none in the app; PostgreSQL's lz4 above about 2 KB (pglz in databases not yet upgraded to this version, or on a server without lz4) | Repetitive text bodies over RabbitMQ: MessagePack LZ4. Stable schemas where bytes matter: Zstd with a dictionary |
 | [Waking the dispatcher](#waking-the-dispatcher) | in-process signal, plus a 5 s poll | The dispatcher runs in its own process: `AddOutboxListenNotify`, or the WAL watcher |
 | [Dispatch data source](#dispatch-data-source-no-reset-on-close) | the shared data source | Batches are small and the database is close: a separate source with `UseOutboxDispatchSettings` (No Reset On Close, a warm pool) saved 0.05-0.10 ms per one-message read without added network delay. No end-to-end gain is established |
 | [Async dispatch commits](#async-dispatch-commits) | off | Consumers are idempotent and dispatch commits are the bottleneck |
 | [`CommitWithInsert`](#commitwithinsert) | off | Single-message saves over a network, with idempotent retries |
+| [`UseCommitWithInsert()`](#ef-core-usecommitwithinsert) (EF Core) | off | Insert-only `SaveChanges` without a transaction, with idempotent retries |
 | [`ClaimWithSave`](#claimwithsave) | off | A backlog drains against a database 1.5 ms or more away |
 | [`PublishParallelism` and `ConcurrentBatches`](#publishparallelism-and-concurrentbatches) | 16 and 1 | The broker's confirm latency or a backlog is the limit, and consumers tolerate more duplicates |
 
@@ -413,7 +414,7 @@ LZ4 pays off only for compressible bodies: on random or already compressed data 
 
 A direct RabbitMQ consumer must understand the `x-msgpack-lz4blockarray` or `x-zstd-dictionary` content encoding. Through `MassTransitOutboxPublisher` the dispatcher decodes the row and the bus sends its usual envelope, so consumers need nothing. A wire format (`.MassTransit<T>()`) needs JSON rows, so it cannot use either.
 
-On the PostgreSQL side, `SET COMPRESSION lz4` stores JSON slightly larger than the default pglz (1.90x against 2.06x at 16 KB) but compresses it much faster: for 8 KB JSON one insert statement took 32 instead of 85 µs per row. See [payload column compression](docs/performance/options.md#payload-column-compression). `SET STORAGE EXTERNAL` (no server compression) cut the dispatch WAL of 3 KB JSON under `MarkProcessed` from 3,555 to 418 B per message, but doubled the table and the insert WAL. It helps only rows whose compressed size is 2-4 KB; larger rows are out of line already.
+On the PostgreSQL side, the payload column uses `lz4` in databases created or upgraded with the current migrations or scripts (on a server without lz4 it keeps the default, pglz). lz4 stores JSON slightly larger than pglz (1.90x against 2.06x at 16 KB) but compresses it much faster: for 8 KB JSON one insert statement took 32.0 instead of 84.6 µs per row. Only rows written afterwards change, and rows below about 2 KB are not compressed at all. See [payload column compression](docs/performance/options.md#payload-column-compression). `SET STORAGE EXTERNAL` (no server compression) cut the dispatch WAL of 3 KB JSON under `MarkProcessed` from 3,555 to 418 B per message, but doubled the table and the insert WAL. It helps only rows whose compressed size is 2-4 KB; larger rows are out of line already.
 
 ```csharp
 // MessagePack with LZ4 for bodies from 1 KB (Princz.Outbox.Serialization.MessagePack)
@@ -535,6 +536,30 @@ It is not the default because it changes what a lost connection means for every 
 builder.Services.AddNpgsqlOutboxServices(dataSource, writerMode: OutboxWriterMode.Array); // or Batch, not Copy
 builder.Services.Configure<OutboxOptions>(o => o.CommitWithInsert = true);
 ```
+
+#### EF Core: UseCommitWithInsert
+
+An EF Core `SaveChanges` without a transaction sends `BEGIN` with its inserts, then `COMMIT`. With `UseCommitWithInsert()`, a save that only inserts (the business rows and the interceptor's event rows) sends its batch alone. PostgreSQL runs a batch with one Sync as one implicit transaction, so the save stays atomic.
+
+```csharp
+options.UseNpgsql(dataSource).UseOutbox(serviceProvider).UseCommitWithInsert();
+```
+
+| Events per commit, event size | Without | With |
+|---|---:|---:|
+| 1 to 5, 150 B | 1.41-1.52 ms | **1.15-1.24 ms** |
+| 1 to 5, 150 B, 1 ms added per round trip | 3.91-4.01 ms | **2.42-2.50 ms** |
+| 1 and 5, 2 KB | 1.53 and 1.69 ms | **1.23 and 1.40 ms** |
+| 1 and 5, 8 KB | 1.59 and 1.95 ms | **1.31 and 1.65 ms** |
+
+p50 per commit with one business row, 6 alternating rounds on a shared WSL2 host over loopback (`benchmarks/Experiments/e26-ef-unit`). The option was faster in 6 of 6 rounds in every row and allocated about 1 KB less per commit. The times come from a shared host, so read them as leads.
+
+Limits (behaviour pinned by `EFCoreCommitWithInsertTests`, except the last):
+
+- Inserts only. A batch with an update or a delete keeps EF's transaction, because EF checks their row counts after the batch.
+- No gain inside an explicit transaction (so none in the EF unit of work), a `TransactionScope`, `AutoTransactionBehavior.Always`, a save split into several batches, or under a retrying execution strategy such as `EnableRetryOnFailure()`: all of them keep the transaction.
+- PostgreSQL has committed before EF reads the results, so any error raised after that fails the save with its rows stored: a row a `BEFORE INSERT` trigger dropped (`DbUpdateConcurrencyException`), a generated value EF cannot read, a command interceptor that throws. A connection lost after the batch was sent leaves the outcome unknown. The interceptor still keeps the events, so do not save again on the same context after such an error: that save fails with a unique violation, or writes the business rows and events twice once the event rows were deleted after publishing. Check what was stored first, and retry only where retries are idempotent.
+- It replaces a provider-internal type of `Npgsql.EntityFrameworkCore.PostgreSQL`, so an update of that package can break it.
 
 ### ClaimWithSave
 

@@ -38,7 +38,7 @@ Every rule is fixed before the data and applied mechanically in `results.md` (PA
 | L1-UF60, L1-UF70 | L1-U + fillfactor 60 and 70, at 256 B, 1 KiB and profile M (the sweep of plan 2026-11-11 item A2; select with `--arms L1-U,L1-UF,L1-UF60,L1-UF70`) | 2026-11-11 |
 | S-UF | S-U + `outbox_message_state` fillfactor 70 | REVISION 6 |
 | L1-T | L1-U + `toast_tuple_target = 128`, content `STORAGE EXTERNAL` (4 KiB JSON) | §7 |
-| L1-U-lz4, S-U-lz4 | content `COMPRESSION lz4` on the table holding it | REVISION 6 |
+| L1-U-pglz, S-U-pglz | content `COMPRESSION pglz` on the table holding it, the baseline for lz4 | REVISION 6, 2026-12-24 |
 | L1-U-IC, S-U-IC | `vacuum_index_cleanup = on` on the churn table (N11) | REVISION 5 |
 | L1-U-P, S-U-P, S-DS-P, L1-D-P, S-D-P | partitioned, Interval 15 s, Ahead 9 (14 partitions) | REVISION 4 / 6 |
 | L1-U-P25, S-U-P25 / -P38 | Interval 8 s, Ahead 16 / Interval 5 s, Ahead 25 | REVISION 4 |
@@ -49,6 +49,8 @@ Every rule is fixed before the data and applied mechanically in `results.md` (PA
 
 Removed since the 2026-11-10 run: `S-DS`, `S-DS-P`, `L1-U-P-gen` and `S-U-P-gen`. The library no longer has the `DeleteState` completion mode or the generic-plans switch they set, so the rows above that name them describe that run, and the harness no longer builds them.
 
+Changed on 2026-12-24: the arms L1-U-lz4 and S-U-lz4 became L1-U-pglz and S-U-pglz. The template databases come from `MigrateAsync`, which puts the payload column on lz4 since then, so L1-U and S-U are the lz4 side and the old lz4 arms would compare lz4 with lz4. Results before that date compare L1-U-lz4 with a pglz L1-U.
+
 Not run (REVISION 6 item 8): `S-U-noFK`, `S-UE-noFK`'s FK part, and `L1-U-noTypeFK` / `S-U-noTypeFK`. The schema has no foreign keys and no processed index any more, so these arms would equal S-U and L1-U.
 
 ## Profiles
@@ -56,7 +58,7 @@ Not run (REVISION 6 item 8): `S-U-noFK`, `S-UE-noFK`'s FK part, and `L1-U-noType
 | profile | cells | timings | estimated |
 |---|---|---|---|
 | `--smoke` | L1-U and S-U at 1 KiB, plus the L1-LP DDL check | 1 rep, 5 s warm-up, 10 s window, 5k drain | about 1 min |
-| `--profile standard` (default) | core arms (L1-U, L1-UF, L1-D, S-U, S-D, S-DS) at 256 B, 1 KiB, 4 KiB JSON, 64 KiB and profile M; L1-T at 4 KiB JSON; 5% retries at M for L1-U and S-U; S-UF, N11 and the partitioned arms at M; lz4 at 4 KiB JSON and M; L1-LP at M with ConcurrentBatches 1, 4 and 8 (and 5% at 8, 1 KiB at 8), with L1-U, S-U and S-DS at the same cells | 3 interleaved reps, 20 s warm-up, 60 s window, 20k drain | about 5 h (69 cells, 207 runs) |
+| `--profile standard` (default) | core arms (L1-U, L1-UF, L1-D, S-U, S-D, S-DS) at 256 B, 1 KiB, 4 KiB JSON, 64 KiB and profile M; L1-T at 4 KiB JSON; 5% retries at M for L1-U and S-U; S-UF, N11 and the partitioned arms at M; pglz at 4 KiB JSON and M; L1-LP at M with ConcurrentBatches 1, 4 and 8 (and 5% at 8, 1 KiB at 8), with L1-U, S-U and S-DS at the same cells | 3 interleaved reps, 20 s warm-up, 60 s window, 20k drain | about 5 h (69 cells, 207 runs) |
 | `--profile full` | §7's matrix: also 16 KiB JSON, 20% retries, the arms at every size their revision names, writers Batch, Copy and EF at 1 KiB, S-UE | 3 reps, 60 s warm-up, 180 s window, 50k drain | about 18 h |
 | `--soak <minutes>` | profile M, one long window per arm (default L1-U, L1-D, S-U, S-DS, L1-U-IC, S-U-IC; choose with `--arms`); `--hold-snapshot` keeps a REPEATABLE READ snapshot open for the whole window (profile H) | 1 rep | minutes x arms |
 

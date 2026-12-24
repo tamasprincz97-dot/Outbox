@@ -10,10 +10,12 @@ using Princz.Outbox;
 using Princz.Outbox.Persistence.EFCore;
 using Princz.Outbox.Persistence.Npgsql;
 
-// B18: bytes, time and round trips per commit of the EF unit of work. "tracked" adds each row as a tracked entity
-// (CreateOutboxMessageObject, the unit's path before the array insert), "unit" calls AddOutboxMessage, "business" commits
-// the business row alone, "array" is the Npgsql array writer without a business row. Every EF arm saves one business row,
-// except "tracked-only" and "unit-only", which commit outbox rows alone (not in the default arms).
+// Bytes, time and round trips per commit of the EF writers, each with one business row: "business" commits it alone,
+// "unit" is the EF unit of work (AddOutboxMessage), "save" the interceptor with a plain SaveChanges, "save-one" the same
+// with UseCommitWithInsert. "array" is the Npgsql Array writer without a business row. encodedBytes is the size of one
+// serialized event; rows is the number of events per commit.
+// Usage: e26-ef-unit rounds commits encodedBytes [rows,rows,...] [arm,arm,...]   e.g. 6 3000 150 1,5
+// Needs OUTBOX_COMPARISON_CONNECTION: a disposable server with durable commits; a database is created and dropped.
 if (args.Length is < 3 or > 5 || !int.TryParse(args[0], out var rounds) || rounds < 1 || !int.TryParse(args[1], out var commits)
     || commits < 1 || !int.TryParse(args[2], out var bytes) || bytes < 128)
     throw new ArgumentException("Expected: rounds commits encodedBytes [rows,rows,...] [arm,arm,...]");
@@ -22,10 +24,14 @@ const int warmup = 300;
 MessageTypeHelper.Add(1, typeof(Message));
 var serializer = new SystemTextJsonOutboxSerializer(JsonSerializerOptions.Web);
 var overhead = serializer.Serialize(new Message(OutboxMessageIds.New(), "")).Content.Length;
-var text = new string('x', bytes - overhead);
-var rowCounts = (args.Length > 3 ? args[3] : "1,5,10,100").Split(',').Select(int.Parse).ToArray();
-string[] all = ["tracked", "unit", "business", "array", "tracked-only", "unit-only"];
-var arms = args.Length > 4 ? args[4].Split(',') : all[..4];
+// Order lines with varied numbers, so the text is realistic JSON and compresses like it.
+var random = new Random(1);
+var lines = new System.Text.StringBuilder();
+while (lines.Length < bytes) lines.Append($"sku-{random.Next(100000, 999999)} qty {random.Next(1, 20)} price {random.Next(100, 99999)} warehouse {random.Next(1, 40)}; ");
+var text = lines.ToString(0, bytes - overhead);
+var rowCounts = (args.Length > 3 ? args[3] : "1,5").Split(',').Select(int.Parse).ToArray();
+string[] all = ["business", "unit", "save", "save-one", "array"];
+var arms = args.Length > 4 ? args[4].Split(',') : all;
 if (arms.Except(all).Any()) throw new ArgumentException($"Unknown arm. Expected some of: {string.Join(", ", all)}");
 
 var target = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_CONNECTION")
@@ -73,7 +79,11 @@ finally
 // With a proxy, Allocated is the number of round trips of the measured commits instead of their bytes.
 async Task<(long Allocated, long[] Elapsed)> MeasureAsync(NpgsqlDataSource source, string arm, int rows, int count, CountingProxy? proxy)
 {
-    var factory = new PooledDbContextFactory<BusinessContext>(new DbContextOptionsBuilder<BusinessContext>().UseNpgsql(source).Options, poolSize: 1);
+    var options = new DbContextOptionsBuilder<BusinessContext>().UseNpgsql(source);
+    // "save" is the interceptor with a plain SaveChanges; "save-one" lets an insert-only batch run without BEGIN and COMMIT.
+    if (arm.StartsWith("save", StringComparison.Ordinal)) options.AddInterceptors(new OutboxSaveChangesInterceptor(serializer, TimeProvider.System));
+    if (arm == "save-one") options.UseCommitWithInsert();
+    var factory = new PooledDbContextFactory<BusinessContext>(options.Options, poolSize: 1);
     await using (var setup = factory.CreateDbContext())
     {
         await setup.Database.EnsureCreatedAsync();
@@ -95,18 +105,22 @@ async Task<(long Allocated, long[] Elapsed)> MeasureAsync(NpgsqlDataSource sourc
             start = Stopwatch.GetTimestamp();
             await unit.CommitAsync();
         }
+        else if (arm.StartsWith("save", StringComparison.Ordinal))
+        {
+            await using var context = factory.CreateDbContext();
+            context.Add(new BusinessRow(i + 1));
+            for (var j = 0; j < events; j++) OutboxSaveChangesInterceptor.AddPendingMessage(context, messages[i * events + j]);
+            start = Stopwatch.GetTimestamp();
+            await context.SaveChangesAsync();
+        }
         else
         {
             // The unit owns the context and returns it to the pool.
             var context = factory.CreateDbContext();
-            if (!arm.EndsWith("-only", StringComparison.Ordinal)) context.Add(new BusinessRow(i + 1));
+            context.Add(new BusinessRow(i + 1));
             await using var unit = new EFCoreOutboxUnitOfWork<BusinessContext>(context,
                 await context.Database.BeginTransactionAsync(), serializer, TimeProvider.System);
-            for (var j = 0; j < events; j++)
-            {
-                if (arm.StartsWith("tracked", StringComparison.Ordinal)) context.OutboxMessages.Add(unit.CreateOutboxMessageObject(messages[i * events + j]));
-                else unit.AddOutboxMessage(messages[i * events + j]);
-            }
+            for (var j = 0; j < events; j++) unit.AddOutboxMessage(messages[i * events + j]);
             start = Stopwatch.GetTimestamp();
             await unit.CommitAsync();
         }
@@ -116,10 +130,11 @@ async Task<(long Allocated, long[] Elapsed)> MeasureAsync(NpgsqlDataSource sourc
 
     await using var verify = source.CreateCommand("SELECT (SELECT count(*) FROM business), (SELECT count(*) FROM outbox.outbox_messages)");
     await using var reader = await verify.ExecuteReaderAsync();
-    if (!await reader.ReadAsync() || reader.GetInt64(0) != (arm == "array" || arm.EndsWith("-only", StringComparison.Ordinal) ? 0 : warmup + count) || reader.GetInt64(1) != messages.Length)
+    if (!await reader.ReadAsync() || reader.GetInt64(0) != (arm == "array" ? 0 : warmup + count) || reader.GetInt64(1) != messages.Length)
         throw new InvalidOperationException($"{arm}: wrong committed rows");
     return (allocated, elapsed);
 }
+
 
 sealed record Message(Guid OutboxMessageId, string Text) : IOutboxEvent;
 sealed record BusinessRow(int Id);

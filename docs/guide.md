@@ -101,8 +101,21 @@ idempotent deployment scripts; a test compares them with the migrations. Postgre
 is required, and the tests run against 17. Bring-your-own contexts call `modelBuilder.AddOutboxEntities(layout)`
 (the entity no longer carries `[EntityTypeConfiguration]`), need the corresponding model migration in
 their own migration assembly, and run `OutboxSchema.PostCreateSql(layout)` once after it.
+Upgrading to the version with `lz4` for the payload column: the library's migrations and the deployment scripts switch an
+existing database themselves. A bring-your-own context ran `PostCreateSql` before that statement was part of it, so add
+one migration that calls `migrationBuilder.Sql(OutboxSchema.PayloadCompressionSql(layout))`. It affects only rows written
+afterwards and keeps the default on a server without lz4. It waits behind open transactions at most 5 s in all for its
+exclusive locks, the parent table and its partitions together (or the caller's `lock_timeout` when that is shorter), and
+the parent stays locked meanwhile; then the migration fails, is not recorded, and the next deployment runs it again
+([payload column compression](performance/options.md#payload-column-compression)). The 5 s apply to one attempt:
+`EnableRetryOnFailure()` treats the timeout (55P03) as transient, so with its defaults a blocked upgrade tries 7 times
+and fails only after about 92 s (measured), stalling writers for up to 5 s each time. Run this migration with a context
+without a retrying execution strategy, or through the script.
 With a retrying execution strategy such as `EnableRetryOnFailure()`, create the EF unit of work inside the strategy,
 new in each attempt; see [Retrying with EF Core](#retrying-with-ef-core).
+The unit tracks each message as an entity of its context. A `SaveChanges` of your own inside the unit therefore writes the
+messages added so far, and a rollback to a savepoint set before it removes their rows again, although EF Core still
+counts them as saved: add those messages again after such a rollback. `ChangeTracker.Clear()` drops messages not saved yet.
 
 `services.AddOutboxWriter(o => { o.Serializer = ...; o.AddType<OrderPlaced>(1); })` registers the serializer, the type
 ids (through `MessageTypeHelper`, at once, so a conflicting id throws at startup) and one
@@ -112,12 +125,14 @@ configuration error, and the interceptor validates the ID limits when first reso
 on a `DbContextOptionsBuilder` attaches the interceptor. A context built
 without the interceptor drops its pending messages silently, so give every factory of an outbox context the same call.
 If another interceptor generates domain events, [register it before `UseOutbox`](#ef-core-save-rules).
+`options.UseCommitWithInsert()`, off unless called, lets a save that only inserts and runs without a transaction take one
+round trip instead of two; see [its limits](../README.md#ef-core-usecommitwithinsert).
 
 The interceptor works under a retrying execution strategy too; see [Retrying with EF Core](#retrying-with-ef-core).
 
 With the Npgsql writer, enlist business commands on `INpgsqlOutboxUnitOfWork.Connection` and `.Transaction`; that ties
-the business code to Npgsql. The EF interceptor allocates one exact `byte[]` per message, so payloads near or above 85 KB
-(the large object heap) belong on the Npgsql writers or the EF unit of work, which serialize into a pooled buffer.
+the business code to Npgsql. The EF paths allocate one exact `byte[]` per message, so payloads near or above 85 KB (the
+large object heap) belong on the Npgsql writers, which serialize into a pooled buffer.
 
 Both normal registrations use `OutboxDispatcher`. Each batch is one PostgreSQL transaction:
 `SELECT … FOR NO KEY UPDATE SKIP LOCKED` takes up to `BatchSize` rows, the batch
@@ -365,6 +380,10 @@ interceptor, subject to the `acceptAllChangesOnSuccess: false` limits below.
   save throws in its `SavingChanges`, the save around it swallows that and then fails itself. The last case includes a
   failure of a save nested one level deeper that the middle save does not swallow. The context's next save ends the
   attempt and retries the messages; save again on the same context instead of retrying on a new one.
+- Under [`UseCommitWithInsert()`](../README.md#ef-core-usecommitwithinsert) the rule that the next save on the same
+  context writes the kept events once does not hold for an error raised after an insert-only batch ran (a lost
+  connection, a row a trigger dropped, a command interceptor that throws): the rows can already be committed, so that
+  save fails with a unique violation or writes the rows twice. Check what was stored before saving again.
 - Add ambient messages (`AddPendingMessage(message)`) from application code, not from inside an `async` interceptor or
   event handler: an `async` method restores the caller's `AsyncLocal` value when it returns, so the message is dropped.
   The same holds for any `async` method that adds an ambient message and saves, when that save fails and its caller

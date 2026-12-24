@@ -33,7 +33,7 @@ in the dispatcher, the writers or the stores.
 - `ClaimWithSave` (false) lets the save of a full batch claim the next batch in the same round trip.
   [OutboxOptions.cs:ClaimWithSave]
 - `CommitWithInsert` (false) sends COMMIT together with the outbox insert. It applies to the Npgsql writers other than
-  binary COPY, and the EF writer ignores it. [OutboxOptions.cs:CommitWithInsert]
+  binary COPY, and the EF writer ignores it; EF Core has `UseCommitWithInsert` instead. [OutboxOptions.cs:CommitWithInsert]
 - `StrictContentLeases` (false) makes the built-in PostgreSQL stores detect wrong use of payload holds, at the cost of
   one object per batch and one per hold. [OutboxOptions.cs:StrictContentLeases]
 - `MaxBatchSize` (1000), `MaxConcurrentBatches` (16), `MaxRetentionDuration` (36500 days) and `DefaultMaxIdClockSkew`

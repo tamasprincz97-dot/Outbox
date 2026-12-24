@@ -129,7 +129,7 @@ Decided and not carried over: K1 (owner decision O5), K2 (keep ULID, decided 202
 | AMQP type string per publish | Made once per type id | 2026-11-12, same source |
 | Delete on complete | The default completion mode | `8477393` |
 | Fillfactor on the churn table | Opt-in helper only; scoped to rows the save updates | [experiments-2026-11-12-pr10.md](experiments-2026-11-12-pr10.md) |
-| `lz4` column compression, `STORAGE EXTERNAL` | Sizes measured in E14, not adopted. Insert and read time measured on 2026-12-22: `lz4` is faster for JSON above about 2 KB and is a documented option | [experiments-2026-11-11-e14.md](experiments-2026-11-11-e14.md), [options.md](options.md#payload-column-compression) |
+| `lz4` column compression, `STORAGE EXTERNAL` | Sizes measured in E14. Insert and read time measured on 2026-12-22: `lz4` is faster for JSON above about 2 KB. Adopted on 2026-12-24 for the payload column of new and existing databases; `STORAGE EXTERNAL` not adopted | [experiments-2026-11-11-e14.md](experiments-2026-11-11-e14.md), [options.md](options.md#payload-column-compression) |
 
 ## Acceptance rule
 

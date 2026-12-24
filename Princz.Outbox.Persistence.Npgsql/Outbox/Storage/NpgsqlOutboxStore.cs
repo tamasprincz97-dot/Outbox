@@ -328,9 +328,13 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
                 processedBefore, failedBefore, Log, ct);
             (created, dropped, bound) = (maintained.Created, maintained.Dropped, maintained.PurgeBound);
         }
-        var processed = await PurgeAsync(connection, sql.PurgeProcessed, processedBefore, batchSize, bound, ct);
-        var failed = await PurgeAsync(connection, sql.PurgeFailed, failedBefore, batchSize, bound, ct);
-        var inbox = await PurgeAsync(connection, OutboxLayoutSql.InboxPurgeSql, inboxBefore, batchSize, null, ct);
+        var processed = await PurgeAsync(connection, sql.PurgeProcessed, processedBefore, batchSize, bound,
+            new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = Guid.Empty }, ct);
+        var failed = await PurgeAsync(connection, sql.PurgeFailed, failedBefore, batchSize, bound,
+            new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = Guid.Empty }, ct);
+        // Kind Utc: with Npgsql.DisableDateTimeInfinityConversions set, Npgsql rejects an Unspecified DateTime.MinValue.
+        var inbox = await PurgeAsync(connection, OutboxLayoutSql.InboxPurgeSql, inboxBefore, batchSize, null,
+            new NpgsqlParameter<DateTime> { NpgsqlDbType = NpgsqlDbType.TimestampTz, TypedValue = new DateTime(0, DateTimeKind.Utc) }, ct);
         return new OutboxPurged(processed, failed, inbox, created, dropped);
     }
 
@@ -438,12 +442,14 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
 
     /// <summary>
     /// Repeats one LIMIT-bounded DELETE until a batch comes back short, so a large backlog goes in small, lock-friendly chunks.
-    /// <paramref name="bound"/> is the exclusive upper id bound ($3) of the outbox purges, which are keyset walks: each returns
-    /// the deleted ids, and the largest is the next batch's resume-after id ($4). The inbox purge has neither.
+    /// Every purge is a keyset walk: a batch returns the keys it deleted, and the largest is the next batch's
+    /// <paramref name="position"/>, the last parameter. The position ends with the pass, so the next pass finds the rows that
+    /// were locked, or that committed behind it. <paramref name="bound"/> is the exclusive upper id bound ($3) of the outbox
+    /// purges; the inbox purge has none.
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private static async ValueTask<int> PurgeAsync(NpgsqlConnection connection, string sql, DateTime cutoff, int batchSize, Guid? bound,
-        CancellationToken ct)
+    private static async ValueTask<int> PurgeAsync<TKey>(NpgsqlConnection connection, string sql, DateTime cutoff, int batchSize, Guid? bound,
+        NpgsqlParameter<TKey> position, CancellationToken ct) where TKey : struct, IComparable<TKey>
     {
         await using var command = new NpgsqlCommand(sql, connection)
         {
@@ -453,38 +459,30 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
                 new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = batchSize },
             },
         };
-        NpgsqlParameter<Guid>? after = null;
         if (bound is { } upper)
-        {
             command.Parameters.Add(new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = upper });
-            command.Parameters.Add(after = new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = Guid.Empty });
-        }
+        command.Parameters.Add(position);
         // One DELETE re-executed per batch: prepare once per call.
         await command.PrepareAsync(ct);
         int total = 0, deleted;
         do
         {
-            if (after is null)
+            deleted = 0;
+            var last = position.TypedValue;
+            await using (var reader = await command.ExecuteReaderAsync(ct))
             {
-                deleted = await command.ExecuteNonQueryAsync(ct);
-            }
-            else
-            {
-                deleted = 0;
-                var last = after.TypedValue;
-                await using (var reader = await command.ExecuteReaderAsync(ct))
+                while (await reader.ReadAsync(ct))
                 {
-                    while (await reader.ReadAsync(ct))
-                    {
-                        deleted++;
-                        // Guid.CompareTo compares the fields unsigned, matching PostgreSQL's UUID byte order.
-                        var id = reader.GetGuid(0);
-                        if (id.CompareTo(last) > 0) last = id;
-                    }
+                    deleted++;
+                    // RETURNING has no order. Guid.CompareTo compares the fields unsigned, matching PostgreSQL's UUID byte order.
+#pragma warning disable CA1849, VSTHRD103 // The row is buffered (no sequential access), so GetFieldValue never waits.
+                    var key = reader.GetFieldValue<TKey>(0);
+#pragma warning restore CA1849, VSTHRD103
+                    if (key.CompareTo(last) > 0) last = key;
                 }
-
-                after.TypedValue = last;
             }
+
+            position.TypedValue = last;
             total += deleted;
         }
         while (deleted == batchSize && !ct.IsCancellationRequested);
