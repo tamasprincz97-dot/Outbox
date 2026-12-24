@@ -23,8 +23,8 @@ measured the figure.
    ([3](#3-rules-that-can-decide)). In the model, a server in memory with a fixed sync time showed 0.1 ms;
    `benchmarks/compose.syncdelay.yml` gives the harness such a server ([17](#17-a-test-server-with-a-fixed-sync-cost)).
 4. At 3,000 events/s and with the default retention, the measured storage sizes for 8 KB messages imply roughly 11 to 22 hours on a 1 TB disk
-   ([13](#13-retention-and-completion-at-the-target-rate)), and every pass of the inbox purge is slower than the last
-   until a vacuum runs ([14](#14-the-inbox-purge-at-the-target-rate)).
+   ([13](#13-retention-and-completion-at-the-target-rate)), and before 0.2.0 every pass of the inbox purge was slower
+   than the last until a vacuum ran ([14](#14-the-inbox-purge-at-the-target-rate)).
 5. The recipes now include consumer settings and dispatcher wakeups. In E7, a standalone dispatcher with the default
    poll had an end-to-end p50 of 2.5 s. LISTEN/NOTIFY brought it to 4.5 ms
    ([10](#10-consumer-settings-that-decide-the-throughput)).
@@ -38,12 +38,15 @@ ways, and they need different ideas:
 | Part | Condition | State on the disk host |
 |---|---|---|
 | Admission | 3,000/s accepted without dropped offers | The control missed in 30 of 41 recorded rounds, each time with dropped offers. In the phase that also ran a longer producer queue (`queue2048`) it missed in 4 of 5, and the longer queue dropped nothing in 5 of 5 |
-| Wait before the commit | A separate limit on the time from offer to commit, not set yet (owner, 2026-12-24) | The screen used here sets no bound. The raw JSON of newer runs also has `durableScreen`: p99 from the offer to the inbox's commit and to the acknowledgement under 100 ms, without drops. With `queue2048` the median p99 of that wait was 356 ms, and 1,238 ms in one round |
+| Wait before the commit | p99 up to 100 ms from offer to commit, and no dropped events (owner, 2026-12-24) | The screen used here sets no bound. The raw JSON of newer runs also has `durableScreen`: p99 from the offer to the inbox's commit and to the acknowledgement under 100 ms, without drops. With `queue2048` the median p99 of that wait was 356 ms, and 1,238 ms in one round. So `queue2048` misses this limit, although it dropped nothing |
 | Commit to handler | p99 under 100 ms | Met in every `queue2048` round, median 53.6 ms |
 
 So the target is met or missed depending on whether the wait before the commit counts. **Decided 2026-12-24**
 ([decision 1](#decisions-that-only-the-owner-can-make)): the 100 ms run from the producer's commit to the handler, and
-the wait before the commit gets a separate limit, not set yet.
+the wait before the commit has a separate limit: p99 up to 100 ms and no dropped events. In these runs 16 producers met
+the wait limit in 4 of 5 rounds, and both limits in 3 of 5. The control (4 producers), the control with a queue of 2,048,
+and 8 producers each met the wait limit in 1 of 5 ([data](data/tail-2026-12-23/producer.csv)). So on the test disk neither
+a longer queue nor 8 producers helped, 16 producers came near, and no setting met the limit in every round.
 
 Offers are dropped because the harness has only 4 producers that each run one transaction at a time, and they are busy
 about 75% of the time. With 16 producers the median p99 from offer to commit was 40 ms instead of 671 ms, but only 3 of
@@ -153,9 +156,10 @@ sync with the device's flush time when the state changes. That matters only for 
 "Main measure" says whether the idea can move the target. Rank is the order in which to spend time: first what costs
 little or needs no run.
 
-Ideas 2, 17, 21 and 22 wait for idea 1 and for [decision 1](#decisions-that-only-the-owner-can-make). If the production
-disk is fast enough, or the wait before the commit does not count and the producer queue holds 2,048, the target does
-not need them. Decision 1 is made: the wait does not count toward the 100 ms; its own limit is not set yet. Run C is not
+Ideas 2, 17, 21 and 22 wait for idea 1. If the production disk is fast enough, the target does not need them.
+[Decision 1](#decisions-that-only-the-owner-can-make) is made: the wait does not count toward the 100 ms, but
+it has its own limit of p99 up to 100 ms with no dropped events. A producer queue of 2,048 does not meet that limit on
+the test disk (median p99 356 ms), so a longer queue alone is not a way around these ideas. Run C is not
 ranked: it is ready, needs about half an hour on a quiet host, and is not expected to move the target. Run B was
 dropped.
 
@@ -165,7 +169,7 @@ dropped.
 | 2 | [18. Server GC in every run](#18-server-gc-in-every-run) | Validity of every later run | One variable | Minutes |
 | Done | [10. Consumer settings](#10-consumer-settings-that-decide-the-throughput) | Yes, for readers who copy them | Documentation | Hours |
 | Done | [13. Retention and completion](#13-retention-and-completion-at-the-target-rate) | Holding the rate | A guide section | Hours |
-| 5 | [14. The inbox purge](#14-the-inbox-purge-at-the-target-rate) | Holding the rate | A small code change and a test | Hours |
+| Done | [14. The inbox purge](#14-the-inbox-purge-at-the-target-rate) | Holding the rate | A small code change and a test | Hours |
 | 6 | [7. `lz4` for the payload](#7-lz4-for-the-payload-column) | 0.1 ms per producer transaction, JSON only; server CPU | Done: new and existing databases (owner, 2026-12-24) | A migration |
 | 7 | [2. What slow producer transactions wait for](#2-what-slow-producer-transactions-wait-for) | Diagnosis of the dropped offers | One run on disk; the sampler exists | An hour |
 | 8 | [17. A test server with a fixed sync cost](#17-a-test-server-with-a-fixed-sync-cost) | Needed for ideas 21 and 22 | A compose file and a build script, five runs | Hours |
@@ -360,12 +364,8 @@ handler SQL separately.
 **Today.** A producer's save takes two round trips, the insert and `COMMIT`. `CommitWithInsert` sends both together. It
 is [documented](../../README.md#commitwithinsert) and off by default, and the production checklist does not mention it.
 
-**Change.** Add a test to `OutboxWriterPerformanceContractTests.cs`, beside
-`Writer_TokenCancelledDuringBlockedInsert_SavesNothing`: connect through the existing `PausableTcpProxy`, save once on
-the writer's only connection so that the insert is prepared, block the next insert with a table lock, dispose the proxy,
-release the lock. Expect that `CommitAsync` throws and the row is committed. Do not use `pg_terminate_backend` as the
-other tests do, because that rolls the transaction back. With the test, replace "That case has no integration test yet"
-in the README. Only if the rule below is met, name the option in the guide's "Performance choices and evidence" and
+**Change.** The test for a lost connection exists since 0.2.0: `NpgsqlRetryTests` cuts it while the insert waits for a
+lock, and the row is committed later. Only if the rule below is met, name the option in the guide's "Performance choices and evidence" and
 widen the README's row for it, which limits it to single-message saves over a network. No new library code.
 
 **Expected.** The mean producer transaction, computed again from the recorded run files at 6,000/s in memory:
@@ -391,7 +391,7 @@ widens that window to the whole insert, including any wait for a lock: the trans
 gave up. A caller that retries then writes its business change and its message twice. So it suits only producers whose
 retry is safe, for example with a unique key. `NpgsqlRetryTests` covers that case
 ([guide, Retrying with the Npgsql writer](../guide.md#retrying-with-the-npgsql-writer)). The Copy writer rejects the
-option and the EF Core writer ignores it.
+option and the EF Core writer ignores it; EF Core has `UseCommitWithInsert()` since 0.2.0.
 
 **Settle.** On the server of idea 17: the control command with `-CompareOption commit-with-insert`, and `-Rounds 10` in
 place of `-Rounds 5`. Recommend it if `producerTransactionMeanMs` is lower in at least 9 of 10 rounds and p99 from
@@ -606,9 +606,9 @@ The choice follows from the required history and performance on the deployed wor
 
 ### 14. The inbox purge at the target rate
 
-**Today.** The outbox purge remembers where the last batch ended. The inbox purge does not. When PostgreSQL uses the
-index on `processed_on_utc`, every batch of 1,000 starts at the oldest entry and walks over all entries that earlier
-batches deleted, until a vacuum removes them.
+**Before 0.2.0.** The outbox purge remembers where the last batch ended. The inbox purge did not. When PostgreSQL used
+the index on `processed_on_utc`, every batch of 1,000 started at the oldest entry and walked over all entries that
+earlier batches deleted, until a vacuum removed them.
 
 E22, in memory, 3 million markers, with autovacuum and sequential scans turned off:
 
@@ -869,9 +869,8 @@ The library cannot fix either point.
 **Settle.** Send the reports if a real send of an 8 KB body with the MassTransit format allocates more than 16 KB for
 its buffer. They need the owner's approval.
 
-**Related.** RabbitMQ.AMQP.Client 1.6.0 no longer throws when a publish completes twice during a link detach. The
-version in use can. The publisher catches it, so the effect is a reconnect and retries, not a lost message. That is a
-reason to update.
+**Related.** RabbitMQ.AMQP.Client 1.6.0, in use since 0.2.0, no longer throws when a publish completes twice during a
+link detach. With 1.4.1 the publisher caught it, so the effect was a reconnect and retries, not a lost message.
 
 ## Closed
 
@@ -903,10 +902,11 @@ These were open and are answered now.
 
 ## Decisions that only the owner can make
 
-1. **Decided 2026-12-24:** no. The 100 ms run from the producer's commit to the handler; the wait before the commit gets
-   a separate limit, not set yet. The question was: does the wait before the producer's commit count toward the 100 ms?
-   If not, a producer queue of 2,048 met the target in 5 of 5 recorded rounds of 60 s on the test disk, and ideas 2, 17,
-   21 and 22 are not needed for it. If it does count, `durableScreen` is the pass condition. Read it from each run's raw
+1. **Decided 2026-12-24:** no. The 100 ms run from the producer's commit to the handler; the wait before the commit has
+   a separate limit: p99 up to 100 ms and no dropped events. The question was: does the wait before the producer's commit
+   count toward the 100 ms? If not, a producer queue of 2,048 met the commit-to-handler target in 5 of 5 recorded rounds
+   of 60 s on the test disk, but not the wait limit (median p99 356 ms), so ideas 2, 17, 21 and 22 stay open unless
+   the production disk is faster. If it does count, `durableScreen` is the pass condition. Read it from each run's raw
    JSON, because `summary.csv` and the script's final count use the other screen. The recorded runs at 3,000/s on disk
    are older than that field. In memory at 6,000/s, with 5 events per transaction, the control and the queue of 2,048
    each passed it in 3 of 5 rounds of one phase, and 8 or 16 producers in 5 of 5. Over all phases of that day the

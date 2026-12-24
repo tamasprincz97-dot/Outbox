@@ -1,6 +1,6 @@
 # Monitoring and troubleshooting
 
-Everything here is optional. The library never calls an extension, and the queries in sections 1-3 work on every PostgreSQL provider without one. The tool choices behind this page are in the tooling evaluation.
+Everything here is optional. The library never calls an extension, and the queries in sections 1-3 work on every PostgreSQL provider without one.
 
 ## 0. What the library reports itself
 
@@ -18,6 +18,7 @@ Everything here is optional. The library never calls an extension, and the queri
 - `outbox.messages_purged` (counter, tagged `kind` = processed, failed or inbox): what retention removed. Flat while the tables grow means cleanup has stalled.
 - Processed counts come from these counters, not the tables: under `OutboxCompletion.DeleteMessage` (opt-in since 0.1.1) no processed row exists, and `outbox.messages_purged` with `kind` = processed stays at zero.
 - Tracing: with a listener on the `Princz.Outbox` ActivitySource, each batch is one `outbox.dispatch` span linking the traceparents stored with its messages. Messages enqueued under a recorded Activity carry its traceparent to the broker (`traceparent` header).
+- Tracing, new in 0.2.0: the `outbox.dispatch` span has the tag `outbox.claim.mode` (`read`, or `save_and_read` when the claim came with the previous batch's save under `ClaimWithSave`) and four events: `outbox.claim.started`, `outbox.claim.completed`, `outbox.publish.started` and `outbox.publisher.completed`. Each worker wake is also one short `outbox.worker.wake` span, idle polls included, so an idle worker records one every `PollInterval`. To drop these spans, give your sampler a rule that returns `Drop` for this name (OpenTelemetry), or return `ActivitySamplingResult.None` for it in your `ActivityListener`.
 - `outbox.partition.headroom` (gauge, seconds; partitioned tables only, reported by processes that maintain partitions): time until inserts run past the newest partition. Alert when it falls below one partition Interval; inserts fail with 23514 when it reaches 0. The startup check and cleanup also log it (Critical / Error).
 - Health checks: `Princz.Outbox.Diagnostics.HealthChecks` turns the oldest pending age, the fresh lane's broker outage and the time since the last fresh batch into `outbox-backlog`, `outbox-broker` and `outbox-worker` (liveness) checks, read from `OutboxDispatchState` without a query ([guide](guide.md#health-checks)).
 - Logs for broker outages, recoveries, failed drains and cleanup runs (with partitions created and dropped). A failed publish logs the full exception; the row's `error` keeps only `"{type}: {message}"`, at most 2048 characters.
@@ -89,7 +90,7 @@ WHERE backend_xmin IS NOT NULL
 ORDER BY age(backend_xmin) DESC;
 ```
 
-`UseOutboxDispatchSettings` sets `Application Name=outbox-dispatcher` when none is set, so dispatch sessions are easy to find. Keep `idle_in_transaction_session_timeout` above `PublishBatchTimeout`, or the server ends the transaction and its messages are published again.
+`UseOutboxDispatchSettings` sets `Application Name=outbox-dispatcher` when none is set, so dispatch sessions are easy to find. Keep `idle_in_transaction_session_timeout` above `PublishBatchTimeout` (30 s) plus the 30 s save, or the server ends the transaction and its messages are published again.
 
 ## 2. Dead tuples and autovacuum
 
@@ -108,7 +109,7 @@ ALTER TABLE outbox.outbox_messages SET (
 );
 ```
 
-The shipped values are defaults, not measured recommendations (experiment E5 still needs a rerun; E12 measures them per layout, results pending). Autovacuum cannot help while a long transaction from section 1 pins the horizon.
+The shipped values are defaults, not measured recommendations (experiment E5 still needs a rerun). Autovacuum cannot help while a long transaction from section 1 pins the horizon.
 
 The thresholds only take effect when the autovacuum launcher looks at the database, once every `autovacuum_naptime` (60 s by default; with several databases the launcher divides that interval between them, so each one is still visited once per interval). At 3,000 messages/s that is up to 180,000 completions between two vacuums. In a count on a small table on PostgreSQL 17, a claim that found nothing read 785 buffers after 180,000 completions without a vacuum under `MarkProcessed`, 1,250 under `DeleteMessage`, and 1 after a manual vacuum. On a server with a high message rate, try 5 to 15 s:
 

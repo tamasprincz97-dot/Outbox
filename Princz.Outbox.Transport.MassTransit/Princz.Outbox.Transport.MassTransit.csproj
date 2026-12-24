@@ -6,8 +6,8 @@
     <RootNamespace>Princz.Outbox</RootNamespace>
 
     <PackageId>Princz.Outbox.Transport.MassTransit</PackageId>
-    <Version>0.1.0</Version>
-    <Description>MassTransit integration for Princz.Outbox: the outbox publisher over IBus and the deduplicating InboxConsumer base class over the core's InboxProcessor.</Description>
+    <Version>0.2.0</Version>
+    <Description>MassTransit integration for Princz.Outbox: the outbox publisher over IBus, and inbox deduplication for consumers: the InboxConsumer and InboxBatchConsumer base classes and InboxFilter for existing consumers.</Description>
     <PackageTags>outbox;inbox;transactional;messaging;masstransit;dotnet</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <GeneratePackageOnBuild>true</GeneratePackageOnBuild>

@@ -31,7 +31,7 @@ Register a publisher yourself: the dispatcher has no default one. Call `AddMassT
 ## Projects
 
 - The fifteen package projects above, each in a folder named after its package
-- `Princz.Outbox.Test` — integration tests (Testcontainers: PostgreSQL, RabbitMQ)
+- `Princz.Outbox.Test` — integration tests (Testcontainers: PostgreSQL, RabbitMQ, Kafka, NATS)
 - `Princz.Outbox.Benchmark` — BenchmarkDotNet benchmarks
 - [`samples/`](../samples/README.md) — four apps covering the library end to end: an orders API (EF interceptor and unit of work, dead-letter replay), a dispatcher worker (RabbitMQ, LISTEN/NOTIFY), a billing service (Npgsql writers, Split layout, partitioning, codecs, WAL watcher, MassTransit publisher, Npgsql inbox) and a shipping consumer (EF inbox), with a compose file and an end-to-end smoke script; built by `samples/Samples.sln`
 
@@ -63,7 +63,8 @@ MessageTypeHelper.Add(1, typeof(ProductAdded));
 MessageTypeHelper.Add(2, typeof(ProductRemoved));
 ```
 
-The library never registers types itself: writing an unregistered type throws. Never reuse or change an id while rows
+The library never registers types itself: writing an unregistered type throws. Pass each event as its concrete type: since
+0.2.0 an event passed as a base class or an interface throws `ArgumentException`. Never reuse or change an id while rows
 of it may still exist. EF writers can register them with `AddOutboxWriter(o => o.AddType<ProductAdded>(1))` (see
 [Durable processing](#durable-processing)), which calls `MessageTypeHelper.Add`.
 
@@ -101,8 +102,12 @@ idempotent deployment scripts; a test compares them with the migrations. Postgre
 is required, and the tests run against 17. Bring-your-own contexts call `modelBuilder.AddOutboxEntities(layout)`
 (the entity no longer carries `[EntityTypeConfiguration]`), need the corresponding model migration in
 their own migration assembly, and run `OutboxSchema.PostCreateSql(layout)` once after it.
-Upgrading to the version with `lz4` for the payload column: the library's migrations and the deployment scripts switch an
-existing database themselves. A bring-your-own context ran `PostCreateSql` before that statement was part of it, so add
+Upgrading from 0.1.x to 0.2.0, which uses `lz4` for the payload column: the library's migrations
+(`20261224000000_OutboxPayloadCompression`, or `20261224000001_OutboxSplitPayloadCompression` under Split) and the
+deployment scripts switch an existing database themselves. 0.2.0 also works before the migration ran, with the payload
+on pglz, and `GetPendingMigrations()` lists the migration until then. A database made with `EnsureCreated` has no
+migration history, so neither the migrations nor the scripts fit it: run `OutboxSchema.PayloadCompressionSql(layout)`
+once. A bring-your-own context ran `PostCreateSql` before that statement was part of it, so add
 one migration that calls `migrationBuilder.Sql(OutboxSchema.PayloadCompressionSql(layout))`. It affects only rows written
 afterwards and keeps the default on a server without lz4. It waits behind open transactions at most 5 s in all for its
 exclusive locks, the parent table and its partitions together (or the caller's `lock_timeout` when that is shorter), and
@@ -110,7 +115,10 @@ the parent stays locked meanwhile; then the migration fails, is not recorded, an
 ([payload column compression](performance/options.md#payload-column-compression)). The 5 s apply to one attempt:
 `EnableRetryOnFailure()` treats the timeout (55P03) as transient, so with its defaults a blocked upgrade tries 7 times
 and fails only after about 92 s (measured), stalling writers for up to 5 s each time. Run this migration with a context
-without a retrying execution strategy, or through the script.
+without a retrying execution strategy, or through the script. Run a script with `psql -v ON_ERROR_STOP=1`; without it psql
+exits with 0 also when the lock timeout stopped the upgrade. A partitioned database also needs
+`OutboxPartitioning.FunctionsSql` once ([SQL functions](storage-layouts.md#sql-functions)). Everything else that changes
+for an application on 0.1.x is in [Upgrading from 0.1.1](performance/release-notes.md#upgrading-from-011).
 With a retrying execution strategy such as `EnableRetryOnFailure()`, create the EF unit of work inside the strategy,
 new in each attempt; see [Retrying with EF Core](#retrying-with-ef-core).
 The unit tracks each message as an entity of its context. A `SaveChanges` of your own inside the unit therefore writes the
@@ -164,9 +172,10 @@ dead-lettered at once, so the last delay is never waited. The default
 `[5 s, 30 s, 2 min, 10 min, 30 min]` means 5 attempts with waits of 5 s, 30 s, 2 min and 10 min
 (`OutboxOptions.MaxAttempts` = 5); a single entry means one attempt and no retry. The
 dispatcher alone applies this rule: it hands the store each failure's delay
-(`OutboxRetry.RetryAfter`, null to dead-letter), and the store writes it as given. Custom stores implement `ReadBatchAsync(batchSize, OutboxReadLane, ct)`. The single
-`OutboxInitialSchema` migration creates the two partial indexes; databases from earlier
-versions must be recreated (see the release notes).
+(`OutboxRetry.RetryAfter`, null to dead-letter), and the store writes it as given. Custom stores implement `ReadBatchAsync(batchSize, OutboxReadLane, ct)`. The
+`OutboxInitialSchema` migration creates the two partial indexes; under Split, `OutboxSplitInitialSchema` creates the due
+index and `OutboxSplitPostCreate` the fresh one. Databases from 0.1.0 and 0.1.1 upgrade in place
+([how](performance/release-notes.md#upgrading-from-011)); only databases from the previews before 0.1.0 must be recreated.
 
 By default (`OutboxCompletion.MarkProcessed`, since 0.1.1) the batch's save sets
 `processed_on_utc` on each published message, with a count check, in the same commit, and
@@ -186,7 +195,8 @@ after `ProcessedRetentionDuration` (the default before 0.1.0):
 services.AddOutboxCompletion(OutboxCompletion.MarkProcessed);
 ```
 
-`DeleteInline` deletes rows stored inline and marks larger ones; it has not been measured yet.
+`DeleteInline` deletes rows stored inline and marks larger ones. There is only one lead from a Windows host for it, no
+measurement ([storage lane](performance/e2e-performance-research-2026-12-04.md#postgresql-and-ef-core-component-results)).
 Retries, dead letters and replay are the same in every mode, dead letters still go after
 `FailedRetentionDuration`, and inbox deduplication does not use outbox rows. The mode works with
 `AddOutboxServices<T>` and `AddNpgsqlOutboxServices` in both connection modes; a store you build
@@ -1145,7 +1155,7 @@ alert when it keeps rising, because then no running version knows that type.
 
 For new direct RabbitMQ setups, reference the optional
 [MessagePack integration](../Princz.Outbox.Serialization.MessagePack/README.md) and call
-`services.AddRabbitMqOutboxSerializer()`. It defaults to versioned plain MessagePack
+`services.AddRabbitMqOutboxSerializer()`. It defaults to plain MessagePack
 (pass `useLz4: true` for LZ4), supports public event classes without attributes, and can decode existing JSON
 rows. Pass the resolved `IOutboxSerializer` as `RabbitMqOutboxPublisherOptions.Serializer`
 so each stored row gets the matching content type. Explicit JSON and MemoryPack
@@ -1360,9 +1370,9 @@ or encoding returns `Rejected`. A missing format destination uses `RetryMissingD
 
 ### Publishing over AMQP 1.0
 
-`RabbitMqAmqp10OutboxPublisher` (package `Princz.Outbox.Transport.RabbitMqAmqp10`, not measured) is a second direct publisher,
-on the official `RabbitMQ.AMQP.Client`. Start with `RabbitMqOutboxPublisher`. Choose this one when you need one of the four
-things it gives.
+`RabbitMqAmqp10OutboxPublisher` (package `Princz.Outbox.Transport.RabbitMqAmqp10`, measured for allocation only) is a second
+direct publisher, on the official `RabbitMQ.AMQP.Client`. Start with `RabbitMqOutboxPublisher`. Choose this one when you
+need one of the four things it gives.
 
 **How to create it.** Build `RabbitMQ.AMQP.Client.ConnectionSettings` at host startup, pass them to
 `RabbitMqAmqp10OutboxPublisher.CreateAsync` with `RabbitMqAmqp10OutboxPublisherOptions`, and register the result as
@@ -1404,8 +1414,8 @@ publisher sent a message. A message with a delivery delay also carries the heade
 
 **What it costs, and its limits.**
 
-- It allocates per message: the client builds and encodes a message object for each send, about 4 KB plus the payload in one
-  smoke run on a shared VM (a lead, not a measurement). It has no batch path.
+- It allocates per message: the client builds and encodes a message object for each send. The publisher alone allocated
+  3,249 to 3,316 B per message at 512 B (2026-12-02), against about 350 B over AMQP 0.9.1. It has no batch path.
 - It needs RabbitMQ 4.0 or later, 4.3 for the queue name and reason, 4.4 for delays.
 - **A message over the broker's size limit costs two connections.** RabbitMQ 4.4 answers it by ending the AMQP session, which
   `RabbitMQ.AMQP.Client` 1.6.0 shares between all links of a connection and does not replace. The publisher then replaces the

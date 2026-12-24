@@ -41,7 +41,8 @@ generated copy of this set, for deployments that do not run EF migrations.
   [Princz.Outbox.Test/TestCases/OutboxPhysicalSchemaTests.cs:Upgrade_BlockedByAnOpenTransaction_FailsWithinSeconds_IsNotRecorded_AndALaterRunSucceeds]
 - A change to a migration requires `outbox.sql` to be generated again with
   `dotnet ef migrations script --idempotent --context OutboxDbContext`. The project has two contexts, so `dotnet ef`
-  needs the `--context` option. `OutboxSchemaScriptTests` fails when the script and the migrations differ.
+  needs the `--context` option. `OutboxSchemaScriptTests` fails when the script and the
+  migrations differ, or when the script keeps the byte-order mark that `dotnet ef` writes.
   [Princz.Outbox.Test/TestCases/OutboxSchemaScriptTests.cs:OutboxSql_MatchesTheMigrations]
 - `outbox_messages.id` is the primary key and must not be the all-zero uuid.
   [20261109204411_OutboxInitialSchema.cs:CK_outbox_messages_id_not_empty]

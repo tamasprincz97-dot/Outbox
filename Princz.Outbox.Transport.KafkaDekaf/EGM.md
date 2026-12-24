@@ -12,7 +12,7 @@ The project root contains only `Global.cs`, which holds assembly attributes. All
 - Subdirectory Outbox: [./Outbox/EGM.md](./Outbox/EGM.md). The public types are `KafkaDekafOutboxPublisher`,
   `KafkaDekafOutboxPublisherOptions` and `KafkaDekafOutboxHeaders`.
   [Princz.Outbox.Transport.KafkaDekaf/Outbox/BackgroundService/KafkaDekafOutboxPublisher.cs:KafkaDekafOutboxPublisher]
-- The package is `Princz.Outbox.Transport.KafkaDekaf`, version 0.1.0, licensed under MIT.
+- The package is `Princz.Outbox.Transport.KafkaDekaf`, version 0.2.0, licensed under MIT.
   [Princz.Outbox.Transport.KafkaDekaf.csproj:PackageId]
 - The target framework is `net10.0`. [Princz.Outbox.Transport.KafkaDekaf.csproj:TargetFramework]
 - The only package dependency is `Dekaf`. Its version is set in `Directory.Packages.props`.

@@ -13,7 +13,7 @@ The project root contains only `Global.cs`, which holds assembly attributes. All
   [Princz.Outbox.Transport.Wolverine/Outbox/BackgroundService/WolverineOutboxPublisher.cs:WolverineOutboxPublisher]
 - Hosts start with `AddWolverineOutboxPublisher`, because the publisher has no public constructor.
   [Princz.Outbox.Transport.Wolverine/Outbox/BackgroundService/WolverineOutboxServiceCollectionExtensions.cs:AddWolverineOutboxPublisher]
-- The package is `Princz.Outbox.Transport.Wolverine`, version 0.1.0, licensed under MIT.
+- The package is `Princz.Outbox.Transport.Wolverine`, version 0.2.0, licensed under MIT.
   [Princz.Outbox.Transport.Wolverine.csproj:PackageId]
 - The target framework is `net10.0`. [Princz.Outbox.Transport.Wolverine.csproj:TargetFramework]
 - The package dependencies are `WolverineFx` and `WolverineFx.RabbitMQ`. Their versions are set in

@@ -6,7 +6,7 @@ This optional package stores outbox events in the MemoryPack format. `MemoryPack
 [Princz.Outbox.Compression.Zstd](../Princz.Outbox.Compression.Zstd/EGM.md). A usage example is in [README.md](./README.md).
 
 Project facts, from `Princz.Outbox.Serialization.MemoryPack.csproj`:
-- The target framework is `net10.0` and the package version is 0.1.0.
+- The target framework is `net10.0` and the package version is 0.2.0.
 - The package dependencies are `MemoryPack`, `Microsoft.Extensions.DependencyInjection.Abstractions` and
   `CommunityToolkit.Diagnostics`. Their versions are set in `Directory.Packages.props` at the repository root.
 - The only project dependency is [Princz.Outbox.Abstractions](../Princz.Outbox.Abstractions/EGM.md).

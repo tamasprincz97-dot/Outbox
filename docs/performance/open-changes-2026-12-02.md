@@ -1,5 +1,10 @@
 # Changes still open from earlier work, branches and raw results (2026-12-02)
 
+> **Status 0.2.0:** a record of 2026-12-02, not a current list. Items 1 (without the LICENSE file, and
+> without a license for Zstd, MemoryPack, MessagePack and HealthChecks, by the owner's decision), 3 with O2, 4, 5, 7, 8,
+> 15, 16, O1 and B1 are done. The default completion is `MarkProcessed` again since 0.1.1. Open items:
+> [remaining-ideas.md](remaining-ideas.md).
+
 ## 1. Summary
 
 - The candidates came from the earlier work, grouped by date (dec1-2, nov22-30, nov21-25-reviews, nov13-18, nov11-15 and nov2-11), from unmerged origin branches and from the raw results. After merging duplicates, 44 changes remain open. 9 are owner decisions and 7 are unmerged-branch work.
@@ -73,7 +78,7 @@
 |---|---|---|---|---|
 | O1 | Ship the health checks (G2)? Confirm or reverse ruling 1: stall limit 125 s against Q23's 45 s, plus rulings 2-4 | feat/health-checks handover b78c7f6 (line 32, next step 1) | Nothing on main. README.md:29 says there is no health-check endpoint. | Port, do not merge (see B1). Recheck the StallAfter formula against E2's per-lane behaviour (9da333c). |
 | O2 | Kafka linger default (item 3): implement now or after the measurement | ideas-review s1; unmerged-branch review | Not done | One review gates it on a VPS measurement; the other says the evidence is consistent and the default is opt-out, so the run need not block it. The Dekaf sibling already defaults to 0 ms. |
-| O3 | K1/Q14: delete the Lanes dispatch-connection mode | backlog K1 | `NpgsqlLaneOutboxStore.cs` and the public enum `OutboxDispatchConnections` shipped in 0.1.0 | The deadline "before 0.1.0" has passed. Deleting now is breaking: obsolete first, or delete in 0.2.0. E10 showed no gain from 0.3 to 10.5 ms. |
+| O3 | K1/Q14: delete the Lanes dispatch-connection mode | backlog K1 | `NpgsqlLaneOutboxStore.cs` and the public enum `OutboxDispatchConnections` shipped in 0.1.0 | The deadline "before 0.1.0" has passed. Decided: `Lanes` is obsolete and stays through 0.2.0. It can be removed in a later version. E10 showed no gain from 0.3 to 10.5 ms. |
 | O4 | Latchkey: does it return? If not, port the allocation compare gate to GitHub Actions | 8c232e9 | No allocation regression gate runs anywhere. `.latchkey/workflows/*` and `docs/ci/latchkey-migration.md` remain idle. | Port only the compare gate (optionally samples), delete counters.yml, run micro and gates on owner hosts. |
 | O5 | Feature backlog (Q11-Q19, Q25-Q27) order, after G2 | b78c7f6 handover s2-3 | Nothing built (no Princz.Outbox.Testing, no Wolverine consumer sample) | Confirm the order, then one branch per item. JSON wire presets: see B3. |
 | O6 | MassTransit v8 end of support and an OpenTransit recheck in January 2027 | feature-gaps doc s7 (feat/health-checks) | The cap `[8.3.6,9.0)` is on main. Nothing tracks the date, which is not verified here. | Verify against MassTransit's own announcement, then record it with item 15/16. |

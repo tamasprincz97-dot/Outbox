@@ -296,3 +296,5 @@ Not known:
    **Readiness, 2026-12-09: NO-GO.** The check that precedes this gate ran the 4-batch control 12 times at 1,500 events/s on the ordinary on-disk server (build `327ea8f`, run folder `quiet-20261209T023033Z`). It needs all 6 pairs of adjacent runs within 15% of each other on milliseconds per WAL sync, and 2 of 6 were: the gaps were 111.2, 1.7, 28.1, 58.7, 44.6 and 9.1%. Across the 12 runs of this one arm, the sync cost ranged from 0.74 to 1.57 ms and the p99 from 5.3 to 81.7 ms. The counted gate has not run, and the default stays at 1. The [harness README](../../benchmarks/Outbox.EndToEnd/README.md#the-readiness-phase) has the rule.
 7. One pair with `commit_delay` (for example 50 to 200 microseconds with `commit_siblings` 5) against the control.
 8. `queue2048` only once the screen bounds the time from offer to first handler entry in every arm.
+
+   **2026-12-24:** the owner set a limit for the wait before the commit: p99 up to 100 ms from offer to commit, and no dropped events. In this session `queue2048` met it in 1 of 5 rounds, the control and `producers8` in 1 of 5 each, and `producers16` in 4 of 5 ([data](data/tail-2026-12-23/producer.csv)).

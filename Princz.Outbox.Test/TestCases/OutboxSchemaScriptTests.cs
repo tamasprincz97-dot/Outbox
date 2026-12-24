@@ -30,7 +30,10 @@ public class OutboxSchemaScriptTests
             var directory = AppContext.BaseDirectory;
             while (!File.Exists(Path.Combine(directory, "Princz.Outbox.Persistence.Npgsql", file)))
                 directory = Path.GetDirectoryName(directory) ?? throw new FileNotFoundException($"Princz.Outbox.Persistence.Npgsql/{file} was not found above the test output.");
-            Assert.Equal(Normalize(generated), Normalize(File.ReadAllText(Path.Combine(directory, "Princz.Outbox.Persistence.Npgsql", file))));
+            var script = Path.Combine(directory, "Princz.Outbox.Persistence.Npgsql", file);
+            Assert.Equal(Normalize(generated), Normalize(File.ReadAllText(script)));
+            // dotnet ef writes one. psql skips it only when its client encoding is UTF-8; otherwise the first statement fails.
+            Assert.False(File.ReadAllBytes(script).AsSpan().StartsWith("\uFEFF"u8), $"{file} starts with a byte-order mark: remove it.");
         }
 
         static string Normalize(string sql) => sql.Replace("\r\n", "\n", StringComparison.Ordinal).Trim('﻿', '\n', ' ');

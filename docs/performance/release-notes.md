@@ -1,6 +1,129 @@
-# Unreleased
+# 0.2.0
 
-Changes after the `v0.1.1` tag (`aadb59a`).
+Changes since 0.1.1 (`v0.1.1`, `aadb59a`).
+
+## Upgrading from 0.1.1
+
+Update all `Princz.Outbox.*` packages together; they require each other in exactly the same version. No public type or
+member of 0.1.1 was removed or changed. The points below can still stop a start, a deployment or a business operation, or
+change a number that somebody watches. Each one has its details under [Changes](#changes).
+
+The order does not matter, and old and new instances can run side by side: 0.2.0 works on a database that is not upgraded
+yet, and 0.1.1 works on an upgraded one. Only the new type ids and the changed consumer ids below need care. Tested with
+PostgreSQL 17 in both layouts, also with both versions writing and dispatching at the same time.
+
+Before you deploy, check the code:
+
+- **Events passed as a base type.** An enqueue whose declared type is a base class or an interface throws
+  `ArgumentException`. 0.1.1 accepted it, and with the JSON serializer it stored only the base type's fields unless the
+  type was `[JsonPolymorphic]`. Give each concrete type its own type id, register it in every worker before a producer
+  writes it, and keep the base type's id registered while rows written under it remain. Then pass the concrete type
+  (`AddPendingMessage(e.GetType(), e)` with EF Core).
+  - Give the new types the per-type settings of the base type: `RoutingKeyForType`, `DeliveryDelayForType`, `TopicForType`
+    or `SubjectForType`, their entries in `OutboxWireFormats`, and their serializer in `AddOutboxSerializers`. A type
+    missing there goes to the default destination in the default format, without an error. With Wolverine, add them to
+    `EndpointForType` unless `DefaultEndpoint` is set, or the worker does not start.
+  - Update consumers before producers. The direct publishers send the new type id in `type`. The JSON of a type derived
+    from a `[JsonPolymorphic]` base no longer contains the discriminator (`$type`), so a consumer that reads it as the base
+    type gets only the base type's fields: it must read the concrete type.
+- **One serializer, one inbox repository.** The library's serializer helpers (`AddSystemTextJsonSerializer`,
+  `AddMessagePackOutboxSerializer` and the others) and its inbox helpers (`AddNpgsqlInboxServices`, `AddInboxServices`)
+  throw when another unkeyed `IOutboxSerializer` or `IInboxRepository` is already registered. 0.1.1 ignored the later call
+  without a word: remove that call, and the stored format stays the same. Repeating the same inbox call is allowed, and a
+  registration of your own after a helper still replaces it.
+- **Dispatcher lifetime.** An `OutboxDispatcher` that you registered as scoped or transient is refused. Registered before
+  `AddOutboxDispatcher` or `AddOutboxProcessorBackgroundService` it throws there; registered after them, nothing is
+  dispatched and each drain logs the error. Register it as a singleton.
+- **Options.** `PollInterval`, `CleanupInterval` and `RetryPollInterval` below 1 ms, a retention above 36,500 days and a
+  `ChargeUnavailableAfter` that is not positive fail the start. A process that runs only `AddOutboxCleanupService` with an
+  `IOutboxRetention` of its own, without a store of the library, was not validated before and now gets the same checks as a
+  worker, among them `InboxRetentionDuration` of at least `FailedRetentionDuration` (30 days by default).
+- **`ChargeUnavailableAfter`, if you set it.** Once it has expired, every following fresh batch that publishes nothing and has
+  `Unavailable` results but no `Outage` spends retries, not only the first. It ends when a message is published or the
+  publisher reports an `Outage`. Keep the value well above the longest broker stall you want to ride out.
+- **JSON options.** Finish configuring `JsonSerializerOptions` before you pass them to `AddSystemTextJsonSerializer`;
+  later changes no longer apply.
+- **Copies of events derived from `OutboxEvent`.** `e with { ... }` gets a new `OutboxMessageId`. Set the id in the same
+  expression to keep it. This also applies to applications that are not compiled again. Records that implement
+  `IOutboxEvent` themselves keep the id as before.
+- **Failed saves with EF Core.** With the interceptor, a save around a swallowed nested failure now fails when an event
+  would be left without its row. After a failed or canceled save with events, or one that an earlier interceptor answered,
+  one outbox row without content stays tracked until the next save. With `EFCoreOutboxUnitOfWork`, a save that an
+  interceptor starts inside `CommitAsync` and that fails on the database now fails the commit, even if the interceptor
+  swallows the error.
+- **Inbox consumers with an array of a generic type in their type arguments**, at any depth: `MyConsumer<List<X>[]>`,
+  `MyConsumer<Dictionary<string, List<X>[]>>`, and also `int?[]` and arrays of tuples. Their consumer id changes, and a
+  message redelivered across the upgrade is processed twice. All other ids are the same. To keep an old id:
+  - Print `InboxConsumerId.Of(typeof(MyConsumer<List<X>[]>))` in the build and on the .NET runtime that run in production
+    now, because these old ids contain assembly versions. The number must occur in
+    `SELECT DISTINCT consumer_id FROM outbox.inbox_messages`.
+  - Override `ConsumerId` for that closed type only:
+    `protected override int ConsumerId => GetType() == typeof(MyConsumer<List<X>[]>) ? oldId : base.ConsumerId;`. One
+    constant for the generic class would give all its closed types the same id, and they would skip each other's messages.
+  - Where you call `InboxProcessor.ProcessAsync` yourself, pass the number there.
+- **Obsolete members.** `OutboxDispatchConnections.Lanes` and `RabbitMqOutboxPublisherOptions.ZeroCopyBody` give compiler
+  warning CS0618, an error where warnings are errors.
+
+Upgrade the database while no long transaction is open. An idle transaction that wrote an outbox row counts too. This
+query lists the open ones:
+
+```sql
+SELECT pid, application_name, state, now() - xact_start AS open_for, left(query, 80) AS query
+FROM pg_stat_activity WHERE datname = current_database() AND xact_start IS NOT NULL ORDER BY xact_start;
+```
+
+The change waits at most 5 s for its lock, and writers and dispatchers wait behind it; then it fails and changes nothing,
+and you run it again. In every case below that uses a `DbContext`, use one without `EnableRetryOnFailure()`, also when the
+application migrates at start. With it, a blocked upgrade holds up writers for up to 5 s seven times and fails after about
+92 s. Without it, EF Core reports the lock timeout as "likely due to a transient failure" and suggests
+`EnableRetryOnFailure`: do not follow that, run the upgrade again.
+
+- **Migrations of the library** (`OutboxDbContext`, or `OutboxSplitDbContext` under Split): run the new one,
+  `OutboxPayloadCompression` or `OutboxSplitPayloadCompression`. A context only for this step:
+  `new OutboxDbContext(new DbContextOptionsBuilder<OutboxDbContext>().UseNpgsql(connectionString).Options)`.
+- **Scripts:** run `outbox.sql` or `outbox-split.sql` again. They are not in the packages; take them from
+  `Princz.Outbox.Persistence.Npgsql` in the repository at the tag `v0.2.0`. Run `psql -v ON_ERROR_STOP=1 -f outbox.sql`:
+  without that setting psql prints the lock timeout and still exits with 0. The scripts of 0.1.x start with a byte-order
+  mark, and psql refuses their first statement unless its client encoding is UTF-8; those of 0.2.0 have none.
+- **Your own `DbContext`:** add an empty migration whose `Up` calls
+  `migrationBuilder.Sql(OutboxSchema.PayloadCompressionSql(layout))`.
+- **A database made with `EnsureCreated`** has no migration history. Run
+  `db.Database.ExecuteSqlRaw(OutboxSchema.PayloadCompressionSql(layout))` once.
+- **Partitioned tables** (`OutboxPartitioning.EnableSql`): also run `OutboxPartitioning.FunctionsSql` once per database, as
+  the owner of the functions, for example with
+  `await dataSource.CreateCommand(OutboxPartitioning.FunctionsSql).ExecuteNonQueryAsync()`. No migration and no script does
+  it.
+
+To check the result, run this query (`outbox.outbox_message_records` under Split). It returns `l` for lz4. Until then
+0.2.0 works with the old compression and logs nothing about it.
+
+```sql
+SELECT attcompression FROM pg_attribute WHERE attrelid = 'outbox.outbox_messages'::regclass AND attname = 'content';
+```
+
+Adjust the monitoring:
+
+- `outbox.messages_retried` no longer counts dead letters: add `outbox.messages_failed_permanently` for all failures.
+- `outbox.message_age_at_publish` has new bucket limits, from 0.005 to 1800 s, with OpenTelemetry .NET 1.10 or later and
+  without a View of your own. Queries that name a former limit, such as `le="25"`, must change.
+- `outbox.dead_letters` has no sample until a worker has a count, nor while the count cannot be read. 0.1.1 reported 0 at
+  first and kept the last value.
+- The warning for a broker outage has a new text. An alert that matches `paused and spends no retries` must match
+  `Broker unavailable; outbox dispatch is paused`, which both versions log.
+- A tracing listener receives a new span, `outbox.worker.wake`, for each worker wake. [Monitoring](../monitoring.md) shows
+  how to drop it.
+
+Check the dependencies: `RabbitMQ.Client` is 7.3.1 in the RabbitMQ package (was 7.3.0-beta.0) and in the Wolverine package
+(was 7.2.2, through WolverineFx.RabbitMQ).
+
+- With TLS, the client now refuses a broker certificate that does not carry the expected host name. Read its 7.3.0 and
+  7.3.1 release notes if you configure the connection yourself or consume on it.
+- `RabbitMQ.AMQP.Client` in the AMQP 1.0 package is 1.6.0 (was 1.4.1).
+- A project that references an older version of either client itself fails to restore with NU1605: raise that version.
+- A MassTransit host without `Princz.Outbox.Transport.RabbitMq` still gets 7.2.2 from MassTransit.RabbitMQ 8.5.12: add a
+  direct reference to 7.3.1.
+
+## Changes
 
 - Added (EF Core): `UseCommitWithInsert()` on `DbContextOptionsBuilder`, off unless called. A `SaveChanges` that only inserts
   and runs without a transaction sends its batch without `BEGIN` and `COMMIT`: one round trip instead of two, still atomic
@@ -13,33 +136,32 @@ Changes after the `v0.1.1` tag (`aadb59a`).
   again on the same context. It relies on provider-internal Npgsql types. Tests: `EFCoreCommitWithInsertTests`. See README.md,
   "EF Core: UseCommitWithInsert".
 - Changed (schema, databases created or upgraded with this version): the payload column (`outbox.outbox_messages.content`,
-  or `outbox.outbox_message_records.content` under Split) uses `lz4` TOAST compression instead of the server default, `pglz`.
-  New databases get it through `OutboxSchema.PostCreateSql`, and existing ones through the new migrations
+  or `outbox.outbox_message_records.content` under Split) uses `lz4` TOAST compression instead of the server default,
+  `pglz`. New databases get it through `OutboxSchema.PostCreateSql`, and existing ones through the new migrations
   `OutboxPayloadCompression` and `OutboxSplitPayloadCompression` or by running `outbox.sql` / `outbox-split.sql` again. It
   affects only rows written afterwards; stored rows keep their bytes, and rows below about 2 KB are not compressed at all.
   Measured with 8 KB JSON (E20): insert 84.6 µs per row with `pglz` and 32.0 µs with `lz4`, WAL 3,987 and 4,114 B per row,
-  dispatcher read 17.2 and 11.7 µs per row. The statement takes `ACCESS EXCLUSIVE` locks, on a partitioned table also on
+  dispatcher read 17.2 and 11.7 µs per row. The stored size depends on the payload: over six shapes of synthetic JSON at 2
+  to 16 KB, `lz4` took between 16% less and 23% more than `pglz` ([by shape](options.md#payload-column-compression)). The
+  statement takes `ACCESS EXCLUSIVE` locks, on a partitioned table also on
   each partition while the parent stays locked, and waits behind open transactions at most 5 s in all, or the caller's
   shorter `lock_timeout` (for that statement only, restored afterwards); then the migration fails with 55P03, is not
   recorded, changes nothing, and the next deployment runs it again. The 5 s apply to one attempt: `EnableRetryOnFailure()`
   treats 55P03 as transient, so with its defaults a blocked upgrade tries 7 times and fails after about 92 s, stalling
   writers for up to 5 s each time; run this migration without a retrying strategy, or through the script. Reverting the
-  migration has the same limit. A second run takes no lock. Partitioned
-  tables get it on the parent and every existing partition, and later partitions copy it. On a server built without lz4 the
+  migration also waits at most 5 s, and ignores a shorter `lock_timeout`. A second run takes no lock. Partitioned tables
+  get it on the parent and every existing partition, and later partitions copy it. On a server built without lz4 the
   column keeps the default. An application with its own `DbContext` adds one migration that runs
-  `OutboxSchema.PayloadCompressionSql(layout)`. Benchmark results from databases created before and after this change differ
-  in this setting. Tests: `OutboxPhysicalSchemaTests`; the scripts also ran once on `postgres:14-alpine` and
-  `postgres:18-alpine`. The fallback for a server without lz4 is not tested.
-- Changed (allocations): fewer bytes on five paths. All figures are allocated bytes from deterministic test programs; no timing is
-  claimed. Tests: `PublisherBoxAllocationTests`, `InboxProcessingTests`, `NpgsqlBatchWriteBufferTests`, `OutboxDispatcherAllocationTests`.
+  `OutboxSchema.PayloadCompressionSql(layout)`; a database made with `EnsureCreated`, which has no migration history, runs
+  that SQL once. The migration changes no table shape, and 0.2.0 works before it has run. Benchmark results from databases
+  created before and after this change differ in this setting. Tests: `OutboxPhysicalSchemaTests`; the scripts also ran
+  once on `postgres:14-alpine` and `postgres:18-alpine`. The fallback for a server without lz4 is not tested.
+- Changed (allocations): fewer bytes on three paths. All figures are allocated bytes from deterministic test programs; no
+  timing is claimed. Tests: `PublisherBoxAllocationTests`, `NpgsqlBatchWriteBufferTests`,
+  `OutboxDispatcherAllocationTests`.
   - The MassTransit and Wolverine publishers take the state of a suspended publish from the library's process-wide pool: up to
     245 B and 266 B less per message with 16 publishes in flight whose sends complete on another thread. Through the dispatcher
     with four completing threads, MassTransit saved about 120 to 170 B.
-  - `InboxBatchConsumer` passes a group in which every message is new to `ConsumeMessages` as delivered, without a set and a
-    filtered list: 888 B less per group of 16.
-  - The Npgsql group claim uses the pooled async builder: 224 B less per group. Behaviour change: await the value of
-    `NpgsqlInbox.TryClaimManyAsync` exactly once, as already needed for `TryClaimAsync`. Awaiting it twice, or reading it with a
-    blocking call before it completes, throws.
   - The dispatcher parses a traceparent that neighbouring rows share once: 115 B less per row with five rows per traceparent,
     nothing when all differ. Every row still gets its own link.
   - The Batch writer keeps its buffer after a unit of up to 2,048 messages, trimmed to 1,024 inserts, instead of building every
@@ -51,14 +173,27 @@ Changes after the `v0.1.1` tag (`aadb59a`).
     before its handler: an upper bound for the end-to-end time, apart from the offset between the two hosts' clocks.
   - Neither allocates per message, and the age reads no clock while nobody listens to it. `docs/monitoring.md` has a table of
     which metric shows which limit.
-- Dependencies: `RabbitMQ.Client` 7.3.1 (was 7.3.0-beta.0, a prerelease) and `RabbitMQ.AMQP.Client` 1.6.0 (was 1.4.1), which brings
-  AMQPNetLite 2.5.5. No library code changed, and all tests pass unchanged in both layouts, among them the ones that pin what the publishers rely on (`RabbitMqClientBodyOwnerTests`, `RabbitMqClientTracingTests`).
+- Dependencies: `RabbitMQ.Client` 7.3.1 (was 7.3.0-beta.0, a prerelease) and `RabbitMQ.AMQP.Client` 1.6.0 (was 1.4.1),
+  which brings AMQPNetLite.Core and AMQPNetLite.WebSockets 2.5.5 (were 2.5.4 and 2.5.2) and a new package, AMQPNetLite
+  2.5.5. No library code changed, and all tests pass unchanged in both layouts, among them the ones that pin what the
+  publishers rely on (`RabbitMqClientBodyOwnerTests`, `RabbitMqClientTracingTests`).
   - The new versions fix client defects that can reach a publisher: `AmqpPublisher.PublishAsync` could complete its result twice when a
     publish raced a link detach, and a body over 64 KiB was copied into one array of its full size (it still is not copied with
     `ZeroCopyBody`).
-  - `RabbitMQ.Client` 7.2 and older get no more security fixes. Read the client's 7.3.0 and 7.3.1 release notes before upgrading a host
-    that owns the connection. One change concerns consumers: their callbacks no longer see the trace span that was current when the
-    channel was created.
+  - Read the client's 7.3.0 and 7.3.1 release notes before upgrading a host that owns the connection. Among the changes
+    for consumers: their callbacks no longer see the trace span that was current when the channel was created.
+- Security (Wolverine): `Princz.Outbox.Transport.Wolverine` references `RabbitMQ.Client` 7.3.1 directly.
+  WolverineFx.RabbitMQ 6.59.1 alone brings 7.2.2, which has four published advisories and gets no more fixes: an
+  `amqps://` URI accepts a certificate issued for any host (GHSA-7xr9-fg47-hh5x), a factory with TLS enabled connects
+  without it to endpoints given directly (GHSA-5wrf-cc49-8x6j), deeply nested field tables, which any publisher can put in
+  message headers, crash the process (GHSA-qhmm-xgrg-q669), and a hostile broker or an attacker on the path can make the
+  client write past the end of a buffer (GHSA-qqh4-4hmj-6ph2). Behaviour changes: with TLS from an `amqps://` URI or from
+  configuration, a broker certificate that does not carry `Ssl.ServerName` (the URI's host unless set) is refused;
+  endpoints given directly use the factory's TLS; and the client renames the span attribute
+  `messaging.rabbitmq.delivery_tag`. Read its 7.3.0 and 7.3.1 release notes. The library's tests already ran Wolverine with
+  7.3.1. An application on MassTransit.RabbitMQ 8.5.12 also gets 7.2.2 from that package unless it
+  references the client itself or uses `Princz.Outbox.Transport.RabbitMq`: add a direct reference to `RabbitMQ.Client`
+  7.3.1 there.
 - Changed (metrics, may need a dashboard change): `outbox.message_age_at_publish` now advises bucket limits from 0.005 to
   1800 s. OpenTelemetry's default limits put every age up to 5 s into one bucket, so a 100 ms target could not be read. The
   OpenTelemetry .NET SDK honours the advice from version 1.10. Queries and alerts that name a former limit, such as `le="25"`,
@@ -76,16 +211,6 @@ Changes after the `v0.1.1` tag (`aadb59a`).
   already deleted, until a vacuum removed them. One behaviour difference: an expired row that another session had locked, or
   that commits behind the position, now waits for the next cleanup pass, even if its lock is released during this pass.
   Defaults and the public API are the same. See [the measurement](inbox-purge-2026-12-23.md). Tests: `RetentionTests`.
-- Changed (inbox): a claim with a lock-wait timeout takes one round trip instead of up to four. The limit, the insert and
-  the restore of `lock_timeout` run as one batch, and the claim no longer reads the `pg_settings` view. Measured on one WSL
-  host over loopback: p50 1,754 to 497 µs and 5,524 to 1,236 B per claim. Claims without a timeout run the same code
-  as before. The transaction-local setting `outbox.claim_previous_lock_timeout` holds the previous value during the claim. See
-  [the measurement](inbox-lock-wait-2026-12-22.md). Tests: `InboxLockWaitTests`.
-  - Fixed before release: with automatic preparation on, a group claim that lost its connection while reading its ids put
-    a damaged batch back in the process-wide pool, and the next group claim that took it failed on a healthy connection
-    ("An open data reader exists for this command") and closed it. A batch is now kept only when its whole answer was
-    read, so a claim that failed or timed out builds a new one next time. Tests:
-    `GroupClaimThatLosesItsAnswerAmongTheIds_DoesNotBreakTheNextClaimOnAHealthyConnection`, `Claim_ReturnsItsBatchToThePool`.
 - Fixed (AMQP 1.0): a row over the broker's `max_message_size` could stall the dispatcher, or get healthy rows charged, on
   a host with `MaxMessageBytes = null` or above the broker's limit. The broker ends the session over such a row, for every
   link of the connection, and each attempt needs a new connection, which the publisher replaced at most once per second.
@@ -159,39 +284,44 @@ Changes after the `v0.1.1` tag (`aadb59a`).
   `AmbientEventEnqueuedWhileRowsAreBuilt_LeavesAnOlderEventReleasedMeanwhileToItsContext`,
   `SaveCanceledWhileItsLastRoundIsBuilt_IsBlocked_AnotherContextWritesTheAmbientEvent`,
   `SaveWithoutEvents_WithACanceledToken_StillThrows`.
-- Changed (EF Core interceptor), behaviour change: when a nested save fails and the application swallows the error, the
-  save around it now fails if any event of the context is left without an outbox row. This reverses the rule of
-  `v0.1.0` and `v0.1.1` (R-4), under which a nested save whose message failed the id check or the serializer did not
-  stop the outer save, and the outer save wrote its own rows without the nested event. #58, not released yet, had
-  extended that rule to every row that cannot be built. The rule did not cover a nested save that failed in the
-  database, was canceled or was answered by another interceptor, nor a `ChangeTracker` handler that threw, and a save
-  around it without events of its own committed the nested code's entities without their events. Now a save that fails inside
-  the interceptor or inside EF, with no save around it that can still write its events, blocks the context: its ambient
-  events are released at once, and one outbox row without content stays tracked, or one is added. PostgreSQL refuses
-  that row (SQLSTATE 23502), so a save around it is rolled back, and the interceptor throws `InvalidOperationException`
-  whose inner exception is the failure that blocked the context. Other database errors keep EF's exception. The next
-  save on the same context, or a new lease of a pooled context, ends the block; that save writes the context-bound
-  events and the ambient events visible in its flow once. A nested save that fails while a save around it is still
-  running and can write its events, as before, leaves the rows to that save; so does a nested `SaveChangesAsync` with a
-  canceled token and no events of its own, which throws before it touches that save. A save that an earlier interceptor
-  answers, and that brings events no open attempt covers, top-level or nested, now builds their rows like any other
-  save: it fails on an event that cannot be built, and as nothing writes the rows it blocks the context, so the blocking
-  row stays tracked and `ChangeTracker.HasChanges()` is true after it returns. Its answered count is no evidence of a
-  write, also with `acceptAllChangesOnSuccess: false`. Before, the save around a nested one committed the nested
-  entities without those events, and with `acceptAllChangesOnSuccess: false` a top-level one answered with a count as
-  large as its rows consumed its events. A canceled nested save that brought events of its own, answered or not, now
-  blocks the context too. Answered saves still running around a replaced attempt count as saves that may still write
-  it, so their callbacks no longer block it. Limits: a nested save that fails before it reaches the outbox interceptor is not seen, and a `Tracking`
-  handler that throws while the blocking row is added leaves the context blocked without it. Tests:
-  `NestedSaveWithAnInvalidMessage_IsSwallowed_TheOuterSaveFails`, `NestedSaveWhoseRowCannotBeBuilt_IsSwallowed_TheOuterSaveFails`,
+- Changed (EF Core interceptor), behaviour change: after any failed or canceled save that had events, nested or not, and
+  after one that an earlier interceptor answered, one
+  `OutboxMessageEntity` with `Content = null` stays tracked until the next save on the context, so
+  `ChangeTracker.Entries()` shows it and `ChangeTracker.HasChanges()` is true. It exists for this case: when a nested save
+  fails and the application swallows the error, the save around it now fails if any event of the context is left without
+  an outbox row. This reverses the rule of `v0.1.0` and `v0.1.1` (R-4), under which a nested save whose message failed the
+  id check or the serializer did not stop the outer save, and the outer save wrote its own rows without the nested event.
+  The rule did not cover a nested save that failed in the database, was canceled or was answered by another interceptor,
+  nor a `ChangeTracker` handler that threw, and a save around it without events of its own committed the nested code's
+  entities without their events. Now a save that fails inside the interceptor or inside EF, with no save around it that
+  can still write its events, blocks the context: its ambient events are released at once, and one outbox row without
+  content stays tracked, or one is added. PostgreSQL refuses that row (SQLSTATE 23502), so a save around it is rolled
+  back, and the interceptor throws `InvalidOperationException` whose inner exception is the failure that blocked the
+  context. Other database errors keep EF's exception. The next save on the same context, or a new lease of a pooled
+  context, ends the block; that save writes the context-bound events and the ambient events visible in its flow once. A
+  nested save that fails while a save around it is still running and can write its events, as before, leaves the rows to
+  that save; so does a nested `SaveChangesAsync` with a canceled token and no events of its own, which throws before it
+  touches that save. A save that an earlier interceptor answers, and that brings events no open attempt covers, top-level
+  or nested, now builds their rows like any other save: it fails on an event that cannot be built, and as nothing writes
+  the rows it blocks the context, so the blocking row stays tracked and `ChangeTracker.HasChanges()` is true after it
+  returns. Its answered count is no evidence of a write, also with `acceptAllChangesOnSuccess: false`. Before, the save
+  around a nested one committed the nested entities without those events, and with `acceptAllChangesOnSuccess: false` a
+  top-level one answered with a count as large as its rows consumed its events. A canceled nested save that brought events
+  of its own, answered or not, now blocks the context too. Answered saves still running around a replaced attempt count as
+  saves that may still write it, so their callbacks no longer block it. Limits: a nested save that fails before it reaches
+  the outbox interceptor is not seen, and a `Tracking` handler that throws while the blocking row is added leaves the
+  context blocked without it. Tests: `NestedSaveWithAnInvalidMessage_IsSwallowed_TheOuterSaveFails`,
+  `NestedSaveWhoseRowCannotBeBuilt_IsSwallowed_TheOuterSaveFails`,
   `NestedSave_InvalidMessageAddedWhileItBuildsItsRows_IsSwallowed_TheOuterSaveFails`,
   `NestedSaveFailsAndIsSwallowed_TheOuterSaveWithoutAnEventFails_ThenARetryStoresOnce`,
   `NestedSaveWhoseTrackerHandlerThrows_IsSwallowed_TheOuterSaveFails`,
   `NestedSaveFailsAndIsSwallowed_InATransactionThatIsCommitted_NothingIsStored`,
-  `SecondNestedSaveSucceedsAfterAFailedOne_EverythingIsStoredOnce`, `BlockedSave_ReleasesItsAmbientEvent_AnotherContextWritesIt`,
-  `BlockedContext_OnPooledContext_NextLeaseIsClean`, `UnrelatedDatabaseErrorOnABlockedContext_KeepsEFsException`,
+  `SecondNestedSaveSucceedsAfterAFailedOne_EverythingIsStoredOnce`,
+  `BlockedSave_ReleasesItsAmbientEvent_AnotherContextWritesIt`, `BlockedContext_OnPooledContext_NextLeaseIsClean`,
+  `UnrelatedDatabaseErrorOnABlockedContext_KeepsEFsException`,
   `ApplicationAcceptsTheChangesOfABlockedSave_TheNextSaveWritesTheEvent`,
-  `BlockedSaveAnsweredWithACountWithoutAcceptingChanges_KeepsTheEvent`, `SaveFailsTwice_AnotherContextWritesTheAmbientEvent`,
+  `BlockedSaveAnsweredWithACountWithoutAcceptingChanges_KeepsTheEvent`,
+  `SaveFailsTwice_AnotherContextWritesTheAmbientEvent`,
   `NestedSaveWhoseTrackingHandlerThrowsForEveryLaterRow_IsSwallowed_TheOuterSaveFails`,
   `NestedSaveAnsweredByAnEarlierInterceptor_TheOuterSaveFails_ThenARetryStoresOnce`,
   `NestedSaveWithACanceledToken_IsSwallowed_TheOuterSaveFailsOnlyForAnEventWithoutARow`,
@@ -263,16 +393,17 @@ Changes after the `v0.1.1` tag (`aadb59a`).
 - Added (inbox, groups of deliveries): `InboxProcessor.ProcessBatchAsync` processes a group of deliveries in one
   transaction, with one statement for every dedup marker and one commit, instead of three round trips and one durable
   commit per message. `IInboxRepository.BeginBatchProcessingAsync` (both built-in repositories; other implementations
-  throw `NotSupportedException` until they add it) returns an `IInboxBatchProcessingSession` whose `NewMessageIds` are
-  the deliveries to process. `InboxBatchConsumer<T>` is the MassTransit wrapper (`IConsumer<Batch<T>>`), and
-  `NpgsqlInbox.TryClaimManyAsync` claims a group on a transaction the caller owns. The group is atomic: a failing
-  handler rolls back every marker of it. Measured end to end on one Windows workstation with local Docker services
-  (2026-12-04, a burst of 8,000 messages of 8 KiB, medians of five rounds, durable commits, `ConcurrentBatches = 4`; a
-  screen): RabbitMQ went from 531 msg/s with one serial consumer to 3,970 with 16 concurrent consumers and to 7,554 with
-  8 consumers processing groups of up to 16; Kafka (Confluent client) went from 413 with one serial consumer to 6,821
+  throw `NotSupportedException` until they add it) returns an `IInboxBatchProcessingSession` whose `NewMessageIds` are the
+  deliveries to process. `InboxBatchConsumer<T>` is the MassTransit wrapper (`IConsumer<Batch<T>>`), and
+  `NpgsqlInbox.TryClaimManyAsync` claims a group on a transaction the caller owns. Await its value exactly once, as for
+  `TryClaimAsync`: awaiting it twice, or reading it with a blocking call before it completes, throws. The group is atomic:
+  a failing handler rolls back every marker of it. Measured end to end on one Windows workstation with local Docker
+  services (2026-12-04, a burst of 8,000 messages of 8 KiB, medians of five rounds, durable commits, `ConcurrentBatches =
+  4`; a screen): RabbitMQ went from 531 msg/s with one serial consumer to 3,970 with 16 concurrent consumers and to 7,554
+  with 8 consumers processing groups of up to 16; Kafka (Confluent client) went from 413 with one serial consumer to 6,821
   with 8 consumers and groups. See the [guide](../guide.md#processing-deliveries-in-groups) and the
-  [matrix](e2e-matrix-results-2026-12-04.md#result-4-brokers). (Corrected 2026-12-16: this entry gave earlier figures
-  from two runs per row, about 3,300 and 5,750 for RabbitMQ.)
+  [matrix](e2e-matrix-results-2026-12-04.md#result-4-brokers). (Corrected 2026-12-16: this entry gave earlier figures from
+  two runs per row, about 3,300 and 5,750 for RabbitMQ.)
 - Changed (publishers, allocation): the AMQP 1.0, Dekaf and NATS publishers reuse the object that holds a suspended
   publish from a pool all threads share (`SharedPoolValueTaskMethodBuilder`, internal, adapted from the .NET runtime's
   pooling builder; #35). The runtime's builder keeps one per thread and one per core, and a window of publishes that
@@ -290,35 +421,71 @@ Changes after the `v0.1.1` tag (`aadb59a`).
   See [the decision and its numbers](pr40-benchmark-evidence.md#net-11-and-runtime-async).
 - Changed (EF Core inbox): skip the automatic savepoint around the session's terminal save. A failed save rolls back
   the inbox transaction on session disposal. The context's savepoint policy still applies to handler-initiated saves.
-- Added (JSON): applications can supply generated `JsonSerializerContext` instances at startup for their own event
-  classes and structs. See the [serialization guide](../guide.md#source-generated-json-contracts).
+- Added (JSON): applications can supply generated `JsonSerializerContext` instances at startup for their own event classes
+  and structs: `SystemTextJsonOutboxSerializer.CreateSourceGenerated(options, contexts)` and
+  `AddSystemTextJsonSerializer(options, contexts)`. See the [serialization
+  guide](../guide.md#source-generated-json-contracts).
 - Changed (benchmark CI): the manual GitHub Actions allocation comparison replaces the Latchkey counters workflow.
   The report evaluates allocation regressions and keeps hosted-runner timings diagnostic.
 - Changed (outbox telemetry): emit dead-letter counts only when available and compute oldest-pending age from
   the last observed message timestamp, including during a database refresh failure.
-- Added (inbox): an explicit EF helper runs a handler in the caller's transaction. Acknowledge delivery after
-  the caller commits. Conflicting inbox provider registrations now report an error.
-- Added (inbox): opt-in PostgreSQL lock-wait timeout for claiming a marker. A timeout throws
-  `InboxClaimTimeoutException` and the delivery can be retried.
-- Fixed (worker): dispatch rejects non-singleton dispatcher registrations before using the dispatcher.
+- Added (inbox): `DbContext.ProcessInboxInTransactionAsync` runs a handler in the caller's EF transaction and returns
+  false for a duplicate. Acknowledge the delivery after the caller commits.
+- Breaking (registration): `AddNpgsqlInboxServices` and `AddInboxServices` (both forms) throw `InvalidOperationException`
+  when an unkeyed `IInboxRepository` is already registered with another provider, data source or lock-wait timeout, or by
+  the application itself. Before, the first registration won silently. Repeating the same call is still allowed. To
+  replace the built-in repository, register your own after the helper, or do not call the helper.
+- Added (inbox): an opt-in PostgreSQL lock-wait timeout for claiming a marker: `AddNpgsqlInboxServices(dataSource,
+  lockWaitTimeout)`, `AddInboxServices(lockWaitTimeout)`, `AddInboxServices<TContext>(lockWaitTimeout)` or the
+  `lockWaitTimeout` argument of `ProcessInboxInTransactionAsync`. A timeout throws `InboxClaimTimeoutException`, and the
+  delivery can be retried. The claim still takes one round trip, keeps a stricter `lock_timeout` and restores the previous
+  value; the transaction-local setting `outbox.claim_previous_lock_timeout` holds that value during the claim. See [the
+  measurement](inbox-lock-wait-2026-12-22.md). Tests: `InboxLockWaitTests`.
+- Fixed (worker): a scoped or transient `OutboxDispatcher` is refused with `InvalidOperationException`.
+  `AddOutboxDispatcher` and `AddOutboxProcessorBackgroundService` throw when it is registered before them. When it is
+  registered after them, the host starts, each drain fails with this error in the log, and nothing is dispatched. Register
+  the dispatcher as a singleton.
+- Fixed (worker): a send that a host stop cut short spends no retry, also when the publisher reports `Unavailable` on the
+  retry lane or beside a published message. Before, a restart could charge a retry there and dead-letter a message on its
+  last attempt. Tests: `HostCancellation_UnavailableBesideAPublishedSibling_SpendsNoRetry`,
+  `HostCancellation_UnavailableOnTheDueLane_SpendsNoRetry`.
+- Changed (behaviour, worker): once `ChargeUnavailableAfter` has expired, every following fresh batch that publishes
+  nothing and has an `Unavailable` result but no `Outage` is charged, until a message is published or the publisher reports an
+  `Outage`. Before, the clock started again after each charged batch. In a stall longer than the limit more messages spend
+  retries, so keep the value well above the longest stall to ride out. The default (null) is unchanged.
+- Changed (tracing): with a listener on the `Princz.Outbox` ActivitySource, the worker emits a short span
+  `outbox.worker.wake` for each wake, idle polls included (every `PollInterval`, 5 s by default). Drop it in a sampler or
+  processor if you do not want it. The span `outbox.dispatch` gains the tag `outbox.claim.mode` (`read` or
+  `save_and_read`) and four events for the claim and the publish. See [monitoring](../monitoring.md).
 - Fixed (worker): a save of publish outcomes that passes its 30-second limit throws `TimeoutException` that names
   the limit, as a blocked read already did. It was an `OperationCanceledException`, which ranked below every other
   batch's failure. A save cut short by a host stop is still a cancellation.
-- Fixed (worker): the dispatcher cuts a failed publish's error text to 2,048 characters and removes NUL characters and
-  unpaired surrogates before the store saves it. Only the built-in PostgreSQL store did this, so a custom
-  `IOutboxStore` could receive text its database rejects.
+- Fixed (worker): the dispatcher cuts a failed publish's error text to 2,048 characters, removes NUL characters and
+  replaces unpaired surrogates with U+FFFD before the store saves it. Only the built-in PostgreSQL store did this, so a
+  custom `IOutboxStore` could receive text its database rejects.
 - Added (worker): opt-in `OutboxOptions.StrictContentLeases` guards the holds a zero-copy transport takes on a batch's
   payload memory. Disposing a hold twice releases it once, and a hold taken after its message's batch has ended throws
   `ObjectDisposedException`, also when the store already reuses the batch's buffers for a later batch. Both mistakes
   could let a send read memory the pool had handed to someone else. It costs one small object per batch and one per
   hold; off by default, where a hold allocates nothing as before.
-- Fixed (cleanup): `AddOutboxCleanupService` registers options validation. A process that only runs cleanup accepted
-  a zero or negative retention, which deletes rows the moment they finish; it now fails at startup.
-- Fixed (outbox writers): the declared message type must match the runtime type in all built-in units of work and
-  the EF Core save interceptor. Passing a derived event through a base type or interface now throws
-  `ArgumentException` before serialization or buffering. Pass the event as its concrete type.
-- Fixed (inbox): consumer IDs now use stable names for arrays of generic types, including nested array
-  arguments. IDs for affected consumer types change on upgrade. If a deployment uses these types, existing
+- Fixed (schema scripts): `outbox.sql` and `outbox-split.sql` no longer start with a byte-order mark. psql skips it only when
+  its client encoding is UTF-8. With another one, such as `WIN1252`, the first statement failed with a syntax error, and with
+  `ON_ERROR_STOP` nothing was created. Tests: `OutboxSchemaScriptTests`.
+- Fixed (cleanup): `AddOutboxCleanupService` registers options validation, as the store registrations already did. A process
+  that ran only cleanup with an `IOutboxRetention` of its own accepted a zero or negative retention, which deletes rows the
+  moment they finish; it now fails at startup. All `OutboxOptions`
+  rules apply to such a process now. One that shortened `InboxRetentionDuration` below `FailedRetentionDuration` (30 days
+  by default) ran before and fails now: lower both, or raise the inbox retention.
+- Breaking (outbox writers): the declared message type must match the runtime type in all built-in units of work and the
+  EF Core save interceptor. Passing a derived event through a base type or interface now throws `ArgumentException` before
+  serialization or buffering. This also ends storing derived events under a registered base type. Without
+  `[JsonPolymorphic]` the JSON serializer dropped the derived type's fields there without an error. Pass the event as its concrete type (`AddPendingMessage(e.GetType(), e)` in EF Core), register each
+  concrete type with its own id in producers and workers, and keep the base type's id registered while old rows remain.
+  Consumers see the new type id, and JSON without the discriminator of a `[JsonPolymorphic]` base; see
+  [Upgrading from 0.1.1](#upgrading-from-011).
+- Fixed (inbox): consumer IDs now use stable names for arrays of generic types, at any depth of the type
+  arguments, `int?[]` and arrays of tuples included. The old IDs contained assembly versions, so they could change with any
+  update of those assemblies. IDs for affected consumer types change on upgrade. If a deployment uses these types, existing
   inbox markers retain their old consumer IDs and will not deduplicate redeliveries under the new IDs.
 - Fixed (inbox): once the handler has returned, the inbox commit is no longer canceled by the delivery token. A
   shutdown that canceled right after a successful handler rolled back its finished work and ran it again on redelivery.
@@ -332,18 +499,24 @@ Changes after the `v0.1.1` tag (`aadb59a`).
   shows lower values; add `outbox.messages_failed_permanently` to it. `OutboxSavedOutcomes.Retried` keeps its
   meaning, every failure saved, dead letters included. Test: `DeadLetteredFailure_IsCountedAsFailedPermanently_NotAsRetried`.
 - Fixed (docs): the README, the XML docs of `OutboxOptions.PublishParallelism`, `ConcurrentBatches` and
-  `PublishBatchTimeout`, the class doc of `MassTransitOutboxPublisher` and the worker's "Broker unavailable" warning
-  said that a batch where nothing was published spends no retry. That holds only on the fresh lane: the retry lane, and
-  any batch with a success, charges a retry for each `Unavailable` result, a publish timeout included. Only an
-  `Outage` result, or a fresh batch with no success, is free. The behaviour is unchanged.
+  `PublishBatchTimeout`, the class doc of `MassTransitOutboxPublisher` and the worker's "Broker unavailable" warning said
+  that a batch where nothing was published spends no retry. That holds only on the fresh lane: the retry lane, and any
+  batch with a success, charges a retry for each `Unavailable` result, a publish timeout included. Free are only an
+  `Outage` result, a send that a host stop cut short, and a fresh batch with no success, the last one only until
+  `ChargeUnavailableAfter`, if set, has expired. This part of the behaviour is unchanged. The warning's text changed: an alert that
+  matches `paused and spends no retries` must match `Broker unavailable; outbox dispatch is paused` instead.
 - Fixed (registration): `AddOutboxSerializers` no longer throws when the only `IOutboxSerializer` already registered
   is a keyed one, which the outbox never resolves. Test: `AddOutboxSerializers_IgnoresAKeyedSerializer`.
 - Changed (behaviour, JSON serializer): `new SystemTextJsonOutboxSerializer(options)` and
-  `AddSystemTextJsonSerializer(options)` take a read-only copy of the options at construction, as
-  `CreateSourceGenerated` already did. A change to the caller's instance afterwards no longer applies. It reached the
-  serializer's array paths but not its buffer-writer path, which had copied the escaping and indentation settings at
-  construction, so one message type could be written with two encoders. Options that are already read-only are used
-  as they are. Test: `OptionsChangedAfterConstruction_ReachNeitherPath_AndBothPathsWriteTheSameBytes`.
+  `AddSystemTextJsonSerializer(options)` take a read-only copy of the options at construction. A change to the caller's
+  instance afterwards no longer applies. It reached the serializer's array paths but not its buffer-writer path, which had
+  copied the escaping and indentation settings at construction, so one message type could be written with two encoders.
+  Options that are already read-only are used as they are. Options without a type resolver throw
+  `InvalidOperationException` at construction when reflection-based JSON is disabled: set the resolver before you register
+  the serializer. Test: `OptionsChangedAfterConstruction_ReachNeitherPath_AndBothPathsWriteTheSameBytes`.
+- Fixed (wire formats): an exchange, prefix, subject or list of URNs that the Wolverine and MassTransit wire-format
+  builders refuse leaves the builder unchanged, so code that catches the error can set another value. Tests:
+  `OutboxWireFormatsTests`.
 - Fixed (docs): the guide says that a type whose JSON serializer is replaced by another JSON serializer has its older
   rows read by the new one, which does not refuse a row written with other options.
 - Breaking (registration): `AddSystemTextJsonSerializer` (both overloads), `AddRabbitMqOutboxSerializer`,
@@ -354,10 +527,10 @@ Changes after the `v0.1.1` tag (`aadb59a`).
   now throws too; `AddMemoryPackSerializer` called again changes nothing. A keyed serializer blocks none of them.
   Register one serializer, or use `AddOutboxSerializers` to give a type a serializer of its own. Test:
   `SerializerRegistrations_ThrowWhenAnotherSerializerIsRegistered`.
-- Deprecated: use `OutboxDispatchConnections.Pooled` in the store registration and dispatch data source settings.
-  Leave `RabbitMqOutboxPublisherOptions.ZeroCopyBody` unset to use the default copy path. Both legacy settings
-  remain supported through 0.2.0.
-
+- Deprecated: use `OutboxDispatchConnections.Pooled` in the store registration and dispatch data source settings. Leave
+  `RabbitMqOutboxPublisherOptions.ZeroCopyBody` unset to use the default copy path. Both legacy settings remain supported
+  through 0.2.0. Both are marked `[Obsolete]`: using them gives compiler warning CS0618, which fails a build that treats
+  warnings as errors.
 - Fixed (options validation): values that passed validation and then failed inside a worker are rejected at start.
   `PollInterval`, `CleanupInterval` and `RetryPollInterval` must be at least 1 ms (`PeriodicTimer` throws below that and
   stopped the hosted service). The three retention durations must be at most the new
@@ -607,7 +780,7 @@ and the `OUTBOX_FEED_URL` and `OUTBOX_FEED_CREDENTIALS` secrets are removed.
   - `InboxProcessingTests.NpgsqlRepository_WarmDelivery_StaysUnderItsAllocationBound` is skipped: on GitHub's runners,
     and when run alone, its 2 s warm-up did not always reach Npgsql's optimized code (1,864 B against the 1,800 B bound;
     under the bound in a full local run). The 1,580 B figure below stands as measured; nothing guards it until the test
-    runs again in a full Release run. (2026-12-02: the test runs again, measured in a child process; see Unreleased,
+    runs again in a full Release run. (2026-12-02: the test runs again, measured in a child process; see 0.1.1,
     Tests.)
 
 - Changed (default) since 1.2.0-preview.1, recorded 2026-12-02 (it shipped in 0.1.0 without a note): in `21d0b89`

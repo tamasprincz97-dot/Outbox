@@ -6,7 +6,7 @@
 
 Measure sustained throughput from a successful producer business transaction to the first entry into inbox consumer business code. Carry the RabbitMQ sweep's eight-worker, up-to-16-delivery inbox configuration with four dispatcher batches into a controlled comparison. For Kafka, test offset commit cadence with inbox transactions and partition ownership held fixed. These experiments take priority over further producer writer, serializer, and send-lock tuning.
 
-The research branch is **codex/outbox-e2e-performance-research**. The first review used `cb30523`; the benchmark implementation is based on the later `core-review-fixes` at `7f14d14`. PR #28 at 8599cf4 provides the benchmark archive. The sibling branch at f6ce56e provides the first-pass harness and measurements. Four initial read-only Claude Opus 5.5 reviews at medium effort covered PostgreSQL and EF, messaging, benchmark design, and the changes in the selected code baseline. [PR #28](https://github.com/tamasprincz97-dot/Outbox/pull/28) · [Benchmark archive](https://github.com/tamasprincz97-dot/Outbox/tree/8599cf453b69349b7c8a8b58b4e6557873d6bb79/docs/performance/session-data-2026-12-03) · [First-pass harness](https://github.com/tamasprincz97-dot/Outbox/tree/f6ce56e381da611d97e442d483a24050f7be5db9/benchmarks/Outbox.EndToEnd)
+The first review used `cb30523`; the benchmark implementation is based on the later `core-review-fixes` at `7f14d14`. PR #28 at 8599cf4 provides the benchmark archive. The sibling branch at f6ce56e provides the first-pass harness and measurements. Four initial reviews covered PostgreSQL and EF, messaging, benchmark design, and the changes in the selected code baseline. [PR #28](https://github.com/tamasprincz97-dot/Outbox/pull/28) · [Benchmark archive](https://github.com/tamasprincz97-dot/Outbox/tree/8599cf453b69349b7c8a8b58b4e6557873d6bb79/docs/performance/session-data-2026-12-03) · [First-pass harness](https://github.com/tamasprincz97-dot/Outbox/tree/f6ce56e381da611d97e442d483a24050f7be5db9/benchmarks/Outbox.EndToEnd)
 
 ## Implementation status
 
@@ -248,7 +248,7 @@ On cb30523, a completed handler proceeds to commit even if the delivery token is
 
 ## Additional ideas from the independent review
 
-A fresh-context Claude Opus 5.5 reviewer at medium effort challenged the burst results using EGM design, codebase, and system-level lenses. The main question was whether four dispatcher batches fill the inbox better because they improve dispatch capacity, whether fuller inbox groups increase database capacity, or whether both effects matter. The current runs support measuring both. They cannot establish the direction of causality. Here are the follow-ups worth carrying into the Linux grid.
+An independent review challenged the burst results. The main question was whether four dispatcher batches fill the inbox better because they improve dispatch capacity, whether fuller inbox groups increase database capacity, or whether both effects matter. The current runs support measuring both. They cannot establish the direction of causality. Here are the follow-ups worth carrying into the Linux grid.
 
 | Priority | Hypothesis and experiment | Decision criterion |
 | --- | --- | --- |
