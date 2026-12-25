@@ -110,7 +110,8 @@ Public types are `OutboxServiceCollectionExtensions`, `OutboxDispatcher`, `Outbo
 - Await every `ValueTask` that `DispatchAsync` returns exactly once, because the state machines are pooled.
   [OutboxDispatcher.cs:PoolingAsyncValueTaskMethodBuilder]
 - Start a phase deadline, make the calls of the phase, and stop the deadline after they have returned. The next phase
-  can get the same token, so nothing may keep a token longer than its call. [OutboxPhaseDeadline.cs:TryReset]
+  can get the same token, so nothing may keep a token longer than its call. A source is used again only when `TryReset`
+  returned true and the source is not canceled: the limit can pass during that call. [OutboxPhaseDeadline.cs:TryReset]
 
 ### Retries and outages
 - N retry intervals allow N attempts. While attempts remain, the message waits the interval at index `retryCount`;
