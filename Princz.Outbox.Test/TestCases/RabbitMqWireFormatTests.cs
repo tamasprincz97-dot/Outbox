@@ -333,13 +333,15 @@ namespace Princz.Outbox.Test.TestCases
             await using var reader = await readerConnection.CreateChannelAsync();
             var queue = await QueueAsync(reader);
             var exchange = $"wire-late-{Guid.NewGuid():N}";
-            await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new RabbitMqOutboxPublisherOptions
+            ValueTask<RabbitMqOutboxPublisher> PublisherAsync(TimeSpan mark) => RabbitMqOutboxPublisher.CreateAsync(connection, new RabbitMqOutboxPublisherOptions
             {
-                ChannelCount = 1, MissingExchangeRetryDelay = TimeSpan.FromMilliseconds(300),
+                ChannelCount = 1, MissingExchangeRetryDelay = mark,
                 WireFormats = new OutboxWireFormats()
                     .Wolverine<WireQueued>(w => w.ToExchange(exchange))
                     .Wolverine<WireRawJson>(w => w.SendToQueue(queue)),
             });
+            // A mark no slow machine outlives, so the steps inside it have no time limit. Its expiry has a publisher of its own below.
+            await using var publisher = await PublisherAsync(TimeSpan.FromMinutes(5));
             var batch = new[] { Json(QueuedId), Json(RawJsonId), Json(RawJsonId), Json(RawJsonId) };
             var results = Unset(batch.Length);
 
@@ -386,10 +388,12 @@ namespace Princz.Outbox.Test.TestCases
             Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(Json(RawJsonId))).Status);
             Assert.Equal(channels, CountingConnection.Created(connection));
 
+            await using var late = await PublisherAsync(TimeSpan.FromMilliseconds(100));
+            Assert.Equal(OutboxPublishStatus.Failed, (await late.PublishAsync(Json(QueuedId))).Status);
             await reader.ExchangeDeclareAsync(exchange, "fanout", durable: false, autoDelete: true);
             await reader.QueueBindAsync(queue, exchange, "");
-            await Task.Delay(400);
-            Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(Json(QueuedId))).Status);
+            await Task.Delay(200);
+            Assert.Equal(OutboxPublishStatus.Published, (await late.PublishAsync(Json(QueuedId))).Status);
             var types = new List<string?>();
             for (var i = 0; i < 5; i++) types.Add((await RabbitMqPublisherFixture.GetAsync(reader, queue, Patience)).BasicProperties.Type);
             Assert.Equal(4, types.Count(t => t == typeof(WireRawJson).FullName));
