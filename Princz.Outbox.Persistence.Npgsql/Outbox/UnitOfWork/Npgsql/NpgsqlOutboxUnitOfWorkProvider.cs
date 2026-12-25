@@ -38,7 +38,7 @@ public sealed class NpgsqlOutboxUnitOfWorkProvider(
     // worth stays; the small per-batch objects keep the larger default.
     private static readonly int WriteBuffersRetained = Environment.ProcessorCount * 2;
 
-    private static ObjectPool<NpgsqlArrayWriteBuffer> ArrayBufferPool(OutboxLayoutSql sql) =>
+    internal static ObjectPool<NpgsqlArrayWriteBuffer> ArrayBufferPool(OutboxLayoutSql sql) =>
         NpgsqlCommandPool.Create(() => new NpgsqlArrayWriteBuffer(sql), WriteBuffersRetained);
     private static ObjectPool<NpgsqlBatchWriteBuffer> BatchBufferPool(OutboxLayoutSql sql) =>
         NpgsqlCommandPool.Create(() => new NpgsqlBatchWriteBuffer(sql), WriteBuffersRetained);

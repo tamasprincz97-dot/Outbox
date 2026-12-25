@@ -10,5 +10,5 @@ machine defined below this directory.
 ## Subdirectories & Boundaries
 
 - Npgsql: [./Npgsql/EGM.md](./Npgsql/EGM.md) - The public unit-of-work provider, the Array, Batch and Copy writers, and the
-  rules for commit, disposal and notification. Its own subdirectory, [Pooling](./Npgsql/Pooling/EGM.md), holds the pooled
+  rules for commit, disposal and notification, and `NpgsqlOutboxWriter` for events in a transaction the application owns. Its own subdirectory, [Pooling](./Npgsql/Pooling/EGM.md), holds the pooled
   write buffers.

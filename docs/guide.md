@@ -588,6 +588,58 @@ connections for 500 ms. A product without a stock row throws and stores no event
 took the stock again, and only the event's reused id stopped it: the caller got a duplicate key error (23505) although
 the first attempt had saved everything.
 
+### Events in your own transaction
+
+The units of work open their own connection and transaction. When your transaction is opened elsewhere, for example by
+repositories written with Dapper or by an inbox handler, insert the events in it with `NpgsqlOutboxWriter`.
+`AddNpgsqlOutboxServices` registers it as a singleton with the same options, layout, clock and notifier as the
+unit-of-work provider; a host without a container builds it with `new NpgsqlOutboxWriter(serializer, TimeProvider.System,
+notifier, layout)`.
+
+```csharp
+// writer: the injected NpgsqlOutboxWriter
+await using var connection = await dataSource.OpenConnectionAsync(ct);
+await using var transaction = await connection.BeginTransactionAsync(ct);
+await using (var ship = new NpgsqlCommand("UPDATE orders SET status = 'shipped' WHERE id = $1", connection, transaction))
+{
+    ship.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = orderId });
+    await ship.ExecuteNonQueryAsync(ct);
+}
+await writer.InsertAsync(connection, transaction, [new OrderShipped { OutboxMessageId = messageId, OrderId = orderId }], ct);
+await transaction.CommitAsync(ct); // the order and the event, or neither
+writer.NotifyCommitted();
+```
+
+`InsertAsync` serializes every event, whatever its type, and inserts them all with one statement in the caller's
+transaction, as the Array writer does: the same ids, type ids, payloads, trace parent and correlation. The rows are in
+the transaction when it returns; nothing is kept for a later call. It never commits, rolls back, closes or disposes
+anything of yours. An empty collection sends nothing. A null argument or element, an unregistered type, an empty or
+out-of-range id, an ended transaction, a transaction that is not the active one of the connection, and a token that is
+already canceled when the call starts throw before anything is sent, so the transaction stays usable. Pass the connection
+too, and never a transaction after its disposal: Npgsql hands the same transaction object to the next caller that
+begins a transaction on that physical connection, and the check of the pair is what refuses it. `NotifyCommitted()`
+wakes the dispatcher; call it after your commit. Without it, polling finds the rows, and a call before the commit does
+no harm. An exception of the notifier is swallowed.
+
+Limits:
+
+- The transaction must be on the database the dispatcher reads. The writer cannot check this.
+- A failed insert, for example a duplicate id, aborts your transaction, as any failed statement does, and so does a
+  cancellation or a command timeout while the insert runs. Roll it back, or back to a savepoint set before the call
+  (`await transaction.SaveAsync("events", ct)` before it, and after the exception
+  `await transaction.RollbackAsync("events", CancellationToken.None)`, because `ct` may be the token that was
+  canceled). Do not commit it: Npgsql's `CommitAsync` on an aborted transaction
+  rolls back without throwing, so your business rows are lost without an error.
+- Retrying is your work: after a lost connection, find out how the attempt ended before you repeat it, with the same
+  event ids, as in [Retrying with the Npgsql writer](#retrying-with-the-npgsql-writer).
+- `OutboxOptions.CommitWithInsert` does not apply: you send the `COMMIT`, so the insert and the commit take two round
+  trips. The first call on a physical connection also prepares the insert there, one more round trip, and so does the
+  first call there whose events differ in serializer format, because that uses a second form of the insert.
+- `outbox.messages_enqueued` counts the events at the insert, before your commit, so a rollback leaves them counted.
+- The collection is your allocation, and struct events are boxed in it. The payloads are serialized into a pooled buffer
+  before the insert is sent.
+- It writes with the Array statement whatever `OutboxWriterMode` is registered.
+
 ### EF Core save rules
 
 For a typical operation, make the business changes, call `AddPendingMessage(dbContext, message)` for each event, then
@@ -830,7 +882,10 @@ releases a new claim so redelivery can claim it again. Under PostgreSQL's defaul
 claim of the same key waits for the transaction that holds it. At higher isolation levels, handle serialization failures
 by retrying the entire transaction. The EF overload requires an active Npgsql transaction tracked by the context, started
 with `BeginTransaction` or enlisted with `UseTransaction` on the same connection. The Npgsql overload rejects a
-transaction from a different connection. Both reject `Guid.Empty`.
+transaction from a different connection. Both reject `Guid.Empty`. A handler on the Npgsql overload adds its events to
+the same transaction with [`NpgsqlOutboxWriter`](#events-in-your-own-transaction), so the marker, the business rows and
+the events commit or roll back together:
+`await writer.InsertAsync(connection, transaction, [new ShipmentStarted { OutboxMessageId = OutboxMessageIds.New(), OrderId = orderId }], ct);`.
 
 ```csharp
 await using var strategyContext = await factory.CreateDbContextAsync(ct);
