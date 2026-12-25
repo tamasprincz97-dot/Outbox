@@ -198,3 +198,8 @@ internal sealed class OutboxBackgroundService(
         }
     }
 }
+
+/// <summary>Registered by AddOutboxProcessorBackgroundService: this process dispatches.</summary>
+#pragma warning disable S2094 // A DI marker: its registration is the information.
+internal sealed class OutboxWorkerMarker;
+#pragma warning restore S2094

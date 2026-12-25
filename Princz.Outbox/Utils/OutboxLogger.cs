@@ -74,6 +74,12 @@ internal static partial class OutboxLogger
     [LoggerMessage(Level = LogLevel.Warning, Message = "Outbox schema check could not reach the database; skipped")]
     internal static partial void LogSchemaCheckSkipped(ILogger logger, Exception exception);
 
+    [LoggerMessage(Level = LogLevel.Error, Message = "{Registration} is registered for the outbox at {Registered}, but this host dispatches the outbox at {Dispatched}. A host dispatches one outbox: messages saved in the other are never sent unless another host dispatches them")]
+    internal static partial void LogOutboxNotDispatched(ILogger logger, string registration, string registered, string dispatched);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Could not check that {Registration} is registered for the outbox this host dispatches; skipped")]
+    internal static partial void LogOutboxTargetCheckSkipped(ILogger logger, Exception exception, string registration);
+
     [LoggerMessage(Level = LogLevel.Warning, Message = "The outbox LISTEN connection on channel {Channel} failed; the worker polls until it reconnects in {Delay}")]
     internal static partial void LogListenFailed(ILogger logger, Exception exception, string channel, TimeSpan delay);
 

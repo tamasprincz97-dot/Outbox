@@ -15,7 +15,10 @@ public static class EFCoreOutboxServiceCollectionExtensions
     /// (which must implement <see cref="IOutboxDbContext"/> — either by deriving from
     /// <see cref="OutboxDbContext"/> or by implementing the interface and calling
     /// <c>modelBuilder.AddOutboxEntities()</c>) and its <see cref="IDbContextFactory{TContext}"/>.
-    /// Safe to call multiple times — uses <c>TryAdd*</c> semantics.
+    /// Safe to call multiple times — uses <c>TryAdd*</c> semantics, so the first registration of a store, by this method or
+    /// <c>AddNpgsqlOutboxServices</c>, decides which outbox the host dispatches. A host that runs the worker logs an Error at
+    /// start for a context on another database or layout, because nothing in that host sends its messages. A context without
+    /// a registered <see cref="IDbContextFactory{TContext}"/> (AddDbContext or AddDbContextPool only) is not checked.
     /// </summary>
     /// <param name="services">The service collection.</param>
     /// <param name="connections">Pooled per batch (the default), or held per lane. Lanes clears its data source's pool when a lane breaks,
@@ -23,6 +26,13 @@ public static class EFCoreOutboxServiceCollectionExtensions
     public static IServiceCollection AddOutboxServices<T>(this IServiceCollection services,
         OutboxDispatchConnections connections = OutboxDispatchConnections.Pooled) where T : DbContext, IOutboxDbContext
     {
+        // Without a factory there is nothing to compare; the store, if it is this one, fails at resolve instead.
+        OutboxRegistration.Add(services, new($"{nameof(AddOutboxServices)}<{typeof(T).Name}>", typeof(T), static sp =>
+        {
+            if (sp.GetService<IDbContextFactory<T>>() is not { } factory) return null;
+            using var context = factory.CreateDbContext(); // the connection is never opened
+            return (EFCoreOutboxStores.ConnectionTemplate(factory.CreateDbContext)(), OutboxModelLayout.Of(context.Model));
+        }));
         // Connections cloned from a context of the singleton factory are independent of any application-layer DbContext,
         // and let one store and dispatcher serve every batch.
         services.TryAddSingleton<IOutboxStore>(sp =>

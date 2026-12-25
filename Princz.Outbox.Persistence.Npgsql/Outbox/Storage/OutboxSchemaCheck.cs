@@ -9,7 +9,8 @@ namespace Princz.Outbox.Persistence.Npgsql;
 /// serve (half-partitioned Split, a DEFAULT partition, a Split schema without PostCreateSql, AddOutboxPartitioning on plain
 /// tables) fails startup; partitioned tables
 /// that nobody maintains, or whose newest partition is less than one Interval ahead, log Critical. An unreachable database
-/// logs a warning and is left to the first batch.
+/// logs a warning and is left to the first batch. In a host that runs the worker, it then compares every outbox registration
+/// with the outbox the store reads (<see cref="OutboxRegistration"/>).
 /// </summary>
 internal sealed class OutboxSchemaCheck(IServiceProvider services, ILogger<OutboxSchemaCheck> logger) : IHostedService
 {
@@ -19,6 +20,9 @@ internal sealed class OutboxSchemaCheck(IServiceProvider services, ILogger<Outbo
         var maintainedOrDeclared = services.GetService<OutboxCleanupMarker>() is not null
             || services.GetService<OutboxPartitioningMarker>() is not null;
         await store.CheckSchemaAsync(maintainedOrDeclared, logger, cancellationToken);
+        // Without the worker another process may dispatch the other outbox, so only a dispatching host can tell.
+        if (services.GetService<OutboxWorkerMarker>() is not null)
+            await OutboxRegistration.CheckAsync(services, store, logger, cancellationToken);
     }
 
     public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;

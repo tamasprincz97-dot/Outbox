@@ -2,6 +2,31 @@
 
 Changes after 0.2.0.
 
+- **Behaviour change (EF Core):** `OutboxSaveChangesInterceptor.AddPendingMessage(dbContext, ...)` throws
+  `InvalidOperationException` when the context has no `OutboxSaveChangesInterceptor`. Before, the save committed the business
+  row and the event was lost without an error. Attach the interceptor where the context is configured, with
+  `options.UseOutbox(serviceProvider)` or `AddInterceptors`; one that only another interceptor calls does not count. The
+  overloads without a context cannot check this. The first call on a context now runs its `OnConfiguring`, so set a tenant or
+  a connection before it. Unit tests that call the method need a context with a database provider and the interceptor. The
+  check runs once per context; experiment e18 measured no extra allocation per save on a pooled context.
+  Tests: `OutboxInterceptorPresenceTests`.
+- Added: a host that runs the worker logs an error at startup when an `AddOutboxServices<T>()` context or the
+  `AddNpgsqlOutboxServices` writer saves to a database or layout other than the one the host dispatches. Before, the events
+  written there were never sent and nothing said so. When the addresses differ, the check asks both servers whether they are
+  the same database; if one does not answer within 5 s, it logs a warning. The check never stops the host. Events already
+  stranded are sent once a host dispatches that outbox. A context without an `IDbContextFactory<T>` is not checked. The check
+  builds the `IOutboxUnitOfWorkProvider` at startup, not at its first use.
+  Tests: `OutboxDispatchTargetCheckTests`. See docs/guide.md, "Durable processing".
+- Documented: statements that set aside rows which cannot be sent (an unknown type id, a missing binding), so that the rows
+  behind them go out, and that bring them back. `OutboxLayoutContractTests` runs them in both layouts. See
+  docs/monitoring.md, "Rows that cannot be sent".
+- Corrected in docs/guide.md: for about 3,000 messages per second with one message per transaction, a RabbitMQ.Client
+  consumer should start with 16 concurrent callbacks and a prefetch count of 32, not 8 and 16, because eight workers fell
+  behind that rate on the test workstation (16 were measured only while draining a burst, the prefetch count not at all).
+  A broker outage that the publisher reports as `Unavailable` can spend retries of messages that already wait for a retry;
+  the entry about dispatch during a broker outage says when.
+  With a heartbeat of 10 s on its connection the publisher notices a silent RabbitMQ broker sooner. docs/monitoring.md says
+  that `outbox.publisher_outages` also rises for a missing binding, topic or stream while the broker is up.
 - Documented, with tests: a RabbitMQ.Client consumer that processes deliveries in groups of up to 16 with
   `InboxProcessor.ProcessBatchAsync` and settles failures by rules: after a database outage it nacks the whole group, after
   another failure it processes the group's deliveries one at a time and rejects only the failing one, so the delivery limit

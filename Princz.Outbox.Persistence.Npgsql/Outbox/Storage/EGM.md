@@ -79,6 +79,11 @@ Schema and partitioning:
   write-ahead log watcher use it. [OutboxStorageLayout.cs:OutboxLayoutSql]
 - `OutboxSchemaCheck` (internal hosted service) compares the store's configuration with the database at startup.
   [OutboxSchemaCheck.cs:OutboxSchemaCheck]
+- `OutboxRegistration` (internal record) is where an `AddOutboxServices` context or the unit-of-work provider saves: a name
+  for the log, a key, and a function that returns an unopened connection and the layout, or null when there is nothing to
+  compare. `Add` keeps one record per key. [OutboxRegistration.cs:OutboxRegistration]
+- `CreateUnopenedConnection()` (internal) returns an unopened connection to what the store reads: from its data source, or
+  a clone of its template. [NpgsqlOutboxStore.cs:CreateUnopenedConnection]
 
 ## Invariants
 
@@ -178,6 +183,17 @@ SQL text and schema:
 - The startup check throws, and so stops the host, for half-partitioned tables, a DEFAULT partition, an incomplete Split
   schema, or partitioning configured on plain tables. An unreachable database only logs a warning.
   [NpgsqlOutboxStore.cs:CheckSchemaAsync]
+- In a host that runs the worker, the startup check then compares every recorded registration with the store: the same
+  layout, host, port and database is silent and opens nothing. A different layout logs Error. Different addresses ask
+  both servers for the postmaster start time and the database oid, and an identity that differs logs Error. A
+  registration that cannot be checked within 5 s in all, counted from the first question to a server, or whose function
+  throws, logs a warning and the next registration is still checked; only the host's own cancellation stops startup. Each
+  function runs in a service scope of its own, and a scoped service that throws on dispose logs the same warning. The
+  reference is the store, not the first registration, so a store built by hand and a dispatch data source are compared as
+  they are. [OutboxRegistration.cs:CheckAsync] [OutboxSchemaCheck.cs:OutboxWorkerMarker]
+- Npgsql does not cancel a startup that the server never answers, so the check gives up the wait and leaves the open to
+  the connection's own `Timeout`; the abandoned ask disposes its clone, and its fault is observed, so it is not reported
+  as an unobserved task exception. [OutboxRegistration.cs:IdentityAsync]
 - The Split check resolves `outbox."IX_outbox_message_state_fresh"` by name. It rejects a constraint named
   `FK_outbox_message_state_outbox_message_records_id` only if it is a foreign key from `outbox.outbox_message_state`
   to `outbox.outbox_message_records`. A matching name alone does not stop startup.
@@ -235,8 +251,12 @@ Partitioning:
   [NpgsqlPooledOutboxStore.cs:_saves]
 - Maintenance writes a process-wide value that backs the `outbox.partition.headroom` gauge.
   [OutboxPartitioning.cs:PartitionHeadroomSeconds]
-- Logs cover only the schema check and partition maintenance. Low headroom is logged at Critical by the startup check
-  and at Error by maintenance. [NpgsqlOutboxStore.cs:LogPartitionHeadroomCritical]
+- The registration check logs one Error per registration that this host never dispatches. It names the registration
+  and both outboxes as host:port/database (layout), never a user name, password or connection string; hosts that each carry
+  a port get no default port. A registration it cannot check logs one warning with the exception.
+  [OutboxRegistration.cs:LogOutboxNotDispatched] [OutboxRegistration.cs:LogOutboxTargetCheckSkipped]
+- Logs cover only the schema check, the registration check and partition maintenance. Low headroom is logged at Critical by
+  the startup check and at Error by maintenance. [NpgsqlOutboxStore.cs:LogPartitionHeadroomCritical]
 - The startup check also logs at Critical when the tables are partitioned and the process registers neither the cleanup
   service nor `AddOutboxPartitioning`. [NpgsqlOutboxStore.cs:LogPartitionsNotMaintained]
 - `PayloadCompressionSql` affects only rows written after it; stored rows keep their compression and bytes.
@@ -249,5 +269,5 @@ Partitioning:
 All commands run from the repository root and need Docker (Testcontainers).
 
 - Run: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release`
-- Narrowed, stores and batches: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~OutboxStoreContractTests|FullyQualifiedName~OutboxChainedReadTests|FullyQualifiedName~OutboxRowLockOwnershipTests|FullyQualifiedName~OutboxDispatchDataSourceTests"`
+- Narrowed, stores and batches: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~OutboxStoreContractTests|FullyQualifiedName~OutboxChainedReadTests|FullyQualifiedName~OutboxRowLockOwnershipTests|FullyQualifiedName~OutboxDispatchDataSourceTests|FullyQualifiedName~OutboxDispatchTargetCheckTests"`
 - Narrowed, SQL, schema and retention: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~OutboxLayout|FullyQualifiedName~OutboxPhysicalSchemaTests|FullyQualifiedName~RetentionTests|FullyQualifiedName~OutboxPartitioningTests"`
