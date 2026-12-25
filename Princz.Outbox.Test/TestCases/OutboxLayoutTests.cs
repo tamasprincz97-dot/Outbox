@@ -267,6 +267,65 @@ public abstract class OutboxLayoutContractTests(LayoutDatabases databases, Outbo
         Assert.Equal(Content(1), published.Content);
     }
 
+    // docs/monitoring.md, "Rows that cannot be sent": both statements are the document's.
+    [Fact]
+    public async Task RowsThatCannotBeSent_AreSetAsideAndBroughtBack_WithTheDocumentedStatements()
+    {
+        const int batchSize = 100;
+        var ids = await SeedAsync(batchSize + 7);
+        var (stuck, retried, dead, healthy) = (ids[..batchSize], ids[batchSize], ids[batchSize + 1], ids[(batchSize + 2)..]);
+        await ExecuteAsync($"UPDATE {Tables.FirstInsert} SET type_id = 42 WHERE NOT id = ANY($1)", healthy);
+        await ExecuteAsync($"UPDATE {Tables.State} SET retry_count = 2, next_retry_at = now() + interval '1 hour' WHERE id = $1", retried);
+        await ExecuteAsync($"UPDATE {Tables.State} SET retry_count = 5, error = 'boom', failed_permanently_on_utc = now() WHERE id = $1", dead);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        var publisher = new RecordingPublisher { UnknownTypeId = 42 };
+        var dispatcher = new OutboxDispatcher(store, publisher, Options.Create(new OutboxOptions { BatchSize = batchSize }),
+            NullLogger<OutboxDispatcher>.Instance);
+
+        // A full batch at the head: the healthy rows behind it are never read.
+        for (var i = 0; i < 2; i++) Assert.Equal((batchSize, 0), Counts(await dispatcher.DispatchAsync()));
+
+        await ExecuteAsync(Layout == OutboxStorageLayout.Split
+            ? """
+              UPDATE outbox.outbox_message_state s
+              SET failed_permanently_on_utc = clock_timestamp(), next_retry_at = NULL, error = 'set aside by hand'
+              FROM outbox.outbox_message_records r
+              WHERE r.id = s.id AND r.type_id = 42 AND s.processed_on_utc IS NULL AND s.failed_permanently_on_utc IS NULL
+              """
+            : """
+              UPDATE outbox.outbox_messages
+              SET failed_permanently_on_utc = clock_timestamp(), next_retry_at = NULL, error = 'set aside by hand'
+              WHERE type_id = 42 AND processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL
+              """);
+
+        Assert.Equal((healthy.Length, healthy.Length), Counts(await dispatcher.DispatchAsync()));
+        Assert.Equal(healthy, publisher.Messages.Select(message => message.Id).Order());
+        Assert.Equal(ids.Except(healthy), (await store.GetDeadLettersAsync(1000)).Select(letter => letter.Id).Order());
+
+        publisher.UnknownTypeId = null;
+        await ExecuteAsync(Layout == OutboxStorageLayout.Split
+            ? """
+              UPDATE outbox.outbox_message_state
+              SET failed_permanently_on_utc = NULL, error = NULL, retry_count = 0
+              WHERE failed_permanently_on_utc IS NOT NULL AND processed_on_utc IS NULL AND error = 'set aside by hand'
+              """
+            : """
+              UPDATE outbox.outbox_messages
+              SET failed_permanently_on_utc = NULL, error = NULL, retry_count = 0
+              WHERE failed_permanently_on_utc IS NOT NULL AND processed_on_utc IS NULL AND error = 'set aside by hand'
+              """);
+
+        // Everything goes out except the message that had failed for good by itself.
+        Assert.Equal((batchSize, batchSize), Counts(await dispatcher.DispatchAsync()));
+        Assert.Equal((1, 1), Counts(await dispatcher.DispatchAsync()));
+        Assert.Equal(ids.Where(id => id != dead), publisher.Messages.Select(message => message.Id).Order());
+        var left = Assert.Single(await store.GetDeadLettersAsync(1000));
+        Assert.Equal((dead, 5, "boom"), (left.Id, left.RetryCount, left.Error));
+
+        static (int, int) Counts(OutboxDispatchResult result) => (result.Acquired, result.Acknowledged);
+    }
+
     // §6 test 6: a claim locks only what dispatch changes. A reader taking FOR KEY SHARE on the claimed messages' first
     // table (records under Split) and a concurrent purge do not block the save, and the purge skips rows another session
     // locked instead of waiting for them.
@@ -314,8 +373,10 @@ public abstract class OutboxLayoutContractTests(LayoutDatabases databases, Outbo
     private sealed class RecordingPublisher : IOutboxPublisher
     {
         public List<(Guid Id, int TypeId, int RetryCount, byte[] Content)> Messages { get; } = [];
+        public int? UnknownTypeId { get; set; }
         public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
+            if (message.TypeId == UnknownTypeId) return new(OutboxPublishResult.UnknownType);
             Messages.Add((message.Id, message.TypeId, message.RetryCount, message.Content.ToArray()));
             return new(OutboxPublishResult.Published);
         }

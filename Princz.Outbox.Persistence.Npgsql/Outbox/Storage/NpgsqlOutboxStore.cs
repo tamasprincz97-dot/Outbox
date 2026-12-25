@@ -39,11 +39,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
     private protected async ValueTask<NpgsqlConnection> OpenAsync(CancellationToken ct)
     {
         if (_dataSource is not null) return await _dataSource.OpenConnectionAsync(ct);
-        // A clone keeps the template's data source and credentials. The template is taken once and never opened, so its
-        // connection string still carries its password.
-        // ponytail: a race builds two templates and keeps one; both are unopened, so the extra one needs no dispose.
-        // ! Without a data source, the store was built with a template factory.
-        var connection = (NpgsqlConnection)((ICloneable)(_template ??= _createTemplate!())).Clone();
+        var connection = CreateUnopenedConnection();
         try
         {
             await connection.OpenAsync(ct);
@@ -54,6 +50,17 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
             await connection.DisposeAsync();
             throw;
         }
+    }
+
+    /// <summary>An unopened connection to the database the store reads: the startup check compares it with the writers'.</summary>
+    internal NpgsqlConnection CreateUnopenedConnection()
+    {
+        if (_dataSource is not null) return _dataSource.CreateConnection();
+        // A clone keeps the template's data source and credentials. The template is taken once and never opened, so its
+        // connection string still carries its password.
+        // ponytail: a race builds two templates and keeps one; both are unopened, so the extra one needs no dispose.
+        // ! Without a data source, the store was built with a template factory.
+        return (NpgsqlConnection)((ICloneable)(_template ??= _createTemplate!())).Clone();
     }
 
     // Locks and integrity. SingleTable: one claim per lane, each over its own partial index (IX_outbox_messages_fresh,

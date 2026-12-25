@@ -22,7 +22,7 @@ Each round runs, in this order, and waits until every event of a phase has reach
 |---|---|---|
 | `place-open-<rate>` | `POST /orders` (EF interceptor, bound overload) | open, one phase per `--rates` entry |
 | `place-closed-<n>` | `POST /orders` | closed, `--closed` workers |
-| `bulk-<size>` | `POST /orders/bulk` with `--bulk-size` orders (ambient overload, one transaction) | open, `--bulk-rate` |
+| `bulk-<size>` | `POST /orders/bulk` with `--bulk-size` orders (bound overload, one transaction) | open, `--bulk-rate` |
 | `cancel` | `POST /orders/{id}/cancel` (explicit EF unit of work) on orders shipped earlier in the round | open, `--cancel-rate` |
 | `capture` | `POST /payments/{id}/capture` (billing: Npgsql unit of work, Split layout, MassTransit publisher) | open, `--capture-rate` |
 | `lifecycle` | place, wait until billing holds the payment, capture, wait until shipping marks it paid | open, `--lifecycle-rate` |
