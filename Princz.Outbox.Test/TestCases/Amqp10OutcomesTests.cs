@@ -66,6 +66,26 @@ public sealed class Amqp10OutcomesTests
         Assert.Equal(linkDead, dead);
     }
 
+    /// <summary>
+    /// A release on an open link (no queue bound) and a target that is gone say that the destination is missing only when the
+    /// publisher has more than one destination; with one, nothing else could be sent either.
+    /// </summary>
+    [Fact]
+    public void ReleaseAndGoneTarget_AreAMissingDestination_OnlyWithSeveralDestinations()
+    {
+        var released = new PublishOutcome(OutcomeState.Released, null);
+        var several = Amqp10Outcomes.Classify(released, false, open: true, onlyTarget: true, null, out _, manyDestinations: true);
+        Assert.Equal((OutboxPublishStatus.Unavailable, true), (several.Status, several.DestinationMissing));
+        Assert.False(Amqp10Outcomes.Classify(released, false, open: true, onlyTarget: true, null, out _).DestinationMissing);
+        // A link that closed releases what it held: the connection's trouble.
+        Assert.Equal(OutboxPublishStatus.Outage, Amqp10Outcomes.Classify(released, false, open: false, onlyTarget: false, null, out _, manyDestinations: true).Status);
+
+        var gone = Amqp10Outcomes.Classify(Rejected("amqp:not-found"), false, open: true, onlyTarget: false, null, out _, manyDestinations: true);
+        Assert.Equal((OutboxPublishStatus.Unavailable, true), (gone.Status, gone.DestinationMissing));
+        Assert.True(Amqp10Outcomes.TargetGone("gone", onlyTarget: false).DestinationMissing);
+        Assert.Equal(OutboxPublishStatus.Outage, Amqp10Outcomes.TargetGone("gone", onlyTarget: true).Status);
+    }
+
     /// <summary>A message alone sent beside a send that passed its deadline: a link error may be that send's.</summary>
     [Theory]
     [InlineData("amqp:link:message-size-exceeded", true, OutboxPublishStatus.Outage)]

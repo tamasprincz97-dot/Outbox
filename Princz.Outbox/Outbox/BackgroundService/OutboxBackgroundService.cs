@@ -90,6 +90,10 @@ internal sealed class OutboxBackgroundService(
         var (result, mayHaveMore, error) = drained;
         _totalProcessedMessages += result.Acknowledged;
         OutboxLogger.LogIterationCompleted(logger, ++_totalIterations, result.Acknowledged, _totalProcessedMessages);
+        // A drain that published, charged or deferred rows before its outage shows that the broker answers, so the pause
+        // starts again at one second instead of growing. Rows deferred for a missing destination end every drain this way,
+        // and a growing pause would hold back the rows behind a long run of them.
+        if (result.PublisherUnavailable && result.Acknowledged + result.Retried > 0) _consecutiveOutages = 0;
         TrackOutage(logger, ref _consecutiveOutages, result.PublisherUnavailable, clean: error is null);
         if (dispatchState is not null) TrackStateOutage(dispatchState, result, clean: error is null);
         if (error is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error);
@@ -145,12 +149,16 @@ internal sealed class OutboxBackgroundService(
 
     private const int ErrorDelayStepSeconds = 2;
     private const int MaxDelaySeconds = 30;
-    // 1 << 4 is the last doubled delay (16 s).
-    private const int OutageDelayDoublings = 5;
+    // 1 << 2 is the last doubled delay (4 s).
+    private const int DoubledOutageDelays = 3;
+    private const int MaxOutageDelaySeconds = 5;
 
-    /// <summary>1, 2, 4, 8, 16, then 30 seconds.</summary>
+    /// <summary>
+    /// 1, 2, 4, then 5 seconds. After each pause one batch reads the same rows again, which costs little, so a longer pause
+    /// would only delay the first batch after the broker is back.
+    /// </summary>
     internal static TimeSpan GetPublisherOutageDelay(int consecutiveOutages) =>
-        TimeSpan.FromSeconds(consecutiveOutages > OutageDelayDoublings ? MaxDelaySeconds : 1 << (consecutiveOutages - 1));
+        TimeSpan.FromSeconds(consecutiveOutages > DoubledOutageDelays ? MaxOutageDelaySeconds : 1 << (consecutiveOutages - 1));
 
     private async Task PollAsync(CancellationToken ct)
     {

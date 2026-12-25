@@ -5,11 +5,12 @@ Everything here is optional. The library never calls an extension, and the queri
 ## 0. What the library reports itself
 
 - `outbox.oldest_pending_age` (seconds): age of the oldest message that could be dispatched now, meaning fresh rows plus retries already due. Rows still waiting for a retry delay do not count. The gauge computes age from the last observed row timestamp, so it can keep growing through a database refresh failure. A successful refresh of an empty backlog reports zero.
-- `outbox.unknown_type` (counter): rows this process released without spending a retry because it does not know their type id. They stay pending for a process (for example a newer version) that knows the type.
+- `outbox.unknown_type` (counter): rows this process could not publish because it does not know their type id. They are released or deferred without spending a retry and stay pending for a process (for example a newer version) that knows the type. See [Rows that cannot be sent](#rows-that-cannot-be-sent).
+- `outbox.messages_deferred` (counter): rows put off for one to fifteen minutes without spending a retry, because this process cannot send them now (an unknown type id, or a destination the transport reports missing). A retry-lane row without a spent attempt whose send was `Unavailable` (a publish timeout, say) is deferred and counted here too. Counted after the save. A steady rate means such rows are waiting; see [Rows that cannot be sent](#rows-that-cannot-be-sent).
 - `outbox.dead_letters` (gauge): dead-lettered rows still stored, refreshed by the same query as the oldest-pending age (an index-only count over the dead-letter index). No sample is emitted before the worker has a count, after a failed refresh, or when the store does not count dead letters. Alert separately on absent samples if your deployment expects this count.
 - `outbox.messages_enqueued` and `outbox.messages_published` (counters): inflow and outflow. A gap that keeps widening means dispatch is falling behind. The units of work count after their commit. `NpgsqlOutboxWriter` counts at its insert, before the caller commits, and the EF interceptor at `SaveChanges` inside an enclosing transaction, so with those two a rolled-back transaction leaves its messages counted.
-- `outbox.messages_retried` (counter): messages scheduled for another attempt after a failed publish. A failure that dead-letters its message is not counted here, only in `outbox.messages_failed_permanently`. A steady rate means some messages keep failing; they end in `outbox.dead_letters` when their attempts run out.
-- `outbox.publisher_outages` (counter): dispatch attempts that found the broker unavailable and spent no retry, or a fresh batch in which nothing was confirmed because its messages have no destination ([rows that cannot be sent](#rows-that-cannot-be-sent)). While it rises, dispatch waits up to 30 seconds between attempts.
+- `outbox.messages_retried` (counter): messages scheduled for another attempt after a failed publish. A failure that dead-letters its message is not counted here, only in `outbox.messages_failed_permanently`, and a deferred row only in `outbox.messages_deferred`. A steady rate means some messages keep failing; they end in `outbox.dead_letters` when their attempts run out.
+- `outbox.publisher_outages` (counter): dispatch attempts that found the broker unavailable and spent no retry. While it rises the broker is unreachable, or fresh rows find their destination missing (see [Rows that cannot be sent](#rows-that-cannot-be-sent)), and dispatch waits up to 5 seconds between attempts.
 - `outbox.publish_duration` (histogram, milliseconds): the time one batch spent publishing, including messages it had to publish again alone.
 - `outbox.message_age_at_publish` (histogram, seconds): from enqueue (the time in the id) to the saved completion, per message. It includes the producer's clock offset, at most `MaxIdClockSkew`.
 - `inbox.messages_processed` (counter): the new messages of each inbox attempt that started its handler, failed attempts included: one per delivery, the new ids of a group. Divided by the count of `inbox.handler_duration`, which records one value per such attempt, it gives the mean group size. Duplicates are counted in `inbox.duplicates_detected` instead.
@@ -21,7 +22,7 @@ Everything here is optional. The library never calls an extension, and the queri
 - Tracing, new in 0.2.0: the `outbox.dispatch` span has the tag `outbox.claim.mode` (`read`, or `save_and_read` when the claim came with the previous batch's save under `ClaimWithSave`) and four events: `outbox.claim.started`, `outbox.claim.completed`, `outbox.publish.started` and `outbox.publisher.completed`. Each worker wake is also one short `outbox.worker.wake` span, idle polls included, so an idle worker records one every `PollInterval`. To drop these spans, give your sampler a rule that returns `Drop` for this name (OpenTelemetry), or return `ActivitySamplingResult.None` for it in your `ActivityListener`.
 - `outbox.partition.headroom` (gauge, seconds; partitioned tables only, reported by processes that maintain partitions): time until inserts run past the newest partition. Alert when it falls below one partition Interval; inserts fail with 23514 when it reaches 0. The startup check and cleanup also log it (Critical / Error).
 - Health checks: `Princz.Outbox.Diagnostics.HealthChecks` turns the oldest pending age, the fresh lane's broker outage and the time since the last fresh batch into `outbox-backlog`, `outbox-broker` and `outbox-worker` (liveness) checks, read from `OutboxDispatchState` without a query ([guide](guide.md#health-checks)).
-- Logs for broker outages, recoveries, failed drains and cleanup runs (with partitions created and dropped). A failed publish logs the full exception; the row's `error` keeps only `"{type}: {message}"`, at most 2048 characters.
+- Logs for broker outages, recoveries, failed drains and cleanup runs (with partitions created and dropped). An outage logs one warning per reason, with the publisher's text and the first message it released ("Outbox dispatch stopped at an outage: ..."), and again when the reason changes or after a publish. When the publish ended at `PublishBatchTimeout`, the reason is only the cancellation's type and message (for example `System.OperationCanceledException: The operation was canceled.`), which is always the case with MassTransit while its broker is down. A dead-lettered message logs one error with its id, type id, attempts and error, after its batch is saved. A failed publish logs the full exception; the row's `error` keeps only `"{type}: {message}"`, at most 2048 characters.
 
 Which metric shows which limit:
 
@@ -154,21 +155,109 @@ ORDER BY failed_permanently_on_utc, id LIMIT 50;
 
 ### Rows that cannot be sent
 
-Some fresh rows are released without spending a retry and stay first in the lane:
+Two kinds of row cannot be sent by a process even though the broker works: a row whose type id the process does not
+know (`outbox.unknown_type`; the RabbitMQ, Kafka and NATS publishers report it only with `WireFormats`, and without it
+send every type id), and a row whose destination the transport reports missing, such as a queue with no binding
+for its routing key, a topic that does not exist or is closed to the client, or a subject no stream captures. The second
+kind is reported only by publishers with more than one destination: RabbitMQ (AMQP 0.9.1 and 1.0) with `RoutingKeyForType`,
+the Confluent and Dekaf Kafka publishers with `TopicForType`, NATS with `SubjectForType`, and each of them with
+`WireFormats`. With one destination nothing behind such a row could be sent either, so it counts as an outage.
 
-- Rows whose type id no running dispatcher knows. `outbox.unknown_type` rises, tagged with the type id. The MassTransit and
-  Wolverine publishers report this (Wolverine also for a type without an endpoint). The RabbitMQ, Kafka and NATS publishers
-  do so only with `WireFormats`; without it they send every type id.
-- A batch in which nothing was confirmed because its messages have no destination: nothing is bound to their RabbitMQ
-  routing key, the Kafka topic does not exist, or no JetStream stream captures the NATS subject.
-  `outbox.publisher_outages` rises although the broker is up. (A missing destination that a `WireFormats` format names is
-  charged as a failure instead.)
+The rule, in one place:
 
-A full batch of them (`BatchSize`, 100 by default) is read again and again, and the rows behind it are not sent. With
-`ConcurrentBatches` above 1, the lane stops once there are that many full batches of them. For rows without a destination a
-single such batch already slows the lane: it ends the drain, and dispatch waits up to 30 seconds before it reads again. The
-cure is a dispatcher version that knows the type, or the missing binding, topic or stream; the rows then go out by
-themselves. If that has to wait, set the rows aside as dead letters, here for type id 42:
+- A row of an unknown type is never charged a retry, because during a rolling deploy another version may know the type.
+- A missing destination in a fresh read is charged a retry when another message of its batch was published, or when
+  `ChargeUnavailableAfter` has passed: the broker answers, so the row moves to the retry lane and is dead-lettered at the
+  retry limit like any failing row, while the destination is still missing. Otherwise it is not charged, and the batch
+  counts as an outage: `outbox.publisher_outages` rises, the worker logs that the broker is unavailable, the
+  `outbox-broker` health check reports the outage, and the worker pauses before the next read. A fresh batch whose only
+  uncharged results are missing destinations does not spare the retry lane, though: for that rule the fresh lane is in an
+  outage only after an `Unavailable` that names no missing destination, or an `Outage`.
+- On the retry lane, a missing destination or a plain `Unavailable` (a publish timeout, say) is charged only when the row's
+  `retry_count` is above zero. A row with `retry_count = 0` there was only ever deferred, and is deferred again. A
+  deferred row is charged for a `Failed` or `Rejected` result like any other. While the fresh lane of the process is in an
+  outage, a plain `Unavailable` is neither charged nor deferred: the row is released and the lane pauses.
+
+Rows that are not charged are released, and read again with a later batch, or deferred. They are deferred when they fill
+at least half of a full read, and always on the retry lane. A full read is one that returns `BatchSize` rows, and rows of
+unknown types and missing destinations count together towards the half. Rows of an unknown type are released first, so
+that another version that knows the type can take them. A full read defers them when it brings back such a row (an id
+at or below the newest one that a full read of this process released, which a late commit can also have), or when a missing
+destination is among them. It then defers all its rows of unknown types, also those it sees for the first time.
+Deferral sets `next_retry_at` to the row's age (now minus the time in its id), at least one and at most fifteen minutes
+ahead; `error` names the cause, and `retry_count` does not change. The rows behind them are then published. When a
+deferred row is due, it is tried again: a row of a type this process now knows, or whose destination now exists, is
+published; otherwise it is deferred again.
+
+Limits:
+
+- A deferred row waits up to fifteen minutes after its cause is gone. Run the `UPDATE` below to send it at once.
+- While deferred, a row is not in `outbox.oldest_pending_age`, which counts only rows that can be dispatched now. Watch
+  `outbox.messages_deferred`, `outbox.unknown_type` and, for charged missing destinations, `outbox.dead_letters` instead.
+- Rows of an unknown type are never dead-lettered while no running version knows the type. They stay until a version
+  that knows it is deployed, or until you remove them.
+- Fewer than half of a full read are released, not deferred, and come back with each batch: up to just under half of
+  every fresh batch can be taken by such rows. The `outbox.unknown_type` counter then rises while
+  `outbox.messages_deferred` stays at zero, and the query below, which shows only deferred rows, finds nothing.
+- Rows of an unknown type at the head of the fresh lane are usually deferred at their second full read. With
+  `ConcurrentBatches` 1 (the default), when the first read published nothing else, the drain waits in between for the
+  next commit signal or `PollInterval` (five seconds by default), so a long run of such rows clears one batch per wait:
+  10,000 rows take about eight minutes in a process that commits no events itself. When it published something, it reads
+  again at once, so another version has only a moment to take them. With more lanes, another lane can read the released
+  rows again at once, so they can be deferred within the same drain, and another version then has only a moment to take
+  them too.
+- Each fresh batch that defers missing destinations ends the drain as an outage, and the worker pauses for a second
+  before it reads on. At most `ConcurrentBatches` × `BatchSize` such rows are deferred per pause, so 10,000 of them at the
+  head of the lane hold back the rows behind them for about 100 seconds with the defaults.
+- In a rolling deploy, an old process that reads a row of a new type a second time, before the new version took it,
+  defers it for at least a minute. When the row is due and an old process takes it again, it is deferred again, each time
+  for as long as the row has waited so far, at most fifteen minutes. So while old processes run, such a row can be late by
+  about as long again as it has already waited, and up to fifteen minutes after the last old process stopped.
+- A missing destination is detected only where the transport says so. MassTransit and Wolverine report none: with no
+  binding or subscriber, the publish succeeds or is confirmed and the row is completed, unless a Wolverine endpoint sets
+  `mandatory`. On Dekaf, a metadata timeout and a produce error without an error code are not taken as a missing
+  destination, because brokers that are down look the same; those rows follow the rules for `Unavailable`. With wire
+  formats on RabbitMQ AMQP 0.9.1, a deleted exchange of the publisher's own is still an outage.
+- Wolverine reports a registered type without an endpoint and without a default route as an unknown type, so such rows
+  are deferred like those of a type no version knows; their `error` names both causes.
+
+Rows that were never charged have `retry_count = 0` and a `next_retry_at`. Grouped by cause and type:
+
+```sql
+-- SingleTable
+SELECT type_id, error, count(*), min(next_retry_at) AS next_due
+FROM outbox.outbox_messages
+WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND retry_count = 0 AND next_retry_at IS NOT NULL
+GROUP BY type_id, error ORDER BY count(*) DESC;
+
+-- Split
+SELECT r.type_id, s.error, count(*), min(s.next_retry_at) AS next_due
+FROM outbox.outbox_message_state s JOIN outbox.outbox_message_records r ON r.id = s.id
+WHERE s.processed_on_utc IS NULL AND s.failed_permanently_on_utc IS NULL AND s.retry_count = 0 AND s.next_retry_at IS NOT NULL
+GROUP BY r.type_id, s.error ORDER BY count(*) DESC;
+```
+
+Once the cause is fixed (the type is deployed, or the binding, topic or stream exists), make the rows of that cause due
+now. Copy the `error` text from the query above. Where one text covers several types, as the AMQP 1.0 release text does,
+add the type id (on Split through `id IN (SELECT id FROM outbox.outbox_message_records WHERE type_id = 42)`):
+
+```sql
+-- SingleTable
+UPDATE outbox.outbox_messages SET next_retry_at = clock_timestamp()
+WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at > now()
+  AND error = 'Type id 42 has no registered type or route in this process.';
+
+-- Split
+UPDATE outbox.outbox_message_state SET next_retry_at = clock_timestamp()
+WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at > now()
+  AND error = 'Type id 42 has no registered type or route in this process.';
+```
+
+The retry worker reads due rows every `RetryPollInterval` (one second by default). The `UPDATE` waits for rows a dispatcher
+holds at that moment; it changes only the due time, so it is safe while the workers run.
+
+If the cause will last, for example because no version will know the type again, set the rows aside as dead letters, so that
+they are no longer read every few minutes. Here for type id 42:
 
 ```sql
 -- SingleTable
@@ -184,8 +273,8 @@ WHERE r.id = s.id AND r.type_id = 42 AND s.processed_on_utc IS NULL AND s.failed
 ```
 
 The statement waits for a batch that is being published. No index covers `type_id`, so it reads the whole table, retained
-rows included, and takes a while on a large one. It also takes the rows of that type that wait for a retry. Rows
-written after it need another run. When the cause is gone, bring the rows back:
+rows included, and takes a while on a large one. It also takes the deferred rows of that type and those that wait for a
+retry. Rows written after it need another run. When the cause is gone, bring the rows back:
 
 ```sql
 UPDATE outbox.outbox_messages   -- Split: outbox.outbox_message_state

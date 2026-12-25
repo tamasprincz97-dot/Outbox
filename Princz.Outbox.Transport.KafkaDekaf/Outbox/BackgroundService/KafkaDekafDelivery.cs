@@ -134,6 +134,8 @@ internal sealed class KafkaDekafDeliveryWaiter : IValueTaskSource<OutboxPublishR
 
     internal bool IsolatedOwner => _owner.Isolated;
 
+    internal bool ManyDestinationsOwner => _owner.ManyDestinations;
+
     /// <summary>True once the outcome or a cancellation has decided the result, so waiting returns at once.</summary>
     internal bool IsSettled => Volatile.Read(ref _settled) != 0;
 
@@ -149,7 +151,7 @@ internal sealed class KafkaDekafDeliveryWaiter : IValueTaskSource<OutboxPublishR
 
     /// <summary>The client's delivery handler: the outcome of the record.</summary>
     private void Report(RecordMetadata metadata, Exception? error) =>
-        Settle(error, KafkaDekafOutboxPublisher.Classify(error, _owner.Isolated, FormatDestination));
+        Settle(error, KafkaDekafOutboxPublisher.Classify(error, _owner.Isolated, FormatDestination, _owner.ManyDestinations));
 
     /// <summary>Decides the result and gives back the client's share: from the handler, or for a hand-over that failed outside it.</summary>
     internal void Settle(Exception? error, OutboxPublishResult result)

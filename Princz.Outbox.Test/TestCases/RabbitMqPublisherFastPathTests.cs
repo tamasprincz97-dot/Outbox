@@ -205,6 +205,42 @@ public sealed class RabbitMqPublisherFastPathTests
     }
 
     /// <summary>
+    /// A blocked connection takes sends and confirms none, so a send already in flight when the broker blocks it ends at its
+    /// deadline as the same outage as a send refused afterwards, on the single and the batch path. A connection shutdown ends
+    /// the block, and disposal removes every handler it added to the caller's connection.
+    /// </summary>
+    [Fact]
+    public async Task BlockedConnection_SendsInFlightEndAsAnOutage_AndShutdownAndDisposalLetGo()
+    {
+        using var connection = new FakeConnection(capacity: 100);
+        var proxy = (ConnectionProxy)(object)connection.Proxy;
+        var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection.Proxy,
+            new RabbitMqOutboxPublisherOptions { RoutingKey = "queue", ChannelCount = 1 });
+        Assert.Equal(3, proxy.Subscribed);
+        var channel = Assert.Single(connection.Channels);
+        channel.Paused = true;
+
+        using var deadline = new CancellationTokenSource();
+        var single = publisher.PublishAsync(Message(), deadline.Token).AsTask();
+        var results = new OutboxPublishResult[2];
+        var batch = publisher.PublishBatchAsync([Message(1), Message(2)], results, 2, deadline.Token).AsTask();
+        await proxy.RaiseAsync(nameof(IConnection.ConnectionBlockedAsync), new ConnectionBlockedEventArgs("low on memory"));
+        await deadline.CancelAsync();
+        await batch.WaitAsync(TimeSpan.FromSeconds(10));
+        foreach (var result in results.Prepend(await single.WaitAsync(TimeSpan.FromSeconds(10))))
+            Assert.Equal((OutboxPublishStatus.Outage, "RabbitMQ blocks publishing on this connection: low on memory"), (result.Status, result.Error));
+
+        // A recovered connection starts unblocked.
+        await proxy.RaiseAsync(nameof(IConnection.ConnectionShutdownAsync),
+            new ShutdownEventArgs(ShutdownInitiator.Peer, Constants.ConnectionForced, "restart"));
+        channel.Paused = false;
+        Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(Message(3)).AsTask().WaitAsync(TimeSpan.FromSeconds(10))).Status);
+
+        await publisher.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(0, proxy.Subscribed);
+    }
+
+    /// <summary>
     /// A send canceled while it waits for the channel's send lock throws for the caller, sends nothing and takes no sequence
     /// number. The lock is free again once the holder is done, and the next send is confirmed under the number after the held one.
     /// </summary>
@@ -453,12 +489,46 @@ public sealed class RabbitMqPublisherFastPathTests
     {
         internal Func<IChannel> CreateChannel = null!;
 
-        protected override object? Invoke(MethodInfo? method, object?[]? args) => method!.Name switch
+        /// <summary>The event handlers subscribed now, by event name; a test raises them as the client would.</summary>
+        internal readonly Dictionary<string, List<Delegate>> Handlers = [];
+
+        protected override object? Invoke(MethodInfo? method, object?[]? args)
         {
-            nameof(IConnection.CreateChannelAsync) => Task.FromResult(CreateChannel()),
-            "get_" + nameof(IConnection.IsOpen) => true,
-            _ => throw new NotSupportedException(method.Name),
-        };
+            switch (method!.Name)
+            {
+                case nameof(IConnection.CreateChannelAsync): return Task.FromResult(CreateChannel());
+                case "get_" + nameof(IConnection.IsOpen): return true;
+            }
+            if (!method.IsSpecialName) throw new NotSupportedException(method.Name);
+            lock (Handlers)
+            {
+                if (method.Name.StartsWith("add_", StringComparison.Ordinal))
+                {
+                    var name = method.Name[4..];
+                    if (!Handlers.TryGetValue(name, out var list)) Handlers[name] = list = [];
+                    list.Add((Delegate)args![0]!);
+                    return null;
+                }
+                if (method.Name.StartsWith("remove_", StringComparison.Ordinal))
+                {
+                    if (Handlers.TryGetValue(method.Name[7..], out var list)) list.Remove((Delegate)args![0]!);
+                    return null;
+                }
+            }
+            throw new NotSupportedException(method.Name);
+        }
+
+        internal int Subscribed
+        {
+            get { lock (Handlers) return Handlers.Values.Sum(each => each.Count); }
+        }
+
+        internal Task RaiseAsync<T>(string name, T args) where T : AsyncEventArgs
+        {
+            Delegate[] handlers;
+            lock (Handlers) handlers = Handlers.TryGetValue(name, out var list) ? list.ToArray() : [];
+            return Task.WhenAll(handlers.Select(each => ((AsyncEventHandler<T>)each)(this, args)));
+        }
     }
 
     /// <summary>

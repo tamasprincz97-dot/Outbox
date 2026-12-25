@@ -34,7 +34,7 @@ public sealed class OutboxDispatchState
     /// </summary>
     /// <remarks>
     /// It ends with a drain that acknowledges a message, or with a drain that reads nothing once no drain has found the
-    /// broker unavailable for <see cref="OutboxOptions.PublishBatchTimeout"/> + 30 seconds (the longest outage pause): with
+    /// broker unavailable for <see cref="OutboxOptions.PublishBatchTimeout"/> + 30 seconds (the longest worker pause): with
     /// several instances, another one may hold the rows in a slow failing publish while this one reads nothing. A read error
     /// never ends it. While it lasts, a drain that read rows and acknowledged none counts as the broker still being down: a
     /// batch charged under <see cref="OutboxOptions.ChargeUnavailableAfter"/> reports no outage of its own, and the drain
