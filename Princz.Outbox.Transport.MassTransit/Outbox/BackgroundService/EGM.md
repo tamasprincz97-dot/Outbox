@@ -42,9 +42,9 @@ in the namespace `Princz.Outbox.Transport.MassTransit`.
   the dispatcher. [MassTransitOutboxPublisher.cs:OperationCanceledException]
 - As a result, a fresh batch in which nothing was published spends no retry, and while the fresh lane is in such an
   outage, neither does a batch of the retry lane in the same process. When another message of the batch was published,
-  on the retry lane of an instance whose fresh lane reads nothing (also because another instance holds the fresh rows),
-  and in a retry-lane batch that ends before the outage's first fresh batch, each such message is charged a retry, so a
-  broker outage longer than the remaining retry delays dead-letters it. With several instances and few fresh rows the
+  and on the retry lane of an instance whose fresh lane reads nothing (also because another instance holds the fresh
+  rows), each such message is charged a retry, so a broker outage longer than the remaining retry delays dead-letters it.
+  A retry-lane batch around the start or the end of an outage can be charged too. With several instances and few fresh rows the
   retry lane is therefore protected only in part. [MassTransitOutboxPublisher.cs:Unavailable]
 - When `OutboxOptions.ChargeUnavailableAfter` is set and fresh batches have published nothing for at least that long,
   their `Unavailable` messages are charged too. This publisher never returns `Outage`, so a real broker outage is

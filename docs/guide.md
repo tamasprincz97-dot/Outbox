@@ -252,32 +252,43 @@ batch had a success, `Unavailable` counts against its message too, while `Outage
 
 On the retry lane a batch has no fresh message to prove the broker reachable, so its `Unavailable`
 messages, publish timeouts included, are charged unless a fresh batch of this process met an outage
-within `PublishBatchTimeout` + 30 s, and since then nothing was published and no fresh batch was
-charged through `ChargeUnavailableAfter`. Retries are therefore reserved for messages that fail
-while the broker is working, with three limits:
+within the last `PublishBatchTimeout` + 30 s, no batch that started to publish after that fresh
+batch has published, and no fresh batch has been charged through `ChargeUnavailableAfter` since. A
+batch that started earlier does not count: its success can be older than the outage. Retries are
+therefore reserved for messages that fail while the broker is working, with three limits:
 
 - The evidence belongs to one process: an instance whose fresh lane reads nothing, also because
   another instance holds the fresh rows, charges its retries during an outage. With several
   instances and few fresh rows, a publisher that reports an outage only through timeouts
   (MassTransit, Kafka) is therefore protected only in part.
-- A retry-lane batch that ends before the first fresh batch of the outage is charged.
+- A retry-lane batch that ends before the first fresh batch of the outage is charged. So is one
+  that ends after the first publish of the recovery, or after a batch that started after the
+  marking fresh batch but published a message just before the broker went down.
 - One case looks like a broker outage: as many messages hanging on their own as
   `PublishParallelism` allows (or a whole small batch of them) stall the fresh lane on those rows
-  until they are removed. While the fresh lane meets them, retry-lane rows that fail the same way
-  are not charged either, so they stay first in the retry lane and hold back the rows behind them.
+  until they are removed. While the fresh lane meets them and no batch that started after the
+  stalled one publishes, retry-lane rows that fail the same way are not charged either, so they
+  stay first in the retry lane and hold back the rows behind them.
 
-Under the first two limits, an outage that the publisher reports as `Unavailable` dead-letters a
-message when it outlasts the message's remaining delays; on its last attempt one failed publish is
-enough. The default `RetryIntervals` allow 5 attempts in all, spread over 12 minutes 35 seconds plus
+Under the first limit, an outage that the publisher reports as `Unavailable` dead-letters a message
+when it outlasts the message's remaining delays; on its last attempt one failed publish is enough.
+Under the second, an outage costs a message about one attempt when it starts and one when it ends,
+so it dead-letters only a message on its last attempts. The default `RetryIntervals` allow 5 attempts in all, spread over 12 minutes 35 seconds plus
 the publish timeouts. To ride out longer outages, add intervals or lengthen the earlier ones (the
-last one is never waited), and replay what was dead-lettered.
+last one is never waited), and replay what was dead-lettered. The same happens when only one
+destination is down while others work (a Kafka partition without a leader, a RabbitMQ quorum queue
+without a majority): its messages share batches with published ones and are charged each time.
 
 Set `OutboxOptions.ChargeUnavailableAfter` to end the stall of the third limit: once fresh batches
-have published nothing for that long, their `Unavailable` messages are charged as on the retry
-lane, and the retry lane charges its own again. A real stall reported only as `Unavailable` that
-lasts longer then spends retries; `Outage` never does. So leave it unset when an outage of a Kafka
-or MassTransit broker may last longer than the limit you would set: it would charge healthy
-messages.
+have published nothing for that long, their `Unavailable` messages are charged as on the retry lane,
+and the retry lane charges its own again. With `ConcurrentBatches` above 1, other fresh batches can
+publish meanwhile and restart that clock, so with steady other traffic the fresh lane keeps meeting
+those rows; the retry lane then charges its own, because newer batches publish. The clock runs until
+a fresh batch publishes or meets an `Outage`: if a stall was charged and no fresh batch has
+published since, the next outage is charged at once. A real stall reported only as `Unavailable`
+that lasts longer than the limit spends retries; `Outage` never does. So leave it unset when an
+outage of a Kafka or MassTransit broker may last longer than the limit you would set: it would
+charge healthy messages.
 
 The log says why dispatch stopped: one warning per outage reason, with the first message it
 released, and again when the reason changes or after a publish. Each dead-lettered message gets an

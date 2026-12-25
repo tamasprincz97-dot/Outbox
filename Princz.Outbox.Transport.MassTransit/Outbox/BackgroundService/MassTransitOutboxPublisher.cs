@@ -13,10 +13,10 @@ namespace Princz.Outbox.Transport.MassTransit;
 /// broker is down the bus retries the send itself, so a publish waits until <c>ct</c> ends it and throws
 /// <see cref="OperationCanceledException"/>, which the dispatcher counts as <see cref="OutboxPublishStatus.Unavailable"/>.
 /// A fresh batch in which nothing was published then counts as an outage and spends no retry, and while it does, so does a
-/// batch of the retry lane in the same process. In a batch where another message was published, on the retry lane of an
-/// instance whose fresh lane reads nothing (also because another instance holds the fresh rows), and in a retry-lane batch
-/// that ends before the outage's first fresh batch, each such message is charged a retry, so a broker outage longer than a
-/// message's remaining retry delays dead-letters it there. Any other exception is the message's failure.
+/// batch of the retry lane in the same process. In a batch where another message was published, and on the retry lane of an
+/// instance whose fresh lane reads nothing (also because another instance holds the fresh rows), each such message is
+/// charged a retry, so a broker outage longer than a message's remaining retry delays dead-letters it there. A retry-lane
+/// batch around the start or the end of an outage can be charged too, which dead-letters a message on its last attempt. Any other exception is the message's failure.
 /// </summary>
 public sealed class MassTransitOutboxPublisher(IPublishEndpoint endpoint, IOutboxSerializer serializer) : IOutboxPublisher
 {

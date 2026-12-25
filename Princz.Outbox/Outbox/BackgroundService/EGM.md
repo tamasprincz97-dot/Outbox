@@ -117,17 +117,20 @@ Public types are `OutboxServiceCollectionExtensions`, `OutboxDispatcher`, `Outbo
   dispatcher's fresh lane is in an outage. In a fresh batch that published nothing it is treated as an outage, and the
   `Unavailable` messages are released without a charge. `Failed` messages are charged in every batch.
   [OutboxDispatcher.cs:brokerReachable]
-- The fresh lane is in an outage from a fresh batch that released a message as `Unavailable` or `Outage` until a batch of
-  either lane that published, a fresh batch charged through `ChargeUnavailableAfter`, or `PublishBatchTimeout` + 30
-  seconds without another such fresh batch. A fresh batch with only unknown types, held-back sends or failures leaves the
-  mark as it is. [OutboxDispatcher.cs:FreshLaneInOutage]
+- The fresh lane is in an outage from a fresh batch that released a message as `Unavailable` or `Outage` until a batch
+  of either lane that started to publish after the last such fresh batch has published, a fresh batch charged through
+  `ChargeUnavailableAfter`, or `PublishBatchTimeout` + 30 seconds without another such fresh batch. A batch that started
+  earlier does not end it: its success can be older than the outage. A fresh batch with only unknown types, held-back
+  sends or failures leaves the mark as it is. [OutboxDispatcher.cs:FreshLaneInOutage]
 - Limits of that exemption. The mark belongs to one dispatcher, so one process: an instance whose fresh lane reads
   nothing, also because another instance holds the fresh rows, charges its due rows during an outage, and with several
   instances and few fresh rows a publisher that reports an outage only through timeouts is protected only in part. A due
-  batch that ends before the first fresh batch of the outage is charged. A fresh lane that stalls on its own unavailable
-  rows on a working broker also keeps the due lane from charging rows that fail the same way, so they stay first in the
-  due lane and hold back the rows behind them until something is published; `ChargeUnavailableAfter` ends this for both
-  lanes. [OutboxDispatcher.cs:brokerReachable]
+  batch that ends before the first fresh batch of the outage is charged, and so is one that ends after the first publish
+  of the recovery, or after a batch that started after the marking fresh batch but published a message just before the
+  broker went down. A fresh lane that stalls on its own unavailable rows on a working broker also keeps the due lane
+  from charging rows that fail the same way, so they stay first in the due lane and hold back the rows behind them, for
+  as long as no batch that started after the stalled one publishes; `ChargeUnavailableAfter` ends this for both lanes.
+  [OutboxDispatcher.cs:brokerReachable]
 - A batch that released a message as an outage logs one warning with the reason, the message id and the type id when
   the reason differs from the one logged last; a batch that published clears it, so the next outage logs again. A
   dead-lettered message logs one error with its id, type id, attempts and error after its batch's save succeeded, beside

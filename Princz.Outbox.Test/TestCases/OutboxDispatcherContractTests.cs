@@ -16,7 +16,7 @@ namespace Princz.Outbox.Test.TestCases;
 
 public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, OutboxStorageLayout layout) : LayoutDbTestBase(databases, layout)
 {
-    private async Task SeedAsync(int count, bool truncate = true)
+    private async Task SeedAsync(int count, bool truncate = true, int firstContent = 0)
     {
         await using var db = TestDbContextFactory.CreateDbContext();
         if (truncate) await db.Database.ExecuteSqlRawAsync(Tables.Truncate);
@@ -24,7 +24,7 @@ public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, O
         {
             db.OutboxMessages.Add(new OutboxMessageEntity
             {
-                Id = OutboxMessageIds.New(DateTimeOffset.UtcNow.AddSeconds(i)), TypeId = 1, ContentFormat = OutboxContentFormat.Raw, ContentEncoding = OutboxContentEncoding.None, Content = [(byte)i]
+                Id = OutboxMessageIds.New(DateTimeOffset.UtcNow.AddSeconds(i)), TypeId = 1, ContentFormat = OutboxContentFormat.Raw, ContentEncoding = OutboxContentEncoding.None, Content = [(byte)(firstContent + i)]
             });
         }
 
@@ -395,6 +395,324 @@ public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, O
 
         Assert.True(due.PublisherUnavailable);
         Assert.Empty(await store.GetDeadLettersAsync(10));
+    }
+
+    [Theory]
+    [InlineData(OutboxReadLane.Fresh)]
+    [InlineData(OutboxReadLane.Due)]
+    public async Task BatchThatStartedBeforeANewerFreshOutage_KeepsItsMarkForTheDueLane(OutboxReadLane olderLane)
+    {
+        // The due row on its last attempt (content 9) is not due yet, so the older batch cannot read it.
+        await SeedAsync(1, firstContent: 9);
+        await using (var db = TestDbContextFactory.CreateDbContext())
+        {
+            await db.Database.ExecuteSqlRawAsync($"UPDATE {Tables.State} SET retry_count = 1, next_retry_at = now() + interval '1 hour'");
+        }
+        // The older batch: content 0 is published at once, content 1 waits.
+        await SeedAsync(2, truncate: false);
+        if (olderLane == OutboxReadLane.Due)
+        {
+            await using var db = TestDbContextFactory.CreateDbContext();
+            await db.Database.ExecuteSqlRawAsync(
+                $"UPDATE {Tables.State} SET next_retry_at = now() - interval '1 minute' WHERE next_retry_at IS NULL");
+        }
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        var publisher = new WaitingSecondPublisher();
+        var dispatcher = new OutboxDispatcher(store, publisher, Options.Create(new OutboxOptions
+        {
+            BatchSize = 10, PublishParallelism = 2, PublishBatchTimeout = TimeSpan.FromSeconds(5),
+            RetryIntervals = [TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2)],
+        }), NullLogger<OutboxDispatcher>.Instance, new ManualClock());
+
+        var older = dispatcher.DispatchAsync(olderLane).AsTask();
+        try
+        {
+            await publisher.Waiting.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            // A fresh batch that starts while the older one publishes meets the outage and sets the mark.
+            await SeedAsync(1, truncate: false, firstContent: 2);
+            Assert.True((await dispatcher.DispatchAsync()).PublisherUnavailable);
+        }
+        finally { publisher.Release.TrySetResult(); }
+        var olderResult = await older.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(1, olderResult.Acknowledged);
+
+        await using (var db = TestDbContextFactory.CreateDbContext())
+        {
+            await db.Database.ExecuteSqlRawAsync(
+                $"UPDATE {Tables.State} SET next_retry_at = now() - interval '1 minute' WHERE next_retry_at > now() + interval '30 minutes'");
+        }
+        var due = await dispatcher.DispatchAsync(OutboxReadLane.Due);
+
+        Assert.True(due.PublisherUnavailable);
+        Assert.Equal(0, due.Retried);
+        Assert.Empty(await store.GetDeadLettersAsync(10));
+        await using var check = TestDbContextFactory.CreateDbContext();
+        Assert.Equal(1, (await check.OutboxMessages.AsNoTracking().ToListAsync()).Single(m => m.Content[0] == 9).RetryCount);
+    }
+
+    [Fact]
+    public async Task BatchThatStartedBeforeARenewedFreshOutage_KeepsTheRenewedMarkForTheDueLane()
+    {
+        // The due row on its last attempt (content 9) is not due yet, so the older batch cannot read it.
+        await SeedAsync(1, firstContent: 9);
+        await using (var db = TestDbContextFactory.CreateDbContext())
+        {
+            await db.Database.ExecuteSqlRawAsync($"UPDATE {Tables.State} SET retry_count = 1, next_retry_at = now() + interval '1 hour'");
+        }
+        // The older due batch: content 0 is published at once, content 1 waits.
+        await SeedAsync(2, truncate: false);
+        await using (var db = TestDbContextFactory.CreateDbContext())
+        {
+            await db.Database.ExecuteSqlRawAsync(
+                $"UPDATE {Tables.State} SET next_retry_at = now() - interval '1 minute' WHERE next_retry_at IS NULL");
+        }
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        var publisher = new WaitingSecondPublisher();
+        var clock = new ManualClock();
+        var dispatcher = new OutboxDispatcher(store, publisher, Options.Create(new OutboxOptions
+        {
+            BatchSize = 10, PublishParallelism = 2, PublishBatchTimeout = TimeSpan.FromSeconds(5),
+            RetryIntervals = [TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2)],
+        }), NullLogger<OutboxDispatcher>.Instance, clock);
+        // A first fresh outage is marked before the older batch starts.
+        await SeedAsync(1, truncate: false, firstContent: 3);
+        Assert.True((await dispatcher.DispatchAsync()).PublisherUnavailable);
+        // The renewed mark must take a new time: the due batch reads 61 seconds after the first mark, beyond the
+        // 35 second limit, and 30 seconds after the renewed one.
+        clock.Advance(TimeSpan.FromSeconds(30));
+
+        var older = dispatcher.DispatchAsync(OutboxReadLane.Due).AsTask();
+        try
+        {
+            await publisher.Waiting.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            // A fresh batch that starts while the older one publishes meets the outage again and renews the mark.
+            clock.Advance(TimeSpan.FromSeconds(1));
+            Assert.True((await dispatcher.DispatchAsync()).PublisherUnavailable);
+        }
+        finally { publisher.Release.TrySetResult(); }
+        var olderResult = await older.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(1, olderResult.Acknowledged);
+
+        await using (var db = TestDbContextFactory.CreateDbContext())
+        {
+            await db.Database.ExecuteSqlRawAsync(
+                $"UPDATE {Tables.State} SET next_retry_at = now() - interval '1 minute' WHERE next_retry_at > now() + interval '30 minutes'");
+        }
+        clock.Advance(TimeSpan.FromSeconds(30));
+        var due = await dispatcher.DispatchAsync(OutboxReadLane.Due);
+
+        Assert.True(due.PublisherUnavailable);
+        Assert.Equal(0, due.Retried);
+        Assert.Empty(await store.GetDeadLettersAsync(10));
+        await using var check = TestDbContextFactory.CreateDbContext();
+        Assert.Equal(1, (await check.OutboxMessages.AsNoTracking().ToListAsync()).Single(m => m.Content[0] == 9).RetryCount);
+    }
+
+    [Fact]
+    public async Task BatchThatStartedAfterTheFreshBatchThatMetTheOutage_EndsTheMark_AlsoWhenTheMarkIsSetWhileItPublishes()
+    {
+        var (due, deadLetters) = await HangingFreshBatchMarksWhileANewerDueBatchPublishesAsync(newestFreshBatchMarksFirst: false);
+
+        Assert.False(due.PublisherUnavailable);
+        Assert.Equal(1, due.Retried);
+        Assert.Equal(1, deadLetters);
+    }
+
+    [Fact]
+    public async Task BatchThatStartedBeforeTheNewestFreshBatchThatMetTheOutage_KeepsTheMark_WhenAnOlderFreshBatchMarksLast()
+    {
+        var (due, deadLetters) = await HangingFreshBatchMarksWhileANewerDueBatchPublishesAsync(newestFreshBatchMarksFirst: true);
+
+        Assert.True(due.PublisherUnavailable);
+        Assert.Equal(0, due.Retried);
+        Assert.Equal(0, deadLetters);
+    }
+
+    [Fact]
+    public async Task BatchThatStartedAfterTheFreshBatchThatMetTheOutage_EndsTheMark_AlsoWhenItEndedBeforeTheMarkIsSet()
+    {
+        var (due, deadLetters) = await HangingFreshBatchMarksWhileANewerDueBatchPublishesAsync(newestFreshBatchMarksFirst: false,
+            newerBatchEndsFirst: true);
+
+        Assert.False(due.PublisherUnavailable);
+        Assert.Equal(1, due.Retried);
+        Assert.Equal(1, deadLetters);
+    }
+
+    /// <summary>
+    /// Due batch 1 starts, fresh batch 2 starts and hangs, and fresh batch 3 publishes and ends. The older success of batch 1,
+    /// which ends after that, must not hide the newer one when batch 2 then marks an outage.
+    /// </summary>
+    [Fact]
+    public async Task OlderSuccessAfterANewerOne_DoesNotKeepTheDueLaneFromCharging()
+    {
+        await SeedAsync(1, firstContent: 9);
+        await using (var db = TestDbContextFactory.CreateDbContext())
+        {
+            await db.Database.ExecuteSqlRawAsync($"UPDATE {Tables.State} SET retry_count = 1, next_retry_at = now() + interval '1 hour'");
+        }
+        await SeedAsync(2, truncate: false);
+        await using (var db = TestDbContextFactory.CreateDbContext())
+        {
+            await db.Database.ExecuteSqlRawAsync(
+                $"UPDATE {Tables.State} SET next_retry_at = now() - interval '1 minute' WHERE next_retry_at IS NULL");
+        }
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        var publisher = new WaitingSecondPublisher();
+        var dispatcher = Dispatcher(store, publisher);
+
+        var older = dispatcher.DispatchAsync(OutboxReadLane.Due).AsTask();
+        try
+        {
+            await publisher.Waiting.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await SeedAsync(1, truncate: false, firstContent: 5);
+            var hanging = dispatcher.DispatchAsync().AsTask();
+            await publisher.FreshWaiting.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await SeedAsync(1, truncate: false);
+            Assert.Equal(1, (await dispatcher.DispatchAsync()).Acknowledged);
+            publisher.Release.TrySetResult();
+            Assert.Equal(1, (await older.WaitAsync(TimeSpan.FromSeconds(10))).Acknowledged);
+            publisher.FreshRelease.TrySetResult();
+            Assert.True((await hanging.WaitAsync(TimeSpan.FromSeconds(10))).PublisherUnavailable);
+        }
+        finally
+        {
+            publisher.FreshRelease.TrySetResult();
+            publisher.Release.TrySetResult();
+        }
+        await using (var db = TestDbContextFactory.CreateDbContext())
+        {
+            await db.Database.ExecuteSqlRawAsync(
+                $"UPDATE {Tables.State} SET next_retry_at = now() - interval '1 minute' WHERE next_retry_at > now() + interval '30 minutes'");
+        }
+
+        var due = await dispatcher.DispatchAsync(OutboxReadLane.Due);
+
+        Assert.False(due.PublisherUnavailable);
+        Assert.Equal(1, due.Retried);
+    }
+
+    [Fact]
+    public async Task FreshBatchWithASuccessAndAnOutage_KeepsTheDueLaneFromCharging()
+    {
+        await SeedAsync(2);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        var due = false;
+        var dispatcher = Dispatcher(store, new DelegatePublisher(m => due ? OutboxPublishResult.Unavailable("down")
+            : m.Content.Span[0] == 0 ? OutboxPublishResult.Published : OutboxPublishResult.Outage("closed")));
+        var fresh = await dispatcher.DispatchAsync();
+        Assert.True(fresh.PublisherUnavailable);
+        Assert.Equal(1, fresh.Acknowledged);
+        await using (var db = TestDbContextFactory.CreateDbContext())
+        {
+            await db.Database.ExecuteSqlRawAsync(
+                $"UPDATE {Tables.State} SET retry_count = 1, next_retry_at = now() - interval '1 minute' WHERE processed_on_utc IS NULL");
+        }
+
+        due = true;
+        var result = await dispatcher.DispatchAsync(OutboxReadLane.Due);
+
+        Assert.True(result.PublisherUnavailable);
+        Assert.Equal(0, result.Retried);
+    }
+
+    /// <summary>
+    /// Fresh batch H starts and hangs (content 5). Due batch A starts after it: content 0 is published, content 1 waits. With
+    /// <paramref name="newestFreshBatchMarksFirst"/>, fresh batch M starts after A and meets the outage (content 2). Then H ends
+    /// as an outage, then A ends, or A ends before H with <paramref name="newerBatchEndsFirst"/>. Returns the dispatch of the
+    /// due row on its last attempt (content 9) and the dead letters.
+    /// </summary>
+    private async Task<(OutboxDispatchResult Due, int DeadLetters)> HangingFreshBatchMarksWhileANewerDueBatchPublishesAsync(
+        bool newestFreshBatchMarksFirst, bool newerBatchEndsFirst = false)
+    {
+        await SeedAsync(1, firstContent: 9);
+        await using (var db = TestDbContextFactory.CreateDbContext())
+        {
+            await db.Database.ExecuteSqlRawAsync($"UPDATE {Tables.State} SET retry_count = 1, next_retry_at = now() + interval '1 hour'");
+        }
+        await SeedAsync(2, truncate: false);
+        await using (var db = TestDbContextFactory.CreateDbContext())
+        {
+            await db.Database.ExecuteSqlRawAsync(
+                $"UPDATE {Tables.State} SET next_retry_at = now() - interval '1 minute' WHERE next_retry_at IS NULL");
+        }
+        await SeedAsync(1, truncate: false, firstContent: 5);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        var publisher = new WaitingSecondPublisher();
+        var dispatcher = new OutboxDispatcher(store, publisher, Options.Create(new OutboxOptions
+        {
+            BatchSize = 10, PublishParallelism = 2, PublishBatchTimeout = TimeSpan.FromSeconds(5),
+            RetryIntervals = [TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2)],
+        }), NullLogger<OutboxDispatcher>.Instance, new ManualClock());
+
+        var hanging = dispatcher.DispatchAsync().AsTask();
+        Task<OutboxDispatchResult>? newer = null;
+        try
+        {
+            await publisher.FreshWaiting.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            newer = dispatcher.DispatchAsync(OutboxReadLane.Due).AsTask();
+            await publisher.Waiting.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            if (newestFreshBatchMarksFirst)
+            {
+                await SeedAsync(1, truncate: false, firstContent: 2);
+                Assert.True((await dispatcher.DispatchAsync()).PublisherUnavailable);
+            }
+            if (newerBatchEndsFirst)
+            {
+                publisher.Release.TrySetResult();
+                await newer.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            publisher.FreshRelease.TrySetResult();
+            Assert.True((await hanging.WaitAsync(TimeSpan.FromSeconds(10))).PublisherUnavailable);
+        }
+        finally
+        {
+            publisher.FreshRelease.TrySetResult();
+            publisher.Release.TrySetResult();
+        }
+        Assert.NotNull(newer);
+        Assert.Equal(1, (await newer.WaitAsync(TimeSpan.FromSeconds(10))).Acknowledged);
+
+        await using (var db = TestDbContextFactory.CreateDbContext())
+        {
+            await db.Database.ExecuteSqlRawAsync(
+                $"UPDATE {Tables.State} SET next_retry_at = now() - interval '1 minute' WHERE next_retry_at > now() + interval '30 minutes'");
+        }
+        var due = await dispatcher.DispatchAsync(OutboxReadLane.Due);
+        return (due, (await store.GetDeadLettersAsync(10)).Count);
+    }
+
+    /// <summary>
+    /// Publishes content 0, holds content 1 until <see cref="Release"/> and content 5 until <see cref="FreshRelease"/> and then
+    /// reports them Unavailable, and finds everything else unavailable.
+    /// </summary>
+    private sealed class WaitingSecondPublisher : IOutboxPublisher
+    {
+        public TaskCompletionSource Waiting { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource FreshWaiting { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource FreshRelease { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public async ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
+        {
+            switch (message.Content.Span[0])
+            {
+                case 0: return OutboxPublishResult.Published;
+                case 1:
+                    Waiting.TrySetResult();
+                    await Release.Task.WaitAsync(ct);
+                    return OutboxPublishResult.Unavailable("broker down");
+                case 5:
+                    FreshWaiting.TrySetResult();
+                    await FreshRelease.Task.WaitAsync(ct);
+                    return OutboxPublishResult.Unavailable("broker down");
+                default: return OutboxPublishResult.Unavailable("broker down");
+            }
+        }
     }
 
     [Fact]

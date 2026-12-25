@@ -46,20 +46,25 @@ Changes after 0.2.0.
   the unit. In experiment e26 the median commit was faster in every round, by about 0.2 ms over loopback and 1.5 ms with
   1 ms added per round trip, and allocated about 2 KB more. Tests: `NpgsqlBusinessCommandCommitTests`. See
   docs/guide.md, "One business statement: send it with the insert".
-- Changed (dispatch during a broker outage): a retry-lane batch spends no attempt on `Unavailable` while the fresh lane of
-  the same process is in an outage: a fresh batch released a message as an outage within `PublishBatchTimeout` + 30 s, and
-  since then nothing was published and no fresh batch was charged through `ChargeUnavailableAfter`. Before, each
-  retry-lane batch was charged, so during a long outage that the publisher reports as `Unavailable` (a Kafka or
-  MassTransit broker that is down, and before this version a RabbitMQ memory or disk alarm) healthy messages were
-  dead-lettered once the outage outlasted their remaining delays. Limits: the evidence belongs to one process, so an
-  instance whose fresh lane reads nothing, also because another instance holds the fresh rows, charges its retries during
-  an outage, and with several instances and few fresh rows a publisher that reports an outage only through timeouts is
-  protected only in part; a retry-lane batch that ends before the outage's first fresh batch is still charged; and while
+- Changed (dispatch during a broker outage): a retry-lane batch spends no attempt on `Unavailable` while the fresh lane
+  of the same process is in an outage: a fresh batch released a message as an outage within the last
+  `PublishBatchTimeout` + 30 s, no batch that started to publish after that fresh batch has published, and no fresh batch
+  has been charged through `ChargeUnavailableAfter` since. A batch that started earlier does not count, because its
+  success can be older than the outage. Before, each retry-lane batch was charged, so during a long outage that the
+  publisher reports as `Unavailable` (a Kafka or MassTransit broker that is down, and before this version a RabbitMQ
+  memory or disk alarm) healthy messages were dead-lettered once the outage outlasted their remaining delays. Limits:
+  the evidence belongs to one process, so an instance whose fresh lane reads nothing, also because another instance
+  holds the fresh rows, charges its retries during an outage, and with several instances and few fresh rows a publisher
+  that reports an outage only through timeouts is protected only in part; a retry-lane batch that ends before the
+  outage's first fresh batch is still charged, and so is one that ends after the first publish of the recovery, or after
+  a batch that started after the marking fresh batch but published a message just before the broker went down; and while
   the fresh lane stalls on its own unavailable rows on a working broker, retry-lane rows that fail the same way are not
-  charged either and hold back the retry lane until something is published, which `ChargeUnavailableAfter` ends for both
-  lanes. Tests: `OutboxDispatcherContractTests.DueLane_*`,
-  `FreshBatchChargedThroughChargeUnavailableAfter_EndsTheFreshOutageForTheDueLane` and
-  `FreshBatchWithoutBrokerEvidence_KeepsTheFreshOutageForTheDueLane`.
+  charged either and hold back the retry lane for as long as no batch that started after the stalled one publishes, which
+  `ChargeUnavailableAfter` ends for both lanes. Tests: `OutboxDispatcherContractTests.DueLane_*`,
+  `FreshBatchChargedThroughChargeUnavailableAfter_EndsTheFreshOutageForTheDueLane`,
+  `FreshBatchWithoutBrokerEvidence_KeepsTheFreshOutageForTheDueLane`, `BatchThatStarted*`,
+  `OlderSuccessAfterANewerOne_DoesNotKeepTheDueLaneFromCharging` and
+  `FreshBatchWithASuccessAndAnOutage_KeepsTheDueLaneFromCharging`.
 - Changed (pause after an outage): the worker and the retry lane pause 1, 2, 4 and then 5 seconds between outage
   batches, instead of 1, 2, 4, 8, 16 and then 30, so dispatch resumes at most about 5 seconds after the broker is back.
   The pause after a worker error still grows to 30 seconds, and the health check limits are unchanged. The warning

@@ -121,8 +121,8 @@ public sealed class OutboxOptions
     /// A fresh batch that reaches this with no successful publish counts as a broker outage: dispatch pauses and spends no
     /// retries. A batch with a successful publish charges a retry to each message still in flight when the limit passes, since
     /// such a message counts as <c>Unavailable</c>. A batch of the retry lane does too, unless a fresh batch of this process
-    /// met an outage within this limit plus 30 seconds and since then nothing was published and no fresh batch was charged
-    /// through <see cref="ChargeUnavailableAfter"/>.
+    /// met an outage within the last 30 seconds plus this limit, no batch that started to publish after that fresh batch has
+    /// published, and no fresh batch has been charged through <see cref="ChargeUnavailableAfter"/> since.
     /// The open transaction holds back vacuum database-wide for this long during a broker stall, so keep it short on busy databases.
     /// </summary>
     public TimeSpan PublishBatchTimeout { get; set; } = TimeSpan.FromSeconds(30);
@@ -133,10 +133,11 @@ public sealed class OutboxOptions
     /// same rows again after a pause. As many messages hanging on their own as <see cref="PublishParallelism"/> allows (or a whole
     /// small batch of them) look the same, so without a limit they stall the fresh lane until they are removed. With a limit,
     /// once such batches have published nothing for this long, their <c>Unavailable</c> messages are charged a retry, as on the
-    /// retry lane, and move there; such a charged batch also ends the outage that spared the retry lane. A batch with a
-    /// success, or a publisher's <c>Outage</c>, restarts the clock; an <c>Outage</c> is
-    /// never charged. The cost: a real broker stall that the publisher reports only as <c>Unavailable</c> and that lasts longer
-    /// than this spends retries and can dead-letter messages. Keep it well above the longest stall to ride out.
+    /// retry lane, and move there; such a charged batch also ends the outage that spared the retry lane. A fresh batch with
+    /// a success, or a publisher's <c>Outage</c>, restarts the clock; an <c>Outage</c> is never charged. Nothing else restarts it:
+    /// if a stall was charged and no fresh batch has published since, the next outage is charged at once. The cost: a real
+    /// broker stall that the publisher reports only as <c>Unavailable</c> and that lasts longer than this spends retries and
+    /// can dead-letter messages. Keep it well above the longest stall to ride out.
     /// </summary>
     public TimeSpan? ChargeUnavailableAfter { get; set; }
 
