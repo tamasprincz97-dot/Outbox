@@ -68,6 +68,10 @@ Changes after 0.2.0.
   the unit. In experiment e26 the median commit was faster in every round, by about 0.2 ms over loopback and 1.5 ms with
   1 ms added per round trip, and allocated about 2 KB more. Tests: `NpgsqlBusinessCommandCommitTests`. See
   docs/guide.md, "One business statement: send it with the insert".
+- Fixed (dispatcher): a time limit that passed at the very moment its phase ended could cancel the next phase of the same
+  batch. After `PublishBatchTimeout` that phase is the save, so a published batch was rolled back and sent again; after
+  `BatchReadTimeout` it is the publishing. No event was lost, and it needs the limit to pass within nanoseconds of the end of
+  the phase. Test: `OutboxPhaseDeadlineTests`.
 - Fixed (dispatcher): rows this process cannot send no longer stop the rows behind them for good. A full fresh read of
   rows of an unknown type id was released unchanged and read again, so it stopped the drain for every type until another
   version took them; with `RoutingKeyForType`, `TopicForType`, `SubjectForType` or wire formats, a full read of rows whose
