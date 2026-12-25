@@ -21,6 +21,24 @@ public sealed class RabbitMqPublisherFastPathTests
         new(Guid.NewGuid(), 1, new byte[] { index }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None);
 
     /// <summary>
+    /// Bytes per batch of a warm dispatcher, and the messages acknowledged in the 200 batches measured. Runs off the test's
+    /// synchronization context, as a worker does. Every thread of the process is counted, so the smallest of four rounds is
+    /// kept: what another thread allocates once is in one round, what the dispatch allocates is in all of them.
+    /// </summary>
+    private static Task<(double PerBatch, int Acknowledged)> MeasureWarmAsync(OutboxDispatcher dispatcher) => Task.Run(async () =>
+    {
+        for (var i = 0; i < 50; i++) await dispatcher.DispatchAsync();
+        var (best, acknowledged) = (double.MaxValue, 0);
+        for (var round = 0; round < 4; round++)
+        {
+            var before = GC.GetTotalAllocatedBytes(precise: true);
+            for (var i = 0; i < 50; i++) acknowledged += (await dispatcher.DispatchAsync()).Acknowledged;
+            best = Math.Min(best, (GC.GetTotalAllocatedBytes(precise: true) - before) / 50.0);
+        }
+        return (best, acknowledged);
+    });
+
+    /// <summary>
     /// A send that goes out without suspending returns its confirm waiter as the publish result, and the waiter completes on
     /// the thread pool as its own work item. A warm dispatch then allocates only each message's id string, which is fresh per
     /// message on purpose (the client, a logger or a tracing listener may keep it).
@@ -39,15 +57,7 @@ public sealed class RabbitMqPublisherFastPathTests
         var dispatcher = new OutboxDispatcher(new ReusableStore(100), publisher, Options.Create(new OutboxOptions { PublishParallelism = 16 }),
             NullLogger<OutboxDispatcher>.Instance);
 
-        // Off the test's synchronization context, as a worker runs; every thread is counted.
-        var (perBatch, acknowledged) = await Task.Run(async () =>
-        {
-            for (var i = 0; i < 50; i++) await dispatcher.DispatchAsync();
-            var sum = 0;
-            var before = GC.GetTotalAllocatedBytes(precise: true);
-            for (var i = 0; i < 200; i++) sum += (await dispatcher.DispatchAsync()).Acknowledged;
-            return ((GC.GetTotalAllocatedBytes(precise: true) - before) / 200.0, sum);
-        });
+        var (perBatch, acknowledged) = await MeasureWarmAsync(dispatcher);
 
         Assert.Equal(200 * 100, acknowledged);
         // The message id is a 36-character string of 96 B. The rest allows for the dispatch's own state machines missing the
@@ -82,14 +92,7 @@ public sealed class RabbitMqPublisherFastPathTests
         var dispatcher = new OutboxDispatcher(store, publisher, Options.Create(new OutboxOptions { PublishParallelism = 16 }),
             NullLogger<OutboxDispatcher>.Instance);
 
-        var (perBatch, acknowledged) = await Task.Run(async () =>
-        {
-            for (var i = 0; i < 50; i++) await dispatcher.DispatchAsync();
-            var sum = 0;
-            var before = GC.GetTotalAllocatedBytes(precise: true);
-            for (var i = 0; i < 200; i++) sum += (await dispatcher.DispatchAsync()).Acknowledged;
-            return ((GC.GetTotalAllocatedBytes(precise: true) - before) / 200.0, sum);
-        });
+        var (perBatch, acknowledged) = await MeasureWarmAsync(dispatcher);
 
         Assert.Equal(200 * 100, acknowledged);
         // The same bound as without a format: the message id (96 B) and the dispatch's own state machines.
@@ -122,14 +125,7 @@ public sealed class RabbitMqPublisherFastPathTests
         var dispatcher = new OutboxDispatcher(store, publisher, Options.Create(new OutboxOptions { PublishParallelism = 16 }),
             NullLogger<OutboxDispatcher>.Instance);
 
-        var (perBatch, acknowledged) = await Task.Run(async () =>
-        {
-            for (var i = 0; i < 50; i++) await dispatcher.DispatchAsync();
-            var sum = 0;
-            var before = GC.GetTotalAllocatedBytes(precise: true);
-            for (var i = 0; i < 200; i++) sum += (await dispatcher.DispatchAsync()).Acknowledged;
-            return ((GC.GetTotalAllocatedBytes(precise: true) - before) / 200.0, sum);
-        });
+        var (perBatch, acknowledged) = await MeasureWarmAsync(dispatcher);
 
         Assert.Equal(200 * 100, acknowledged);
         Assert.True(perBatch < 100 * 96 + 1024, $"A warm envelope dispatch of 100 messages allocated {perBatch:F1} bytes.");

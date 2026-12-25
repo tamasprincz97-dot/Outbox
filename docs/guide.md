@@ -71,9 +71,9 @@ of it may still exist. EF writers can register them with `AddOutboxWriter(o => o
 ## Guarantees, ordering, tracing and correlation
 
 - **At-least-once, never exactly-once.** A message is published, then its outcome is saved; a crash or a lost reply in between publishes it again. Deduplicate in the consumer with the inbox (the message id is the key).
-- **Failover to an asynchronous standby** can lose the last commits. A lost producer transaction takes the outbox row and its business writes with it, even if the message already reached the broker. A lost consumer transaction takes the inbox marker and the handler's database writes with it, even if the broker already acknowledged the delivery. To protect confirmed commits, use synchronous replication with `synchronous_commit=on` or `remote_apply` for the business transactions and promote a standby that has flushed those commits. If consumer writes were lost, reconcile the affected messages and resend them with their original IDs. `ReplayAsync` handles dead letters. With `MarkProcessed`, an operator can put selected, retained successfully published rows back into the dispatch queue by clearing `processed_on_utc` in the layout's state table. Messages other consumers already processed may be delivered again. Lost producer rows require reconciliation with the source of the business data. [PostgreSQL synchronous replication](https://www.postgresql.org/docs/17/warm-standby.html#SYNCHRONOUS-REPLICATION).
+- **Failover to an asynchronous standby** can lose the last commits. A lost producer transaction takes the outbox row and its business writes with it, even if the message already reached the broker. A lost consumer transaction takes the inbox marker and the handler's database writes with it, even if the broker already acknowledged the delivery. To protect confirmed commits, use synchronous replication with `synchronous_commit=on` or `remote_apply` for the business transactions and promote a standby that has flushed those commits. If consumer writes were lost, reconcile the affected messages and resend them with their original IDs. `ReplayAsync` handles dead letters. With `MarkProcessed`, an operator can send retained published rows again with the statements in [Sending published events again](#sending-published-events-again). Messages other consumers already processed are delivered again. Lost producer rows require reconciliation with the source of the business data. [PostgreSQL synchronous replication](https://www.postgresql.org/docs/17/warm-standby.html#SYNCHRONOUS-REPLICATION).
 - **No per-entity ordering.** Batches publish concurrently and retries go to a separate lane, so two events of one aggregate can arrive in either order. Put an aggregate version in the event and let the consumer discard stale ones.
-- **Producer clocks.** The id carries the enqueue time, so a producer whose clock runs ahead has its messages claimed later under a backlog, shifts the oldest-pending gauge and the age histogram, and (with partitioning) lands in a later range. Every effect is bounded by `MaxIdClockSkew` (default 1 minute), which writers enforce. A writer reads the clock once per unit of work and accepts later ids up to that reading plus the skew, so a clock stepped backwards during a unit still admits ids by the size of the step; with `MaxIdAge` set, every id reads the clock.
+- **Producer clocks.** The id carries the enqueue time, so a producer whose clock runs ahead has its messages claimed later under a backlog, shifts the oldest-pending gauge and the age histogram, and (with partitioning) lands in a later range. Writers reject an id that is ahead of their own clock by more than `MaxIdClockSkew` (default 1 minute), which bounds the effects of ids that come from another machine; a machine whose own clock is wrong writes ids by that clock and passes the check, so only time synchronisation bounds its effects. A writer reads the clock once per unit of work and accepts later ids up to that reading plus the skew, so a clock stepped backwards during a unit still admits ids by the size of the step; with `MaxIdAge` set, every id reads the clock.
 - **Run the dispatcher as its own deployment** when API replicas scale independently: call `AddOutboxProcessorBackgroundService()` only in the dispatcher's host, so scaling the API does not multiply claim queries and broker channels. A commit then cannot wake the dispatcher in-process, so it waits for its poll (`PollInterval`, default 5 s, sub-second allowed) unless you opt in to LISTEN/NOTIFY: call `AddOutboxListenNotify(listenDataSource)` in the dispatcher (one held LISTEN connection, reconnected with backoff while the poll carries on) and in the producers. After each commit the producers' writers signal the notifier, which sends `NOTIFY` on a pooled connection of `listenDataSource`, outside the producer's transaction: one NOTIFY covers every commit since the previous one. The EF writers, built by hand, take the notifier themselves: the `notifier` argument of `EFCoreOutboxUnitOfWorkProvider` and `OutboxSaveChangesInterceptor`. The interceptor signals right after a save that EF commits itself, or when a transaction started through the context commits. An enlisted `DbTransaction` committed outside EF gives no signal, so its messages wait for the poll; under a `TransactionScope` EF sees no transaction, so the signal comes at save, before the scope commits, and a worker woken then finds nothing yet (experiment E7: p50 2.5 s with the 5 s poll, 4.5 ms with NOTIFY).
 - **LISTEN/NOTIFY has costs.** The NOTIFY is sent after the commit and not inside it, because PostgreSQL takes one cluster-wide lock at the commit of each notifying transaction, so producers that notify in their own transaction commit one at a time (experiment E13: 100 producers committing as fast as they can fell from 13,820 to 1,119 commits/s with NOTIFY in their transaction, and their median commit time rose from 6.5 ms to 79 ms; with the notifier's NOTIFY after the commit their rate could not be told apart from the rate with no wake-up path). What it costs instead: the dispatcher wakes about 0.7 ms after the commit returns, the notifier runs one short transaction per burst of commits (about one NOTIFY per 20 commits at 13,000 commits/s) on a pooled connection of `listenDataSource`, and a process that stops between its commit and its NOTIFY leaves those messages to the poll. A listening session that stays in a long transaction lets the notification queue grow until NOTIFY fails (logged; the poll delivers), and LISTEN does not work through PgBouncer in transaction mode (the poll still delivers). Skip it when `PollInterval` is fast enough.
 - **WAL watcher (optional).** `AddOutboxWalWatcher(connectionString)` in the dispatcher wakes it from PostgreSQL's write-ahead log: one logical replication connection receives each commit that inserted outbox rows. The producers send nothing and need no change, so their commits take no notification lock (E13: 12,702 commits/s against 13,820 with no wake-up path, on one machine that also ran the load; the dispatcher wakes about 0.1 ms after the commit returns, against about 0.7 ms with NOTIFY). The watcher only signals: the dispatcher still claims rows with its usual query and keeps polling, so nothing is published from the log and a missed signal costs latency only. Its replication slot is temporary, so a stopped dispatcher never makes the server keep WAL. It needs `wal_level = logical` (a server restart), a role with `REPLICATION`, a direct connection (a transaction pooler cannot carry replication), and one replication slot and one WAL sender per dispatcher instance; the server decodes all of the database's WAL for each watcher, so its cost follows the total write volume. Creating the slot waits for the transactions open at that moment, so a long transaction delays the first connect (the poll carries on). The publication (`outbox_wal`, inserts only) is created on the first connect when the role owns the outbox table; otherwise create it beforehand on `outbox.outbox_messages` (`outbox.outbox_message_state` under Split). Remove the call to turn the watcher off; the publication stays behind, so drop it (`DROP PUBLICATION outbox_wal`) when you stop using the watcher. Point the connection string at the primary: the watcher is tested only there, and a standby can decode the log only from PostgreSQL 16. Details: [docs/performance/experiments-2026-11-10-e13.md](performance/experiments-2026-11-10-e13.md).
@@ -83,6 +83,144 @@ of it may still exist. EF writers can register them with `AddOutboxWriter(o => o
   The client's spans are still recorded. The source `RabbitMQ.Client.Connection` (new in RabbitMQ.Client 7.3) emits one `connection attempt` span per reconnect, which shows a broker outage in a trace.
 - **Correlation.** An event implementing `IOutboxCorrelated` stores its `CorrelationId`, sent as the AMQP `correlation-id` (and MassTransit's `CorrelationId`). Use it for a business key that must survive trace sampling; leave it null otherwise.
 - **Storage layout.** `SingleTable` (default, one `outbox_messages` table) or `Split` (immutable `outbox_message_records` plus a narrow, mutable `outbox_message_state`, so completions and retries rewrite only the state row) is fixed when the database is created (`outbox.sql` or `outbox-split.sql`, or the `OutboxDbContext` / `OutboxSplitDbContext` migrations); there is no conversion, so a different layout means a new database. Select Split with `AddOutboxStorageLayout(OutboxStorageLayout.Split)` on the Npgsql path; the EF path reads it from the context. SingleTable stays the default: in experiment E12 Split wrote about 22% less WAL at a mixed payload profile, short of the 25% needed to switch, but 32-36% less at 1-4 KiB payloads, where Split is recommended ([results](performance/experiments-2026-11-10-e12.md)). Under Split, raw SQL against `outbox_messages` breaks and EF's `ExecuteDelete` is not supported on the split entity. Optional id-range partitioning (`OutboxPartitioning.EnableSql` on a new database, plus `AddOutboxPartitioning()`) lets retention drop whole partitions. See [docs/storage-layouts.md](storage-layouts.md).
+
+### Sending published events again
+
+After an incident an operator may have to send messages again that the outbox has already published: the broker lost
+messages it had accepted, or a consumer's database lost its last commits. The statements below put such rows back into
+the dispatch queue. They work only while the rows exist. Under `OutboxCompletion.MarkProcessed` (the default) a published
+row stays until `ProcessedRetentionDuration` (7 days by default) has passed. Under `DeleteMessage` the row is deleted when
+it is published, so there is nothing to send again. Under `DeleteInline` only rows with a stored payload larger than
+about 2,000 bytes are kept. A message whose row is gone has to be rebuilt from the business data.
+
+The statements choose messages by the time in their id, which is the time the producer created the event, not the time
+it was published. `id >= outbox.id_upper_bound(from) AND id < outbox.id_upper_bound(to)` selects the events created from
+`from` up to, but not including, `to`. It is a range of the primary key, so the statement reads only that range, and on
+partitioned tables only the partitions in it. They take only published rows (`processed_on_utc` set) that are not
+dead-lettered; dead letters have `ReplayAsync`. The type filter is optional.
+
+When the broker lost messages, the loss is bounded by the time they were published, not the time they were created: a
+backlog sent after an outage, and retries, carry older ids. Set `from` at or before the creation time of the oldest
+message published during the incident, which this returns (under Split read `outbox.outbox_message_state`):
+`SELECT min(outbox.message_time(id)) FROM outbox.outbox_messages WHERE processed_on_utc >= '<incident start>' AND processed_on_utc < '<incident end>';`.
+In that query use an incident end later than the real one by `PublishBatchTimeout` plus a minute, because
+`processed_on_utc` is written when the batch is saved, after the publish. That query reads every retained row, so run
+it once. The wider window also sends again messages that were published before the incident; consumers with an inbox
+skip those whose marker they still have.
+
+When a consumer lost its commits, the loss is bounded by the time it handled the messages, which the outbox does not
+record. Set `from` to the start of the loss minus the longest time a message took from its creation to the end of its
+handler around then (`inbox.message_age_at_handler` plus `inbox.handler_duration`; the highest bucket limit of the first
+is 1,800 s; count hours if the outbox or the consumer had a backlog). In both cases set `to` some minutes after the end
+of the incident, because the id carries the producer's clock, which may run ahead. Choose the window too wide rather
+than too narrow: a consumer with an inbox skips what it still has, but a message outside the window stays lost, and the
+dry run does not count it.
+
+Set the values once in psql, before the first run:
+
+```sql
+\set from '2026-12-24 09:00:00+00'
+\set to '2026-12-24 10:00:00+00'
+\set types '{1,2}'
+SELECT clock_timestamp() AS started \gset
+```
+
+`started` is the moment you begin. Begin no earlier than the end of the incident plus `PublishBatchTimeout` and a
+minute, because a message published before `started` can still be saved after it and would then be left out. Each run
+changes only rows whose `processed_on_utc` is before it. A row of an earlier run is either still waiting
+(`processed_on_utc` is empty) or published again with a `processed_on_utc` later than `started`, so the next run does
+not take it again. Without this condition the runs would keep finding the rows they have just sent and never end. Do not
+set `started` again between runs.
+
+Each run changes at most 1,000 rows, the lowest ids first, and commits on its own. Repeat it until psql reports
+`UPDATE 0`: ending the statement with `\watch 1` instead of `;` runs it every second until you stop it with Ctrl+C.
+Then run the dry run once more; it must return 0. It takes no locks, so it also counts a row that a run passed over
+because cleanup or another session held it. While it is above 0, run the statement again. When the dry run returns 0,
+every row is queued, not yet sent: `retries_due` and `retries_waiting` in the [monitoring](monitoring.md) queries count
+the rows that still wait, together with other retries, and `dead_letters` those that failed for good.
+Every run starts again at `from` and passes over the rows already sent again, so runs get slower as the resend
+advances; for a large resend, use several short windows one after another with the same `started`. The row lock
+skips rows that cleanup holds at the same moment instead of waiting for it. A run sets `processed_on_utc`, `error`
+and `retry_count` back and `next_retry_at` to the current time. The rows then go out through
+the retry lane, one batch at a time beside the fresh lane, so events written after the resend are not held up behind
+them. Without `next_retry_at` the rows would go back into the fresh lane with the lowest ids, and every new event would
+wait until all of them were sent. To send every type, leave out the line with `:'types'` in both statements.
+
+SingleTable layout:
+
+```sql
+-- Dry run: the number of rows the runs will change.
+SELECT count(*) FROM outbox.outbox_messages
+WHERE id >= outbox.id_upper_bound(:'from') AND id < outbox.id_upper_bound(:'to')
+  AND processed_on_utc IS NOT NULL AND processed_on_utc < :'started'
+  AND type_id = ANY (:'types'::integer[])
+  AND failed_permanently_on_utc IS NULL;
+
+-- One run. Repeat until it reports UPDATE 0 and the dry run returns 0.
+WITH picked AS MATERIALIZED (
+    SELECT id FROM outbox.outbox_messages
+    WHERE id >= outbox.id_upper_bound(:'from') AND id < outbox.id_upper_bound(:'to')
+      AND processed_on_utc IS NOT NULL AND processed_on_utc < :'started'
+      AND failed_permanently_on_utc IS NULL
+      AND type_id = ANY (:'types'::integer[])
+    ORDER BY id LIMIT 1000
+    FOR NO KEY UPDATE SKIP LOCKED)
+UPDATE outbox.outbox_messages m
+SET processed_on_utc = NULL, retry_count = 0, error = NULL, next_retry_at = clock_timestamp()
+FROM picked
+WHERE m.id = picked.id AND m.id >= outbox.id_upper_bound(:'from') AND m.id < outbox.id_upper_bound(:'to');
+```
+
+Split layout (the type is in `outbox.outbox_message_records`):
+
+```sql
+-- Dry run: the number of rows the runs will change.
+SELECT count(*) FROM outbox.outbox_message_state s
+WHERE s.id >= outbox.id_upper_bound(:'from') AND s.id < outbox.id_upper_bound(:'to')
+  AND s.processed_on_utc IS NOT NULL AND s.processed_on_utc < :'started'
+  AND EXISTS (SELECT FROM outbox.outbox_message_records r WHERE r.id = s.id AND r.id >= outbox.id_upper_bound(:'from') AND r.id < outbox.id_upper_bound(:'to') AND r.type_id = ANY (:'types'::integer[]))
+  AND s.failed_permanently_on_utc IS NULL;
+
+-- One run. Repeat until it reports UPDATE 0 and the dry run returns 0.
+WITH picked AS MATERIALIZED (
+    SELECT s.id FROM outbox.outbox_message_state s
+    WHERE s.id >= outbox.id_upper_bound(:'from') AND s.id < outbox.id_upper_bound(:'to')
+      AND s.processed_on_utc IS NOT NULL AND s.processed_on_utc < :'started'
+      AND s.failed_permanently_on_utc IS NULL
+      AND EXISTS (SELECT FROM outbox.outbox_message_records r WHERE r.id = s.id AND r.id >= outbox.id_upper_bound(:'from') AND r.id < outbox.id_upper_bound(:'to') AND r.type_id = ANY (:'types'::integer[]))
+    ORDER BY s.id LIMIT 1000
+    FOR NO KEY UPDATE SKIP LOCKED)
+UPDATE outbox.outbox_message_state m
+SET processed_on_utc = NULL, retry_count = 0, error = NULL, next_retry_at = clock_timestamp()
+FROM picked
+WHERE m.id = picked.id AND m.id >= outbox.id_upper_bound(:'from') AND m.id < outbox.id_upper_bound(:'to');
+```
+
+Before you start, know what it does:
+
+- **Every consumer gets the messages again**, not only the one that lost them. A consumer with an inbox skips the messages
+  whose marker it still has, which it keeps for `InboxRetentionDuration`. A consumer that lost its markers together with
+  its data processes the messages again, which is the purpose. If a marker survived but its effect did not (the handler
+  writes to another system, or the business tables were restored without `outbox.inbox_messages`), the consumer skips
+  the message: delete that consumer's markers for the lost messages first. A consumer without an inbox processes every
+  message twice. With the NATS publisher, JetStream drops a message sent again within the stream's `duplicate_window`
+  (the row id is its `Nats-Msg-Id`), and the outbox still records it as published, so nothing is delivered: wait until
+  that window has passed since the first publish, or shorten it first.
+- **Run it while the broker is healthy.** A run gives each row all its attempts again. Until a `Failed` result spends the
+  first of them, a resent row that meets a publish timeout, another `Unavailable` result or a missing destination spends
+  none: it is put off by its age, at most fifteen minutes. During an outage of this process's fresh lane an `Unavailable`
+  row is only released. After that first attempt it is an ordinary retry, and it is dead-lettered after `MaxAttempts` (the
+  length of `RetryIntervals`).
+- **Real retries wait.** The resent rows are due at once, so retries that fall due during the resend wait behind them in
+  the retry lane. `outbox.oldest_pending_age` includes the due resent rows and reports the age of their creation time,
+  which can be hours or days, so an alert on it can fire until they are sent. For the same reason
+  `outbox.message_age_at_publish` and the consumers' `inbox.message_age_at_handler` record the resent messages with
+  their old age, often above the highest bucket limit (1,800 s), so their high percentiles and latency alerts jump
+  although new events are on time ([monitoring](monitoring.md)).
+- **Commit each run on its own**, as psql does by default; one transaction around all runs would hold every row lock until
+  its end, and none of these rows would be sent before it. With `synchronous_commit = on` (the default) a run that has
+  returned is on disk; with `off`, a crash right after it can undo it. The dry run shows what is left.
+- The statements were tested with PostgreSQL 17 in both layouts, on plain and partitioned tables.
 
 ## Synchronization context
 

@@ -12,7 +12,7 @@ Everything here is optional. The library never calls an extension, and the queri
 - `outbox.messages_retried` (counter): messages scheduled for another attempt after a failed publish. A failure that dead-letters its message is not counted here, only in `outbox.messages_failed_permanently`, and a deferred row only in `outbox.messages_deferred`. A steady rate means some messages keep failing; they end in `outbox.dead_letters` when their attempts run out.
 - `outbox.publisher_outages` (counter): dispatch attempts that found the broker unavailable and spent no retry. While it rises the broker is unreachable, or fresh rows find their destination missing (see [Rows that cannot be sent](#rows-that-cannot-be-sent)), and dispatch waits up to 5 seconds between attempts.
 - `outbox.publish_duration` (histogram, milliseconds): the time one batch spent publishing, including messages it had to publish again alone.
-- `outbox.message_age_at_publish` (histogram, seconds): from enqueue (the time in the id) to the saved completion, per message. It includes the producer's clock offset, at most `MaxIdClockSkew`.
+- `outbox.message_age_at_publish` (histogram, seconds): from enqueue (the time in the id) to the saved completion, per message. It includes the offset of the producer's clock ([Producer clocks](guide.md#guarantees-ordering-tracing-and-correlation)).
 - `inbox.messages_processed` (counter): the new messages of each inbox attempt that started its handler, failed attempts included: one per delivery, the new ids of a group. Divided by the count of `inbox.handler_duration`, which records one value per such attempt, it gives the mean group size. Duplicates are counted in `inbox.duplicates_detected` instead.
 - `inbox.message_age_at_handler` (histogram, seconds): from the time in the message id to just before its handler starts, one value per new message, also in a group. It includes the producer's transaction and the time on the broker, so it is an upper bound for the end-to-end time, apart from the offset between the producer's and the consumer's clocks. Ids whose time is before 2020 or more than a minute ahead record nothing; an id up to a minute ahead records 0. Almost all random ids (UUIDv4) from other systems are skipped this way, but about 0.08% of them fall between 2020 and now and record a meaningless age of up to several years, which distorts the sum and the mean: read percentiles when consumers receive such ids. Recorded only while something listens to it.
 - Bucket limits of the two age histograms: both advise the limits 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300 and 1800 seconds, so a 100 ms target can be read; OpenTelemetry's default limits (0, 5, 10, 25 and so on) would put every age up to 5 s into one bucket. The OpenTelemetry .NET SDK honours this advice from version 1.10; a view that sets its own bucket limits or another aggregation replaces it, a view that only renames the metric or limits its tags keeps these limits, and collectors that ignore advice keep their defaults. Existing charts of `outbox.message_age_at_publish` change with the new buckets, and each series gets about one more bucket. Queries and alerts that name a former limit, such as `le="25"`, must be changed, and ages above 1800 s now share the last bucket (the defaults went up to 10,000 s); for long outages use `outbox.oldest_pending_age`. The histograms in milliseconds keep the defaults.
@@ -137,6 +137,8 @@ SELECT count(*) AS dead_letters FROM outbox.outbox_messages WHERE failed_permane
 
 This counts rows, so run it ad hoc, not on a tight schedule against a large backlog. For a continuous signal use `outbox.oldest_pending_age`.
 
+Rows sent again after an incident with the statements in the guide's [Sending published events again](guide.md#sending-published-events-again) count as `retries_due`, or as `retries_waiting` after a failed attempt or while they are deferred, until they are published. While they are due, `outbox.oldest_pending_age` reports the age of their creation time, which can be hours or days, and retries that fall due wait behind them. `outbox.message_age_at_publish` and `inbox.message_age_at_handler` record the resent messages with that old age, often above the highest bucket limit (1800 s), so their high percentiles rise although new events are on time.
+
 No table stores the enqueue time: every id is a ULID or UUIDv7 whose first 48 bits are that time, and the migrations create `outbox.message_time(id)` to read it (the same instant as `OutboxMessageIds.GetTimestamp` in C#). Both queries below walk one partial index; under the Split layout read `outbox.outbox_message_state` instead of `outbox.outbox_messages`.
 
 ```sql
@@ -174,7 +176,8 @@ The rule, in one place:
   uncharged results are missing destinations does not spare the retry lane, though: for that rule the fresh lane is in an
   outage only after an `Unavailable` that names no missing destination, or an `Outage`.
 - On the retry lane, a missing destination or a plain `Unavailable` (a publish timeout, say) is charged only when the row's
-  `retry_count` is above zero. A row with `retry_count = 0` there was only ever deferred, and is deferred again. A
+  `retry_count` is above zero. A row with `retry_count = 0` there was only ever deferred, or was
+  [sent again by hand](guide.md#sending-published-events-again), and is deferred again. A
   deferred row is charged for a `Failed` or `Rejected` result like any other. While the fresh lane of the process is in an
   outage, a plain `Unavailable` is neither charged nor deferred: the row is released and the lane pauses.
 
@@ -221,7 +224,10 @@ Limits:
 - Wolverine reports a registered type without an endpoint and without a default route as an unknown type, so such rows
   are deferred like those of a type no version knows; their `error` names both causes.
 
-Rows that were never charged have `retry_count = 0` and a `next_retry_at`. Grouped by cause and type:
+Rows that were never charged have `retry_count = 0` and a `next_retry_at`. Rows [sent again by
+hand](guide.md#sending-published-events-again) have both too: an empty `error` means that no failed try has been recorded
+since (a try during a broker outage records nothing), and a filled one names the cause the row was deferred for. Grouped
+by cause and type:
 
 ```sql
 -- SingleTable
