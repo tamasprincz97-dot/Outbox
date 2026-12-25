@@ -211,10 +211,12 @@ Give every event a new `OutboxMessageId` (`Guid.CreateVersion7()`). That id is t
 
 ```csharp
 await using var dataSource = NpgsqlDataSource.Create(connectionString);
+// Made here, so a missing or malformed address fails at startup instead of repeating as an outage.
+var rabbitFactory = new ConnectionFactory { Uri = new Uri(rabbitUri) };
 // No default publisher. This one connects on its first publish, so the host also starts while RabbitMQ is down.
 builder.Services.AddRabbitMqOutboxPublisher(async (_, ct) =>
 {
-    var connection = await new ConnectionFactory { Uri = new Uri(rabbitUri) }.CreateConnectionAsync(ct);
+    var connection = await rabbitFactory.CreateConnectionAsync(ct);
     try
     {
         await using var channel = await connection.CreateChannelAsync(cancellationToken: ct);

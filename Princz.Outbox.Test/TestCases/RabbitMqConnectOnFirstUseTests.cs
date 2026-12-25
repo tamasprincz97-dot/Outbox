@@ -168,6 +168,29 @@ public sealed class RabbitMqConnectOnFirstUseTests
     }
 
     [Fact]
+    public async Task FailedAttempts_WithTheSameTextButAnotherInnerType_LogAgain()
+    {
+        // A refused connection and a refused login can read the same from outside; only the innermost exception differs.
+        var inner = new Exception[] { new IOException("refused"), new IOException("refused again"), new TimeoutException("login") };
+        var calls = 0;
+        var logs = new CapturingLogs();
+        await using var provider = Provider((_, _) => throw new InvalidOperationException("unreachable", inner[calls++]), logs: logs);
+        var publisher = provider.GetRequiredService<IOutboxPublisher>();
+
+        for (var i = 0; i < inner.Length; i++)
+        {
+            var result = await publisher.PublishAsync(Message());
+            Assert.Equal(NotConnected + "System.InvalidOperationException: unreachable", result.Error);
+            await Task.Delay(TimeSpan.FromSeconds(1.1));
+        }
+
+        Assert.Equal(3, calls);
+        Assert.Equal(2, logs.Warnings.Length);
+        Assert.All(logs.Warnings, warning => Assert.Equal(
+            NotConnected + "System.InvalidOperationException: unreachable; messages are released as an outage until a connection is made.", warning));
+    }
+
+    [Fact]
     public async Task ALoggerThatThrows_DoesNotChangeTheOutage()
     {
         await using var provider = Provider((_, _) => throw new InvalidOperationException("down"), logs: new CapturingLogs(fail: true));
@@ -336,6 +359,21 @@ public sealed class RabbitMqConnectOnFirstUseTests
         var late = await publisher.PublishAsync(Message());
         Assert.Equal(OutboxPublishStatus.Outage, late.Status);
         Assert.Equal("The publisher is disposed.", late.Error);
+    }
+
+    [Fact]
+    public async Task AChannelWhoseDisposalThrows_StillLetsTheConnectionBeDisposed()
+    {
+        using var connection = new FakeConnection(capacity: 100);
+        // Not disposed: it would dispose the publisher again and throw the same error.
+        var provider = Provider(new Connector(connection).ConnectAsync);
+        var publisher = provider.GetRequiredService<IOutboxPublisher>();
+        Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(Message())).Status);
+        connection.Channels[0].FailDisposal = true;
+
+        var error = await Assert.ThrowsAsync<AggregateException>(() => ((IAsyncDisposable)publisher).DisposeAsync().AsTask());
+        Assert.IsType<TimeoutException>(Assert.Single(error.InnerExceptions));
+        Assert.Equal(1, connection.Disposed);
     }
 
     [Fact]

@@ -93,7 +93,8 @@ Connecting on the first publish (`RabbitMqConnectingPublisher`):
   [Princz.Outbox.Test/TestCases/RabbitMqConnectOnFirstUseTests.cs:WarmWindowDispatch_ThroughTheWrapper_AllocatesOnlyTheMessageIdPerMessage]
 - It owns the connection that `connect` returns, but never sees one that `connect` opened and then threw; that one is
   `connect`'s to dispose. Disposal cancels and awaits a running attempt without a limit, disposes the publisher and then
-  the connection, and a connection that arrives after disposal began is disposed without opening a channel.
+  the connection, also when the publisher's disposal throws, and a connection that arrives after disposal began is
+  disposed without opening a channel.
   [RabbitMqOutboxServiceCollectionExtensions.cs:DisposeCoreAsync]
 
 Outcomes:
@@ -198,7 +199,8 @@ Message shape and memory:
   and in exceptions. [RabbitMqOutboxPublisher.cs:OutboxErrorText]
 - `RabbitMqConnectingPublisher` calls the host's `connect` function, which opens a connection and may declare topology. It
   logs one Warning (event id 1, `RabbitMqNotConnected`, category `RabbitMqOutboxPublisher`) for a failed attempt whose text
-  differs from the last one logged, with the exception. [RabbitMqOutboxServiceCollectionExtensions.cs:LogNotConnected]
+  or innermost exception type differs from the last one logged, with the exception; the result text stays the same.
+  [RabbitMqOutboxServiceCollectionExtensions.cs:LogNotConnected]
 
 ## Verification
 The library has one test project, and it needs Docker (Testcontainers). Run from the repository root:

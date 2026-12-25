@@ -513,6 +513,9 @@ public sealed class RabbitMqPublisherFastPathTests
         /// <summary>While set, a send is taken and counted, but its publish completes only when this does.</summary>
         internal volatile TaskCompletionSource? HeldPublish;
 
+        /// <summary>While set, <see cref="DisposeAsync"/> throws after it has stopped the channel, as a timed-out close does.</summary>
+        internal volatile bool FailDisposal;
+
         internal long Published => Volatile.Read(ref _published);
 
         /// <summary>Confirms <paramref name="tag"/> as the broker would, whatever the confirming thread does.</summary>
@@ -597,7 +600,7 @@ public sealed class RabbitMqPublisherFastPathTests
         public ValueTask DisposeAsync()
         {
             Dispose();
-            return default;
+            return FailDisposal ? ValueTask.FromException(new TimeoutException("The channel close timed out.")) : default;
         }
 
         public ValueTask BasicPublishAsync<TProperties>(string exchange, string routingKey, bool mandatory, TProperties basicProperties,

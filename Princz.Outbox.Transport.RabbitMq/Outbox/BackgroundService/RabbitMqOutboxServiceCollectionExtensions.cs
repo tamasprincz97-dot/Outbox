@@ -73,7 +73,8 @@ internal sealed class RabbitMqConnectingPublisher : IOutboxBatchPublisher, IAsyn
     private Task<OutboxPublishResult>? _overdue;
     private OutboxPublishResult _failure;
     private long _failedUntil;
-    // The last reason logged: a broker that stays down is logged once, not once a second.
+    // The last reason logged, with the type of its innermost exception: a broker that stays down is logged once, not once
+    // a second.
     private string? _logged;
     private bool _disposed;
     private Task? _disposeTask;
@@ -197,14 +198,16 @@ internal sealed class RabbitMqConnectingPublisher : IOutboxBatchPublisher, IAsyn
             }
             var reason = "RabbitMQ is not connected: " + OutboxErrorText.Describe(ex);
             var failure = OutboxPublishResult.Outage(reason);
+            // A refused connection and a refused login can give the same text; the innermost exception tells them apart.
+            var logKey = reason + " (" + ex.GetBaseException().GetType().FullName + ")";
             lock (_gate)
             {
                 _attempt = null;
                 if (_disposed) return Disposed;
                 _failure = failure;
                 _failedUntil = Environment.TickCount64 + FailureHoldMs;
-                if (reason == _logged) return failure;
-                _logged = reason;
+                if (logKey == _logged) return failure;
+                _logged = logKey;
             }
             Log(reason, ex);
             return failure;
@@ -239,9 +242,19 @@ internal sealed class RabbitMqConnectingPublisher : IOutboxBatchPublisher, IAsyn
         }
         await _disposing.CancelAsync();
         if (attempt is not null) await attempt;
-        // The attempt has ended, so these no longer change.
-        if (_publisher is { } publisher) await publisher.DisposeAsync();
-        if (_connection is { } connection) await connection.DisposeAsync();
-        _disposing.Dispose();
+        // The attempt has ended, so these no longer change. A channel whose close timed out throws from the publisher's
+        // disposal; the connection is still disposed.
+        try
+        {
+            if (_publisher is { } publisher) await publisher.DisposeAsync();
+        }
+        finally
+        {
+            try
+            {
+                if (_connection is { } connection) await connection.DisposeAsync();
+            }
+            finally { _disposing.Dispose(); }
+        }
     }
 }

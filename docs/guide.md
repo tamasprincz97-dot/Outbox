@@ -1341,7 +1341,10 @@ app.MapHealthChecks("/health/ready", new() { Predicate = r => r.Name == "outbox-
   same refresh as the `outbox.oldest_pending_age` gauge (at most every 5 seconds, kept when a refresh fails), but per host.
 - The broker check is not tagged `ready`. Every instance shares the broker, so a readiness check on it would take every
   instance out of service at once, while the outbox is what keeps producers working through an outage. Map it to
-  readiness yourself, by name as above, only if that is what you want; otherwise alert on it.
+  readiness yourself, by name as above, only if that is what you want; otherwise alert on it. Healthy does not prove a
+  connection. With `AddRabbitMqOutboxPublisher` nothing connects before the first message, and a wrong password then
+  reads Healthy until that outage has lasted longer than `UnhealthyOutage`; look for the publisher's warning in the log
+  instead.
 - The worker check is for liveness: a restart is the fix for a dispatcher that stopped starting batches. Empty batches
   count, so an idle worker starts one every `PollInterval`. The default `StallAfter` is the sum of:
   - `BatchReadTimeout`, `PublishBatchTimeout` and 30 s (the save limit): the limits of one batch;
@@ -1442,7 +1445,8 @@ starts, and an application that also writes the outbox keeps writing, while the 
   database connection. Once an attempt has outlived one such deadline, later publishes do not wait for it: they are
   answered at once as an outage until it ends, and that is logged once. Give the connection factory a connect timeout
   well below `PublishBatchTimeout` (both are 30 seconds by default), so that an unreachable address ends as a failed
-  attempt with its own reason in the log.
+  attempt with its own reason in the log. Give every step inside `connect` a time limit: an attempt that never ends is
+  never replaced, and every publish stays an outage until the process restarts.
 - **Topology.** Declare exchanges, queues and bindings in `connect`, on a channel of the new connection, before you
   return it; the publisher declares nothing. `connect` runs again only after a failed attempt, so the declarations must
   be repeatable (the same arguments each time), as RabbitMQ requires anyway. Without them, a missing exchange is an
@@ -1451,9 +1455,11 @@ starts, and an application that also writes the outbox keeps writing, while the 
   released, spends no retry, and the dispatcher pauses as for any outage. The error text is
   `RabbitMQ is not connected: ` followed by the type and message of the exception `connect` threw. RabbitMQ.Client's
   messages name neither the password nor the connection string (a wrong password reads `BrokerUnreachableException:
-  None of the specified endpoints were reachable`); keep them out of the messages of your own `connect` too. A failed attempt answers for one second, so the messages of one batch do not each try. The
-  publisher logs the text once at Warning level, and again only when it changes, under the category
-  `Princz.Outbox.Transport.RabbitMq.RabbitMqOutboxPublisher`. With `AddOutboxChecks`, the `outbox-broker` health check
+  None of the specified endpoints were reachable`). A failed attempt answers for one second, so the messages of one
+  batch do not each try. The publisher logs the text once at Warning level, and again only when the text or the type of
+  the innermost exception changes, under the category `Princz.Outbox.Transport.RabbitMq.RabbitMqOutboxPublisher`. Keep
+  secrets, and values that change with every attempt such as request ids or times, out of the messages of your own
+  `connect`: each new text is logged again. With `AddOutboxChecks`, the `outbox-broker` health check
   reports the outage once it has lasted longer than `UnhealthyOutage`. A wrong password or an unknown host therefore
   shows in the log and in that check, no longer as a failed start. With an empty outbox nothing connects, so such a
   mistake stays unseen until the first message is dispatched: write a test message after a deployment, or keep
@@ -1461,7 +1467,9 @@ starts, and an application that also writes the outbox keeps writing, while the 
   connection on which the channels cannot be opened counts the same; the connection of the last case is disposed.
 - **After the first connection.** `connect` is never called again. A later drop is handled by the client's automatic
   recovery, as with `CreateAsync`, and messages are outages meanwhile. If you set `AutomaticRecoveryEnabled = false`,
-  a closed connection stays closed until the process restarts.
+  a closed connection stays closed until the process restarts. The client does not recover a connection that the broker
+  closed with `ACCESS_REFUSED` either: it too stays closed until the process restarts, and the `outbox-broker` check
+  reports the outage.
 - **Cost.** Once connected, a publish costs one more null check and allocates nothing more than through
   `RabbitMqOutboxPublisher` itself.
 - **Registration.** The options are checked when you call it, so a wrong value fails before the host is built. A
