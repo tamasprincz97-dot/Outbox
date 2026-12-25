@@ -206,8 +206,11 @@ Before you start, know what it does:
   message twice. With the NATS publisher, JetStream drops a message sent again within the stream's `duplicate_window`
   (the row id is its `Nats-Msg-Id`), and the outbox still records it as published, so nothing is delivered: wait until
   that window has passed since the first publish, or shorten it first.
-- **Run it while the broker is healthy.** The retry lane spends an attempt on each failed publish and dead-letters a row
-  after `MaxAttempts` (the length of `RetryIntervals`); a run gives each row all its attempts again.
+- **Run it while the broker is healthy.** A run gives each row all its attempts again. Until a `Failed` result spends the
+  first of them, a resent row that meets a publish timeout, another `Unavailable` result or a missing destination spends
+  none: it is put off by its age, at most fifteen minutes. During an outage of this process's fresh lane an `Unavailable`
+  row is only released. After that first attempt it is an ordinary retry, and it is dead-lettered after `MaxAttempts` (the
+  length of `RetryIntervals`).
 - **Real retries wait.** The resent rows are due at once, so retries that fall due during the resend wait behind them in
   the retry lane. `outbox.oldest_pending_age` includes the due resent rows and reports the age of their creation time,
   which can be hours or days, so an alert on it can fire until they are sent. For the same reason
@@ -377,28 +380,75 @@ run against the new schema.
 A publisher reports each message as an `OutboxPublishResult`, and throws only for bugs and
 cancellation: `Published`; `Failed` (charged; an optional `RetryAfter` replaces the configured
 delay but adds no attempt); `Rejected` (dead-lettered now); `Unavailable` (the broker could not
-be reached); `Outage` (broker-wide, never charged); `Interrupted` (another message broke a shared
-channel, so the dispatcher republishes this one through `PublishAloneAsync`); `NotSent` (held
-back until the deadline); `UnknownType`. An unexpected exception counts as `Failed`. For fresh
-messages a broker outage does not spend retries: when no message in a batch succeeds and the failures are
-`PublishBatchTimeout` expiries or `Unavailable`, the rows return to the queue and the worker
-retries with a growing pause of up to 30 seconds, then resumes on its own. If a batch had a
-success, `Unavailable` counts against its message too, while `Outage` never does.
+be reached); `Outage` (broker-wide, never charged); `Interrupted` (another message broke a
+shared channel, so the dispatcher republishes this one through `PublishAloneAsync`); `NotSent`
+(held back until the deadline); `UnknownType`. An unexpected exception counts as `Failed`. For
+fresh messages a broker outage does not spend retries: when no message in a batch succeeds and the
+failures are `PublishBatchTimeout` expiries or `Unavailable`, the rows return to the queue and the
+worker retries with a growing pause of 1, 2, 4 and then 5 seconds, then resumes on its own. If a
+batch had a success, `Unavailable` counts against its message too, while `Outage` never does.
 
-Messages that already wait for a retry are different: there every `Unavailable` result spends an attempt, a publish
-timeout included. The default `RetryIntervals` allow 5 attempts in all, spread over 12 minutes 35 seconds plus the publish
-timeouts, and such a message has already spent at least one. An outage that the publisher reports as `Unavailable`
-dead-letters it when the outage outlasts its remaining delays; on its last attempt one failed publish is enough. Examples
-are a RabbitMQ memory or disk alarm, and a Kafka or MassTransit broker that is down. To ride out longer outages, add
-intervals or lengthen the earlier ones (the last one is never waited), and replay what was dead-lettered.
+On the retry lane a batch has no fresh message to prove the broker reachable, so its `Unavailable`
+messages, publish timeouts included, are charged unless a fresh batch of this process met an outage
+within the last `PublishBatchTimeout` + 30 s, no batch that started to publish after that fresh
+batch has published, and no fresh batch has been charged through `ChargeUnavailableAfter` since, or
+unless the row was only ever deferred (see below). A batch that started earlier does not count: its
+success can be older than the outage. Retries are therefore reserved for messages that fail while
+the broker is working, with four limits:
 
-One case looks like an outage: as many messages hanging on their own as `PublishParallelism` allows (or a whole small
-batch of them) stall the fresh lane on those rows until they are removed. Set
-`OutboxOptions.ChargeUnavailableAfter` to end such an outage: once fresh batches have published
-nothing for that long, their `Unavailable` messages are charged as on the retry lane. A real
-stall reported only as `Unavailable` that lasts longer then spends retries; `Outage` never does. So leave it unset when a
-RabbitMQ alarm, or an outage of a Kafka or MassTransit broker, may last longer than the limit you would set: it would charge
-healthy messages.
+- The evidence belongs to one process: an instance whose fresh lane reads nothing, also because
+  another instance holds the fresh rows, charges its retries during an outage. With several
+  instances and few fresh rows, a publisher that reports an outage only through timeouts
+  (MassTransit, Kafka) is therefore protected only in part.
+- A retry-lane batch that ends before the first fresh batch of the outage is charged. So is one
+  that ends after the first publish of the recovery, or after a batch that started after the
+  marking fresh batch but published a message just before the broker went down.
+- One case looks like a broker outage: as many messages hanging on their own as
+  `PublishParallelism` allows (or a whole small batch of them) stall the fresh lane on those rows
+  until they are removed. While the fresh lane meets them and no batch that started after the
+  stalled one publishes, retry-lane rows that fail the same way are not charged either, so they
+  stay first in the retry lane and hold back the rows behind them.
+- A publisher with several destinations can report an outage as a missing destination, because the
+  transport cannot always tell them apart. Such fresh batches do not count here, so the retry lane is
+  charged.
+
+Under the first limit, an outage that the publisher reports as `Unavailable` dead-letters a message
+when it outlasts the message's remaining delays; on its last attempt one failed publish is enough.
+Under the second, an outage costs a message about one attempt when it starts and one when it ends,
+so it dead-letters only a message on its last attempts. The default `RetryIntervals` allow 5 attempts in all, spread over 12 minutes 35 seconds plus
+the publish timeouts. To ride out longer outages, add intervals or lengthen the earlier ones (the
+last one is never waited), and replay what was dead-lettered. The same happens when only one
+destination is down while others work (a Kafka partition without a leader, a RabbitMQ quorum queue
+without a majority): its messages share batches with published ones and are charged each time.
+
+Set `OutboxOptions.ChargeUnavailableAfter` to end the stall of the third limit: once fresh batches
+have published nothing for that long, their `Unavailable` messages are charged as on the retry lane,
+and the retry lane charges its own again. With `ConcurrentBatches` above 1, other fresh batches can
+publish meanwhile and restart that clock, so with steady other traffic the fresh lane keeps meeting
+those rows; the retry lane then charges its own, because newer batches publish. The clock runs until
+a fresh batch publishes or meets an `Outage`: if a stall was charged and no fresh batch has
+published since, the next outage is charged at once. A real stall reported only as `Unavailable`
+that lasts longer than the limit spends retries; `Outage` never does. So leave it unset when an
+outage of a Kafka or MassTransit broker may last longer than the limit you would set: it would
+charge healthy messages.
+
+The log says why dispatch stopped: one warning per outage reason, with the first message it
+released, and again when the reason changes or after a publish. Each dead-lettered message gets an
+error line with its id, type id, attempts and error, once its batch is saved.
+
+A publisher with more than one destination (a topic, queue or subject per type, or wire formats) reports a destination
+that does not exist or is closed to the client with `OutboxPublishResult.MissingDestination(error)`: `Unavailable` with
+`DestinationMissing` set. On the fresh lane it is charged by the same rules as `Unavailable`; on the retry lane, like a
+plain `Unavailable`, only when the row was charged before, but also while the fresh lane is in an outage. When it is not charged the dispatcher treats the row like one
+of an `UnknownType`: a row this process cannot send now. Such rows are deferred, that is put off for one to fifteen
+minutes without spending a retry, when they fill at least half of a full fresh read (for unknown types usually when this
+process reads them a second time), and always on the retry lane, so that they do not stay at the head of a lane and hold
+back the rows behind them. Fewer of them in a fresh read are released unchanged. A missing destination on the fresh lane
+that is not charged still pauses the worker as `Unavailable` does, because it can also mean the broker is not ready. A publisher with one destination should
+not set `DestinationMissing`: without its destination nothing can be sent, so that is an outage. A deferral is stored as
+a failure whose `OutboxRetry.RetryCount` is the row's count minus one (-1 for a row never charged), so the stored count
+does not change; a custom `IOutboxStore` must accept -1. See
+[Rows that cannot be sent](monitoring.md#rows-that-cannot-be-sent).
 
 `IOutboxStore` separates persistence from `IOutboxPublisher`. Register a custom store
 or publisher before the normal registration helpers. Application-defined stores can
@@ -1480,7 +1530,7 @@ app.MapHealthChecks("/health/ready", new() { Predicate = r => r.Name == "outbox-
 - The worker check is for liveness: a restart is the fix for a dispatcher that stopped starting batches. Empty batches
   count, so an idle worker starts one every `PollInterval`. The default `StallAfter` is the sum of:
   - `BatchReadTimeout`, `PublishBatchTimeout` and 30 s (the save limit): the limits of one batch;
-  - 30 s: the longest pause after an outage or an error, after which the next batch starts at once;
+  - 30 s: the longest pause after a worker error (an outage pauses at most 5 s), after which the next batch starts at once;
   - `PollInterval`: the wait for the next poll after a drain that ended idle;
   - 30 s of margin for what has no limit of its own: a batch's rollback and connection return, the database driver's
     cancellation grace, and building the publisher for the first batch.
@@ -1532,15 +1582,15 @@ and messages the other wrote. Every event contract must stay readable in both di
   `[MemoryPackOrder]` numbers first, in a deploy of its own.
 
 A row whose type id this version does not know (the newer version registered it) cannot be
-published by `MassTransitOutboxPublisher`. It is released without spending a retry, because
-dead-lettering it during a rolling deploy would lose work another instance can publish.
+published by `MassTransitOutboxPublisher`. It is released or deferred without spending a retry, because
+dead-lettering it during a rolling deploy would lose work another instance can publish (see
+[Rows that cannot be sent](monitoring.md#rows-that-cannot-be-sent)).
 Each such row is counted in `outbox.unknown_type`, tagged with `outbox.type_id`, and each
 type id is logged once per process. The counter rising briefly during a deploy is expected;
 alert when it keeps rising, because then no running version knows that type.
 
-Deploy the dispatcher that knows a new type before the producers that write it. A full batch of unknown rows at the head
-of the lane holds back every type behind it, until a dispatcher knows the type or you
-[set the rows aside](monitoring.md#rows-that-cannot-be-sent).
+Deploy the dispatcher that knows a new type before the producers that write it: rows of a type that no dispatcher knows
+yet slow the rows behind them, and a deferred one can wait up to fifteen minutes after the dispatcher is deployed.
 
 ## Direct RabbitMQ publishing
 
@@ -1584,13 +1634,20 @@ publishes each batch has in flight on either path; with `ConcurrentBatches` abov
 stall charges a retry only to the messages still in flight in a fresh batch that had a confirmed publish,
 so up to 16 messages per stalled batch rather than 4. See [the measurements](performance/experiments-2026-11-08.md#e3-publish-parallelism). Mandatory returns and nacks fail only
 their own publish, except that a fresh batch where nothing was confirmed and messages came back returned
-(a missing binding) counts as an outage and spends no retries, but holds back every row behind it
-([set the rows aside](monitoring.md#rows-that-cannot-be-sent) if the binding has to wait). Messages that already wait for
-a retry are charged in both cases. A closed channel fails everything in flight on it (a batch shares one channel, so up to `PublishParallelism` of its messages): those messages
+(a missing binding) counts as an outage and spends no retries; on the retry lane such
+messages are charged unless the fresh lane is in an outage. With `RoutingKeyForType` or wire formats, a returned
+message is a missing destination instead: charged beside a confirmed one, otherwise deferred when such rows fill half of
+a full read, so one type without a binding does not stop the others. A closed channel fails everything in flight on it (a batch shares one channel, so up to `PublishParallelism` of its messages): those messages
 are republished one at a time, which can produce duplicates, and only a message that
 closes a channel while alone spends a retry. A closed connection, or a missing or
 forbidden exchange, counts as an outage and pauses dispatch until it is fixed, even if
-earlier messages in the batch were confirmed, so alert on `PublisherOutages`. It sends stored bytes without deserializing and serializing again. The
+earlier messages in the batch were confirmed, so alert on `PublisherOutages`. So does a connection that the
+broker blocks during a memory or disk alarm: from the broker's `connection.blocked` notice until its unblocked
+notice every publish that starts after the notice returns `Outage` at once, instead of holding its batch's
+transaction until `PublishBatchTimeout`. The broker sends the notice only after a publish arrives, so the batch in
+progress when the alarm starts still holds its transaction until `PublishBatchTimeout`; its messages in flight
+then count as `Outage` too and spend no retry. A connection that was already blocked before the publisher was
+created is noticed only at the broker's next notice. It sends stored bytes without deserializing and serializing again. The
 application owns topology declarations/bindings and supplies a valid routing key.
 Broker-closed channels are recreated on the next attempt, so a repaired exchange or
 binding can recover through the same publisher instance.
@@ -1652,6 +1709,13 @@ RabbitMQ can confirm an unroutable message when Wolverine sends without `mandato
 for queue endpoints in `ServerlessWithOutbox`. Use the direct RabbitMQ publisher with a Wolverine wire format when you
 need unroutable publishes reported as failures.
 
+Neither this publisher nor `MassTransitOutboxPublisher` reports a missing destination
+(`OutboxPublishResult.DestinationMissing`): the bus gives them no signal that tells a missing route of one type from a
+broker that is not reachable. A registered type without an endpoint and without a default route is `UnknownType` on this
+publisher, so its rows are released or deferred like those of a type no version knows. A destination missing at the
+broker is not detected at all: with no binding or subscriber, MassTransit's publish succeeds, and Wolverine without
+`mandatory` gets a confirm, so the row is completed and the message is gone.
+
 ### MassTransit and Wolverine consumers
 
 `RabbitMqOutboxPublisherOptions.WireFormats` sends chosen message types in the shape a MassTransit 8 or Wolverine 6
@@ -1695,10 +1759,10 @@ var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new() { Wi
   serializer to every host that writes the type first, wait until none of its rows in another format is left (pending,
   waiting for a retry, or dead-lettered and still to be replayed), then deploy the wire format to the dispatcher.
 - **Every type id must be registered** in the dispatching host once `WireFormats` is set, also the types without a
-  format: a row of a type id that `MessageTypeHelper` does not know is `UnknownType`, released without a retry, because
-  the publisher cannot tell which format it needs. A batch of them at the head of the lane is read again and again and
-  stops the drain for every type, so alert on the `outbox.unknown_type` counter
-  ([what to do with such rows](monitoring.md#rows-that-cannot-be-sent)).
+  format: a row of a type id that `MessageTypeHelper` does not know is `UnknownType`, released or deferred without a
+  retry, because the publisher cannot tell which format it needs. When such rows fill half of a full read and this
+  process reads them a second time, they are deferred for one to fifteen minutes, so the rows behind them are still
+  published; they are retried until a version that knows the type takes them, and never dead-lettered. Alert on the `outbox.unknown_type` counter.
 - **A missing destination is the message's failure.** The library declares no topology. A format's queue that does not
   exist, a format's exchange that does not exist, and a format's exchange with nothing bound to it (including a
   `Publish()` before the first subscriber, where MassTransit's own publish succeeds silently) are `Failed`: charged,
@@ -1834,7 +1898,9 @@ publisher sent a message. A message with a delivery delay also carries the heade
 - A target that is deleted under the publisher (the exchange, or the queue of an empty exchange) is an outage while it is
   missing; a deleted exchange releases one message first (`Unavailable`). The publisher drops the dead link and opens a new one
   when the target exists again, so nothing is charged and no restart is needed. With `RoutingKeyForType`, a missing target of one
-  type is `Unavailable` instead: its rows are charged while other types publish, and do not block them.
+  type is a missing destination instead: its rows are charged while other types publish, otherwise deferred once they fill half
+  of a full read, and do not block them. With `RoutingKeyForType` or wire formats, a release on an open link (no queue bound)
+  is a missing destination too.
 - A link that cannot be opened is tried again after one second, not for every waiting message.
 - A send that passes its deadline stays with the client, which has no way to withdraw it, and may still be delivered later. The
   publisher hands a link no further send once 128 of its sends are like that; publishes there are then an outage until the
@@ -1860,7 +1926,7 @@ services.AddSingleton<IOutboxPublisher>(_ => new KafkaOutboxPublisher(
     new KafkaOutboxPublisherOptions { Topic = "outbox-events" }));
 ```
 
-Kafka owns its producer and defaults to `acks=all` and idempotence. `ReuseAlternatePayloadArray` (on by default) keeps one more payload array of at most 16 KiB per publishing thread, so payloads whose lengths alternate or come back in runs allocate nothing; turn it off when payloads have one fixed length, vary in length every time, or are all larger than 16 KiB. Use a provisioned topic that accepts null keys, or set `KeyByCorrelationId` to key each row by its correlation id. Messages carry the send timestamp and can arrive in a different order across partitions. `message.timeout.ms` defaults to 20 seconds; keep it below `OutboxOptions.PublishBatchTimeout`. A missing or unauthorized topic charges only its own rows when other topics publish. Set `OnError` to surface producer diagnostics. The callback runs on the Kafka polling thread and must return without calling the publisher. An interruption caused by a shared Kafka record batch is retried by the dispatcher through a one-record batch before any row is charged.
+Kafka owns its producer and defaults to `acks=all` and idempotence. `ReuseAlternatePayloadArray` (on by default) keeps one more payload array of at most 16 KiB per publishing thread, so payloads whose lengths alternate or come back in runs allocate nothing; turn it off when payloads have one fixed length, vary in length every time, or are all larger than 16 KiB. Use a provisioned topic that accepts null keys, or set `KeyByCorrelationId` to key each row by its correlation id. Messages carry the send timestamp and can arrive in a different order across partitions. `message.timeout.ms` defaults to 20 seconds; keep it below `OutboxOptions.PublishBatchTimeout`. A missing or unauthorized topic charges only its own rows when other topics publish. With `TopicForType` or wire formats, such a topic is a missing destination: when nothing else in the batch is published, its rows are not charged and, once they fill half of a full read, deferred, so they do not stop the other topics. Set `OnError` to surface producer diagnostics. The callback runs on the Kafka polling thread and must return without calling the publisher. An interruption caused by a shared Kafka record batch is retried by the dispatcher through a one-record batch before any row is charged.
 
 ```csharp
 using Microsoft.Extensions.DependencyInjection;
@@ -1873,7 +1939,7 @@ services.AddSingleton<IOutboxPublisher>(sp => new NatsOutboxPublisher(
     new NatsOutboxPublisherOptions { Subject = "outbox.events" }));
 ```
 
-Register the host-owned `INatsConnection` and provision a JetStream stream that captures the subject. The publisher waits for a PubAck and sends the row id as `Nats-Msg-Id`, which enables stream deduplication within its configured window. Dispose the publisher before closing the connection. [Transport options](performance/options.md#kafka-and-nats-jetstream-publishers)
+Register the host-owned `INatsConnection` and provision a JetStream stream that captures the subject. With `SubjectForType` or wire formats, a subject that no stream captures (no responders) is a missing destination: charged beside a published message, otherwise not charged and deferred once such rows fill half of a full read. With one subject it pauses dispatch as an outage would. The publisher waits for a PubAck and sends the row id as `Nats-Msg-Id`, which enables stream deduplication within its configured window. Dispose the publisher before closing the connection. [Transport options](performance/options.md#kafka-and-nats-jetstream-publishers)
 
 ### Publishing to Kafka over Dekaf
 
@@ -1894,7 +1960,8 @@ services.AddSingleton<IOutboxPublisher>(sp => new KafkaDekafOutboxPublisher(
 - **The same records.** Topic, null key or `KeyByCorrelationId`, the stored bytes as the value, the send time as the timestamp, and the headers of `KafkaDekafOutboxHeaders`, which are the names and values of `KafkaOutboxHeaders`. A consumer cannot tell the two publishers apart, with one exception below. With `KeyByCorrelationId` a key also lands on the partition the Confluent publisher puts it on: the publisher then asks Dekaf for librdkafka's placement (CRC32) in place of Dekaf's own (Murmur2, as the Java client). Set another partitioner in the delegate if your other producers are Java clients.
 - **Configuration.** The delegate configures Dekaf's `ProducerBuilder`: servers, TLS and SASL, compression, linger, a logger factory. It runs once per producer the publisher builds (two at most), so it must not depend on running once. The publisher sets a delivery timeout of 20 seconds, a maximum block of 10 seconds, a buffer of 64 MiB and no topic auto-creation before your delegate, and `acks=all` with idempotence after it. Keep the delivery timeout below `OutboxOptions.PublishBatchTimeout`. Dekaf has no error event; its errors go to the logger factory.
 - **Start.** The constructor connects to nothing. The first publish starts the producer; until a broker answers, every publish is an outage, which spends no retry.
-- **Outcomes.** A record over a size limit is dead-lettered alone; the client splits the batch it was in. A batch the broker rejects for another reason interrupts its records, and the dispatcher retries each alone on a second producer that sends one record at a time. A missing topic, a delivery timeout and replica or leader trouble charge a row only when another row of the batch was published or the row already waits for a retry. Authentication and cluster authorization failures are outages.
+- **Outcomes.** A record over a size limit is dead-lettered alone; the client splits the batch it was in. A batch the broker rejects for another reason interrupts its records, and the dispatcher retries each alone on a second producer that sends one record at a time. A missing topic, a delivery timeout and replica or leader trouble are `Unavailable`, charged as that status describes. Authentication and cluster authorization failures are outages.
+- **A topic the broker says is missing or closed to this client** (unknown topic or partition, invalid topic, topic authorization failed) is a missing destination when `TopicForType` or wire formats are set, as on the Confluent publisher. A metadata timeout and a produce error without an error code are not: they look the same as brokers that are all down, so such rows are released and, while nothing in their batches is published, keep pausing the worker until `ChargeUnavailableAfter`, when set, charges them.
 - **A missing topic** is reported after the maximum block, because the client keeps asking for its metadata that long. The publisher remembers it: for a second every publish to that topic gets the same result at once, then one publish asks again.
 
 Limits to know before choosing it:

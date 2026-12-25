@@ -156,7 +156,7 @@ public class OutboxDispatchStateTests
             if (!advanced && store.Reads >= 3)
             {
                 Assert.Equal(T0, state.OutageSince);
-                // Past PublishBatchTimeout (30 s) + the longest pause (30 s).
+                // Past PublishBatchTimeout (30 s) + the longest worker pause (30 s).
                 clock.Now = T0.AddSeconds(61);
                 advanced = true;
             }

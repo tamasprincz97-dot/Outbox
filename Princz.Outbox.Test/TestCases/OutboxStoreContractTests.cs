@@ -157,6 +157,32 @@ public abstract class OutboxStoreContractTests(LayoutDatabases databases, Outbox
         Assert.NotEqual(default, dead.FailedOnUtc);
     }
 
+    /// <summary>
+    /// A deferral is saved with the row's count minus one, so the count the store writes (+ 1) stays as it was. Anything lower
+    /// is a caller's bug and is refused before the save.
+    /// </summary>
+    [Fact]
+    public async Task Retry_AcceptsTheCountOfADeferral_AndRefusesALowerOne()
+    {
+        var id = (await SeedAsync(1))[0];
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = CreateStore(source);
+        await using (var batch = await store.ReadBatchAsync(1))
+        {
+            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () =>
+                await batch.SaveAsync(default, new OutboxRetry[] { new(id, -2, "deferred", TimeSpan.FromMinutes(1)) }));
+        }
+        await using (var batch = await store.ReadBatchAsync(1))
+            Assert.Equal(1, (await batch.SaveAsync(default, new OutboxRetry[] { new(id, -1, "deferred", TimeSpan.FromMinutes(1)) })).Retried);
+
+        await using var db = TestDbContextFactory.CreateDbContext();
+        var row = await db.OutboxMessages.AsNoTracking().SingleAsync();
+        Assert.Equal(0, row.RetryCount);
+        Assert.Equal("deferred", row.Error);
+        Assert.NotNull(row.NextRetryAt);
+        Assert.Null(row.FailedPermanentlyOnUtc);
+    }
+
     [Fact]
     public async Task Lanes_ClaimOnlyTheirOwnRows_EvenBehindOlderRetries()
     {

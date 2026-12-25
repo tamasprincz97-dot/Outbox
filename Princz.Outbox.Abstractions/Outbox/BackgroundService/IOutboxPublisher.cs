@@ -74,8 +74,10 @@ public enum OutboxPublishStatus : byte
     Rejected = 2,
     /// <summary>
     /// The broker could not be reached for this send. Charged as <see cref="Failed"/> when another message of the same batch
-    /// was published, or for a due retry (those rows already failed and may share no batch with a message that publishes);
-    /// otherwise the batch counts as an outage and spends no retry.
+    /// was published, or for a due retry of a row that failed before (such rows may share no batch with a message that
+    /// publishes) unless the dispatcher's own fresh lane is in an outage; otherwise the batch counts as an outage and spends no
+    /// retry. Outside an outage, a due row that was only ever deferred is deferred again instead. With
+    /// <see cref="OutboxPublishResult.DestinationMissing"/> such a row may also be put off; see there.
     /// </summary>
     Unavailable = 3,
     /// <summary>A broker-wide outage that does not depend on the message: released, never charged, and dispatch pauses.</summary>
@@ -84,22 +86,42 @@ public enum OutboxPublishStatus : byte
     Interrupted = 5,
     /// <summary>Held back until the deadline and never sent: released without a retry, and not an outage.</summary>
     NotSent = 6,
-    /// <summary>No type is registered for the row's type id (a newer version wrote it): released without a retry and counted
-    /// in <c>outbox.unknown_type</c>.</summary>
+    /// <summary>No type or route is registered for the row's type id (a newer version wrote it): released or deferred without a
+    /// retry and counted in <c>outbox.unknown_type</c>. Such rows are deferred (put off for one to fifteen minutes) when they
+    /// fill at least half of a full fresh read that brings back rows of an unknown type this process released before, and
+    /// always in the due lane, so that they do not hold back the rows behind them. At the first such read they are released,
+    /// so that another version that knows the type can take them at once.</summary>
     UnknownType = 7,
 }
 
 /// <summary>
 /// What a publisher reports for one message. <paramref name="Error"/> is stored with a charged failure (a generic text
-/// replaces a missing one). <paramref name="RetryAfter"/> is a hint for <see cref="OutboxPublishStatus.Failed"/>: it replaces
-/// the configured delay while attempts remain, and never adds an attempt.
+/// replaces a missing one). For an <see cref="OutboxPublishStatus.Unavailable"/> or <see cref="OutboxPublishStatus.Outage"/>
+/// that is not charged, the dispatcher logs the text once per reason, so it must hold no secret and no value that changes
+/// from message to message or batch to batch. The text of a missing destination may name the destination; the warning is
+/// then logged for each one that comes first in a batch. <paramref name="RetryAfter"/> is a hint for
+/// <see cref="OutboxPublishStatus.Failed"/>: it replaces the configured delay while attempts remain, and never adds an attempt.
 /// </summary>
 public readonly record struct OutboxPublishResult(OutboxPublishStatus Status, string? Error = null, TimeSpan? RetryAfter = null)
 {
+    /// <summary>
+    /// With <see cref="OutboxPublishStatus.Unavailable"/>: the transport answered that nothing takes this message (no queue
+    /// bound, no topic, no stream, or a destination closed to this client), while the publisher's other messages may go to
+    /// other destinations that work. A publisher with one destination does not set it: then nothing behind the row could be
+    /// sent either, which is an outage. The dispatcher does one of three things with such a row. In the fresh lane it charges
+    /// it when another message of the batch was published or <c>ChargeUnavailableAfter</c> has passed; otherwise it defers
+    /// it (puts it off without spending a retry) when such rows and unknown types fill at least half of a full read, or
+    /// releases it, and in both cases the batch counts as an outage. In the due lane it charges a row whose retry count is
+    /// above zero and defers one that was never charged.
+    /// </summary>
+    public bool DestinationMissing { get; init; }
+
     public static OutboxPublishResult Published => new(OutboxPublishStatus.Published);
     public static OutboxPublishResult Failed(string error, TimeSpan? retryAfter = null) => new(OutboxPublishStatus.Failed, error, retryAfter);
     public static OutboxPublishResult Rejected(string error) => new(OutboxPublishStatus.Rejected, error);
     public static OutboxPublishResult Unavailable(string error) => new(OutboxPublishStatus.Unavailable, error);
+    /// <summary><see cref="OutboxPublishStatus.Unavailable"/> with <see cref="DestinationMissing"/>.</summary>
+    public static OutboxPublishResult MissingDestination(string error) => new(OutboxPublishStatus.Unavailable, error) { DestinationMissing = true };
     public static OutboxPublishResult Outage(string? error = null) => new(OutboxPublishStatus.Outage, error);
     public static OutboxPublishResult Interrupted(string? error = null) => new(OutboxPublishStatus.Interrupted, error);
     public static OutboxPublishResult NotSent => new(OutboxPublishStatus.NotSent);

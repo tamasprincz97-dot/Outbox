@@ -566,6 +566,28 @@ public sealed class KafkaOutboxPublisherTests(KafkaPublisherFixture fixture)
         Assert.Equal($"Kafka error {nameof(ErrorCode.PolicyViolation)}: fenced", result.Error);
     }
 
+    /// <summary>
+    /// A topic that is missing or closed to this client says that its destination is missing when the publisher has more than
+    /// one (TopicForType or wire formats); with one topic it stays a plain Unavailable, an outage when nothing is published.
+    /// </summary>
+    [Theory]
+    [InlineData(ErrorCode.UnknownTopicOrPart, true)]
+    [InlineData(ErrorCode.Local_UnknownTopic, true)]
+    [InlineData(ErrorCode.Local_UnknownPartition, true)]
+    [InlineData(ErrorCode.TopicAuthorizationFailed, true)]
+    [InlineData(ErrorCode.Local_MsgTimedOut, false)]
+    [InlineData(ErrorCode.Local_AllBrokersDown, false)]
+    public void Classify_AMissingTopic_IsAMissingDestination_OnlyWithSeveralTopics(ErrorCode code, bool missing)
+    {
+        var several = KafkaOutboxPublisher.Classify(new Error(code), reported: true, manyDestinations: true);
+        var one = KafkaOutboxPublisher.Classify(new Error(code), reported: true);
+
+        Assert.Equal(OutboxPublishStatus.Unavailable, several.Status);
+        Assert.Equal(missing, several.DestinationMissing);
+        Assert.Equal(OutboxPublishStatus.Unavailable, one.Status);
+        Assert.False(one.DestinationMissing);
+    }
+
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate ErrorCode TestFatalError(IntPtr rk, ErrorCode err, [MarshalAs(UnmanagedType.LPStr)] string reason);
 

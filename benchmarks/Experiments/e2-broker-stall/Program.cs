@@ -59,7 +59,7 @@ internal sealed record Settings(int Reps, int[] Stalls, int[] Cbs, int Rate, int
 
     // The stall window, or the matching no-pause window of a baseline run (it mirrors the shortest stall's timeline).
     public int Window(int stall) => stall == 0 ? BaselineWindow : stall;
-    // Long enough for the worker's outage backoff (1, 2, 4, 8, 16 s) to retry and the backlog to drain: 13 s after 10 s, 30 s after 60 s.
+    // Long enough for the worker's outage backoff (1, 2, 4, then 5 s) to retry and the backlog to drain: 13 s after 10 s, 30 s after 60 s.
     // --post overrides it for stall arms (the 300 s run uses 45 s to fit its time cap).
     public int Post(int stall) => stall > 0 && StallPost > 0 ? StallPost : 10 + Window(stall) / 3;
     public int Measured(int stall) => Pre + Window(stall) + Post(stall);

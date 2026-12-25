@@ -131,9 +131,9 @@ public abstract partial class ResendPublishedEventsTests(LayoutDatabases databas
         return rows;
     }
 
-    private OutboxDispatcher Dispatcher(NpgsqlDataSource source, IOutboxPublisher publisher) =>
+    private OutboxDispatcher Dispatcher(NpgsqlDataSource source, IOutboxPublisher publisher, params TimeSpan[] retryIntervals) =>
         new(PooledStore(source), publisher,
-            Options.Create(new OutboxOptions { BatchSize = BatchSize, RetryIntervals = [TimeSpan.FromMinutes(1)] }),
+            Options.Create(new OutboxOptions { BatchSize = BatchSize, RetryIntervals = retryIntervals is [] ? [TimeSpan.FromMinutes(1)] : retryIntervals }),
             NullLogger<OutboxDispatcher>.Instance);
 
     /// <summary>Dispatches one lane until a batch comes back short; returns the rows read.</summary>
@@ -276,6 +276,39 @@ public abstract partial class ResendPublishedEventsTests(LayoutDatabases databas
         Assert.Empty(first.Intersect(fresh));
     }
 
+    /// <summary>
+    /// A resent row has no charged attempt, so an unavailable broker puts it off without spending one: by its age, at most
+    /// fifteen minutes. After a failed result has spent the first attempt, it is charged like any other retry.
+    /// </summary>
+    [Fact]
+    public async Task ResentRow_IsPutOffWithoutSpendingAnAttempt_UntilAFailedResultSpentTheFirst()
+    {
+        await ResetAsync();
+        await using var source = Source();
+        var (start, rows) = Spaced(1, _ => 1);
+        await InsertAsync(source, Layout, rows);
+        var publisher = new RecordingPublisher();
+        var dispatcher = Dispatcher(source, publisher, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
+        Assert.Equal(1, await DrainAsync(dispatcher, OutboxReadLane.Fresh));
+        Assert.Equal(1, await ExecuteAsync(source, GuideSql(start, start.AddSeconds(1), await NowAsync(source), [1]).Resend));
+
+        Assert.Equal("0 no broker 15 waiting", await TryAsync(OutboxPublishResult.Unavailable("no broker")));
+        Assert.Equal("0 no queue 15 waiting", await TryAsync(OutboxPublishResult.MissingDestination("no queue")));
+        Assert.Equal("1 refused 1 waiting", await TryAsync(OutboxPublishResult.Failed("refused")));
+        Assert.EndsWith(" dead", await TryAsync(OutboxPublishResult.Unavailable("no broker")), StringComparison.Ordinal);
+
+        // Makes the row due, sends it once, and reads its count, its error, the minutes until the next try and its state.
+        async Task<string> TryAsync(OutboxPublishResult result)
+        {
+            publisher.Result = result;
+            await ExecuteAsync(source, $"UPDATE {Tables.State} SET next_retry_at = clock_timestamp()");
+            Assert.Equal(1, (await dispatcher.DispatchAsync(OutboxReadLane.Due)).Acquired);
+            return await ScalarAsync<string>(source,
+                "SELECT concat_ws(' ', retry_count, error, round(extract(epoch FROM next_retry_at - clock_timestamp()) / 60), " +
+                $"CASE WHEN failed_permanently_on_utc IS NULL THEN 'waiting' ELSE 'dead' END) FROM {Tables.State}");
+        }
+    }
+
     /// <summary>The guide's statement puts the rows into the retry lane, so a fresh batch holds only the new events.</summary>
     [Fact]
     public async Task ResentRows_WaitInTheRetryLane_WhileTheFreshLanePublishesNewEvents()
@@ -400,12 +433,13 @@ public abstract partial class ResendPublishedEventsTests(LayoutDatabases databas
     private sealed class RecordingPublisher : IOutboxPublisher
     {
         private ConcurrentQueue<Guid> _ids = new();
+        internal OutboxPublishResult Result = OutboxPublishResult.Published;
         internal void Clear() => _ids = new();
         internal Guid[] Take() => Interlocked.Exchange(ref _ids, new()).ToArray();
         public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
             _ids.Enqueue(message.Id);
-            return new(OutboxPublishResult.Published);
+            return new(Result);
         }
     }
 

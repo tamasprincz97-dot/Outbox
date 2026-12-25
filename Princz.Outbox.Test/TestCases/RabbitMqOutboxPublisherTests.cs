@@ -345,6 +345,74 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
     }
 
     [Fact]
+    public async Task BlockedConnection_IsAnOutageAtOnce_AndPublishesAgainWhenUnblocked()
+    {
+        var broker = new RabbitMqBuilder("rabbitmq:4.4-alpine").Build();
+        await broker.StartAsync();
+        try
+        {
+            var blocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            await using var connection = await new ConnectionFactory { Uri = new Uri(broker.GetConnectionString()) }.CreateConnectionAsync();
+            connection.ConnectionBlockedAsync += (_, _) => { blocked.TrySetResult(); return Task.CompletedTask; };
+            await using var setup = await connection.CreateChannelAsync();
+            var queue = await setup.QueueDeclareAsync($"outbox-blocked-{Guid.NewGuid():N}", durable: true, exclusive: false, autoDelete: false);
+            await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
+                new RabbitMqOutboxPublisherOptions { RoutingKey = queue.QueueName, ChannelCount = 2 });
+
+            Assert.Equal(0L, (await broker.ExecAsync(["rabbitmqctl", "set_vm_memory_high_watermark", "0"])).ExitCode);
+            // The broker sends its notice only once a publish arrives; such a publish waits until the deadline and is then the
+            // same outage, so a due row in flight when the alarm starts is not charged.
+            using (var noticed = new CancellationTokenSource(TimeSpan.FromSeconds(30)))
+            {
+                Task<OutboxPublishResult> inFlight;
+                do
+                {
+                    using var attempt = CancellationTokenSource.CreateLinkedTokenSource(noticed.Token);
+                    attempt.CancelAfter(TimeSpan.FromSeconds(5));
+                    inFlight = publisher.PublishAsync(Message(), attempt.Token).AsTask();
+                    await inFlight.ContinueWith(static _ => { }, TaskScheduler.Default);
+                    noticed.Token.ThrowIfCancellationRequested();
+                }
+                while (!blocked.Task.IsCompleted);
+                Assert.Equal(OutboxPublishStatus.Outage, (await inFlight).Status);
+            }
+
+            using (var limit = new CancellationTokenSource(TimeSpan.FromSeconds(1)))
+            {
+                var single = await publisher.PublishAsync(Message(), limit.Token).AsTask().WaitAsync(TimeSpan.FromSeconds(1));
+                var alone = await publisher.PublishAloneAsync(Message(), limit.Token).AsTask().WaitAsync(TimeSpan.FromSeconds(1));
+                var results = new OutboxPublishResult[2];
+                await publisher.PublishBatchAsync([Message(), Message()], results, 2, limit.Token).AsTask().WaitAsync(TimeSpan.FromSeconds(1));
+                foreach (var result in results.Prepend(alone).Prepend(single))
+                {
+                    Assert.Equal(OutboxPublishStatus.Outage, result.Status);
+                    Assert.StartsWith("RabbitMQ blocks publishing on this connection: ", result.Error, StringComparison.Ordinal);
+                }
+            }
+            Assert.True(connection.IsOpen);
+
+            Assert.Equal(0L, (await broker.ExecAsync(["rabbitmqctl", "set_vm_memory_high_watermark", "0.6"])).ExitCode);
+            using (var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10)))
+            {
+                OutboxPublishResult published;
+                do
+                {
+                    published = await publisher.PublishAsync(Message(), limit.Token);
+                    if (published.Status != OutboxPublishStatus.Published) await Task.Delay(100, limit.Token);
+                }
+                while (published.Status != OutboxPublishStatus.Published);
+            }
+            Assert.True(connection.IsOpen);
+        }
+        finally
+        {
+            await broker.DisposeAsync();
+        }
+
+        static OutboxStoredMessage Message() => new(Guid.NewGuid(), 1, new byte[] { 1 }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None);
+    }
+
+    [Fact]
     public async Task ReplacedChannels_DoNotAccumulateOnARecoveringConnection()
     {
         await using var connection = await new ConnectionFactory { Uri = new Uri(fixture.ConnectionString) }.CreateConnectionAsync();
@@ -820,6 +888,38 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
             Assert.False(mixed.PublisherUnavailable);
             Assert.Equal(19, mixed.Acknowledged);
             Assert.Equal(1, mixed.Retried);
+        }
+        finally { await broker.DisposeAsync(); }
+    }
+
+    /// <summary>
+    /// A returned message says that its destination is missing only when the routing key depends on the type: with one fixed
+    /// routing key every message would come back, which is an outage when nothing is published.
+    /// </summary>
+    [Fact]
+    public async Task Return_IsAMissingDestination_OnlyWithRoutingKeyForType()
+    {
+        var broker = new RabbitMqBuilder("rabbitmq:4.4-alpine").Build();
+        await broker.StartAsync();
+        try
+        {
+            await using var connection = await new ConnectionFactory { Uri = new Uri(broker.GetConnectionString()) }.CreateConnectionAsync();
+            var unbound = $"unbound-{Guid.NewGuid():N}";
+            await using var fixedKey = await RabbitMqOutboxPublisher.CreateAsync(connection,
+                new RabbitMqOutboxPublisherOptions { RoutingKey = unbound, ChannelCount = 2 });
+            await using var perType = await RabbitMqOutboxPublisher.CreateAsync(connection,
+                new RabbitMqOutboxPublisherOptions { RoutingKey = unbound, RoutingKeyForType = static _ => null, ChannelCount = 2 });
+            static OutboxStoredMessage Message() => new(OutboxMessageIds.New(), 1, new byte[] { 1 }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None);
+
+            var one = await fixedKey.PublishAsync(Message());
+            var several = await perType.PublishAsync(Message());
+            var results = new OutboxPublishResult[2];
+            await perType.PublishBatchAsync([Message(), Message()], results, maxInFlight: 2);
+
+            Assert.Equal((OutboxPublishStatus.Unavailable, false), (one.Status, one.DestinationMissing));
+            Assert.All(results.Append(several), result => Assert.Equal((OutboxPublishStatus.Unavailable, true), (result.Status, result.DestinationMissing)));
+            // The stored text names the routing key without a binding.
+            Assert.Contains($"routing key '{unbound}'", several.Error, StringComparison.Ordinal);
         }
         finally { await broker.DisposeAsync(); }
     }

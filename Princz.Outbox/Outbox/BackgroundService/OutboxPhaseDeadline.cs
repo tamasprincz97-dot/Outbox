@@ -11,9 +11,10 @@ namespace Princz.Outbox;
 /// </para>
 /// <para>
 /// A canceled token never goes back to live, so a source that fired is replaced, and its token stays canceled for whoever
-/// still holds it. A source that did not fire is reset. <see cref="CancellationTokenSource.TryReset"/> succeeds only when
-/// the timer has not fired and can no longer fire, and Stop removes the host-stop registration first (waiting for a
-/// callback that is running), so nothing of a stopped phase can cancel a later one.
+/// still holds it. A source that did not fire is reset. After <see cref="CancellationTokenSource.TryReset"/> returned true
+/// its timer can no longer fire, but it may have fired during that call, so Stop then checks the source as well. Stop
+/// removes the host-stop registration first (waiting for a callback that is running), so nothing of a stopped phase can
+/// cancel a later one.
 /// </para>
 /// <para>
 /// A reset source hands the next phase the same token. Whoever keeps a token after its call has returned therefore sees a
@@ -47,7 +48,9 @@ internal sealed class OutboxPhaseDeadline
     {
         _hostStop.Dispose();
         _hostStop = default;
-        if (_source.TryReset()) return;
+        // A limit that passes inside TryReset clears the source's timer, and TryReset takes a source without a timer for one
+        // that can be reset. The source is marked as canceled before its timer is cleared, so this check always sees it.
+        if (_source.TryReset() && !_source.IsCancellationRequested) return;
         _source.Dispose();
 #pragma warning disable ZA1102 // The field owns it: the source it replaces was disposed on the line above.
         _source = new CancellationTokenSource();

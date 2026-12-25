@@ -113,6 +113,10 @@ Outcomes:
   `Outage`. [KafkaOutboxPublisher.cs:IsFatal]
 - Timeouts, transport, replica and leader errors, an unknown topic and a denied topic give `Unavailable`. An error that
   the method does not list gives `Failed`. [KafkaOutboxPublisher.cs:Classify]
+- With `TopicForType` or `WireFormats` set, `UnknownTopicOrPart`, `Local_UnknownTopic`, `Local_UnknownPartition` and
+  `TopicAuthorizationFailed` give `Unavailable` with `DestinationMissing`, so the dispatcher can defer those rows instead
+  of letting them block other topics. With one topic they stay plain `Unavailable`. The isolated producer gets a
+  `TopicForType` only when the publisher has one, so it decides the same way. [KafkaOutboxPublisher.cs:_manyDestinations]
 - The broker checks a whole record batch, so one bad record must not dead-letter its neighbours. On the shared producer,
   `MsgSizeTooLarge`, `InvalidMsg` and `InvalidMsgSize` from a delivery report, and `Local_InvalidDifferentRecord`, give
   `Interrupted`. On the isolated producer the first three give `Rejected`.
