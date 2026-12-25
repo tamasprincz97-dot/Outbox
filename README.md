@@ -250,6 +250,8 @@ builder.Services.AddDbContextFactory<OrdersDbContext>((sp, options) => options.U
 builder.Services.AddOutboxServices<OrdersDbContext>(); // the store, for the dispatcher and the admin calls
 ```
 
+If your context takes only its options and keeps no state between uses, register it with `AddPooledDbContextFactory` instead: it reuses contexts, which saves about 42 KB of garbage per save ([conditions](docs/performance/options.md#pooled-ef-producer-context)). It registers no scoped context, so code that injects `OrdersDbContext` needs one from the factory, as in the [Orders sample](samples/Orders.Api/Program.cs).
+
 If an interceptor generates domain events, register it before `UseOutbox`. See the [EF Core save rules](docs/guide.md#ef-core-save-rules). With a retrying execution strategy such as `EnableRetryOnFailure()`, follow [Retrying with EF Core](docs/guide.md#retrying-with-ef-core).
 The [samples](samples/README.md) show both paths end to end.
 
@@ -267,6 +269,7 @@ Details: [Guarantees, ordering, tracing and correlation](docs/guide.md#guarantee
 
 ## Production checklist
 
+- **Concurrent saves.** Where your code decides how many business transactions run at the same time (an importer, a worker), allow several times the number that the rate needs: events per second ÷ events per transaction × seconds per transaction. At 3,000 events/s, 5 events and 4.9 ms that is 3. In five one-minute runs on one disk, 4 and 8 concurrent savers kept the p99 from request to commit under 100 ms once each, and 16 did four times ([how many saves at once](docs/guide.md#how-many-saves-at-once)).
 - **Connections.** Size the dispatch pool for `ConcurrentBatches` + 1 connections (the extra one is the retry lane's), ideally on a separate `dispatchDataSource`.
 - **Timeouts.** Keep PostgreSQL's `idle_in_transaction_session_timeout` above `PublishBatchTimeout` (30 s) plus the 30 s save. Otherwise the server ends the batch's transaction and its messages are published again.
 - **Hosts that vanish.** When a host or its network disappears without closing its connections, PostgreSQL keeps that session's transaction and row locks until TCP keepalive notices, after more than two hours with the usual Linux defaults. Set `tcp_keepalives_idle = 15`, `tcp_keepalives_interval = 5` and `tcp_keepalives_count = 3` on the server, or with `ALTER ROLE <role> SET ...` for the dispatch, producer and inbox roles: the rows are free again after about 30 s. Behind PgBouncer, set its own `tcp_keepidle`, `tcp_keepintvl` and `tcp_keepcnt` as well.
@@ -293,6 +296,7 @@ The defaults target messages of about 4-8 KB: a domain event that a MassTransit 
 | [Async dispatch commits](#async-dispatch-commits) | off | Consumers are idempotent and dispatch commits are the bottleneck |
 | [`CommitWithInsert`](#commitwithinsert) | off | Single-message saves over a network, with idempotent retries |
 | [`UseCommitWithInsert()`](#ef-core-usecommitwithinsert) (EF Core) | off | Insert-only `SaveChanges` without a transaction, with idempotent retries |
+| [Pooled EF contexts](docs/performance/options.md#pooled-ef-inbox-context) (`AddPooledDbContextFactory`) | off | Your context takes only its options and keeps no state between uses: about 42 KB less garbage per save, and 42-45 KB less per consumed message without groups |
 | [`ClaimWithSave`](#claimwithsave) | off | A backlog drains against a database 1.5 ms or more away |
 | [`PublishParallelism` and `ConcurrentBatches`](#publishparallelism-and-concurrentbatches) | 16 and 1 | The broker's confirm latency or a backlog is the limit, and consumers tolerate more duplicates |
 
