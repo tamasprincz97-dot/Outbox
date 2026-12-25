@@ -31,8 +31,8 @@ namespace Princz.Outbox.Transport.RabbitMqAmqp10;
 /// </para>
 /// <para>
 /// Outcomes: accepted is <see cref="OutboxPublishStatus.Published"/>. Released (no binding) and a queue that reports itself
-/// unavailable are <see cref="OutboxPublishStatus.Unavailable"/>, which the dispatcher charges only when another message of
-/// the batch was published or the message already waits for a retry. A full queue (overflow reject-publish) is <see cref="OutboxPublishStatus.Failed"/> and names the
+/// unavailable are <see cref="OutboxPublishStatus.Unavailable"/>, which the dispatcher charges as that status describes. A
+/// full queue (overflow reject-publish) is <see cref="OutboxPublishStatus.Failed"/> and names the
 /// queue. Anything while the connection or the link is not open is an <see cref="OutboxPublishStatus.Outage"/>, except the
 /// broker's answer that the message is over its size limit (see below). When the connection goes down the publisher closes
 /// its links; the client recovers the connection, the next send on each link

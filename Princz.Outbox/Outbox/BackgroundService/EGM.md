@@ -118,17 +118,39 @@ Public types are `OutboxServiceCollectionExtensions`, `OutboxDispatcher`, `Outbo
   otherwise it is dead-lettered, so the last interval is never waited. [OutboxDispatcher.cs:RetryAfter]
 - A `Rejected` result dead-letters at once. For `Failed`, a publisher's `RetryAfter` hint of zero or more replaces the
   delay but does not add an attempt. [OutboxDispatcher.cs:Rejected]
-- `Unavailable` spends a retry in the due lane, and in a fresh batch in which another message was published. In a fresh
-  batch that published nothing it is treated as an outage, and the `Unavailable` messages are released without a charge.
-  `Failed` messages are charged in every batch. [OutboxDispatcher.cs:brokerReachable]
+- `Unavailable` spends a retry in a batch in which another message was published, and in the due lane unless this
+  dispatcher's fresh lane is in an outage. In a fresh batch that published nothing it is treated as an outage, and the
+  `Unavailable` messages are released without a charge. `Failed` messages are charged in every batch.
+  [OutboxDispatcher.cs:brokerReachable]
+- The fresh lane is in an outage from a fresh batch that released a message as `Unavailable` (without
+  `DestinationMissing`) or `Outage` until a batch of either lane that started to publish after the last such fresh batch
+  has published, a fresh batch charged through `ChargeUnavailableAfter`, or `PublishBatchTimeout` + 30 seconds without
+  another such fresh batch. A batch that started earlier does not end it: its success can be older than the outage. A
+  fresh batch with only unknown types, missing destinations, held-back sends or failures leaves the mark as it is.
+  [OutboxDispatcher.cs:FreshLaneInOutage]
+- Limits of that exemption. The mark belongs to one dispatcher, so one process: an instance whose fresh lane reads
+  nothing, also because another instance holds the fresh rows, charges its due rows during an outage, and with several
+  instances and few fresh rows a publisher that reports an outage only through timeouts is protected only in part. A due
+  batch that ends before the first fresh batch of the outage is charged, and so is one that ends after the first publish
+  of the recovery, or after a batch that started after the marking fresh batch but published a message just before the
+  broker went down. A fresh lane that stalls on its own unavailable rows on a working broker also keeps the due lane
+  from charging rows that fail the same way, so they stay first in the due lane and hold back the rows behind them, for
+  as long as no batch that started after the stalled one publishes; `ChargeUnavailableAfter` ends this for both lanes.
+  [OutboxDispatcher.cs:brokerReachable]
+- A batch that released a message as an outage logs one warning with the reason, the message id and the type id when
+  the reason differs from the one logged last; a batch that published clears it, so the next outage logs again. A
+  dead-lettered message logs one error with its id, type id, attempts and error after its batch's save succeeded, beside
+  the error line of a `Rejected` or `Failed` result. [OutboxDispatcher.cs:ReportOutage] [OutboxDispatcher.cs:LogDeadLetters]
 - With `ChargeUnavailableAfter` set, the `Unavailable` messages of fresh batches are charged once such batches have
   published nothing for that long. A successful fresh publish or an `Outage` result resets the clock.
   [OutboxDispatcher.cs:FreshOutageExpired]
 - `Outage` never spends a retry. Messages that were never sent, that were cut short by a host stop, or whose type is
   unknown are released (or, for an unknown type, deferred as below) without a charge too. [OutboxDispatcher.cs:Classify]
 - `Unavailable` with `DestinationMissing` (state `NoDestination`) is charged by the rules of `Unavailable` in the fresh
-  lane, `ChargeUnavailableAfter` included. In the due lane, `Unavailable` and `NoDestination` are charged only when the
-  row's `RetryCount` is above zero; a row with `RetryCount` 0 there was only ever deferred and is deferred again.
+  lane, `ChargeUnavailableAfter` included. In the due lane, `NoDestination` is charged when the row's `RetryCount` is
+  above zero, also while the fresh lane is in an outage. `Unavailable` is charged there under the same condition, but
+  only outside an outage of the fresh lane; during one the row is released. A row with `RetryCount` 0 there was only
+  ever deferred, and is deferred again where one with a count would be charged.
   [OutboxDispatcher.cs:NoDestination]
 - Rows of an unknown type and uncharged `NoDestination` rows are deferred when they are at least half of `BatchSize` in a
   fresh read of `BatchSize` rows and either a `NoDestination` row is among them or a row of an unknown type that a full
@@ -145,7 +167,7 @@ Public types are `OutboxServiceCollectionExtensions`, `OutboxDispatcher`, `Outbo
 - An `Interrupted` message is republished alone in the same batch. If it is interrupted again, the failure is charged to
   it. When a lone republish finds the broker unavailable or the publish limit passes, the remaining interrupted messages
   are not republished and are released without a charge. [OutboxDispatcher.cs:PublishAloneAsync]
-- The outage pause is 1, 2, 4, 8, 16 and then 30 seconds, and the pause after worker errors grows by 2 seconds up to 30.
+- The outage pause is 1, 2, 4 and then 5 seconds, and the pause after worker errors grows by 2 seconds up to 30.
   Both lanes use the same delays. Only a batch without an error ends an outage count.
   [OutboxBackgroundService.cs:GetPublisherOutageDelay] [OutboxBackgroundService.cs:GetErrorDelay]
 - `OutboxDispatchState.OutageSince` ends with a drain that acknowledges a message, or with a drain that reads nothing
@@ -210,8 +232,10 @@ Public types are `OutboxServiceCollectionExtensions`, `OutboxDispatcher`, `Outbo
   publisher error reaches the worker as a dispatch error, not as individual publish failures.
   [OutboxBackgroundService.cs:OutboxLogger] [OutboxRetryService.cs:OutboxLogger]
 - The dispatcher logs individual publish exceptions except for cancellation at the deadline or host stop. It logs
-  `Failed` and `Rejected` reports and each unknown type id once per process, but not individual `Unavailable` or
-  `Outage` results. [OutboxDispatcher.cs:Threw] [OutboxDispatcher.cs:LogPublishReported]
+  `Failed` and `Rejected` reports and each unknown type id once per process. It does not log each `Unavailable` or
+  `Outage` result, only one warning per outage reason and one error per dead-lettered message.
+  [OutboxDispatcher.cs:Threw] [OutboxDispatcher.cs:LogPublishReported] [OutboxDispatcher.cs:ReportOutage]
+  [OutboxDispatcher.cs:LogDeadLetters]
 - Shared arrays come from `ArrayPool`. Arrays that hold error text are cleared before they go back.
   [OutboxDispatcher.cs:ArrayPool]
 - Type ids already logged as unknown stay in a static dictionary for the life of the process, each with its boxed tag

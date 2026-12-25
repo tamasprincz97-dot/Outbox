@@ -51,7 +51,8 @@ The rules below are documented obligations unless they say that the code enforce
 - `Rejected` dead-letters the message at once, whatever attempts remain. Use it only for a permanent rejection of that
   message. [IOutboxPublisher.cs:Rejected]
 - `Unavailable` is charged like `Failed` when another message of the same batch was published, or when the message is a
-  due retry. Otherwise it counts as an outage and the message spends no retry; `Failed` messages of the same batch are
+  due retry and the dispatcher's own fresh lane is not in an outage. Otherwise it counts as an outage and the message
+  spends no retry; `Failed` messages of the same batch are
   still charged. `OutboxOptions.ChargeUnavailableAfter` can put a time limit on that exemption.
   [IOutboxPublisher.cs:Unavailable]
 - With `DestinationMissing`, an uncharged `Unavailable` row is treated like an `UnknownType` row: deferred when such rows
@@ -60,6 +61,9 @@ The rules below are documented obligations unless they say that the code enforce
   and must stay a plain `Unavailable` or an `Outage`. [IOutboxPublisher.cs:DestinationMissing]
 - `Outage` means a broker-wide outage that does not depend on the message. It is never charged, and dispatch pauses.
   [IOutboxPublisher.cs:Outage]
+- The text of an `Unavailable` or `Outage` result that is not charged is logged once per reason, so it must hold no
+  secret and no value that changes from message to message or batch to batch; such a value repeats the warning for each
+  batch. The text of a missing destination may name the destination. [IOutboxPublisher.cs:OutboxPublishResult]
 - Once the host is stopping, an `Unavailable` or `Outage` result and an `OperationCanceledException` release the message
   without a retry and do not count as an outage. `Failed` and `Rejected` are still recorded.
   [Princz.Outbox/Outbox/BackgroundService/OutboxDispatcher.cs:abandonToken]

@@ -43,6 +43,20 @@ public sealed class OutboxDispatcher(
     // TimeProvider timestamp of the first fresh batch of the current outage that found the broker unavailable and published
     // nothing; 0 when there is none. Shared by concurrent fresh batches. Used only with OutboxOptions.ChargeUnavailableAfter.
     private long _freshOutageSince;
+    // Numbers the batches in the order they start to publish.
+    private long _lastBatch;
+    // The highest number of a batch of either lane that published a message.
+    private long _lastPublished;
+    // The last fresh batch that met an outage; null when there is none, or once a fresh batch was charged through
+    // ChargeUnavailableAfter. While it is recent and no batch that started to publish after it has published, the due lane
+    // spends no retry on Unavailable (FreshLaneInOutage). One reference, so its time and number are always read together.
+    private FreshOutage? _freshOutage;
+    // At: the TimeProvider timestamp when it was set. Batch: the highest number of the batches that set it.
+    private sealed record FreshOutage(long At, long Batch);
+    // The reason of the outage last logged, so a long outage logs it once; null once a batch published something.
+    private string? _outageReason;
+    // How long a fresh outage mark stays recent beyond PublishBatchTimeout: the worker's longest pause, after an error.
+    private static readonly TimeSpan FreshOutageMarkAge = TimeSpan.FromSeconds(30);
     // The highest id of a row of an unknown type that a full fresh read released; null before the first. The fresh lane reads
     // in id order, so a later full read with an unknown row at or below it brings back rows that no other process took
     // meanwhile. Boxed, so it is read and replaced atomically; it is replaced only when such a read releases its rows.
@@ -138,6 +152,7 @@ public sealed class OutboxDispatcher(
             if (count >= _options.BatchSize) fullRead?.OnFullRead();
             // publishToken fires on the deadline or a host stop; ct alone tells them apart (a stop releases, a deadline fails).
             var publishToken = deadline.Start(_options.PublishBatchTimeout, ct);
+            var batchNumber = Interlocked.Increment(ref _lastBatch);
             RecordBatchPhase("outbox.publish.started");
             if (count == 1 || _options.PublishParallelism == 1)
             {
@@ -167,22 +182,30 @@ public sealed class OutboxDispatcher(
 
             var successful = 0;
             var deadLettered = 0;
-            // A success proves the broker is reachable, so timeouts and unavailability in the same
-            // batch belong to their messages. Without one, this is an outage and spends no retries. As many individually
-            // hanging messages as the publish parallelism look the same and would stall the fresh lane on its head rows for good,
-            // so OutboxOptions.ChargeUnavailableAfter can put a time limit on such an outage (FreshOutageExpired).
+            // A success proves the broker is reachable, so timeouts and unavailability in the same batch belong to their
+            // messages. Without one, a fresh batch is an outage and spends no retries. As many individually hanging messages as
+            // the publish parallelism look the same and would stall the fresh lane on its head rows for good, so
+            // OutboxOptions.ChargeUnavailableAfter can put a time limit on such an outage (FreshOutageExpired).
             // The due lane reads rows that failed or were deferred before, so a batch of them may have no success to prove the
-            // broker reachable. There only an outage independent of the message is an outage; otherwise a row that keeps failing
-            // as unavailable would never spend a retry and, keeping its next_retry_at, would stay first and block the lane. A
-            // due row that was only ever deferred (retry_count 0) is deferred again instead: charged once for a publish timeout,
-            // it would from then on be charged for every missing destination too.
-            // A missing destination is charged by the same rules; uncharged, it is released or deferred below.
-            // ponytail: a broker stall that the publisher reports only through publish timeouts spends one retry per due row;
-            // share recent success evidence across lanes if that matters.
+            // broker reachable. There an Unavailable is charged unless this process's fresh lane is in an outage
+            // (FreshLaneInOutage): a long outage would otherwise spend the retries of healthy messages and dead-letter them.
+            // Otherwise a row that keeps failing as unavailable on a working broker spends its retries; uncharged, keeping its
+            // next_retry_at, it would stay first and block the lane. That still happens while the fresh lane stalls on rows that
+            // fail the same way and no batch that started after the stalled one publishes, since its mark cannot tell them from
+            // an outage; ChargeUnavailableAfter ends it for both lanes.
+            // Outside an outage, a due row that was only ever deferred (retry_count 0) is deferred again instead: charged once
+            // for a publish timeout, it would from then on be charged for every missing destination too.
+            // A missing destination usually comes from a broker that answers, so it neither starts nor needs a fresh outage:
+            // the due lane charges it whatever the mark says, and uncharged it is released or deferred below. An outage that
+            // the transport reports this way therefore does not spare the due lane.
+            // ponytail: the evidence is this process's own fresh lane, so an instance whose fresh lane reads nothing (or only
+            // rows another instance holds) charges its due rows during an outage, and so does a due batch that ends before the
+            // outage's first fresh batch; share outage evidence across instances, or defer uncharged due rows, if that matters.
             var published = false;
             for (var i = 0; i < count && !published; i++)
                 published = outcomes[i].State == PublishState.Published;
-            var brokerReachable = lane == OutboxReadLane.Due || published;
+            var brokerReachable = published || (lane == OutboxReadLane.Due && !FreshLaneInOutage());
+            if (published) RaiseLastPublished(batchNumber);
             if (lane == OutboxReadLane.Fresh)
             {
                 // Only a publish ends the outage. An expired clock charges this batch and stays expired, so the batches
@@ -191,7 +214,9 @@ public sealed class OutboxDispatcher(
                 else if (_options.ChargeUnavailableAfter is { } outageLimit)
                     brokerReachable = FreshOutageExpired(outcomes.AsSpan(0, count), outageLimit);
             }
-            var publisherUnavailable = false;
+            // The first outcome released as an outage, which the log names: a broker-wide one before a missing destination.
+            var firstOutage = -1;
+            var brokerOutage = false;
             var releasedUnknownTypes = 0;
             var deferred = 0;
             long deferredAt = 0;
@@ -247,8 +272,8 @@ public sealed class OutboxDispatcher(
                     case PublishState.Rejected:
                     // A due row with a count failed before, so it is charged. One without was only ever deferred and is
                     // deferred again below, whatever else its batch published.
-                    case PublishState.Unavailable or PublishState.NoDestination
-                        when lane == OutboxReadLane.Due ? batch[i].RetryCount > 0 : brokerReachable:
+                    case PublishState.Unavailable when brokerReachable && (lane == OutboxReadLane.Fresh || batch[i].RetryCount > 0):
+                    case PublishState.NoDestination when lane == OutboxReadLane.Due ? batch[i].RetryCount > 0 : brokerReachable:
                     {
                         var message = batch[i];
                         // A rejection dead-letters now; a publisher's hint replaces the configured delay but adds no attempt.
@@ -261,14 +286,15 @@ public sealed class OutboxDispatcher(
                         if (retryAfter is null) deadLettered++;
                         break;
                     }
-                    case PublishState.Unavailable when lane == OutboxReadLane.Fresh:
+                    case PublishState.Unavailable when !brokerReachable:
                     case PublishState.Outage:
-                        publisherUnavailable = true;
+                        if (!brokerOutage) firstOutage = i;
+                        brokerOutage = true;
                         break;
                     // Not charged: during a rolling deploy another version may know the type, and a destination may be
                     // created, so the row is released or deferred instead of being dead-lettered by a process that cannot
                     // send it. In the due lane it is always deferred: released, it would keep its next_retry_at, stay first
-                    // and block that lane. A due Unavailable gets here only for a row that was never charged.
+                    // and block that lane. An Unavailable gets here only for a due row that was never charged.
                     case PublishState.Unavailable:
                     case PublishState.NoDestination:
                     case PublishState.UnknownType:
@@ -276,7 +302,7 @@ public sealed class OutboxDispatcher(
                         // In the fresh lane a destination reported missing while nothing proved the broker reachable may
                         // still be an outage: the drain ends and the worker pauses as for Unavailable, so at most
                         // ConcurrentBatches batches are deferred per pause.
-                        if (lane == OutboxReadLane.Fresh && publishOutcome.State == PublishState.NoDestination) publisherUnavailable = true;
+                        if (lane == OutboxReadLane.Fresh && publishOutcome.State == PublishState.NoDestination && firstOutage < 0) firstOutage = i;
                         if (lane == OutboxReadLane.Due || deferFresh)
                         {
                             var message = batch[i];
@@ -312,7 +338,28 @@ public sealed class OutboxDispatcher(
                     noted = seen;
                 }
             }
-            if (publisherUnavailable) OutboxInstrumentation.PublisherOutages.Add(1);
+            if (lane == OutboxReadLane.Fresh)
+            {
+                // Only evidence about the broker moves the mark. A batch of unknown types, missing destinations, held-back
+                // sends or failures says nothing about an outage, so it leaves the mark to age out; a batch charged through
+                // ChargeUnavailableAfter ends it. A batch that published leaves it too: FreshLaneInOutage compares their numbers.
+                if (brokerOutage)
+                {
+                    // ponytail: two batches that mark at once can keep the lower number, so a batch that started between
+                    // them can end the mark; that costs at most one attempt. A compare-exchange loop if it ever matters.
+                    var mark = Volatile.Read(ref _freshOutage);
+                    Volatile.Write(ref _freshOutage, new FreshOutage(_timeProvider.GetTimestamp(), Math.Max(batchNumber, mark?.Batch ?? 0)));
+                }
+                else if (brokerReachable && !published && Volatile.Read(ref _freshOutage) is not null) Volatile.Write(ref _freshOutage, null);
+            }
+            if (published && Volatile.Read(ref _outageReason) is not null) Volatile.Write(ref _outageReason, null);
+            var publisherUnavailable = firstOutage >= 0;
+            if (publisherUnavailable)
+            {
+                OutboxInstrumentation.PublisherOutages.Add(1);
+                // ! Unavailable, missing-destination and Outage results always carry text (ErrorOf, Threw).
+                ReportOutage(batch[firstOutage], outcomes[firstOutage].Error!);
+            }
             OutboxInstrumentation.MessagesPublished.Add(successful);
 
             // Every publish has returned, so the publish limit ends here and the same source serves the save.
@@ -357,6 +404,8 @@ public sealed class OutboxDispatcher(
                 OutboxInstrumentation.OutboxSaveDuration.Record(Stopwatch.GetElapsedTime(publishEnded, saveEnded).TotalMilliseconds);
             }
             saved = true;
+            // Only now is a dead letter certain: a save that fails rolls the batch back.
+            if (deadLettered > 0) LogDeadLetters(batch, failures.AsSpan(0, failedCount));
             RecordAgeAtPublish(successes.AsSpan(0, successful));
             // A store's Retried counts every failure it recorded, the dead-lettered and deferred ones too; the counter counts
             // only the rows that wait for another attempt after a charged failure. Clamped, so a custom store that already left
@@ -418,6 +467,58 @@ public sealed class OutboxDispatcher(
         var now = _timeProvider.GetTimestamp();
         var since = Interlocked.CompareExchange(ref _freshOutageSince, now, 0);
         return since != 0 && _timeProvider.GetElapsedTime(since, now) >= limit;
+    }
+
+    /// <summary>
+    /// Whether the last fresh batch of this process that met an outage did so at most
+    /// <see cref="OutboxOptions.PublishBatchTimeout"/> plus the worker's longest pause ago, no batch that started to publish
+    /// after it has published, and no fresh batch has been charged through
+    /// <see cref="OutboxOptions.ChargeUnavailableAfter"/> since. A batch that started earlier does not count, because its success can
+    /// be older than the outage. The fresh lane reads again within that time while an outage lasts, so an older mark means the
+    /// lane has stopped meeting it.
+    /// </summary>
+    private bool FreshLaneInOutage()
+    {
+        // Equal when that batch itself also published a message: its outage still counts.
+        return Volatile.Read(ref _freshOutage) is { } outage && outage.Batch >= Volatile.Read(ref _lastPublished)
+            && _timeProvider.GetElapsedTime(outage.At) < _options.PublishBatchTimeout + FreshOutageMarkAge;
+    }
+
+    // Concurrent batches end in any order, so a lower number never replaces a higher one.
+    private void RaiseLastPublished(long batchNumber)
+    {
+        var seen = Volatile.Read(ref _lastPublished);
+        while (batchNumber > seen)
+        {
+            var prior = Interlocked.CompareExchange(ref _lastPublished, batchNumber, seen);
+            if (prior == seen) return;
+            seen = prior;
+        }
+    }
+
+    /// <summary>
+    /// Logs why dispatch stopped, naming the first message released as an outage, when the reason differs from the one
+    /// logged last, so a long outage with one reason logs once.
+    /// </summary>
+    private void ReportOutage(in OutboxStoredMessage message, string reason)
+    {
+        if (!string.Equals(Interlocked.Exchange(ref _outageReason, reason), reason, StringComparison.Ordinal))
+            OutboxLogger.LogDispatchOutage(logger, reason, message.Id, message.TypeId);
+    }
+
+    /// <summary>
+    /// One error line per dead-lettered message of a saved batch. The failures were recorded in batch order, so one pass over
+    /// the batch finds each one's row.
+    /// </summary>
+    private void LogDeadLetters(IReadOnlyList<OutboxStoredMessage> batch, ReadOnlySpan<OutboxRetry> failures)
+    {
+        var at = 0;
+        foreach (ref readonly var failure in failures)
+        {
+            while (batch[at].Id != failure.Id) at++;
+            if (failure.RetryAfter is null)
+                OutboxLogger.LogDeadLettered(logger, failure.Id, batch[at].TypeId, failure.RetryCount + 1, failure.Error);
+        }
     }
 
     /// <summary>
@@ -851,9 +952,10 @@ public sealed class OutboxDispatcher(
             case OutboxPublishStatus.Outage when abandonToken.IsCancellationRequested:
             case OutboxPublishStatus.Unavailable when abandonToken.IsCancellationRequested:
                 return new PublishResult(alone ? PublishState.Interrupted : PublishState.Unfinished, null);
-            // Released without spending a retry, so this text is never stored.
+            // Released without spending a retry, so this text is never stored; the log line that says why dispatch stopped
+            // shows it.
             case OutboxPublishStatus.Outage:
-                return new PublishResult(PublishState.Outage, null);
+                return new PublishResult(PublishState.Outage, ErrorOf(result));
             case OutboxPublishStatus.Unavailable:
                 return new PublishResult(result.DestinationMissing ? PublishState.NoDestination : PublishState.Unavailable, ErrorOf(result));
             case OutboxPublishStatus.Rejected:
@@ -881,6 +983,7 @@ public sealed class OutboxDispatcher(
         OutboxPublishStatus.Failed => "The publisher reported Failed.",
         OutboxPublishStatus.Rejected => "The publisher reported Rejected.",
         OutboxPublishStatus.Unavailable => "The publisher reported Unavailable.",
+        OutboxPublishStatus.Outage => "The publisher reported Outage.",
         OutboxPublishStatus.Interrupted => "The publisher reported Interrupted.",
         _ => $"The publisher reported {result.Status}.",
     };

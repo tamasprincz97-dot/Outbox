@@ -10,7 +10,7 @@ Everything here is optional. The library never calls an extension, and the queri
 - `outbox.dead_letters` (gauge): dead-lettered rows still stored, refreshed by the same query as the oldest-pending age (an index-only count over the dead-letter index). No sample is emitted before the worker has a count, after a failed refresh, or when the store does not count dead letters. Alert separately on absent samples if your deployment expects this count.
 - `outbox.messages_enqueued` and `outbox.messages_published` (counters): inflow and outflow. A gap that keeps widening means dispatch is falling behind.
 - `outbox.messages_retried` (counter): messages scheduled for another attempt after a failed publish. A failure that dead-letters its message is not counted here, only in `outbox.messages_failed_permanently`, and a deferred row only in `outbox.messages_deferred`. A steady rate means some messages keep failing; they end in `outbox.dead_letters` when their attempts run out.
-- `outbox.publisher_outages` (counter): dispatch attempts that found the broker unavailable and spent no retry. While it rises the broker is unreachable, or fresh rows find their destination missing (see [Rows that cannot be sent](#rows-that-cannot-be-sent)), and dispatch waits up to 30 seconds between attempts.
+- `outbox.publisher_outages` (counter): dispatch attempts that found the broker unavailable and spent no retry. While it rises the broker is unreachable, or fresh rows find their destination missing (see [Rows that cannot be sent](#rows-that-cannot-be-sent)), and dispatch waits up to 5 seconds between attempts.
 - `outbox.publish_duration` (histogram, milliseconds): the time one batch spent publishing, including messages it had to publish again alone.
 - `outbox.message_age_at_publish` (histogram, seconds): from enqueue (the time in the id) to the saved completion, per message. It includes the producer's clock offset, at most `MaxIdClockSkew`.
 - `inbox.messages_processed` (counter): the new messages of each inbox attempt that started its handler, failed attempts included: one per delivery, the new ids of a group. Divided by the count of `inbox.handler_duration`, which records one value per such attempt, it gives the mean group size. Duplicates are counted in `inbox.duplicates_detected` instead.
@@ -22,7 +22,7 @@ Everything here is optional. The library never calls an extension, and the queri
 - Tracing, new in 0.2.0: the `outbox.dispatch` span has the tag `outbox.claim.mode` (`read`, or `save_and_read` when the claim came with the previous batch's save under `ClaimWithSave`) and four events: `outbox.claim.started`, `outbox.claim.completed`, `outbox.publish.started` and `outbox.publisher.completed`. Each worker wake is also one short `outbox.worker.wake` span, idle polls included, so an idle worker records one every `PollInterval`. To drop these spans, give your sampler a rule that returns `Drop` for this name (OpenTelemetry), or return `ActivitySamplingResult.None` for it in your `ActivityListener`.
 - `outbox.partition.headroom` (gauge, seconds; partitioned tables only, reported by processes that maintain partitions): time until inserts run past the newest partition. Alert when it falls below one partition Interval; inserts fail with 23514 when it reaches 0. The startup check and cleanup also log it (Critical / Error).
 - Health checks: `Princz.Outbox.Diagnostics.HealthChecks` turns the oldest pending age, the fresh lane's broker outage and the time since the last fresh batch into `outbox-backlog`, `outbox-broker` and `outbox-worker` (liveness) checks, read from `OutboxDispatchState` without a query ([guide](guide.md#health-checks)).
-- Logs for broker outages, recoveries, failed drains and cleanup runs (with partitions created and dropped). A failed publish logs the full exception; the row's `error` keeps only `"{type}: {message}"`, at most 2048 characters.
+- Logs for broker outages, recoveries, failed drains and cleanup runs (with partitions created and dropped). An outage logs one warning per reason, with the publisher's text and the first message it released ("Outbox dispatch stopped at an outage: ..."), and again when the reason changes or after a publish. When the publish ended at `PublishBatchTimeout`, the reason is only the cancellation's type and message (for example `System.OperationCanceledException: The operation was canceled.`), which is always the case with MassTransit while its broker is down. A dead-lettered message logs one error with its id, type id, attempts and error, after its batch is saved. A failed publish logs the full exception; the row's `error` keeps only `"{type}: {message}"`, at most 2048 characters.
 
 Which metric shows which limit:
 
@@ -170,10 +170,13 @@ The rule, in one place:
   `ChargeUnavailableAfter` has passed: the broker answers, so the row moves to the retry lane and is dead-lettered at the
   retry limit like any failing row, while the destination is still missing. Otherwise it is not charged, and the batch
   counts as an outage: `outbox.publisher_outages` rises, the worker logs that the broker is unavailable, the
-  `outbox-broker` health check reports the outage, and the worker pauses before the next read.
+  `outbox-broker` health check reports the outage, and the worker pauses before the next read. A fresh batch whose only
+  uncharged results are missing destinations does not spare the retry lane, though: for that rule the fresh lane is in an
+  outage only after an `Unavailable` that names no missing destination, or an `Outage`.
 - On the retry lane, a missing destination or a plain `Unavailable` (a publish timeout, say) is charged only when the row's
   `retry_count` is above zero. A row with `retry_count = 0` there was only ever deferred, and is deferred again. A
-  deferred row is charged for a `Failed` or `Rejected` result like any other.
+  deferred row is charged for a `Failed` or `Rejected` result like any other. While the fresh lane of the process is in an
+  outage, a plain `Unavailable` is neither charged nor deferred: the row is released and the lane pauses.
 
 Rows that are not charged are released, and read again with a later batch, or deferred. They are deferred when they fill
 at least half of a full read, and always on the retry lane. A full read is one that returns `BatchSize` rows, and rows of

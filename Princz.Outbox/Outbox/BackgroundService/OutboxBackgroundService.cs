@@ -149,12 +149,16 @@ internal sealed class OutboxBackgroundService(
 
     private const int ErrorDelayStepSeconds = 2;
     private const int MaxDelaySeconds = 30;
-    // 1 << 4 is the last doubled delay (16 s).
-    private const int OutageDelayDoublings = 5;
+    // 1 << 2 is the last doubled delay (4 s).
+    private const int DoubledOutageDelays = 3;
+    private const int MaxOutageDelaySeconds = 5;
 
-    /// <summary>1, 2, 4, 8, 16, then 30 seconds.</summary>
+    /// <summary>
+    /// 1, 2, 4, then 5 seconds. After each pause one batch reads the same rows again, which costs little, so a longer pause
+    /// would only delay the first batch after the broker is back.
+    /// </summary>
     internal static TimeSpan GetPublisherOutageDelay(int consecutiveOutages) =>
-        TimeSpan.FromSeconds(consecutiveOutages > OutageDelayDoublings ? MaxDelaySeconds : 1 << (consecutiveOutages - 1));
+        TimeSpan.FromSeconds(consecutiveOutages > DoubledOutageDelays ? MaxOutageDelaySeconds : 1 << (consecutiveOutages - 1));
 
     private async Task PollAsync(CancellationToken ct)
     {
