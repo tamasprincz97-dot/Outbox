@@ -438,7 +438,7 @@ public sealed class RabbitMqPublisherFastPathTests
     }
 
     /// <summary>Hands out the same batch on every read, so the store itself allocates nothing.</summary>
-    private sealed class ReusableStore(int count, Func<int, OutboxStoredMessage>? make = null) : IOutboxStore, IOutboxReadBatch
+    internal sealed class ReusableStore(int count, Func<int, OutboxStoredMessage>? make = null) : IOutboxStore, IOutboxReadBatch
     {
         private readonly OutboxStoredMessage[] _messages = Enumerable.Range(0, count).Select(i => make?.Invoke(i) ?? Message((byte)i)).ToArray();
         public IReadOnlyList<OutboxStoredMessage> Messages => _messages;
@@ -452,16 +452,20 @@ public sealed class RabbitMqPublisherFastPathTests
         public ValueTask<OutboxBacklog> GetBacklogAsync(CancellationToken ct = default) => throw new NotSupportedException();
     }
 
-    /// <summary>A connection that is always open and creates a <see cref="ConfirmingChannel"/> per channel asked for.</summary>
-    private sealed class FakeConnection : IDisposable
+    /// <summary>
+    /// A connection that is always open and creates a <see cref="ConfirmingChannel"/> per channel asked for, or throws where
+    /// <c>failChannels</c> says so. It counts its disposals.
+    /// </summary>
+    internal sealed class FakeConnection : IDisposable
     {
         private readonly List<ConfirmingChannel> _channels = [];
 
-        internal FakeConnection(int capacity, Func<ulong, bool>? nack = null)
+        internal FakeConnection(int capacity, Func<ulong, bool>? nack = null, bool failChannels = false)
         {
             Proxy = DispatchProxy.Create<IConnection, ConnectionProxy>();
             ((ConnectionProxy)(object)Proxy).CreateChannel = () =>
             {
+                if (failChannels) throw new InvalidOperationException("The fake connection opens no channel.");
                 var channel = new ConfirmingChannel(capacity, nack);
                 lock (_channels) _channels.Add(channel);
                 return channel;
@@ -469,6 +473,8 @@ public sealed class RabbitMqPublisherFastPathTests
         }
 
         internal IConnection Proxy { get; }
+
+        internal int Disposed => ((ConnectionProxy)(object)Proxy).Disposed;
 
         internal IReadOnlyList<ConfirmingChannel> Channels
         {
@@ -484,6 +490,9 @@ public sealed class RabbitMqPublisherFastPathTests
     public class ConnectionProxy : DispatchProxy
     {
         internal Func<IChannel> CreateChannel = null!;
+        internal int Disposed;
+        /// <summary>Runs when the connection is disposed, before the count goes up.</summary>
+        internal Action? Disposing;
 
         /// <summary>The event handlers subscribed now, by event name; a test raises them as the client would.</summary>
         internal readonly Dictionary<string, List<Delegate>> Handlers = [];
@@ -494,6 +503,7 @@ public sealed class RabbitMqPublisherFastPathTests
             {
                 case nameof(IConnection.CreateChannelAsync): return Task.FromResult(CreateChannel());
                 case "get_" + nameof(IConnection.IsOpen): return true;
+                case nameof(IAsyncDisposable.DisposeAsync): return Dispose();
             }
             if (!method.IsSpecialName) throw new NotSupportedException(method.Name);
             lock (Handlers)
@@ -524,6 +534,13 @@ public sealed class RabbitMqPublisherFastPathTests
             Delegate[] handlers;
             lock (Handlers) handlers = Handlers.TryGetValue(name, out var list) ? list.ToArray() : [];
             return Task.WhenAll(handlers.Select(each => ((AsyncEventHandler<T>)each)(this, args)));
+        }
+
+        private object Dispose()
+        {
+            Disposing?.Invoke();
+            Interlocked.Increment(ref Disposed);
+            return ValueTask.CompletedTask;
         }
     }
 
@@ -561,6 +578,9 @@ public sealed class RabbitMqPublisherFastPathTests
 
         /// <summary>While set, a send is taken and counted, but its publish completes only when this does.</summary>
         internal volatile TaskCompletionSource? HeldPublish;
+
+        /// <summary>While set, <see cref="DisposeAsync"/> throws after it has stopped the channel, as a timed-out close does.</summary>
+        internal volatile bool FailDisposal;
 
         internal long Published => Volatile.Read(ref _published);
 
@@ -646,7 +666,7 @@ public sealed class RabbitMqPublisherFastPathTests
         public ValueTask DisposeAsync()
         {
             Dispose();
-            return default;
+            return FailDisposal ? ValueTask.FromException(new TimeoutException("The channel close timed out.")) : default;
         }
 
         public ValueTask BasicPublishAsync<TProperties>(string exchange, string routingKey, bool mandatory, TProperties basicProperties,

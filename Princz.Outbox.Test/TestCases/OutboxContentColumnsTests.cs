@@ -420,7 +420,7 @@ public sealed class OutboxContentColumnsTests(TestDbInDockerFixture fixture) : T
     }
 
     /// <summary>Sums one long counter's measurements while it lives.</summary>
-    private sealed class MeasuredCounter : IDisposable
+    internal sealed class MeasuredCounter : IDisposable
     {
         private readonly MeterListener _listener = new();
         private long _total;

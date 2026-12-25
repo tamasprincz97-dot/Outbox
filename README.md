@@ -211,14 +211,28 @@ Give every event a new `OutboxMessageId` (`Guid.CreateVersion7()`). That id is t
 
 ```csharp
 await using var dataSource = NpgsqlDataSource.Create(connectionString);
-// connection: an open RabbitMQ.Client IConnection
-var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new RabbitMqOutboxPublisherOptions
+// Made here, so a missing or malformed address fails at startup instead of repeating as an outage.
+var rabbitFactory = new ConnectionFactory { Uri = new Uri(rabbitUri) };
+// No default publisher. This one connects on its first publish, so the host also starts while RabbitMQ is down.
+builder.Services.AddRabbitMqOutboxPublisher(async (_, ct) =>
 {
-    Exchange = "orders",
-    RoutingKey = "order.placed",
+    var connection = await rabbitFactory.CreateConnectionAsync(ct);
+    try
+    {
+        await using var channel = await connection.CreateChannelAsync(cancellationToken: ct);
+        await channel.ExchangeDeclareAsync("orders", ExchangeType.Topic, durable: true, cancellationToken: ct); // your topology
+        return connection; // the publisher owns and disposes it
+    }
+    catch
+    {
+        await connection.DisposeAsync(); // the publisher never receives it, so nothing else closes it
+        throw;
+    }
+}, o =>
+{
+    o.Exchange = "orders";
+    o.RoutingKey = "order.placed";
 });
-
-builder.Services.AddSingleton<IOutboxPublisher>(_ => publisher); // no default publisher; a factory lets the container dispose it
 builder.Services.AddSystemTextJsonSerializer(new(JsonSerializerDefaults.Web)); // how payloads are stored; no default
 builder.Services.AddNpgsqlOutboxServices(dataSource);
 builder.Services.AddOutboxProcessorBackgroundService();     // only in the dispatching host
@@ -241,6 +255,8 @@ await insert.ExecuteNonQueryAsync(ct);
 unitOfWork.AddOutboxMessage(new OrderPlaced(Guid.CreateVersion7(), orderId));
 await unitOfWork.CommitAsync(ct); // both or neither
 ```
+
+When the transaction is opened elsewhere, for example by Dapper repositories or an inbox handler, the registered `NpgsqlOutboxWriter` inserts the events in it with `InsertAsync(connection, transaction, events, ct)`, and you commit; see [Events in your own transaction](docs/guide.md#events-in-your-own-transaction).
 
 With EF Core, derive your context from `OutboxDbContext` (or implement `IOutboxDbContext` and map the tables with `modelBuilder.AddOutboxEntities(layout)`). Register the writer and attach it to the context, then call `OutboxSaveChangesInterceptor.AddPendingMessage(db, message)` before `SaveChangesAsync`:
 
@@ -723,6 +739,8 @@ var formats = new OutboxWireFormats()
     .Wolverine<ShipmentRequested>(w => w.SendToQueue("shipments"));    // stored JSON, Wolverine's type name
 builder.Services.AddOutboxWireFormats(formats); // checks each type's serializer at start-up
 
+// connection: an open RabbitMQ.Client IConnection that you own. AddRabbitMqOutboxPublisher with o.WireFormats = formats
+// works too, as in the quick start.
 var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new RabbitMqOutboxPublisherOptions
 {
     Exchange = "events",
