@@ -32,6 +32,10 @@ coordinates commit and dispose, and the EF Core writer shares it.
   [NpgsqlOutboxUnitOfWork.cs:AddOutboxMessage]
 - `CommitAsync(ct)` writes the buffered rows and commits the transaction. `DisposeAsync()` rolls back when the unit was
   not committed. [NpgsqlArrayOutboxUnitOfWork.cs:CommitAsync]
+- `CommitAsync(business, expectedRows, ct)`, on `NpgsqlArrayOutboxUnitOfWork` only, sends one `NpgsqlBatchCommand` and the
+  insert in one batch, throws `DBConcurrencyException` without committing when the command's row count is not
+  `expectedRows`, and otherwise commits: two round trips. It ignores `CommitWithInsert`.
+  [NpgsqlArrayOutboxUnitOfWork.cs:DBConcurrencyException]
 - `OutboxContentMetadata` (public struct) describes one buffered row: id, type id, payload position, encoding, format,
   traceparent and correlation id. [OutboxContentMetadata.cs:OutboxContentMetadata]
 - `OutboxWriterLifetime` (internal) offers `EnsureActive`, `BeginCommit`, `Committed`, `CommitFailed` and
@@ -66,8 +70,16 @@ coordinates commit and dispose, and the EF Core writer shares it.
 - `commitWithInsert` sends `COMMIT` in the insert's round trip. Combined with Copy mode it throws
   `InvalidOperationException` when the provider is built, because COPY has no batch to carry the `COMMIT`.
   [NpgsqlOutboxUnitOfWorkProvider.cs:SelectMode]
-- With `CommitWithInsert` and at least one message, `transaction.CommitAsync` is not called. A unit without messages always
-  commits through the transaction. [NpgsqlArrayOutboxUnitOfWork.cs:CommitWithInsert]
+- With `CommitWithInsert` and at least one message, `CommitAsync(ct)` does not call `transaction.CommitAsync`. A unit
+  without messages always commits through the transaction. [NpgsqlArrayOutboxUnitOfWork.cs:CommitWithInsert]
+- `CommitAsync(business, expectedRows, ct)` assigns the business command's `CommandText` to itself before it prepares the
+  batch, because a caller may pass the same object to units on other connections, where its old statement name can name
+  another statement. [NpgsqlArrayOutboxUnitOfWork.cs:business.CommandText]
+  [Princz.Outbox.Test/TestCases/NpgsqlBusinessCommandCommitTests.cs:ReusedCommand_OnAnotherConnection_RunsItsOwnStatement]
+- The same method runs its batch with `ExecuteNonQueryAsync`, not by disposing a reader. After a business command that
+  returns rows, the dispose would swallow a timeout of the insert, and the commit would report success with nothing stored.
+  [NpgsqlArrayOutboxUnitOfWork.cs:batch.ExecuteNonQueryAsync]
+  [Princz.Outbox.Test/TestCases/NpgsqlBusinessCommandCommitTests.cs:InsertTimesOutAfterACommandWithRows_ThrowsAndStoresNothing]
 - The row id is the event's `OutboxMessageId`. An empty id, or an id whose embedded time is out of range, throws
   `ArgumentException`. Times before 2020-01-01 UTC are always rejected. The clock skew defaults to 1 minute and the
   maximum age to none. [NpgsqlArrayOutboxUnitOfWork.cs:ForEnqueue]
@@ -110,4 +122,4 @@ coordinates commit and dispose, and the EF Core writer shares it.
 Both commands run from the repository root and need Docker (Testcontainers).
 
 - Run: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release`
-- Narrowed: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~OutboxWriterPerformanceContractTests|FullyQualifiedName~OutboxWriterLifetimeTests|FullyQualifiedName~MessageIdentityTests|FullyQualifiedName~OutboxContentColumnsTests"`
+- Narrowed: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~OutboxWriterPerformanceContractTests|FullyQualifiedName~NpgsqlBusinessCommandCommitTests|FullyQualifiedName~OutboxWriterLifetimeTests|FullyQualifiedName~MessageIdentityTests|FullyQualifiedName~OutboxContentColumnsTests"`

@@ -12,8 +12,10 @@ using Princz.Outbox.Persistence.Npgsql;
 
 // Bytes, time and round trips per commit of the EF writers, each with one business row: "business" commits it alone,
 // "unit" is the EF unit of work (AddOutboxMessage), "save" the interceptor with a plain SaveChanges, "save-one" the same
-// with UseCommitWithInsert. "array" is the Npgsql Array writer without a business row. encodedBytes is the size of one
-// serialized event; rows is the number of events per commit.
+// with UseCommitWithInsert. "array" is the Npgsql Array writer without a business row. "npgsql" and "npgsql-one" are the
+// Array writer with one prepared UPDATE of a one-row counter table: "npgsql" runs it on the unit's connection before
+// CommitAsync(ct), "npgsql-one" passes it to CommitAsync(command, 1, ct), which sends it with the insert. Neither is in the
+// default arm list. encodedBytes is the size of one serialized event; rows is the number of events per commit.
 // Usage: e26-ef-unit rounds commits encodedBytes [rows,rows,...] [arm,arm,...]   e.g. 6 3000 150 1,5
 // Needs OUTBOX_COMPARISON_CONNECTION: a disposable server with durable commits; a database is created and dropped.
 if (args.Length is < 3 or > 5 || !int.TryParse(args[0], out var rounds) || rounds < 1 || !int.TryParse(args[1], out var commits)
@@ -21,6 +23,8 @@ if (args.Length is < 3 or > 5 || !int.TryParse(args[0], out var rounds) || round
     throw new ArgumentException("Expected: rounds commits encodedBytes [rows,rows,...] [arm,arm,...]");
 
 const int warmup = 300;
+// The Npgsql arms' business statement: a constant text with a typed parameter, prepared once per connection.
+const string Increment = "UPDATE counter SET value = value + 1 WHERE id = $1";
 MessageTypeHelper.Add(1, typeof(Message));
 var serializer = new SystemTextJsonOutboxSerializer(JsonSerializerOptions.Web);
 var overhead = serializer.Serialize(new Message(OutboxMessageIds.New(), "")).Content.Length;
@@ -31,8 +35,9 @@ while (lines.Length < bytes) lines.Append($"sku-{random.Next(100000, 999999)} qt
 var text = lines.ToString(0, bytes - overhead);
 var rowCounts = (args.Length > 3 ? args[3] : "1,5").Split(',').Select(int.Parse).ToArray();
 string[] all = ["business", "unit", "save", "save-one", "array"];
+string[] known = [.. all, "npgsql", "npgsql-one"];
 var arms = args.Length > 4 ? args[4].Split(',') : all;
-if (arms.Except(all).Any()) throw new ArgumentException($"Unknown arm. Expected some of: {string.Join(", ", all)}");
+if (arms.Except(known).Any()) throw new ArgumentException($"Unknown arm. Expected some of: {string.Join(", ", known)}");
 
 var target = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_CONNECTION")
     ?? throw new InvalidOperationException("Select a disposable PostgreSQL server")) { Database = "postgres" };
@@ -88,6 +93,12 @@ async Task<(long Allocated, long[] Elapsed)> MeasureAsync(NpgsqlDataSource sourc
     {
         await setup.Database.EnsureCreatedAsync();
         await setup.Database.ExecuteSqlRawAsync("TRUNCATE business, outbox.outbox_messages");
+        if (arm.StartsWith("npgsql", StringComparison.Ordinal))
+            await setup.Database.ExecuteSqlRawAsync("""
+                CREATE TABLE IF NOT EXISTS counter (id int PRIMARY KEY, value bigint NOT NULL);
+                TRUNCATE counter;
+                INSERT INTO counter VALUES (1, 0);
+                """);
     }
     var writer = new NpgsqlOutboxUnitOfWorkProvider(source, serializer, TimeProvider.System);
     var events = arm == "business" ? 0 : rows;
@@ -104,6 +115,25 @@ async Task<(long Allocated, long[] Elapsed)> MeasureAsync(NpgsqlDataSource sourc
             for (var j = 0; j < events; j++) unit.AddOutboxMessage(messages[i * events + j]);
             start = Stopwatch.GetTimestamp();
             await unit.CommitAsync();
+        }
+        else if (arm == "npgsql")
+        {
+            await using var unit = (NpgsqlArrayOutboxUnitOfWork)await writer.CreateUnitOfWorkAsync();
+            for (var j = 0; j < events; j++) unit.AddOutboxMessage(messages[i * events + j]);
+            await using var increment = new NpgsqlCommand(Increment, unit.Connection, unit.Transaction) { Parameters = { CounterId() } };
+            // BEGIN travels with the first command, so the clock starts before it in both Npgsql arms.
+            start = Stopwatch.GetTimestamp();
+            await increment.PrepareAsync();
+            if (await increment.ExecuteNonQueryAsync() != 1) throw new InvalidOperationException("npgsql: no counter row");
+            await unit.CommitAsync();
+        }
+        else if (arm == "npgsql-one")
+        {
+            await using var unit = (NpgsqlArrayOutboxUnitOfWork)await writer.CreateUnitOfWorkAsync();
+            for (var j = 0; j < events; j++) unit.AddOutboxMessage(messages[i * events + j]);
+            var increment = new NpgsqlBatchCommand(Increment) { Parameters = { CounterId() } };
+            start = Stopwatch.GetTimestamp();
+            await unit.CommitAsync(increment, 1);
         }
         else if (arm.StartsWith("save", StringComparison.Ordinal))
         {
@@ -130,10 +160,19 @@ async Task<(long Allocated, long[] Elapsed)> MeasureAsync(NpgsqlDataSource sourc
 
     await using var verify = source.CreateCommand("SELECT (SELECT count(*) FROM business), (SELECT count(*) FROM outbox.outbox_messages)");
     await using var reader = await verify.ExecuteReaderAsync();
-    if (!await reader.ReadAsync() || reader.GetInt64(0) != (arm == "array" ? 0 : warmup + count) || reader.GetInt64(1) != messages.Length)
+    var businessRows = arm == "array" || arm.StartsWith("npgsql", StringComparison.Ordinal) ? 0 : warmup + count;
+    if (!await reader.ReadAsync() || reader.GetInt64(0) != businessRows || reader.GetInt64(1) != messages.Length)
         throw new InvalidOperationException($"{arm}: wrong committed rows");
+    if (arm.StartsWith("npgsql", StringComparison.Ordinal))
+    {
+        await using var counter = source.CreateCommand("SELECT value FROM counter WHERE id = 1");
+        if (await counter.ExecuteScalarAsync() is not long value || value != warmup + count)
+            throw new InvalidOperationException($"{arm}: wrong counter value");
+    }
     return (allocated, elapsed);
 }
+
+static NpgsqlParameter<int> CounterId() => new() { TypedValue = 1 };
 
 
 sealed record Message(Guid OutboxMessageId, string Text) : IOutboxEvent;

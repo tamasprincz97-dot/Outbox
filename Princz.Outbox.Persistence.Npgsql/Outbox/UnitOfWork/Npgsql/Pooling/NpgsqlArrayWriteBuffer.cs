@@ -38,24 +38,28 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
 
     private const int FormatParameter = 3;
 
-    // A parameter belongs to one command, so each shape has its own; all share the value lists. Unnamed parameters are
-    // positional, in this order ($1 to $7).
-    private NpgsqlCommand Create(string sql, bool named, bool perRowFormat) => new(sql)
+    // A parameter belongs to one command, so each shape has its own; all share the value lists.
+    private NpgsqlCommand Create(string sql, bool named, bool perRowFormat)
     {
-        Parameters =
-        {
-            new NpgsqlParameter<List<Guid>>(named ? "ids" : "", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { TypedValue = _ids },
-            new NpgsqlParameter<List<int>>(named ? "types" : "", NpgsqlDbType.Array | NpgsqlDbType.Integer) { TypedValue = _types },
-            new NpgsqlParameter<List<short>>(named ? "encodings" : "", NpgsqlDbType.Array | NpgsqlDbType.Smallint) { TypedValue = _encodings },
-            // One value for the whole statement, set by Bind, unless the rows differ in format.
-            perRowFormat
-                ? new NpgsqlParameter<List<short>>(named ? "formats" : "", NpgsqlDbType.Array | NpgsqlDbType.Smallint) { TypedValue = _formats }
-                : new NpgsqlParameter<short>(named ? "format" : "", NpgsqlDbType.Smallint),
-            new NpgsqlParameter<List<string?>>(named ? "traceparents" : "", NpgsqlDbType.Array | NpgsqlDbType.Text) { TypedValue = _traceParents },
-            new NpgsqlParameter<List<Guid?>>(named ? "correlations" : "", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { TypedValue = _correlations },
-            new NpgsqlParameter<List<ReadOnlyMemory<byte>>>(named ? "contents" : "", NpgsqlDbType.Array | NpgsqlDbType.Bytea) { TypedValue = _contents },
-        }
-    };
+        var command = new NpgsqlCommand(sql);
+        AddParameters(command.Parameters, named, perRowFormat);
+        return command;
+    }
+
+    // Unnamed parameters are positional, in this order ($1 to $7).
+    private void AddParameters(NpgsqlParameterCollection parameters, bool named, bool perRowFormat)
+    {
+        parameters.Add(new NpgsqlParameter<List<Guid>>(named ? "ids" : "", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { TypedValue = _ids });
+        parameters.Add(new NpgsqlParameter<List<int>>(named ? "types" : "", NpgsqlDbType.Array | NpgsqlDbType.Integer) { TypedValue = _types });
+        parameters.Add(new NpgsqlParameter<List<short>>(named ? "encodings" : "", NpgsqlDbType.Array | NpgsqlDbType.Smallint) { TypedValue = _encodings });
+        // One value for the whole statement, set by SetFormat, unless the rows differ in format.
+        parameters.Add(perRowFormat
+            ? new NpgsqlParameter<List<short>>(named ? "formats" : "", NpgsqlDbType.Array | NpgsqlDbType.Smallint) { TypedValue = _formats }
+            : new NpgsqlParameter<short>(named ? "format" : "", NpgsqlDbType.Smallint));
+        parameters.Add(new NpgsqlParameter<List<string?>>(named ? "traceparents" : "", NpgsqlDbType.Array | NpgsqlDbType.Text) { TypedValue = _traceParents });
+        parameters.Add(new NpgsqlParameter<List<Guid?>>(named ? "correlations" : "", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { TypedValue = _correlations });
+        parameters.Add(new NpgsqlParameter<List<ReadOnlyMemory<byte>>>(named ? "contents" : "", NpgsqlDbType.Array | NpgsqlDbType.Bytea) { TypedValue = _contents });
+    }
 
     internal void Add(Guid id, int typeId, int offset, int length, OutboxContentEncoding encoding, OutboxContentFormat format,
         string? traceParent = null, Guid? correlationId = null)
@@ -75,15 +79,12 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
     /// </summary>
     internal NpgsqlCommand Bind(NpgsqlConnection connection, NpgsqlTransaction transaction, ReadOnlyMemory<byte> content, bool end)
     {
-        foreach (var (offset, length) in _positions)
-            _contents.Add(content.Slice(offset, length));
-        var formats = CollectionsMarshal.AsSpan(_formats);
-        if (formats.Length == 0 || !formats.ContainsAnyExcept(formats[0]))
+        if (!Fill(content))
         {
             _bound = end
                 ? _insertAndEnd ??= Create($"{sql.InsertUnnest};\nCOMMIT", named: true, perRowFormat: false)
                 : _insert ??= Create(sql.InsertUnnestPositional, named: false, perRowFormat: false);
-            ((NpgsqlParameter<short>)_bound.Parameters[FormatParameter]).TypedValue = formats.Length == 0 ? default : formats[0];
+            SetFormat(_bound.Parameters);
         }
         else
         {
@@ -93,6 +94,32 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
         }
         return _bound.Bind(connection, transaction);
     }
+
+    /// <summary>
+    /// The positional insert as a batch command over this unit's payloads, for a batch that runs a business command first.
+    /// It is built for each commit: a pooled one would keep the statement of the connection it last ran on, and would have
+    /// to be reset before every commit, as <see cref="NpgsqlBatchWriteBuffer"/> does. The buffer keeps no reference to it.
+    /// </summary>
+    internal NpgsqlBatchCommand BindBatchCommand(ReadOnlyMemory<byte> content)
+    {
+        var perRowFormat = Fill(content);
+        var command = new NpgsqlBatchCommand(perRowFormat ? sql.InsertUnnestFormatsPositional : sql.InsertUnnestPositional);
+        AddParameters(command.Parameters, named: false, perRowFormat);
+        if (!perRowFormat) SetFormat(command.Parameters);
+        return command;
+    }
+
+    /// <summary>Slices the payloads out of <paramref name="content"/>; true when the rows differ in format.</summary>
+    private bool Fill(ReadOnlyMemory<byte> content)
+    {
+        foreach (var (offset, length) in _positions)
+            _contents.Add(content.Slice(offset, length));
+        var formats = CollectionsMarshal.AsSpan(_formats);
+        return formats.Length > 0 && formats.ContainsAnyExcept(formats[0]);
+    }
+
+    private void SetFormat(NpgsqlParameterCollection parameters) =>
+        ((NpgsqlParameter<short>)parameters[FormatParameter]).TypedValue = _formats.Count == 0 ? default : _formats[0];
 
     public bool TryReset()
     {

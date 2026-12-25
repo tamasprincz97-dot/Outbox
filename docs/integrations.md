@@ -17,6 +17,7 @@ The [orders API](../samples/Orders.Api/Program.cs) shows a context-bound save, a
 ## Write with plain Npgsql
 
 Start with the [Npgsql schema](../Princz.Outbox.Persistence.Npgsql/outbox.sql) and `AddNpgsqlOutboxServices(dataSource)`. Resolve `IOutboxUnitOfWorkProvider` in the writing host. Run the business statement on the unit of work's connection and transaction.
+A single statement whose result you do not read can also go with the insert, which saves a round trip: see [One business statement: send it with the insert](guide.md#one-business-statement-send-it-with-the-insert).
 
 The [billing sample](../samples/Billing.Service/Program.cs) uses this write path. Here `orderId` is the route value, `outbox` the injected provider and `ct` the request's cancellation token.
 

@@ -362,6 +362,48 @@ attempt writes the same rows. The unit owns its context and transaction and disp
 failed save ends the attempt there, so set `db.Database.AutoSavepointsEnabled = false` after you create the context.
 The unit of work turns them off for its own save.
 
+### One business statement: send it with the insert
+
+With `INpgsqlOutboxUnitOfWork` a producer that runs one business statement takes three round trips by default: `BEGIN`
+with the statement, the insert, and `COMMIT`. `NpgsqlArrayOutboxUnitOfWork.CommitAsync(command, expectedRows, ct)` sends the
+statement and the insert in one batch, checks the statement's row count, and only then sends `COMMIT`: two round trips.
+With 1 and 5 events of 2 KB and one saver, the median commit was 0.18 and 0.20 ms faster over loopback (1.48 instead of
+1.65 ms with one event) and 1.5 ms faster with 1 ms added per round trip. It allocates about 2 KB more per commit
+([results](performance/npgsql-business-command-2026-12-25.md)).
+
+```csharp
+await using var unit = (NpgsqlArrayOutboxUnitOfWork)await provider.CreateUnitOfWorkAsync(ct);
+unit.AddOutboxMessage(new OrderShipped { OutboxMessageId = messageId, OrderId = orderId });
+var ship = new NpgsqlBatchCommand("UPDATE orders SET status = 'shipped', version = version + 1 WHERE id = $1 AND version = $2")
+{
+    Parameters =
+    {
+        new NpgsqlParameter<Guid> { TypedValue = orderId },
+        new NpgsqlParameter<int> { TypedValue = version },
+    },
+};
+// The version has moved on: DBConcurrencyException, and this call commits nothing.
+await unit.CommitAsync(ship, expectedRows: 1, ct);
+```
+
+Limits:
+
+- The cast works only with `OutboxWriterMode.Array`, the default.
+- The command text must be constant, with the values in parameters, because each text stays prepared on its connection.
+  The same command object may be passed to a later unit, for example in a retry loop.
+- After a connection lost during `COMMIT`, a different count in the next attempt can also mean that the lost attempt was
+  saved. Look for the event's own row before you treat it as a conflict. That needs published rows to be kept
+  (`MarkProcessed`, the default).
+- Rows the statement returns cannot be read. A `SELECT`, or a `WITH` that ends in `SELECT`, counts as -1 rows. Run such
+  statements on `unit.Connection` and `unit.Transaction` before the call; they stay in the transaction.
+- When the count differs, `CommitAsync` throws `DBConcurrencyException` with both numbers and commits nothing; disposing
+  the unit rolls the transaction back.
+- `OutboxOptions.CommitWithInsert` does not apply: `COMMIT` is sent on its own, after the check. A connection lost during
+  `COMMIT` still leaves the outcome unknown, as with `CommitAsync(ct)`.
+
+The retry recipes below keep the business command separate because they read its result: the inserted row count before
+they add the event, or the transaction id from `RETURNING`.
+
 ### Retrying with the Npgsql writer
 
 With `INpgsqlOutboxUnitOfWork` the retry loop is yours. Fix the business ids and the event's id before the first attempt,
