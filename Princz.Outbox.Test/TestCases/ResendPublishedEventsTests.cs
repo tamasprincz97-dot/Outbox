@@ -220,6 +220,38 @@ public abstract partial class ResendPublishedEventsTests(LayoutDatabases databas
     }
 
     /// <summary>
+    /// A run passes over a row that another session holds, so it reports UPDATE 0 while that row is still published. The dry
+    /// run takes no locks and still counts it, which is why the guide repeats the runs until the dry run returns 0.
+    /// </summary>
+    [Fact]
+    public async Task Resend_PassesOverALockedRow_WhichTheDryRunStillCounts()
+    {
+        await ResetAsync();
+        await using var source = Source();
+        var (start, rows) = Spaced(3, _ => 1);
+        var ids = await InsertAsync(source, Layout, rows);
+        Assert.Equal(3, await DrainAsync(Dispatcher(source, new RecordingPublisher()), OutboxReadLane.Fresh));
+        var sql = GuideSql(start, start.AddSeconds(1), await NowAsync(source), [1]);
+
+        await using var other = await source.OpenConnectionAsync();
+        await using (var transaction = await other.BeginTransactionAsync())
+        {
+            await using (var command = new NpgsqlCommand($"SELECT 1 FROM {Tables.State} WHERE id = $1 FOR UPDATE", other, transaction))
+            {
+                command.Parameters.Add(new NpgsqlParameter { Value = ids[2] });
+                await command.ExecuteNonQueryAsync();
+            }
+            Assert.Equal(2, await ExecuteAsync(source, sql.Resend));
+            Assert.Equal(0, await ExecuteAsync(source, sql.Resend));
+            Assert.Equal(1L, await ScalarAsync<long>(source, sql.Count));
+            await transaction.RollbackAsync();
+        }
+
+        Assert.Equal(1, await ExecuteAsync(source, sql.Resend));
+        Assert.Equal(0L, await ScalarAsync<long>(source, sql.Count));
+    }
+
+    /// <summary>
     /// Clearing only processed_on_utc puts the rows back into the fresh lane with the lowest ids, so the next fresh batch is
     /// resent rows and the new events wait behind all of them. This is why the guide's statement sets next_retry_at.
     /// </summary>

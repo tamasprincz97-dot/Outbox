@@ -57,7 +57,7 @@ public static class OutboxInstrumentation
 
     /// <summary>
     /// Seconds from enqueue (the time in the message id) to its saved completion, per completed message. It inherits the
-    /// producer's clock offset, bounded by <c>MaxIdClockSkew</c>. Instrument name: <c>outbox.message_age_at_publish</c>.
+    /// producer's clock offset. Instrument name: <c>outbox.message_age_at_publish</c>.
     /// </summary>
     public static readonly Histogram<double> MessageAgeAtPublish =
         Meter.CreateHistogram("outbox.message_age_at_publish", unit: "s", description: "Time from enqueue to completed publish.",
