@@ -73,6 +73,18 @@ public sealed class OutboxDispatcherDetailTests
         }
     }
 
+    /// <summary>A missing destination does not stop the pass: the broker answered, so the next message may still go elsewhere.</summary>
+    [Fact]
+    public async Task InterruptedMessages_AreAllRepublishedAlone_WhenOneFindsItsDestinationMissing()
+    {
+        var store = new MemoryOutboxStore(3);
+        var publisher = new InterruptingBatchPublisher(OutboxPublishResult.MissingDestination("No queue is bound for the message."));
+
+        await Dispatcher(store, publisher, batchPublish: true, parallelism: 4).DispatchAsync();
+
+        Assert.Equal(3, publisher.AloneCalls);
+    }
+
     [Fact]
     public async Task Outage_IsCountedOnceInPublisherOutages()
     {
@@ -147,6 +159,46 @@ public sealed class OutboxDispatcherDetailTests
 
         var logged = Assert.Single(logger.Messages, m => m.Contains($"type id {typeId} ", StringComparison.Ordinal));
         Assert.StartsWith("Outbox rows with type id", logged, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A deferred row is counted in <c>outbox.messages_deferred</c>, not in <c>outbox.messages_retried</c>, and is saved with
+    /// its count minus one, so the store's + 1 leaves the stored count as it was. The due lane always defers an unknown type.
+    /// </summary>
+    [Fact]
+    public async Task DeferredRows_AreCountedAsDeferred_NotAsRetried_AndKeepTheirCount()
+    {
+        var typeId = UniqueTypeId();
+        var store = new MemoryOutboxStore(3, typeId);
+        using var deferred = new ScopedCounter("outbox.messages_deferred", Scope);
+        using var retried = new ScopedCounter("outbox.messages_retried", Scope);
+
+        var result = await InScope(() => Dispatcher(store, new DelegatePublisher(_ => OutboxPublishResult.UnknownType)).DispatchAsync(OutboxReadLane.Due));
+
+        Assert.Equal(3, result.Retried);
+        Assert.Equal(0, result.Released);
+        Assert.Equal(3, deferred.Total);
+        Assert.Equal(0, retried.Total);
+        Assert.All(Assert.Single(store.Batches).Failures!, failure =>
+        {
+            Assert.Equal(-1, failure.RetryCount);
+            Assert.Equal($"Type id {typeId} has no registered type or route in this process.", failure.Error);
+            Assert.InRange(failure.RetryAfter!.Value, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(15));
+        });
+    }
+
+    /// <summary>A deferral waits as long as the row is old, from one to fifteen minutes.</summary>
+    [Theory]
+    [InlineData(0, 1)]
+    [InlineData(-60, 1)]
+    [InlineData(5, 5)]
+    [InlineData(60, 15)]
+    public void DeferralDelay_IsTheRowsAge_BetweenOneAndFifteenMinutes(int ageMinutes, int expectedMinutes)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var id = OutboxMessageIds.New(now.AddMinutes(-ageMinutes));
+
+        Assert.Equal(TimeSpan.FromMinutes(expectedMinutes), OutboxDispatcher.DeferralDelay(id, now.ToUnixTimeMilliseconds()));
     }
 
     [Fact]

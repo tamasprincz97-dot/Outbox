@@ -120,7 +120,8 @@ Sending, isolation and disposal:
 
 Outcomes:
 - Accepted is `Published`. Released on an open link is `Unavailable`, or `Failed` with the format's retry delay when a wire
-  format chose the address. [Amqp10Outcomes.cs:Released]
+  format chose the address. With `RoutingKeyForType` or wire formats set, a release whose address no format chose is
+  `Unavailable` with `DestinationMissing`. [Amqp10Outcomes.cs:Released]
 - A full queue (`maxlen`) is `Failed` with `QueueFullRetryDelay`, and an unavailable queue is `Unavailable`. Both hold
   whether or not the link is still open. [Amqp10Outcomes.cs:ReasonQueueFull]
 - Other outcomes are `Outage` while the connection or the link is not open, so that no message is charged. One
@@ -143,7 +144,7 @@ Outcomes:
 - A link that the publisher itself dropped after a link error still counts as open for the messages in flight on it.
   [RabbitMqAmqp10OutboxPublisher.cs:IsOpen]
 - A target of the publisher's own that does not exist, was deleted or is closed to the user is `Outage` when it is the only
-  target, and `Unavailable` when `RoutingKeyForType` is set. [Amqp10Outcomes.cs:TargetGone]
+  target, and `Unavailable` with `DestinationMissing` when `RoutingKeyForType` or wire formats are set. [Amqp10Outcomes.cs:TargetGone]
 - A link error is `Interrupted` for a message that was not sent alone, because the error cannot name its message. For a
   message sent alone it is `Failed`, or `Rejected` when the message is over the broker's size limit.
   [Amqp10Outcomes.cs:MessageSizeExceeded]

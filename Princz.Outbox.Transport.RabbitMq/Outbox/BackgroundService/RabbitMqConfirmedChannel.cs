@@ -310,7 +310,9 @@ internal sealed class RabbitMqConfirmedChannel
             foreach (var waiter in _pending)
             {
                 if (waiter is null || waiter.Id != id) continue;
-                waiter.Returned = new PublishReturnException(waiter.Sequence, "The broker returned an unroutable mandatory message.",
+                // The exchange and routing key go into the text, which the row stores: they name the missing binding.
+                waiter.Returned = new PublishReturnException(waiter.Sequence,
+                    $"The broker returned an unroutable mandatory message (exchange '{returned.Exchange}', routing key '{returned.RoutingKey}').",
                     returned.Exchange, returned.RoutingKey, returned.ReplyCode, returned.ReplyText);
                 break;
             }

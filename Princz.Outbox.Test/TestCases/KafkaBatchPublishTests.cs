@@ -190,6 +190,8 @@ public sealed class KafkaBatchPublishTests(KafkaPublisherFixture fixture)
         // The missing topic does not stop the batch, so the dispatcher charges its messages and the others complete.
         Assert.Equal([OutboxPublishStatus.Published, OutboxPublishStatus.Unavailable, OutboxPublishStatus.Published, OutboxPublishStatus.Unavailable],
             results.Select(result => result.Status));
+        // Another topic took messages, so the missing one is these messages' own missing destination.
+        Assert.Equal([false, true, false, true], results.Select(result => result.DestinationMissing));
         Assert.Equal([1, 3], fixture.Read(topic).Select(result => (int)result.Message.Value[0]));
     }
 

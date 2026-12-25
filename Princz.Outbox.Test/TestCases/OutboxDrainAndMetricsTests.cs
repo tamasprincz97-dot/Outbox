@@ -164,25 +164,33 @@ public sealed class OutboxDrainAndMetricsTests
     }
 
     /// <summary>
-    /// Full batches of rows this process cannot publish make no progress, and a drain stops on them instead of reading them in
-    /// a tight loop. A full read fills the free slots before its publish, so after one wave of reads that made no progress the
-    /// drain stops fanning out on full reads until a batch makes progress again.
+    /// Full batches of rows this process cannot publish are released at their first read, so that another version can take
+    /// them, and deferred at the next, each row once. A released full batch is no progress, so the drain waits for the poll
+    /// instead of reading it again at once; a deferral is progress, so the drain reads on. It ends when the lane is empty.
     /// </summary>
     [Theory]
     [InlineData(1)]
     [InlineData(4)]
-    public async Task FullBatchesOfUnknownTypes_AreNotReadInALoop(int concurrentBatches)
+    public async Task FullBatchesOfUnknownTypes_AreEachDeferredOnce_AndTheDrainEndsWhenTheyAreGone(int concurrentBatches)
     {
-        var store = new Store(100_000);
-        await using var provider = Worker(store, new Publisher { UnknownTypeId = 1 }, o => { o.ConcurrentBatches = concurrentBatches; o.BatchSize = 10; });
+        var store = new Store(200) { ReleasedComeBack = true };
+        // Above the 100 ms that WaitForQuietReadsAsync waits for, which a poll must not interrupt.
+        await using var provider = Worker(store, new Publisher { UnknownTypeId = 1 }, o =>
+        {
+            o.ConcurrentBatches = concurrentBatches;
+            o.BatchSize = 10;
+            o.PollInterval = TimeSpan.FromMilliseconds(150);
+        });
         var worker = provider.GetServices<IHostedService>().OfType<OutboxBackgroundService>().Single();
         await worker.StartAsync(default);
-        await store.WaitForReadsAsync(1);
-        await Task.Delay(500);
+        using (var patience = new CancellationTokenSource(Patience))
+            while (store.Batches.Sum(batch => batch.Failures?.Length ?? 0) < 200) await Task.Delay(5, patience.Token);
+        await store.WaitForQuietReadsAsync();
         await worker.StopAsync(default);
 
-        // The startup wake reads one wave at most: the first read, and the lanes its full read started.
-        Assert.InRange(store.Reads, 1, concurrentBatches);
+        Assert.Equal(200, store.Batches.Sum(batch => batch.Failures?.Length ?? 0));
+        // Two full reads of each of the twenty batches, then a few empty reads.
+        Assert.InRange(store.Reads, 40, 40 + 4 * concurrentBatches);
     }
 
     /// <summary>
@@ -284,19 +292,20 @@ public sealed class OutboxDrainAndMetricsTests
     }
 
     /// <summary>
-    /// Review of 2026-12-02: rows of unknown types stop a drain's fan-out only within that drain. Another process may take
-    /// them meanwhile (a rolling deploy), and the next drain's full read must fill the free slots before its publish hangs.
+    /// Review of 2026-12-02: a full batch without progress (its rows released without an attempt) stops a drain's fan-out only
+    /// within that drain. Another process may take those rows meanwhile, and the next drain's full read must fill the free
+    /// slots before its publish hangs.
     /// </summary>
     [Fact]
-    public async Task UnknownTypesInOneDrain_DoNotStopTheNextDrainsFanOut()
+    public async Task AFullBatchWithoutProgressInOneDrain_DoesNotStopTheNextDrainsFanOut()
     {
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var drains = new DrainCounter();
-        // The first drain's full batch is of unknown types; the store forgets its rows, as if another process took them.
+        // The first drain's full batch is never sent; the store forgets its rows, as if another process took them.
         var store = new Store(2);
         var publisher = new Publisher
         {
-            UnknownAt = position => position <= 2,
+            NotSentAt = position => position <= 2,
             Hold = position => position == 3 ? release.Task : Task.CompletedTask
         };
         await using var provider = Worker(store, publisher, o => { o.ConcurrentBatches = 2; o.BatchSize = 2; }, logging: drains);
@@ -913,8 +922,8 @@ public sealed class OutboxDrainAndMetricsTests
         public Func<int, Task>? Hold { get; init; }
         public bool Fail { get; init; }
         public int? UnknownTypeId { get; init; }
-        /// <summary>Publications at these positions (from 1) report an unknown type.</summary>
-        public Func<int, bool>? UnknownAt { get; init; }
+        /// <summary>Publications at these positions (from 1) report that they were never sent.</summary>
+        public Func<int, bool>? NotSentAt { get; init; }
         /// <summary>Publications at these positions (from 1) are rejected, which dead-letters them.</summary>
         public Func<int, bool>? RejectAt { get; init; }
         /// <summary>Holds each row the store marked until this task completes.</summary>
@@ -929,7 +938,8 @@ public sealed class OutboxDrainAndMetricsTests
             var position = Interlocked.Increment(ref _position);
             if (RejectAt?.Invoke(position) == true) return OutboxPublishResult.Rejected("rejected for good");
             if (Fail) throw new InvalidOperationException("rejected");
-            if (UnknownTypeId is not null || UnknownAt?.Invoke(position) == true) return OutboxPublishResult.UnknownType;
+            if (UnknownTypeId is not null) return OutboxPublishResult.UnknownType;
+            if (NotSentAt?.Invoke(position) == true) return OutboxPublishResult.NotSent;
             if (Hold is not null) await Hold(position);
             if (HoldMarked is not null && message.Content.Span[0] == 1)
             {
@@ -958,6 +968,12 @@ public sealed class OutboxDrainAndMetricsTests
         /// <summary>Reads that found no row.</summary>
         public int EmptyReads => Volatile.Read(ref _emptyReads);
         public int Remaining => Volatile.Read(ref _remaining);
+        /// <summary>
+        /// Rows a save neither completed nor failed come back first at the next fresh read, as a database's would; rows get
+        /// time-ordered ids, so those come back in id order before newer ones.
+        /// </summary>
+        public bool ReleasedComeBack { get; init; }
+        private readonly ConcurrentQueue<OutboxStoredMessage> _released = new();
         /// <summary>Rows only the due lane hands out.</summary>
         public int Due { get => Volatile.Read(ref _due); init => _due = value; }
         public ConcurrentQueue<FakeOutboxReadBatch> Batches { get; } = new();
@@ -1003,6 +1019,9 @@ public sealed class OutboxDrainAndMetricsTests
         {
             Interlocked.Increment(ref _reads);
             ref var rowsLeft = ref lane == OutboxReadLane.Due ? ref _due : ref _remaining;
+            var back = new List<OutboxStoredMessage>();
+            while (lane == OutboxReadLane.Fresh && back.Count < batchSize && _released.TryDequeue(out var row)) back.Add(row);
+            batchSize -= back.Count;
             int take, remaining;
             while (true)
             {
@@ -1011,17 +1030,26 @@ public sealed class OutboxDrainAndMetricsTests
                 if (Interlocked.CompareExchange(ref rowsLeft, remaining - take, remaining) == remaining) break;
             }
             if (take == 0) Interlocked.Increment(ref _emptyReads);
-            var rows = new OutboxStoredMessage[take];
+            var rows = new OutboxStoredMessage[back.Count + take];
+            back.CopyTo(rows);
             for (var i = 0; i < take; i++)
             {
                 var content = new byte[8];
                 if (i == 0 && remaining == MarkFirstRowWhenRemaining) content[0] = 1;
-                rows[i] = new OutboxStoredMessage(Guid.NewGuid(), 1, content, RetryCount, OutboxContentFormat.Raw, OutboxContentEncoding.None);
+                rows[back.Count + i] = new OutboxStoredMessage(ReleasedComeBack ? OutboxMessageIds.New() : Guid.NewGuid(), 1, content,
+                    RetryCount, OutboxContentFormat.Raw, OutboxContentEncoding.None);
             }
             var batch = new FakeOutboxReadBatch(rows, (saved, _) =>
             {
                 if (Interlocked.Increment(ref _saves) == FailSaveAt) throw new InvalidOperationException("database rejected the outcome");
                 Interlocked.Add(ref _completed, saved.Confirmed!.Length);
+                if (ReleasedComeBack)
+                {
+                    foreach (var row in rows)
+                    {
+                        if (!saved.Confirmed!.Contains(row.Id) && !saved.Failures!.Any(failure => failure.Id == row.Id)) _released.Enqueue(row);
+                    }
+                }
                 return ValueTask.CompletedTask;
             });
             Batches.Enqueue(batch);

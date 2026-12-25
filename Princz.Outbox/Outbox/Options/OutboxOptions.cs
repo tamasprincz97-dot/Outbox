@@ -29,7 +29,8 @@ public sealed class OutboxOptions
     /// Publishes wait on the broker, so this bounds in-flight messages rather than CPU work or database connections.
     /// Raising it speeds batches, but when a broker stalls after the batch had a confirmed publish, the batch charges a retry to
     /// each of its messages still in flight. A fresh batch with nothing confirmed counts as an outage and spends no retries; a
-    /// batch of the retry lane is charged for its <c>Unavailable</c> messages even then, and only an <c>Outage</c> is free there.
+    /// batch of the retry lane is charged for its <c>Unavailable</c> messages even then, except those of rows that were only
+    /// ever deferred, and only an <c>Outage</c> is free there.
     /// A closed channel republishes what was in flight on it.
     /// </summary>
     public int PublishParallelism { get; set; } = 16;
@@ -67,7 +68,8 @@ public sealed class OutboxOptions
     /// instances × ConcurrentBatches × PublishParallelism, and nothing caps that total.
     /// A broker stall is classified per batch: a fresh batch with nothing confirmed spends no retries, and a batch that had a
     /// confirmed publish charges a retry to its own messages still in flight. A batch of the retry lane charges its
-    /// <c>Unavailable</c> messages either way; only an <c>Outage</c> spends no retry there.
+    /// <c>Unavailable</c> messages either way, except those of rows that were only ever deferred; only an <c>Outage</c> spends
+    /// no retry there.
     /// An interrupted message is republished through <see cref="IOutboxPublisher.PublishAloneAsync"/>;
     /// <c>RabbitMqOutboxPublisher</c> (Princz.Outbox.Transport.RabbitMq) holds back every other send, from all batches, while it runs.
     /// </summary>

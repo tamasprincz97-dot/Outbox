@@ -184,7 +184,8 @@ internal sealed class NpgsqlOutboxSaveCommand : IPooledResettable
         }
         foreach (ref readonly var failure in failures)
         {
-            ArgumentOutOfRangeException.ThrowIfNegative(failure.RetryCount);
+            // -1 is a deferral: the stored count + 1 leaves the row's count as it was.
+            ArgumentOutOfRangeException.ThrowIfLessThan(failure.RetryCount, -1);
             ArgumentNullException.ThrowIfNull(failure.Error);
             if (failure.RetryAfter < TimeSpan.Zero) ThrowHelper.ThrowArgumentOutOfRangeException(nameof(failures), "A retry delay must not be negative.");
             _retryIds.Add(failure.Id);

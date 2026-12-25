@@ -151,6 +151,8 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
     private readonly Action<Error>? _onError;
     private readonly TimeSpan _drainTimeout;
     private readonly bool _isolated;
+    // TopicForType or wire formats can send messages elsewhere, so one missing topic is its own messages' trouble.
+    private readonly bool _manyDestinations;
     private readonly Lock _gate = new();
     private readonly Lock _freeGate = new();
     private readonly Stack<KafkaDeliveryWaiter> _free = new();
@@ -221,6 +223,7 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
         _onError = options.OnError;
         _drainTimeout = drainTimeout ?? DefaultDrainTimeout;
         _isolated = isolated;
+        _manyDestinations = options.TopicForType is not null || options.WireFormats is not null;
         _generation = new Generation(settings, wrap, _onError);
     }
 
@@ -241,7 +244,7 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
             {
                 created = new KafkaOutboxPublisher(new ProducerConfig(_config), new KafkaOutboxPublisherOptions
                 {
-                    Topic = _topic.Topic, TopicForType = id => TopicFor(id).Topic, ContentType = _contentType,
+                    Topic = _topic.Topic, TopicForType = _topicForType is null ? null : id => TopicFor(id).Topic, ContentType = _contentType,
                     Serializer = _serializer, KeyByCorrelationId = _keyByCorrelationId, OnError = _onError,
                     WireFormats = _wireFormats, ReuseAlternatePayloadArray = _reuseAlternatePayload,
                 }, _wrap, _drainTimeout, isolated: true);
@@ -407,7 +410,7 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
         catch (KafkaException ex)
         {
             Leave(waiter);
-            failure = Classify(ex.Error, isolated: _isolated, destination: waiter.FormatDestination);
+            failure = Classify(ex.Error, isolated: _isolated, destination: waiter.FormatDestination, manyDestinations: _manyDestinations);
             return NotProduced;
         }
         catch (Exception ex)
@@ -486,7 +489,7 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
     {
         KafkaDeliveryWaiter? waiter;
         lock (_freeGate) _free.TryPop(out waiter);
-        waiter ??= new KafkaDeliveryWaiter(this, _isolated);
+        waiter ??= new KafkaDeliveryWaiter(this, _isolated, _manyDestinations);
         waiter.Arm();
         return waiter;
     }
@@ -511,9 +514,13 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
     private TopicPartition TopicFor(int typeId) => _topicForType is null ? _topic
         : _topics.GetOrAdd(typeId, static (id, self) => self._topicForType!(id) is { } topic ? new TopicPartition(topic, Partition.Any) : self._topic, this);
 
-    /// <summary>The outcome a refused Produce call's error, or with <paramref name="reported"/> a delivery report's, stands for.</summary>
+    /// <summary>
+    /// The outcome a refused Produce call's error, or with <paramref name="reported"/> a delivery report's, stands for. With
+    /// <paramref name="manyDestinations"/> (TopicForType or wire formats are set), a topic that is missing or closed to this
+    /// client is <see cref="OutboxPublishResult.DestinationMissing"/>: other messages may go to topics that work.
+    /// </summary>
     internal static OutboxPublishResult Classify(Error error, bool reported = false, bool isolated = false,
-        KafkaWireFormat? destination = null)
+        KafkaWireFormat? destination = null, bool manyDestinations = false)
     {
         if (!error.IsError) return OutboxPublishResult.Published;
         if (!error.IsFatal && destination is not null &&
@@ -552,7 +559,10 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
             // InvalidTimestamp: the message carries the send time, so only a host clock out of the broker's bounds causes it.
             _ => OutboxPublishStatus.Failed,
         };
-        return new OutboxPublishResult(status, Describe(error));
+        return manyDestinations && status == OutboxPublishStatus.Unavailable && error.Code is ErrorCode.UnknownTopicOrPart
+            or ErrorCode.Local_UnknownTopic or ErrorCode.Local_UnknownPartition or ErrorCode.TopicAuthorizationFailed
+            ? OutboxPublishResult.MissingDestination(Describe(error))
+            : new OutboxPublishResult(status, Describe(error));
     }
 
     /// <summary>What a failed delivery stores: <c>"Kafka error {code}: {reason}"</c>, capped like every stored error.</summary>

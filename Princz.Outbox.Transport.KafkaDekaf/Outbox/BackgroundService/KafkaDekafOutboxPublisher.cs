@@ -180,6 +180,7 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
         _maxMessageBytes = options.MaxMessageBytes ?? int.MaxValue;
         _drainTimeout = drainTimeout ?? DefaultDrainTimeout;
         Isolated = isolated;
+        ManyDestinations = options.TopicForType is not null || options.WireFormats is not null;
         var builder = global::Dekaf.Kafka.CreateProducer<byte[], ReadOnlyMemory<byte>>()
             .WithDeliveryTimeout(DefaultDeliveryTimeout)
             .WithMaxBlock(DefaultMaxBlock)
@@ -197,6 +198,9 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
 
     /// <summary>Whether this is the publisher of <see cref="PublishAloneAsync"/>: one record at a time, each failure its own.</summary>
     internal bool Isolated { get; }
+
+    /// <summary>Whether TopicForType or wire formats can send messages elsewhere, so that one missing topic is its own messages' trouble.</summary>
+    internal bool ManyDestinations { get; }
 
     /// <summary>For tests: how many records the client holds without having reported them.</summary>
     internal int InFlight => Volatile.Read(ref _inFlight);
@@ -270,7 +274,7 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
         {
             answered = true;
             error = ex;
-            result = Classify(ex, isolated: false, destination: FormatDestination(wire));
+            result = Classify(ex, isolated: false, destination: FormatDestination(wire), ManyDestinations);
         }
         finally { Left(topic, probe, error, answered); }
         return result;
@@ -407,7 +411,7 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
         // The waiter gets the result as from a report, so the caller reads it the usual way.
         catch (Exception ex)
         {
-            waiter.Settle(ex, ex is ObjectDisposedException ? Disposed : Classify(ex, Isolated, waiter.FormatDestination));
+            waiter.Settle(ex, ex is ObjectDisposedException ? Disposed : Classify(ex, Isolated, waiter.FormatDestination, ManyDestinations));
             appended = default;
             return waiter;
         }
@@ -507,7 +511,7 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
     {
         try { await pending; }
         // Not expected: the client gives a failed append to the handler. Counted here once if it did not.
-        catch (Exception ex) { waiter.Settle(ex, Classify(ex, waiter.IsolatedOwner, waiter.FormatDestination)); }
+        catch (Exception ex) { waiter.Settle(ex, Classify(ex, waiter.IsolatedOwner, waiter.FormatDestination, waiter.ManyDestinationsOwner)); }
     }
 
     /// <summary>
@@ -609,8 +613,14 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
     internal static bool IsTopicNotFound(Exception? error) => error is KafkaTimeoutException { TimeoutKind: TimeoutKind.Metadata }
         or ProduceException { ErrorCode: null, Kind: ProduceErrorKind.None };
 
-    /// <summary>The outcome a delivery's error stands for; null is a delivered record. With <paramref name="isolated"/> the record was alone in its batch.</summary>
-    internal static OutboxPublishResult Classify(Exception? error, bool isolated, KafkaDekafWireFormat? destination = null)
+    /// <summary>
+    /// The outcome a delivery's error stands for; null is a delivered record. With <paramref name="isolated"/> the record was
+    /// alone in its batch. With <paramref name="manyDestinations"/> (TopicForType or wire formats are set), the broker's answer
+    /// that a topic is missing or closed to this client is <see cref="OutboxPublishResult.DestinationMissing"/>. A metadata
+    /// timeout and a produce error without a code are not: brokers that are all down look the same.
+    /// </summary>
+    internal static OutboxPublishResult Classify(Exception? error, bool isolated, KafkaDekafWireFormat? destination = null,
+        bool manyDestinations = false)
     {
         if (error is null) return OutboxPublishResult.Published;
         // ponytail: metadata timeout also means all brokers are down for an unseen topic. Keep the format's missing-topic
@@ -654,7 +664,12 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
             },
             _ => OutboxPublishStatus.Failed,
         };
-        return new OutboxPublishResult(status, OutboxErrorText.Describe(error));
+        return manyDestinations && status == OutboxPublishStatus.Unavailable && error is KafkaException
+        {
+            ErrorCode: ErrorCode.UnknownTopicOrPartition or ErrorCode.InvalidTopicException or ErrorCode.TopicAuthorizationFailed
+        }
+            ? OutboxPublishResult.MissingDestination(OutboxErrorText.Describe(error))
+            : new OutboxPublishResult(status, OutboxErrorText.Describe(error));
     }
 
     /// <summary>

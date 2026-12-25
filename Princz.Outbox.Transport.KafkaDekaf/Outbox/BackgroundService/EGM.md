@@ -133,6 +133,10 @@ Outcomes:
 - Here "not found" means that the client's metadata lookup timed out, or that it reported a produce error with neither
   an error code nor a failure kind. A broker error code such as `UnknownTopicOrPartition` gives `Unavailable`, also for
   a format's topic. [KafkaDekafOutboxPublisher.cs:IsTopicNotFound]
+- With `TopicForType` or `WireFormats` set, the broker's `UnknownTopicOrPartition`, `InvalidTopicException` and
+  `TopicAuthorizationFailed` give `Unavailable` with `DestinationMissing`, so the dispatcher can defer those rows. A
+  metadata timeout and a produce error without a code do not, because all brokers being down looks the same.
+  [KafkaDekafOutboxPublisher.cs:ManyDestinations]
 - `DisposeAsync` can be called more than once. It waits up to 30 seconds for reports, disposes the producer, and gives
   `Unavailable` to records without a report. Later publishes return `Outage`.
   [KafkaDekafOutboxPublisher.cs:DefaultDrainTimeout]

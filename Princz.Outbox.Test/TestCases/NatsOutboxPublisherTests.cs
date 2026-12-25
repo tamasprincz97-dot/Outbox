@@ -281,7 +281,27 @@ public sealed class NatsOutboxPublisherTests(NatsPublisherFixture fixture) : ICl
         {
             Assert.Equal(OutboxPublishStatus.Unavailable, result.Status);
             Assert.Contains(typeof(NatsNoRespondersException).FullName!, result.Error, StringComparison.Ordinal);
+            // One subject: nothing else could be sent either, so this is not one destination's trouble.
+            Assert.False(result.DestinationMissing);
         });
+    }
+
+    /// <summary>With SubjectForType the publisher has more than one subject, so a subject no stream captures is that destination's own trouble.</summary>
+    [Fact]
+    public async Task SubjectWithoutAStream_IsAMissingDestination_WhenSubjectForTypeIsSet()
+    {
+        await using var connection = await NatsTestServer.ConnectAsync(fixture.Url);
+        await using var publisher = new NatsOutboxPublisher(connection, new NatsOutboxPublisherOptions
+        {
+            Subject = $"nostream_{Guid.NewGuid():N}", SubjectForType = static _ => null, AckTimeout = TimeSpan.FromHours(1)
+        });
+
+        var single = await publisher.PublishAsync(NatsTestServer.Message()).AsTask().WaitAsync(TimeSpan.FromSeconds(30));
+        var results = NatsTestServer.Unset(2);
+        await publisher.PublishBatchAsync([NatsTestServer.Message(), NatsTestServer.Message()], results, maxInFlight: 2)
+            .AsTask().WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.All(results.Append(single), result => Assert.Equal((OutboxPublishStatus.Unavailable, true), (result.Status, result.DestinationMissing)));
     }
 
     /// <summary>

@@ -90,14 +90,17 @@ public readonly record struct OutboxStoredMessage(Guid Id, int TypeId, ReadOnlyM
     IOutboxContentLease? ContentLease = null);
 /// <summary>Counts known to be durable, because the commit that saved them succeeded. <paramref name="Retried"/> is the
 /// number of failures saved, the dead-lettered ones (a null <see cref="OutboxRetry.RetryAfter"/>) included, as the built-in
-/// stores report it; the dispatcher subtracts the dead letters for <c>outbox.messages_retried</c>.</summary>
+/// stores report it; the dispatcher subtracts the dead letters and the deferrals for <c>outbox.messages_retried</c>.</summary>
 [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Auto)]
 public readonly record struct OutboxSavedOutcomes(int Completed, int Retried, int Released);
 /// <summary>What <see cref="IOutboxReadBatch.SaveAndReadNextAsync"/> returns: the durable counts, and the batch claimed with the
 /// save (null when none was claimed).</summary>
 public readonly record struct OutboxSavedAndNext(OutboxSavedOutcomes Saved, IOutboxReadBatch? Next);
-/// <summary>A failed publish to record. <paramref name="RetryCount"/> is the row's count as read, before this failure; the store
-/// sets retry_count to it + 1 and stores <paramref name="Error"/>, from which the dispatcher has removed NUL characters,
+/// <summary>A failed publish or a deferral to record. The store sets retry_count to <paramref name="RetryCount"/> + 1, exactly
+/// that sum. For a failure <paramref name="RetryCount"/> is the row's count as read. For a deferral (a row put off without
+/// spending a retry, because this process cannot send it) it is one less, so the stored count stays as it was: -1 for a row
+/// never charged. A store must accept -1, and must not increment its stored column instead, which would charge every
+/// deferral. The store stores <paramref name="Error"/>, from which the dispatcher has removed NUL characters,
 /// cut it to 2,048 characters (UTF-16 code units) and replaced each surrogate left without its pair by U+FFFD. The store
 /// holds no retry policy (the dispatcher decides): a
 /// null <paramref name="RetryAfter"/> dead-letters the row, otherwise the row is due that long after the save.</summary>
