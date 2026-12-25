@@ -286,6 +286,33 @@ public sealed class NpgsqlOutboxWriterTests(TestDbInDockerFixture fixture) : Tes
         Assert.Equal(2L, await CountEventsAsync(duplicate.OutboxMessageId, after.OutboxMessageId));
     }
 
+    // The guide warns against this: Npgsql's CommitAsync on an aborted transaction rolls back without throwing.
+    [Fact]
+    public async Task FailedInsert_ThenCommit_DoesNotThrow_AndLosesTheBusinessRow()
+    {
+        var order = Guid.CreateVersion7();
+        var duplicate = Event();
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        var writer = Writer();
+        await using (var connection = await source.OpenConnectionAsync())
+        await using (var transaction = await connection.BeginTransactionAsync())
+        {
+            await writer.InsertAsync(connection, transaction, [duplicate]);
+            await transaction.CommitAsync();
+        }
+
+        await using (var connection = await source.OpenConnectionAsync())
+        await using (var transaction = await connection.BeginTransactionAsync())
+        {
+            await InsertOrderAsync(connection, transaction, order);
+            var error = await Assert.ThrowsAsync<PostgresException>(() => writer.InsertAsync(connection, transaction, [duplicate]).AsTask());
+            Assert.Equal(PostgresErrorCodes.UniqueViolation, error.SqlState);
+            await transaction.CommitAsync();
+        }
+
+        Assert.False(await OrderExistsAsync(order));
+    }
+
     // Each task writes payloads of its own, so a pooled buffer shared by two calls would store one task's payload under
     // another task's id.
     [Fact]

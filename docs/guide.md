@@ -579,7 +579,9 @@ Limits:
 - The transaction must be on the database the dispatcher reads. The writer cannot check this.
 - A failed insert, for example a duplicate id, aborts your transaction, as any failed statement does, and so does a
   cancellation or a command timeout while the insert runs. Roll it back, or back to a savepoint set before the call
-  (`await transaction.SaveAsync("events", ct)`). Do not commit it: Npgsql's `CommitAsync` on an aborted transaction
+  (`await transaction.SaveAsync("events", ct)` before it, and after the exception
+  `await transaction.RollbackAsync("events", CancellationToken.None)`, because `ct` may be the token that was
+  canceled). Do not commit it: Npgsql's `CommitAsync` on an aborted transaction
   rolls back without throwing, so your business rows are lost without an error.
 - Retrying is your work: after a lost connection, find out how the attempt ended before you repeat it, with the same
   event ids, as in [Retrying with the Npgsql writer](#retrying-with-the-npgsql-writer).
