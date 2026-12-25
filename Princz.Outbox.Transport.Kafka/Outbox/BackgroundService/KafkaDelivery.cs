@@ -19,6 +19,7 @@ internal sealed class KafkaDeliveryWaiter : IValueTaskSource<OutboxPublishResult
 
     private KafkaOutboxPublisher? _owner;
     private readonly bool _isolated;
+    private readonly bool _manyDestinations;
     private ManualResetValueTaskSourceCore<OutboxPublishResult> _core = new() { RunContinuationsAsynchronously = true };
     private CancellationTokenRegistration _cancellation;
     // The waiter and the producer each hold a share; the last one to let go gives the waiter back.
@@ -30,10 +31,11 @@ internal sealed class KafkaDeliveryWaiter : IValueTaskSource<OutboxPublishResult
     internal int Slot = -1;
     internal KafkaWireFormat? FormatDestination { get; set; }
 
-    internal KafkaDeliveryWaiter(KafkaOutboxPublisher owner, bool isolated)
+    internal KafkaDeliveryWaiter(KafkaOutboxPublisher owner, bool isolated, bool manyDestinations)
     {
         _owner = owner;
         _isolated = isolated;
+        _manyDestinations = manyDestinations;
         OnReport = Report;
     }
 
@@ -72,7 +74,8 @@ internal sealed class KafkaDeliveryWaiter : IValueTaskSource<OutboxPublishResult
         // Counted out before the result is visible, so a caller that has its result never finds this message still in flight.
         // ! Only Abandon clears the owner, after the poll thread that reports has stopped.
         _owner!.Leave(this);
-        TrySet(KafkaOutboxPublisher.Classify(report.Error, reported: true, isolated: _isolated, destination: FormatDestination));
+        TrySet(KafkaOutboxPublisher.Classify(report.Error, reported: true, isolated: _isolated, destination: FormatDestination,
+            manyDestinations: _manyDestinations));
         Release();
     }
 

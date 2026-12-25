@@ -824,6 +824,38 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
         finally { await broker.DisposeAsync(); }
     }
 
+    /// <summary>
+    /// A returned message says that its destination is missing only when the routing key depends on the type: with one fixed
+    /// routing key every message would come back, which is an outage when nothing is published.
+    /// </summary>
+    [Fact]
+    public async Task Return_IsAMissingDestination_OnlyWithRoutingKeyForType()
+    {
+        var broker = new RabbitMqBuilder("rabbitmq:4.4-alpine").Build();
+        await broker.StartAsync();
+        try
+        {
+            await using var connection = await new ConnectionFactory { Uri = new Uri(broker.GetConnectionString()) }.CreateConnectionAsync();
+            var unbound = $"unbound-{Guid.NewGuid():N}";
+            await using var fixedKey = await RabbitMqOutboxPublisher.CreateAsync(connection,
+                new RabbitMqOutboxPublisherOptions { RoutingKey = unbound, ChannelCount = 2 });
+            await using var perType = await RabbitMqOutboxPublisher.CreateAsync(connection,
+                new RabbitMqOutboxPublisherOptions { RoutingKey = unbound, RoutingKeyForType = static _ => null, ChannelCount = 2 });
+            static OutboxStoredMessage Message() => new(OutboxMessageIds.New(), 1, new byte[] { 1 }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None);
+
+            var one = await fixedKey.PublishAsync(Message());
+            var several = await perType.PublishAsync(Message());
+            var results = new OutboxPublishResult[2];
+            await perType.PublishBatchAsync([Message(), Message()], results, maxInFlight: 2);
+
+            Assert.Equal((OutboxPublishStatus.Unavailable, false), (one.Status, one.DestinationMissing));
+            Assert.All(results.Append(several), result => Assert.Equal((OutboxPublishStatus.Unavailable, true), (result.Status, result.DestinationMissing)));
+            // The stored text names the routing key without a binding.
+            Assert.Contains($"routing key '{unbound}'", several.Error, StringComparison.Ordinal);
+        }
+        finally { await broker.DisposeAsync(); }
+    }
+
     private sealed class ReturnOnlyThird(IOutboxPublisher bound, IOutboxPublisher unbound) : IOutboxPublisher
     {
         public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) =>

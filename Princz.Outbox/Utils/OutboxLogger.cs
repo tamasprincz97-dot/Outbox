@@ -24,7 +24,7 @@ internal static partial class OutboxLogger
     [LoggerMessage(Level = LogLevel.Error, Message = "Outbox processor tick failed (consecutive errors: {Count})")]
     internal static partial void LogProcessorTickFailed(ILogger logger, Exception exception, int count);
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "Broker unavailable; outbox dispatch is paused (consecutive attempts: {Count}). An Outage result spends no retry; an Unavailable result is charged on the retry lane and in a batch where another message was published")]
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Broker unavailable; outbox dispatch is paused (consecutive attempts: {Count}). An Outage result spends no retry; an Unavailable result is charged on the retry lane (unless the row was only ever deferred) and in a batch where another message was published; a destination reported missing in a batch where nothing was published counts as unavailable too")]
     internal static partial void LogPublisherUnavailable(ILogger logger, int count);
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Outbox dispatch resumed after {Count} broker-unavailable attempts")]
@@ -37,7 +37,7 @@ internal static partial class OutboxLogger
     [LoggerMessage(Level = LogLevel.Error, Message = "Failed to publish outbox message {MessageId}: the publisher reported {Status}: {Error}")]
     internal static partial void LogPublishReported(ILogger logger, Guid messageId, OutboxPublishStatus status, string error);
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "Outbox rows with type id {TypeId} have no registered type in this process; they are released without spending a retry (logged once per type id, counted in outbox.unknown_type)")]
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Outbox rows with type id {TypeId} have no registered type or route in this process; they are released, or deferred for up to 15 minutes, without spending a retry (logged once per type id, counted in outbox.unknown_type)")]
     internal static partial void LogUnknownMessageType(ILogger logger, int typeId);
 
     [LoggerMessage(Level = LogLevel.Error, Message = "Outbox cleanup iteration failed")]

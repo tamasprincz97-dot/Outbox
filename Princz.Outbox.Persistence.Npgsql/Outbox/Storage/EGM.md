@@ -107,8 +107,8 @@ Claiming and saving:
   takes over the connection and the transaction. [NpgsqlOutboxReadBatch.cs:_handedOver]
 - After disposal a batch reports zero messages, and its indexer throws, because its pooled buffers may already belong to
   another batch. [NpgsqlOutboxReadBatch.cs:Count]
-- A failure's `RetryCount` must not be negative, `Error` must not be null and `RetryAfter` must not be negative. A null
-  `RetryAfter` dead-letters the message. [NpgsqlOutboxCommands.cs:RetryAfter]
+- A failure's `RetryCount` must not be below -1 (-1 is a deferral of a row never charged), `Error` must not be null
+  and `RetryAfter` must not be negative. A null `RetryAfter` dead-letters the message. [NpgsqlOutboxCommands.cs:RetryAfter]
 - A save batch that moves to another connection must have its command texts assigned again, for the reason described in
   [Utils](../../Utils/EGM.md). Only the lane store keeps the connection reference that makes this unnecessary.
   [NpgsqlOutboxCommands.cs:_preparedOn]

@@ -10,6 +10,40 @@ Changes after 0.2.0.
   the unit. In experiment e26 the median commit was faster in every round, by about 0.2 ms over loopback and 1.5 ms with
   1 ms added per round trip, and allocated about 2 KB more. Tests: `NpgsqlBusinessCommandCommitTests`. See
   docs/guide.md, "One business statement: send it with the insert".
+- Fixed (dispatcher): rows this process cannot send no longer stop the rows behind them for good. A full fresh read of
+  rows of an unknown type id was released unchanged and read again, so it stopped the drain for every type until another
+  version took them; with `RoutingKeyForType`, `TopicForType`, `SubjectForType` or wire formats, a full read of rows whose
+  destination was missing did the same. When such rows fill at least half of a full fresh read, and always on the retry
+  lane while they were never charged, they are now deferred: `next_retry_at` is set to their age, at least one and at
+  most fifteen minutes ahead, `error` names the cause, and `retry_count` stays as it was. Rows of an unknown type are
+  deferred only when the same process reads them a second time, so that during a rolling deploy another version can take
+  them first. Fewer of them in a fresh read are released. Rows of an unknown type are never charged; a missing
+  destination is charged beside a published message, after `ChargeUnavailableAfter`, and on the retry lane once it was
+  charged before, so it can be dead-lettered while the destination is still missing. A due row that was only ever
+  deferred and meets a plain `Unavailable` is deferred again, not charged. The worker's outage pause no longer grows over
+  drains that published, charged or deferred rows. The RabbitMQ 0.9.1 return text names the exchange and routing key,
+  and the AMQP 1.0 publisher treats its own deleted target as a missing destination also when only wire formats are set.
+  The stored text for an unknown type is `Type id N has no registered type or route in this process.`, because Wolverine
+  reports a type without a route this way too. New: `OutboxPublishResult.DestinationMissing` and
+  `OutboxPublishResult.MissingDestination(error)`, set by the RabbitMQ (0.9.1 and 1.0), Confluent Kafka, Dekaf and NATS
+  publishers only when they have more than one destination; the counter `outbox.messages_deferred`, whose rows are not in
+  `outbox.messages_retried`; and `OutboxDispatchResult.Retried`, which now includes deferred rows. A missing destination
+  that was reported as plain `Unavailable` before is reported with `DestinationMissing` now, so it is still charged
+  beside a published message. Limits: a deferred row waits up to fifteen minutes after its cause is gone and is not in
+  `outbox.oldest_pending_age` meanwhile; each fresh batch that defers missing destinations still counts as an outage and
+  is followed by a one-second pause; in a rolling deploy, a row of a new type that an old process reads a second time is
+  late by at least a minute, and each time an old process takes it again when due by as long again as it has waited, at
+  most fifteen minutes; Dekaf does not detect a missing topic behind a metadata timeout or a produce error without a
+  code; the MassTransit and Wolverine publishers report no missing destination, and with no binding or subscriber their
+  publish succeeds and the row is completed. No SQL, schema or option changed. Tests:
+  `OutboxDispatcherContractTests`, `OutboxDispatcherDetailTests`, `OutboxDrainAndMetricsTests`,
+  `OutboxStoreContractTests` and the publisher tests of each transport. See docs/monitoring.md, "Rows that cannot be
+  sent".
+- Breaking (custom stores): the dispatcher saves a deferral as an `OutboxRetry` whose `RetryCount` is the row's count
+  minus one, -1 for a row never charged, so that the stored `count + 1` keeps the count. `IOutboxReadBatch.SaveAsync`
+  and `SaveAndReadNextAsync` must accept -1; the Npgsql store now refuses only values below -1. A store that refuses -1
+  throws from the save, the batch rolls back, and the messages it published are sent again with every read of the same
+  rows.
 
 # 0.2.0
 

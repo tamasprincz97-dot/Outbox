@@ -44,7 +44,8 @@ Public types are `OutboxServiceCollectionExtensions`, `OutboxDispatcher`, `Outbo
 - `OutboxPipeline.DispatchAsync(CancellationToken ct = default)` runs one wave of `ConcurrentBatches` fresh batches. It
   is for hosts that drive dispatch themselves. [OutboxPipeline.cs:DispatchAsync]
 - `OutboxDispatchResult(Acquired, Acknowledged, Retried, Released, PublisherUnavailable)` says what one batch or one
-  wave achieved. `Retried` is the store's count of saved failures, so it includes the dead-lettered messages.
+  wave achieved. `Retried` is the store's count of saved failures, so it includes the dead-lettered and the deferred
+  messages.
   [OutboxDispatchResult.cs:OutboxDispatchResult] [OutboxDispatcher.cs:Retried]
 - `OutboxDispatchState` tells health checks and dashboards when the worker started, when the last fresh batch started,
   since when the broker is in an outage, and when the oldest pending message was written.
@@ -57,6 +58,8 @@ Public types are `OutboxServiceCollectionExtensions`, `OutboxDispatcher`, `Outbo
   [OutboxPipeline.cs:MayHaveMore]
 - Internal: `OutboxDispatcher.RetryAfter(int retryCount, TimeSpan[] intervals)` is the retry policy. Null means
   dead-letter. [OutboxDispatcher.cs:RetryAfter]
+- Internal: `OutboxDispatcher.DeferralDelay(Guid id, long nowUnixMilliseconds)` is how long a deferred row waits: its age,
+  at least one and at most fifteen minutes. [OutboxDispatcher.cs:DeferralDelay]
 - Internal: `OutboxChainedRead` carries the batch that the last save of a lane claimed to the next dispatch of that
   lane. [OutboxChainedRead.cs:OutboxChainedRead]
 - Internal: `OutboxPhaseDeadline` is the reusable time limit of one phase of a batch.
@@ -99,7 +102,8 @@ Public types are `OutboxServiceCollectionExtensions`, `OutboxDispatcher`, `Outbo
   completed. Reading a pooled `ValueTask` earlier throws on the completing thread and ends the process.
   [OutboxDispatcher.cs:Reap]
 - A result exists only after the save committed, so its counts are durable. `Released` leaves out rows of an
-  unregistered type, which another read would bring straight back. [OutboxDispatchResult.cs:Released]
+  unregistered type that were released, which another read would bring straight back; deferred rows are in `Retried`.
+  [OutboxDispatchResult.cs:Released]
 - `DispatchAsync` throws `OperationCanceledException` when its token is canceled by the time the save has finished, even
   though the outcomes are committed. [OutboxDispatcher.cs:ThrowIfCancellationRequested]
 - Await every `ValueTask` that `DispatchAsync` returns exactly once, because the state machines are pooled.
@@ -119,7 +123,23 @@ Public types are `OutboxServiceCollectionExtensions`, `OutboxDispatcher`, `Outbo
   published nothing for that long. A successful fresh publish or an `Outage` result resets the clock.
   [OutboxDispatcher.cs:FreshOutageExpired]
 - `Outage` never spends a retry. Messages that were never sent, that were cut short by a host stop, or whose type is
-  unknown are released without a charge too. [OutboxDispatcher.cs:Classify]
+  unknown are released (or, for an unknown type, deferred as below) without a charge too. [OutboxDispatcher.cs:Classify]
+- `Unavailable` with `DestinationMissing` (state `NoDestination`) is charged by the rules of `Unavailable` in the fresh
+  lane, `ChargeUnavailableAfter` included. In the due lane, `Unavailable` and `NoDestination` are charged only when the
+  row's `RetryCount` is above zero; a row with `RetryCount` 0 there was only ever deferred and is deferred again.
+  [OutboxDispatcher.cs:NoDestination]
+- Rows of an unknown type and uncharged `NoDestination` rows are deferred when they are at least half of `BatchSize` in a
+  fresh read of `BatchSize` rows and either a `NoDestination` row is among them or a row of an unknown type that a full
+  read of this dispatcher released before (`_releasedUnknownUpTo`, compared by the time in the id). In the due lane they
+  are always deferred. Otherwise they are released. A deferral saves `OutboxRetry(Id, RetryCount - 1, error,
+  DeferralDelay)`, so the stored count does not change; the error is the publisher's text, or `Type id N has no
+  registered type or route in this process.`. Deferred rows are counted in `outbox.messages_deferred`, not in
+  `outbox.messages_retried`. [OutboxDispatcher.cs:deferFresh]
+- An uncharged `NoDestination` row in the fresh lane reports the batch as `PublisherUnavailable`, deferred or not; in the
+  due lane it does not. Unknown types never do. A `NoDestination` result does not stop the serial pass of interrupted
+  messages. [OutboxDispatcher.cs:publisherUnavailable]
+- The worker's outage pause grows only over drains that made no progress: a drain that acknowledged, charged or
+  deferred a row before its outage starts the pause again at one second. [OutboxBackgroundService.cs:Record]
 - An `Interrupted` message is republished alone in the same batch. If it is interrupted again, the failure is charged to
   it. When a lone republish finds the broker unavailable or the publish limit passes, the remaining interrupted messages
   are not republished and are released without a charge. [OutboxDispatcher.cs:PublishAloneAsync]
@@ -132,8 +152,9 @@ Public types are `OutboxServiceCollectionExtensions`, `OutboxDispatcher`, `Outbo
   that had an error or met an outage itself never ends it. [OutboxBackgroundService.cs:TrackStateOutage]
 
 ### Drains and lanes
-- A lane reads again when its batch released rows, or when the batch was full and at least one message was acknowledged
-  or retried. Without the progress condition, a full batch of unknown types would be read in a tight loop.
+- A lane reads again when its batch released rows, or when the batch was full and at least one message was acknowledged,
+  retried or deferred. Without the progress condition, a full batch of rows released without an attempt (unknown types
+  at their first full read) would be read in a tight loop.
   [OutboxPipeline.cs:MayHaveMore]
 - With more than one lane, a lane of the worker's drain also reads once more after a partial batch when a wake is
   waiting. While no older batch runs, a drain serves at most 32 wakes this way and then hands back to the worker.
@@ -150,7 +171,7 @@ Public types are `OutboxServiceCollectionExtensions`, `OutboxDispatcher`, `Outbo
   save is the first that can claim. [OutboxPipeline.cs:RunWaveAsync]
 - In a multi-lane worker drain with a wake relay, a full read can start free lanes before publishing its batch.
   After a full batch without progress, suppress this fan-out until a batch acknowledges or retries a message.
-  Otherwise unknown types can trigger a read loop. Check the flag and request lanes under the same lock. Reset
+  Otherwise rows released without an attempt can trigger a read loop. Check the flag and request lanes under the same lock. Reset
   the flag for each new drain, since another process may have taken those rows. [OutboxPipeline.cs:_fullWithoutProgress]
 - A wake during a drain waits up to 50 milliseconds for a running lane before a free slot serves it.
   [OutboxPipeline.cs:WakeGrace]
@@ -191,7 +212,8 @@ Public types are `OutboxServiceCollectionExtensions`, `OutboxDispatcher`, `Outbo
   `Outage` results. [OutboxDispatcher.cs:Threw] [OutboxDispatcher.cs:LogPublishReported]
 - Shared arrays come from `ArrayPool`. Arrays that hold error text are cleared before they go back.
   [OutboxDispatcher.cs:ArrayPool]
-- Type ids already logged as unknown stay in a static dictionary for the life of the process.
+- Type ids already logged as unknown stay in a static dictionary for the life of the process, each with its boxed tag
+  and its error text, so a warm batch of them allocates nothing.
   [OutboxDispatcher.cs:s_unknownTypes]
 - With more than one lane, the pipeline keeps one idle drain with a timer until it is disposed.
   [OutboxPipeline.cs:CreateGraceTimer]

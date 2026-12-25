@@ -670,16 +670,21 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                     ? OutboxPublishResult.Outage(OutboxErrorText.Describe(ex))
                     : OutboxPublishResult.Interrupted(alone ? OutboxErrorText.Describe(ex) : OutboxErrorText.NameOf(ex));
                 return true;
-            // The exchange and routing key are fixed, so a missing binding returns every message. Reported as unavailable,
-            // the dispatcher charges a return only when another message of the batch was confirmed; otherwise it is an outage.
             // A format's queue that does not exist, or a format's exchange with nothing bound: the message's own failure.
             case PublishReturnException when wire?.ExchangeName is not null:
                 result = wire.Missing(OutboxErrorText.Describe(
                     "The broker returned the message as unroutable: its queue does not exist, or nothing is bound to its exchange. ", ex));
                 return true;
+            // Reported as unavailable, the dispatcher charges a return only when another message of the batch was confirmed.
+            // With a fixed exchange and routing key a missing binding returns every message, so otherwise it is an outage.
+            // With a routing key per type or wire formats, other messages may have a route: the destination is missing, and
+            // the dispatcher puts such rows off instead of letting them hold back the others.
             case PublishReturnException:
-                result = OutboxPublishResult.Unavailable(OutboxErrorText.Describe("The broker returned the message as unroutable. ", ex));
+            {
+                var text = OutboxErrorText.Describe("The broker returned the message as unroutable. ", ex);
+                result = _routingKeyForType is null && _wire is null ? OutboxPublishResult.Unavailable(text) : OutboxPublishResult.MissingDestination(text);
                 return true;
+            }
             // A broker nack belongs to this message.
             case PublishException:
                 result = OutboxPublishResult.Failed(OutboxErrorText.Describe(ex));

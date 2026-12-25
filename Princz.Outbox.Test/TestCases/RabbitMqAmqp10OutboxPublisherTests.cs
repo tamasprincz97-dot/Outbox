@@ -1191,6 +1191,7 @@ public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqPublisherFixture 
         // Unavailable is charged when another message of the batch was published, so these rows do not stay at the head
         // of the lane for ever.
         AssertStatus(OutboxPublishStatus.Unavailable, toTheMissingQueue);
+        Assert.True(toTheMissingQueue.DestinationMissing);
         Assert.Contains("amqp:not-found", toTheMissingQueue.Error, StringComparison.Ordinal);
         Assert.Contains(missing, toTheMissingQueue.Error, StringComparison.Ordinal);
         AssertStatus(OutboxPublishStatus.Published, await publisher.PublishAsync(Message(typeId: 1)));

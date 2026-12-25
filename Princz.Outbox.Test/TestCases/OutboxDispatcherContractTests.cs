@@ -16,7 +16,7 @@ namespace Princz.Outbox.Test.TestCases;
 
 public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, OutboxStorageLayout layout) : LayoutDbTestBase(databases, layout)
 {
-    private async Task SeedAsync(int count, bool truncate = true)
+    private async Task SeedAsync(int count, bool truncate = true, int fromSecond = 0)
     {
         await using var db = TestDbContextFactory.CreateDbContext();
         if (truncate) await db.Database.ExecuteSqlRawAsync(Tables.Truncate);
@@ -24,7 +24,7 @@ public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, O
         {
             db.OutboxMessages.Add(new OutboxMessageEntity
             {
-                Id = OutboxMessageIds.New(DateTimeOffset.UtcNow.AddSeconds(i)), TypeId = 1, ContentFormat = OutboxContentFormat.Raw, ContentEncoding = OutboxContentEncoding.None, Content = [(byte)i]
+                Id = OutboxMessageIds.New(DateTimeOffset.UtcNow.AddSeconds(fromSecond + i)), TypeId = 1, ContentFormat = OutboxContentFormat.Raw, ContentEncoding = OutboxContentEncoding.None, Content = [(byte)i]
             });
         }
 
@@ -204,6 +204,320 @@ public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, O
             OutboxPublishResult.Unavailable("unroutable"))).DispatchAsync(OutboxReadLane.Due);
         Assert.False(unroutable.PublisherUnavailable);
         Assert.Single(await store.GetDeadLettersAsync(10));
+    }
+
+    public const string UnknownTypeKind = "unknown type", MissingDestinationKind = "missing destination";
+    private const string MissingDestinationText = "No queue is bound for the message.";
+
+    private static OutboxPublishResult Unsendable(string kind) =>
+        kind == UnknownTypeKind ? OutboxPublishResult.UnknownType : OutboxPublishResult.MissingDestination(MissingDestinationText);
+
+    // The seeded rows have type id 1.
+    private static string StoredError(string kind) => kind == UnknownTypeKind ? "Type id 1 has no registered type or route in this process." : MissingDestinationText;
+
+    /// <summary>Every unfinished row whose content byte is below <paramref name="below"/>: deferred with no retry spent.</summary>
+    private async Task AssertDeferredAsync(int below, string error)
+    {
+        await using var db = TestDbContextFactory.CreateDbContext();
+        var rows = (await db.OutboxMessages.ToListAsync()).Where(m => m.Content[0] < below).ToList();
+        Assert.NotEmpty(rows);
+        var now = DateTime.UtcNow;
+        Assert.All(rows, m =>
+        {
+            Assert.Null(m.ProcessedOnUtc);
+            Assert.Null(m.FailedPermanentlyOnUtc);
+            Assert.Equal(0, m.RetryCount);
+            Assert.Equal(error, m.Error);
+            // ! A deferred row always has its time.
+            Assert.InRange(m.NextRetryAt!.Value - now, TimeSpan.FromSeconds(50), TimeSpan.FromMinutes(15) + TimeSpan.FromSeconds(10));
+        });
+    }
+
+    private async Task MakeDueAsync()
+    {
+        await using var db = TestDbContextFactory.CreateDbContext();
+        await db.Database.ExecuteSqlRawAsync($"UPDATE {Tables.State} SET next_retry_at = now() - interval '1 second' WHERE next_retry_at IS NOT NULL");
+    }
+
+    /// <summary>
+    /// A full batch of rows this process cannot send is put off without spending a retry, so it does not stay first in the
+    /// fresh lane: the rows behind it are published by a later read. A missing destination is deferred at the first read and
+    /// still counts as an outage there; rows of an unknown type are released at the first read, so that another version can
+    /// take them, and deferred when this process reads them again.
+    /// </summary>
+    [Theory]
+    [InlineData(UnknownTypeKind)]
+    [InlineData(MissingDestinationKind)]
+    public async Task FullBatchOfUnsendableRows_IsDeferred_AndTheRowsBehindItArePublished(string kind)
+    {
+        await SeedAsync(15);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        var published = 0;
+        var dispatcher = Dispatcher(store, new DelegatePublisher(m =>
+        {
+            if (m.Content.Span[0] < 10) return Unsendable(kind);
+            Interlocked.Increment(ref published);
+            return OutboxPublishResult.Published;
+        }));
+
+        var first = await dispatcher.DispatchAsync();
+        Assert.Equal(kind == MissingDestinationKind ? 10 : 0, first.Retried);
+        Assert.Equal(kind == MissingDestinationKind, first.PublisherUnavailable);
+        for (var i = 0; i < 2 && Volatile.Read(ref published) < 5; i++) await dispatcher.DispatchAsync();
+
+        Assert.Equal(5, published);
+        await AssertDeferredAsync(10, StoredError(kind));
+        Assert.Empty(await store.GetDeadLettersAsync(10));
+    }
+
+    /// <summary>Deferred rows come back through the due lane, are put off again while the cause lasts, and are sent once it is gone.</summary>
+    [Theory]
+    [InlineData(UnknownTypeKind)]
+    [InlineData(MissingDestinationKind)]
+    public async Task DeferredRows_WhenDue_AreDeferredAgainWithoutACharge_AndPublishedOnceTheyCanBe(string kind)
+    {
+        await SeedAsync(10);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        var sendable = false;
+        var dispatcher = Dispatcher(store, new DelegatePublisher(_ => Volatile.Read(ref sendable) ? OutboxPublishResult.Published : Unsendable(kind)));
+        if (kind == UnknownTypeKind) Assert.Equal(0, (await dispatcher.DispatchAsync()).Retried);
+        Assert.Equal(10, (await dispatcher.DispatchAsync()).Retried);
+
+        await MakeDueAsync();
+        var again = await dispatcher.DispatchAsync(OutboxReadLane.Due);
+        Assert.Equal(10, again.Retried);
+        Assert.False(again.PublisherUnavailable);
+        await AssertDeferredAsync(10, StoredError(kind));
+        Assert.Empty(await store.GetDeadLettersAsync(10));
+
+        await MakeDueAsync();
+        Volatile.Write(ref sendable, true);
+        Assert.Equal(10, (await dispatcher.DispatchAsync(OutboxReadLane.Due)).Acknowledged);
+    }
+
+    /// <summary>A due row that was only ever deferred is deferred again, whatever its batch published; a row that failed before is charged.</summary>
+    [Theory]
+    [InlineData(UnknownTypeKind)]
+    [InlineData(MissingDestinationKind)]
+    public async Task DueLane_DefersARowNeverCharged_EvenBesideAPublishedMessage(string kind)
+    {
+        await SeedAsync(3);
+        await using (var db = TestDbContextFactory.CreateDbContext())
+            await db.Database.ExecuteSqlRawAsync($"UPDATE {Tables.State} SET next_retry_at = now() - interval '1 minute'");
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+
+        var result = await Dispatcher(store, new DelegatePublisher(m => m.Content.Span[0] < 2 ? Unsendable(kind) : OutboxPublishResult.Published))
+            .DispatchAsync(OutboxReadLane.Due);
+
+        Assert.Equal(1, result.Acknowledged);
+        Assert.Equal(2, result.Retried);
+        Assert.False(result.PublisherUnavailable);
+        await AssertDeferredAsync(2, StoredError(kind));
+    }
+
+    /// <summary>
+    /// Unknown types are deferred only when they fill at least half of a full read that brings back a row this process
+    /// released before: below half the others still get most of each batch, in a partial read nothing waits behind them, and
+    /// at the first read another version may take them.
+    /// </summary>
+    [Theory]
+    [InlineData(15, 5, true)]
+    [InlineData(16, 4, false)]
+    [InlineData(9, 9, false)]
+    public async Task UnknownTypes_AreDeferredWhenTheyFillHalfOfAFullReadAgain(int rows, int unknown, bool deferred)
+    {
+        await SeedAsync(rows);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        var dispatcher = Dispatcher(store, new DelegatePublisher(m =>
+            m.Content.Span[0] < unknown ? OutboxPublishResult.UnknownType : OutboxPublishResult.Published));
+
+        var first = await dispatcher.DispatchAsync();
+        var second = await dispatcher.DispatchAsync();
+
+        Assert.Equal(0, first.Retried);
+        Assert.Equal(rows - unknown, first.Acknowledged + second.Acknowledged);
+        Assert.Equal(deferred ? unknown : 0, second.Retried);
+        Assert.Equal(0, first.Released + second.Released);
+        Assert.False(first.PublisherUnavailable || second.PublisherUnavailable);
+        await using var db = TestDbContextFactory.CreateDbContext();
+        var waiting = await db.OutboxMessages.Where(m => m.ProcessedOnUtc == null).ToListAsync();
+        Assert.Equal(unknown, waiting.Count);
+        Assert.All(waiting, m =>
+        {
+            Assert.Equal(0, m.RetryCount);
+            Assert.Equal(deferred, m.NextRetryAt is not null);
+        });
+    }
+
+    /// <summary>
+    /// A rolling deploy: an old process reads a full batch of a type only the new version knows first. It releases the rows,
+    /// the new version publishes them at once, and the old process defers none of them.
+    /// </summary>
+    [Fact]
+    public async Task FullReadOfUnknownTypes_IsReleasedAtFirst_SoAnotherVersionPublishesThemAtOnce()
+    {
+        await SeedAsync(10);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        var old = Dispatcher(store, new DelegatePublisher(static _ => OutboxPublishResult.UnknownType));
+        var current = Dispatcher(store, new DelegatePublisher(static _ => OutboxPublishResult.Published));
+
+        Assert.Equal(0, (await old.DispatchAsync()).Retried);
+        Assert.Equal(10, (await current.DispatchAsync()).Acknowledged);
+        // Rows the old process has not read before are released again.
+        await SeedAsync(10, truncate: false, fromSecond: 10);
+        Assert.Equal(0, (await old.DispatchAsync()).Retried);
+
+        await using var db = TestDbContextFactory.CreateDbContext();
+        Assert.All(await db.OutboxMessages.ToListAsync(), m => Assert.Null(m.NextRetryAt));
+    }
+
+    /// <summary>
+    /// A row that was only ever deferred and then meets a plain Unavailable in the due lane, such as a publish timeout, is
+    /// deferred again. Otherwise it would count as a row that failed, and every later missing destination would be charged
+    /// until it is dead-lettered while the destination is still missing.
+    /// </summary>
+    [Fact]
+    public async Task DueLane_DeferredRowMeetingAPlainUnavailable_IsDeferredAgain_AndNeverCharged()
+    {
+        await SeedAsync(1);
+        await using (var db = TestDbContextFactory.CreateDbContext())
+            await db.Database.ExecuteSqlRawAsync($"UPDATE {Tables.State} SET next_retry_at = now() - interval '1 minute'");
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+
+        var timedOut = await Dispatcher(store, new DelegatePublisher(static _ => OutboxPublishResult.Unavailable("publish timed out")))
+            .DispatchAsync(OutboxReadLane.Due);
+        Assert.Equal(1, timedOut.Retried);
+        await AssertDeferredAsync(1, "publish timed out");
+
+        var missing = Dispatcher(store, new DelegatePublisher(static _ => OutboxPublishResult.MissingDestination(MissingDestinationText)));
+        for (var i = 0; i < 4; i++)
+        {
+            await MakeDueAsync();
+            Assert.Equal(1, (await missing.DispatchAsync(OutboxReadLane.Due)).Retried);
+        }
+        await AssertDeferredAsync(1, MissingDestinationText);
+        Assert.Empty(await store.GetDeadLettersAsync(10));
+    }
+
+    [Fact]
+    public async Task DueLane_MissingDestinationOfARowThatFailedBefore_IsCharged()
+    {
+        await SeedAsync(1);
+        await using (var db = TestDbContextFactory.CreateDbContext())
+            await db.Database.ExecuteSqlRawAsync($"UPDATE {Tables.State} SET retry_count = 1, next_retry_at = now() - interval '1 minute'");
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+
+        var result = await Dispatcher(store, new DelegatePublisher(_ => OutboxPublishResult.MissingDestination(MissingDestinationText)))
+            .DispatchAsync(OutboxReadLane.Due);
+
+        Assert.False(result.PublisherUnavailable);
+        var dead = Assert.Single(await store.GetDeadLettersAsync(10));
+        Assert.Equal(2, dead.RetryCount);
+    }
+
+    /// <summary>Once the broker is shown reachable, by a published message or by an expired ChargeUnavailableAfter, a missing destination is charged.</summary>
+    [Fact]
+    public async Task FreshMissingDestination_IsCharged_BesideAPublishedMessage_OrAfterChargeUnavailableAfter()
+    {
+        await SeedAsync(2);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        var beside = await Dispatcher(store, new DelegatePublisher(m => m.Content.Span[0] == 0
+            ? OutboxPublishResult.Published : OutboxPublishResult.MissingDestination(MissingDestinationText))).DispatchAsync();
+        Assert.Equal(1, beside.Acknowledged);
+        Assert.Equal(1, beside.Retried);
+        Assert.False(beside.PublisherUnavailable);
+
+        await SeedAsync(10);
+        var clock = new ManualClock();
+        var dispatcher = new OutboxDispatcher(store, new DelegatePublisher(_ => OutboxPublishResult.MissingDestination(MissingDestinationText)),
+            Options.Create(new OutboxOptions
+            {
+                BatchSize = 10, PublishParallelism = 2, PublishBatchTimeout = TimeSpan.FromSeconds(5),
+                RetryIntervals = [TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2)], ChargeUnavailableAfter = TimeSpan.FromMinutes(1),
+            }), NullLogger<OutboxDispatcher>.Instance, clock);
+        // The first batch starts the outage clock and is not charged; its rows go back to the fresh lane for the next one.
+        Assert.True((await dispatcher.DispatchAsync()).PublisherUnavailable);
+        await using (var db = TestDbContextFactory.CreateDbContext())
+            await db.Database.ExecuteSqlRawAsync($"UPDATE {Tables.State} SET next_retry_at = NULL");
+        clock.Advance(TimeSpan.FromMinutes(1));
+        var charged = await dispatcher.DispatchAsync();
+        Assert.False(charged.PublisherUnavailable);
+        Assert.Equal(10, charged.Retried);
+        await using var verify = TestDbContextFactory.CreateDbContext();
+        Assert.All(await verify.OutboxMessages.ToListAsync(), m => Assert.Equal(1, m.RetryCount));
+    }
+
+    /// <summary>
+    /// The hosted worker with default options: rows that cannot be sent at the head of the fresh lane do not stop the
+    /// rows behind them. The test ends as soon as every healthy row is published.
+    /// </summary>
+    [Theory]
+    [InlineData(UnknownTypeKind, 1, false)]
+    [InlineData(UnknownTypeKind, 4, false)]
+    [InlineData(UnknownTypeKind, 1, true)]
+    [InlineData(UnknownTypeKind, 4, true)]
+    [InlineData(MissingDestinationKind, 1, false)]
+    [InlineData(MissingDestinationKind, 4, false)]
+    [InlineData(MissingDestinationKind, 1, true)]
+    [InlineData(MissingDestinationKind, 4, true)]
+    // A thousand take ten deferred batches, each followed by a pause that must not grow.
+    [InlineData(MissingDestinationKind, 1, false, 1000)]
+    public async Task Worker_PublishesTheRowsBehindUnsendableOnes(string kind, int concurrentBatches, bool claimWithSave, int bad = 100)
+    {
+        const int Good = 300;
+        await using (var db = TestDbContextFactory.CreateDbContext())
+        {
+            await db.Database.ExecuteSqlRawAsync(Tables.Truncate);
+            var start = DateTimeOffset.UtcNow.AddMinutes(-10);
+            for (var i = 0; i < bad + Good; i++)
+            {
+                db.OutboxMessages.Add(new OutboxMessageEntity
+                {
+                    Id = OutboxMessageIds.New(start.AddMilliseconds(i)), TypeId = 1, ContentFormat = OutboxContentFormat.Raw,
+                    ContentEncoding = OutboxContentEncoding.None, Content = [i < bad ? (byte)0 : (byte)1]
+                });
+            }
+            await db.SaveChangesAsync();
+        }
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        var good = 0;
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton<IOutboxPublisher>(new DelegatePublisher(m =>
+        {
+            if (m.Content.Span[0] == 0) return Unsendable(kind);
+            Interlocked.Increment(ref good);
+            return OutboxPublishResult.Published;
+        }));
+        services.AddOutboxStorageLayout(Layout);
+        services.AddNpgsqlOutboxServices(source);
+        services.AddOutboxProcessorBackgroundService();
+        services.Configure<OutboxOptions>(o =>
+        {
+            o.ConcurrentBatches = concurrentBatches;
+            o.ClaimWithSave = claimWithSave;
+        });
+        await using var provider = services.BuildServiceProvider();
+        var workers = provider.GetServices<Microsoft.Extensions.Hosting.IHostedService>().ToArray();
+        foreach (var worker in workers) await worker.StartAsync(default);
+        try
+        {
+            using var patience = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            while (Volatile.Read(ref good) < Good) await Task.Delay(20, patience.Token);
+        }
+        finally
+        {
+            foreach (var worker in workers) await worker.StopAsync(default);
+        }
+        Assert.Equal(Good, Volatile.Read(ref good));
     }
 
     [Fact]

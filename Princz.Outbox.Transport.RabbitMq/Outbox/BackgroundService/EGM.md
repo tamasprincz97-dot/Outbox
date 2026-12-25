@@ -73,8 +73,10 @@ Outcomes:
 - On an open connection, a channel closed with 404 or 403 is `Outage`, because the publisher's own exchange is fixed and no
   message can be sent. Any other channel close is `Interrupted`. A 403 is `Outage` also when the refused exchange is one that
   a wire format chose; the rules below cover a 404 with wire formats. [RabbitMqOutboxPublisher.cs:AccessRefused]
-- A broker nack is `Failed`. An unroutable message is `Unavailable`, unless a wire format chose its destination.
-  [RabbitMqOutboxPublisher.cs:PublishReturnException]
+- A broker nack is `Failed`. An unroutable message is `Unavailable`, unless a wire format chose its destination. With
+  `RoutingKeyForType` or wire formats set it is `Unavailable` with `DestinationMissing`, so the dispatcher can defer
+  those rows instead of letting them block other types; with one routing key a missing binding returns every message,
+  so it stays plain `Unavailable`. [RabbitMqOutboxPublisher.cs:PublishReturnException]
 - A destination that a wire format chose and that does not exist, or that has nothing bound to it, is the message's own
   failure. It is `Failed`, with the format's retry delay if it has one, when the broker returned the message, or when a 404
   closed the channel while this message was the only one in flight or was sent alone. [RabbitMqWireFormat.cs:Missing]

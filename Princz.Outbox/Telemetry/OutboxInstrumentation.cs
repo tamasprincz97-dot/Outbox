@@ -177,15 +177,28 @@ public static class OutboxInstrumentation
             description: "Dispatch attempts that found the broker unavailable and spent no retries.");
 
     /// <summary>
-    /// Number of outbox rows released because this process has no type registered for their type id, tagged with
-    /// <c>outbox.type_id</c>. Expected briefly during a rolling deploy; alert when it keeps rising, because no running
-    /// version can publish those rows. Instrument name: <c>outbox.unknown_type</c>.
+    /// Number of outbox rows this process could not publish because it has no type registered for their type id, tagged with
+    /// <c>outbox.type_id</c>; they are released or deferred without spending a retry. Expected briefly during a rolling
+    /// deploy; alert when it keeps rising, because no running version can publish those rows.
+    /// Instrument name: <c>outbox.unknown_type</c>.
     /// </summary>
     public static readonly Counter<long> UnknownTypes =
         Meter.CreateCounter<long>(
             "outbox.unknown_type",
             unit: MessagesUnit,
-            description: "Outbox rows released without a retry because this process does not know their type id.");
+            description: "Outbox rows released or deferred without a retry because this process does not know their type id.");
+
+    /// <summary>
+    /// Number of outbox rows deferred: put off for one to fifteen minutes without spending a retry,
+    /// because this process cannot send them (an unknown type, or a destination the transport says is missing) and they
+    /// would otherwise stay first in their lane. Not counted in <c>outbox.messages_retried</c>. Counted once the save that
+    /// records it has succeeded. Instrument name: <c>outbox.messages_deferred</c>.
+    /// </summary>
+    public static readonly Counter<long> MessagesDeferred =
+        Meter.CreateCounter<long>(
+            "outbox.messages_deferred",
+            unit: MessagesUnit,
+            description: "Outbox messages put off without spending a retry because this process cannot send them now.");
 
     /// <summary>
     /// Number of outbox messages that were dead-lettered: their attempts are used up, or the publisher rejected them, on

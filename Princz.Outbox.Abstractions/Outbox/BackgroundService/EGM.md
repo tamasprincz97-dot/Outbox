@@ -32,6 +32,8 @@ The rules below are documented obligations unless they say that the code enforce
   `Interrupted` = 5, `NotSent` = 6 and `UnknownType` = 7. [IOutboxPublisher.cs:OutboxPublishStatus]
 - `OutboxPublishResult(Status, Error, RetryAfter)` is the outcome of one message. It has a static property or factory
   method for each status. [IOutboxPublisher.cs:OutboxPublishResult]
+- `OutboxPublishResult.DestinationMissing` (init only) marks an `Unavailable` result whose destination the transport
+  reports missing; `OutboxPublishResult.MissingDestination(error)` creates one. [IOutboxPublisher.cs:DestinationMissing]
 
 ## Invariants
 - `PublishAsync` reports `Published` only when the transport has accepted the send, because the dispatcher marks such a
@@ -52,13 +54,17 @@ The rules below are documented obligations unless they say that the code enforce
   due retry. Otherwise it counts as an outage and the message spends no retry; `Failed` messages of the same batch are
   still charged. `OutboxOptions.ChargeUnavailableAfter` can put a time limit on that exemption.
   [IOutboxPublisher.cs:Unavailable]
+- With `DestinationMissing`, an uncharged `Unavailable` row is treated like an `UnknownType` row: deferred when such rows
+  fill half of a full fresh read, and always in the due lane, where it is charged only when its retry count is above
+  zero. Set it only in a publisher with more than one destination; with one, a missing destination stops every message
+  and must stay a plain `Unavailable` or an `Outage`. [IOutboxPublisher.cs:DestinationMissing]
 - `Outage` means a broker-wide outage that does not depend on the message. It is never charged, and dispatch pauses.
   [IOutboxPublisher.cs:Outage]
 - Once the host is stopping, an `Unavailable` or `Outage` result and an `OperationCanceledException` release the message
   without a retry and do not count as an outage. `Failed` and `Rejected` are still recorded.
   [Princz.Outbox/Outbox/BackgroundService/OutboxDispatcher.cs:abandonToken]
-- `NotSent` and `UnknownType` release the message without a retry. `UnknownType` is also counted in the metric
-  `outbox.unknown_type`. [IOutboxPublisher.cs:UnknownType]
+- `NotSent` releases the message without a retry. `UnknownType` releases or defers it without a retry, and is counted
+  in the metric `outbox.unknown_type`. [IOutboxPublisher.cs:UnknownType]
 - A publisher whose messages share a transport resource reports the messages that another one broke as `Interrupted`.
   The dispatcher then republishes them one at a time through `PublishAloneAsync`. It stops when one of them finds the
   broker unavailable or the publish limit passes, and releases the rest without a retry.
