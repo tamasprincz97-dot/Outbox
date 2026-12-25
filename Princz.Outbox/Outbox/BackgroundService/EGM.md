@@ -132,11 +132,11 @@ Public types are `OutboxServiceCollectionExtensions`, `OutboxDispatcher`, `Outbo
   [OutboxDispatcher.cs:NoDestination]
 - Rows of an unknown type and uncharged `NoDestination` rows are deferred when they are at least half of `BatchSize` in a
   fresh read of `BatchSize` rows and either a `NoDestination` row is among them or a row of an unknown type that a full
-  read of this dispatcher released before (`_releasedUnknownUpTo`, compared by the time in the id). In the due lane they
-  are always deferred. Otherwise they are released. A deferral saves `OutboxRetry(Id, RetryCount - 1, error,
-  DeferralDelay)`, so the stored count does not change; the error is the publisher's text, or `Type id N has no
-  registered type or route in this process.`. Deferred rows are counted in `outbox.messages_deferred`, not in
-  `outbox.messages_retried`. [OutboxDispatcher.cs:deferFresh]
+  read of this dispatcher released before (`_releasedUnknownUpTo`, compared by id, so a late commit below it counts
+  too). In the due lane they are always deferred. Otherwise they are released. A deferral saves `OutboxRetry(Id,
+  RetryCount - 1, error, DeferralDelay)`, so the stored count does not change; the error is the publisher's text, or
+  `Type id N has no registered type or route in this process.`. Deferred rows are counted in `outbox.messages_deferred`,
+  not in `outbox.messages_retried`. [OutboxDispatcher.cs:deferFresh]
 - An uncharged `NoDestination` row in the fresh lane reports the batch as `PublisherUnavailable`, deferred or not; in the
   due lane it does not. Unknown types never do. A `NoDestination` result does not stop the serial pass of interrupted
   messages. [OutboxDispatcher.cs:publisherUnavailable]

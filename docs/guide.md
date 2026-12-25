@@ -270,7 +270,7 @@ that does not exist or is closed to the client with `OutboxPublishResult.Missing
 `DestinationMissing` set. On the fresh lane it is charged by the same rules as `Unavailable`; on the retry lane, like a
 plain `Unavailable`, only when the row was charged before. When it is not charged the dispatcher treats the row like one
 of an `UnknownType`: a row this process cannot send now. Such rows are deferred, that is put off for one to fifteen
-minutes without spending a retry, when they fill at least half of a full fresh read (for unknown types only when this
+minutes without spending a retry, when they fill at least half of a full fresh read (for unknown types usually when this
 process reads them a second time), and always on the retry lane, so that they do not stay at the head of a lane and hold
 back the rows behind them. Fewer of them in a fresh read are released unchanged. A missing destination on the fresh lane
 that is not charged still pauses the worker as `Unavailable` does, because it can also mean the broker is not ready. A publisher with one destination should

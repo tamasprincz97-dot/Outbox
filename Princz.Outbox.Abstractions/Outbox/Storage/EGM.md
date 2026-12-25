@@ -81,7 +81,8 @@ unless they say that the code enforces them.
 - `OutboxRetry.RetryCount` is the count as it was read, before this failure. The store writes that value plus 1.
   [IOutboxStore.cs:RetryCount]
 - A deferral (a row put off without spending a retry) gives the count minus one, so the stored count does not change. A row
-  never charged gives -1, which a store must accept. [IOutboxStore.cs:OutboxRetry]
+  never charged gives -1, which a store must accept, and the store writes the given value plus 1 rather than incrementing
+  its stored column, which would charge every deferral. [IOutboxStore.cs:OutboxRetry]
 - The dispatcher has already removed NUL characters from `OutboxRetry.Error`, cut it to 2,048 characters and replaced
   unpaired surrogates with U+FFFD. The struct does not check this, so another caller of `SaveAsync` must do the same.
   [IOutboxStore.cs:Error]

@@ -191,8 +191,9 @@ public static class OutboxInstrumentation
     /// <summary>
     /// Number of outbox rows deferred: put off for one to fifteen minutes without spending a retry,
     /// because this process cannot send them (an unknown type, or a destination the transport says is missing) and they
-    /// would otherwise stay first in their lane. Not counted in <c>outbox.messages_retried</c>. Counted once the save that
-    /// records it has succeeded. Instrument name: <c>outbox.messages_deferred</c>.
+    /// would otherwise stay first in their lane. A retry-lane row without a spent attempt whose send was unavailable (a
+    /// publish timeout, say) is deferred and counted here too. Not counted in <c>outbox.messages_retried</c>. Counted once
+    /// the save that records it has succeeded. Instrument name: <c>outbox.messages_deferred</c>.
     /// </summary>
     public static readonly Counter<long> MessagesDeferred =
         Meter.CreateCounter<long>(
