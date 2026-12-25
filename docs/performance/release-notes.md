@@ -10,6 +10,14 @@ Changes after 0.2.0.
   the unit. In experiment e26 the median commit was faster in every round, by about 0.2 ms over loopback and 1.5 ms with
   1 ms added per round trip, and allocated about 2 KB more. Tests: `NpgsqlBusinessCommandCommitTests`. See
   docs/guide.md, "One business statement: send it with the insert".
+- Documented (guide): "Sending published events again" gives a tested statement per layout that puts published rows back
+  into the dispatch queue after an incident, with a dry run. It selects by the time in the id (the creation time), so it
+  reads one range of the primary key and only the partitions in it; changes at most 1,000 rows per run, skipping rows
+  that cleanup holds; and takes only rows published before the operator started, so repeated runs end. The rows go out
+  through the retry lane, so new events are not held up behind them. The guide said before to clear `processed_on_utc`,
+  which put the rows into the fresh lane ahead of every new event. It works only while the rows are kept
+  (`MarkProcessed`, within `ProcessedRetentionDuration`). Tests: `ResendPublishedEventsTests`, which read the statements
+  from the guide.
 
 # 0.2.0
 

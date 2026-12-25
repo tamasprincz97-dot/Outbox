@@ -136,6 +136,8 @@ SELECT count(*) AS dead_letters FROM outbox.outbox_messages WHERE failed_permane
 
 This counts rows, so run it ad hoc, not on a tight schedule against a large backlog. For a continuous signal use `outbox.oldest_pending_age`.
 
+Rows sent again after an incident with the statements in the guide's [Sending published events again](guide.md#sending-published-events-again) count as `retries_due` until they are published. While they wait, `outbox.oldest_pending_age` reports the age of their creation time, which can be hours or days, and retries that fall due wait behind them. `outbox.message_age_at_publish` and `inbox.message_age_at_handler` record the resent messages with that old age, often above the highest bucket limit (1800 s), so their high percentiles rise although new events are on time.
+
 No table stores the enqueue time: every id is a ULID or UUIDv7 whose first 48 bits are that time, and the migrations create `outbox.message_time(id)` to read it (the same instant as `OutboxMessageIds.GetTimestamp` in C#). Both queries below walk one partial index; under the Split layout read `outbox.outbox_message_state` instead of `outbox.outbox_messages`.
 
 ```sql
