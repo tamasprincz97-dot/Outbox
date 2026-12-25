@@ -1,5 +1,7 @@
 using System.Buffers;
 using System.Data.Common;
+using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using DotNext.Buffers;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
@@ -1122,6 +1124,351 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         Assert.Equal(6, await context.OutboxMessages.CountAsync());
     }
 
+    // The meter is process-wide and other tests commit in parallel, so the commit-time tests keep only the values recorded
+    // in their own async flow.
+    private static readonly AsyncLocal<object?> CommitScope = new();
+
+    /// <summary>
+    /// Every writer, the business command overload and the interceptor's own save record one commit time per commit that
+    /// saved messages, and that time covers a wait inside the commit: here another session holds a lock the insert needs.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(CommitWriters))]
+    public async Task CommitDuration_IsRecordedOncePerCommitWithMessages_AndCoversAWaitInsideTheCommit(string writer)
+    {
+        await ResetAsync();
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var durations = new ScopedDurations(CommitScope);
+
+        await InCommitScope(() => CommitAsync(writer, source, [Message(1), Message(2)]));
+        Assert.Single(durations.Values);
+
+        await using var holder = await source.OpenConnectionAsync();
+        await using var hold = await holder.BeginTransactionAsync();
+        await using (var lockTable = new NpgsqlCommand($"LOCK TABLE {Tables.FirstInsert} IN SHARE MODE", holder, hold))
+            await lockTable.ExecuteNonQueryAsync();
+        var commit = InCommitScope(() => CommitAsync(writer, source, [Message(3)]));
+        await WaitForLockWaiterAsync(source);
+        var held = Stopwatch.StartNew();
+        await Task.Delay(300);
+        held.Stop();
+        await hold.RollbackAsync();
+        await commit.WaitAsync(TimeSpan.FromSeconds(20));
+
+        Assert.Equal(2, durations.Values.Count);
+        Assert.InRange(durations.Values[1], held.Elapsed.TotalSeconds, 20);
+    }
+
+    [Theory]
+    [MemberData(nameof(CommitWriters))]
+    public async Task CommitDuration_IsNotRecorded_WithoutMessages_OrForAFailedCommit(string writer)
+    {
+        await ResetAsync();
+        var id = OutboxMessageIds.New();
+        using (var context = TestDbContextFactory.CreateDbContext())
+        {
+            context.OutboxMessages.Add(new() { Id = id,
+                TypeId = TestDataFactory.ProductAddedEventTypeId, ContentFormat = OutboxContentFormat.Raw, ContentEncoding = OutboxContentEncoding.None, Content = "existing"u8.ToArray() });
+            await context.SaveChangesAsync();
+        }
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var durations = new ScopedDurations(CommitScope);
+
+        await InCommitScope(() => CommitAsync(writer, source, []));
+        // The event's id is its row id, so reusing a saved id makes the insert fail.
+        var error = await Record.ExceptionAsync(() => InCommitScope(() => CommitAsync(writer, source, [Message(1) with { OutboxMessageId = id }])));
+
+        Assert.NotNull(error);
+        Assert.Empty(durations.Values);
+    }
+
+    [Theory]
+    [MemberData(nameof(CommitWriters))]
+    public async Task CommitDuration_IsNotRecorded_ForACanceledCommit(string writer)
+    {
+        // A synchronous save takes no token.
+        if (writer == "interceptor-sync") return;
+        await ResetAsync();
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var durations = new ScopedDurations(CommitScope);
+        await using var holder = await source.OpenConnectionAsync();
+        await using var hold = await holder.BeginTransactionAsync();
+        await using (var lockTable = new NpgsqlCommand($"LOCK TABLE {Tables.FirstInsert} IN SHARE MODE", holder, hold))
+            await lockTable.ExecuteNonQueryAsync();
+        using var cancel = new CancellationTokenSource();
+
+        var commit = InCommitScope(() => CommitAsync(writer, source, [Message(1)], cancel.Token));
+        await WaitForLockWaiterAsync(source);
+        await cancel.CancelAsync();
+        var error = await Record.ExceptionAsync(() => commit.WaitAsync(TimeSpan.FromSeconds(20)));
+        await hold.RollbackAsync();
+
+        Assert.NotNull(error);
+        Assert.IsNotType<TimeoutException>(error);
+        Assert.Empty(durations.Values);
+    }
+
+    /// <summary>
+    /// A save inside the application's transaction is not durable yet, so the interceptor records nothing for it: an EF
+    /// transaction, a TransactionScope, or a System.Transactions transaction the context was enlisted in (rolled back here).
+    /// </summary>
+    [Theory]
+    [InlineData("begin", false)]
+    [InlineData("begin", true)]
+    [InlineData("scope", false)]
+    [InlineData("scope", true)]
+    [InlineData("enlist", false)]
+    [InlineData("enlist", true)]
+    public async Task CommitDuration_IsNotRecorded_ForAnInterceptorSaveInsideAnApplicationTransaction(string transaction, bool sync)
+    {
+        await ResetAsync();
+        using var durations = new ScopedDurations(CommitScope);
+        var interceptor = new OutboxSaveChangesInterceptor(TestDataFactory.JsonOutboxSerializer, TimeProvider.System);
+
+        await InCommitScope(async () =>
+        {
+            await using var context = TestDbContextFactory.CreateDbContext(o => o.AddInterceptors(interceptor));
+            async Task SaveAsync()
+            {
+                OutboxSaveChangesInterceptor.AddPendingMessage(context, Message(1));
+                if (sync) context.SaveChanges();
+                else await context.SaveChangesAsync();
+            }
+            switch (transaction)
+            {
+                case "begin":
+                    await using (var begun = await context.Database.BeginTransactionAsync())
+                    {
+                        await SaveAsync();
+                        await begun.CommitAsync();
+                    }
+                    break;
+                case "scope":
+                    using (var scope = new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled))
+                    {
+                        await SaveAsync();
+                        scope.Complete();
+                    }
+                    break;
+                default:
+                    using (var enlisted = new System.Transactions.CommittableTransaction())
+                    {
+                        await context.Database.OpenConnectionAsync();
+                        System.Transactions.TransactionsDatabaseFacadeExtensions.EnlistTransaction(context.Database, enlisted);
+                        await SaveAsync();
+                        enlisted.Rollback();
+                    }
+                    break;
+            }
+        });
+
+        using var verify = TestDbContextFactory.CreateDbContext();
+        Assert.Equal(transaction == "enlist" ? 0 : 1, await verify.OutboxMessages.CountAsync());
+        Assert.Empty(durations.Values);
+    }
+
+    /// <summary>
+    /// Each interceptor save starts its own clock: a failed save, its repeat and a later save on the same context record
+    /// two values, neither of which covers the pauses between them.
+    /// </summary>
+    [Fact]
+    public async Task CommitDuration_EachInterceptorSaveStartsItsOwnClock()
+    {
+        await ResetAsync();
+        using var durations = new ScopedDurations(CommitScope);
+        var interceptor = new OutboxSaveChangesInterceptor(TestDataFactory.JsonOutboxSerializer, TimeProvider.System);
+        var pause = TimeSpan.FromMilliseconds(400);
+
+        await InCommitScope(async () =>
+        {
+            await using var context = TestDbContextFactory.CreateDbContext(o => o.AddInterceptors(interceptor, new FailFirstCommand()));
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, Message(1));
+            await Assert.ThrowsAnyAsync<Exception>(() => context.SaveChangesAsync());
+            await Task.Delay(pause);
+            await context.SaveChangesAsync();
+            await Task.Delay(pause);
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, Message(2));
+            await context.SaveChangesAsync();
+        });
+
+        using var verify = TestDbContextFactory.CreateDbContext();
+        Assert.Equal(2, await verify.OutboxMessages.CountAsync());
+        Assert.Equal(2, durations.Values.Count);
+        Assert.All(durations.Values, value => Assert.InRange(value, 0, pause.TotalSeconds));
+    }
+
+    /// <summary>The value ends before the notifier runs, so a slow notifier is not part of it.</summary>
+    [Theory]
+    [InlineData("array")]
+    [InlineData("copy")]
+    [InlineData("v1-onetrip")]
+    [InlineData("business")]
+    [InlineData("ef")]
+    public async Task CommitDuration_LeavesOutTheNotifier(string writer)
+    {
+        await ResetAsync();
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var durations = new ScopedDurations(CommitScope);
+        var notifier = new SleepingNotifier(TimeSpan.FromMilliseconds(400));
+
+        await InCommitScope(() => CommitAsync(writer, source, [Message(1)], notifier: notifier));
+        await InCommitScope(() => CommitAsync(writer, source, [Message(2)], notifier: notifier));
+
+        Assert.Equal(2, notifier.Calls);
+        Assert.Equal(2, durations.Values.Count);
+        // The first commit is cold; the second shows the notifier's wait is not included.
+        Assert.InRange(durations.Values[1], 0, 0.4);
+    }
+
+    /// <summary>The bucket limits reach a listener (OpenTelemetry reads them there): they resolve 100 ms.</summary>
+    [Fact]
+    public void CommitDuration_AdvisesItsBucketLimitsInSeconds()
+    {
+        IReadOnlyList<double>? limits = null;
+        string? unit = null;
+        using var listener = new MeterListener();
+        listener.InstrumentPublished = (published, _) =>
+        {
+            if (published.Meter.Name != OutboxInstrumentation.MeterName || published.Name != "outbox.commit_duration") return;
+            unit = published.Unit;
+            limits = (published as Histogram<double>)?.Advice?.HistogramBucketBoundaries;
+        };
+        listener.Start();
+
+        Assert.Equal("s", unit);
+        Assert.Equal(new double[] { 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.25, 0.5, 1, 2.5, 5, 10 }, limits);
+    }
+
+    /// <summary>
+    /// A listener on the commit time adds no allocation to a commit: the median commit allocates as much with one as
+    /// without. The listener itself allocates nothing per value.
+    /// </summary>
+    [Theory]
+    [InlineData(OutboxWriterMode.Array)]
+    [InlineData(OutboxWriterMode.Batch)]
+    [InlineData(OutboxWriterMode.Copy)]
+    public async Task CommitDuration_WithAListener_AddsNoAllocationToACommit(OutboxWriterMode mode)
+    {
+        await ResetAsync();
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Maximum Pool Size=1");
+        var provider = Provider(source, mode);
+        var next = 0;
+
+        async Task<long> CommitAsync()
+        {
+            var message = Message(next++);
+            var before = GC.GetTotalAllocatedBytes(precise: true);
+            await using (var unit = await provider.CreateUnitOfWorkAsync())
+            {
+                unit.AddOutboxMessage(message);
+                await unit.CommitAsync();
+            }
+            return GC.GetTotalAllocatedBytes(precise: true) - before;
+        }
+
+        const int Rounds = 9;
+        long recorded = 0, baseline = 0;
+        // The count is process-wide and other tests allocate in parallel, so a noisy round is repeated.
+        const int Limit = 24;
+        var extra = await WarmAllocation.MeasureAsync(async () =>
+        {
+            for (var i = 0; i < 8; i++) await CommitAsync();
+            var without = new long[Rounds];
+            var with = new long[Rounds];
+            for (var round = 0; round < Rounds; round++)
+            {
+                without[round] = await CommitAsync();
+                using var listener = new MeterListener();
+                listener.InstrumentPublished = (published, l) =>
+                {
+                    if (published.Meter.Name == OutboxInstrumentation.MeterName && published.Name == "outbox.commit_duration") l.EnableMeasurementEvents(published);
+                };
+                listener.SetMeasurementEventCallback<double>((_, _, _, _) => Interlocked.Increment(ref recorded));
+                listener.Start();
+                with[round] = await CommitAsync();
+            }
+            Array.Sort(without);
+            Array.Sort(with);
+            baseline = without[Rounds / 2];
+            return (double)(with[Rounds / 2] - without[Rounds / 2]);
+        }, Limit);
+
+        Assert.True(Interlocked.Read(ref recorded) >= Rounds, $"The listener heard {recorded} commit times.");
+        // The smallest object is 24 B, so this allows none per commit.
+        Assert.True(extra < Limit, $"A commit with a listener allocated {extra} B more than one without ({baseline} B).");
+    }
+
+    public static TheoryData<string> CommitWriters() =>
+        new() { "v1", "array", "copy", "v1-onetrip", "array-onetrip", "business", "ef", "interceptor", "interceptor-sync" };
+
+    private static Task InCommitScope(Func<Task> commit)
+    {
+        CommitScope.Value = new object();
+        // Task.Run so that a synchronous save cannot block the caller, which releases the lock that save waits for.
+        try { return Task.Run(commit); }
+        finally { CommitScope.Value = null; }
+    }
+
+    /// <summary>One commit of <paramref name="messages"/> through the named writer.</summary>
+    private async Task CommitAsync(string writer, NpgsqlDataSource source, IReadOnlyList<ProductAddedEvent> messages,
+        CancellationToken ct = default, IOutboxNotifier? notifier = null)
+    {
+        if (writer.StartsWith("interceptor", StringComparison.Ordinal))
+        {
+            var interceptor = new OutboxSaveChangesInterceptor(TestDataFactory.JsonOutboxSerializer, TimeProvider.System);
+            await using var context = TestDbContextFactory.CreateDbContext(o => o.AddInterceptors(interceptor));
+            foreach (var message in messages) OutboxSaveChangesInterceptor.AddPendingMessage(context, message);
+            if (writer == "interceptor-sync") context.SaveChanges();
+            else await context.SaveChangesAsync(ct);
+            return;
+        }
+        await using var unit = await CreateAsync(writer == "business" ? "array" : writer, source, notifier);
+        foreach (var message in messages) unit.AddOutboxMessage(message);
+        // A SELECT reports -1 affected rows.
+        if (writer == "business") await ((NpgsqlArrayOutboxUnitOfWork)unit).CommitAsync(new NpgsqlBatchCommand("SELECT 1"), -1, ct);
+        else await unit.CommitAsync(ct);
+    }
+
+    /// <summary>Waits until a session waits for a lock on the first table an insert writes.</summary>
+    private async Task WaitForLockWaiterAsync(NpgsqlDataSource source)
+    {
+        await using var waiting = source.CreateCommand(
+            $"SELECT count(*) FROM pg_locks WHERE NOT granted AND relation = '{Tables.FirstInsert}'::regclass "
+            + "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())");
+        var patience = Stopwatch.StartNew();
+        while ((long)(await waiting.ExecuteScalarAsync())! == 0)
+        {
+            Assert.True(patience.Elapsed < TimeSpan.FromSeconds(20), "No commit waited for the lock.");
+            await Task.Delay(10);
+        }
+    }
+
+    /// <summary>The commit times recorded in a flow that has the scope set.</summary>
+    private sealed class ScopedDurations : IDisposable
+    {
+        private readonly MeterListener _listener = new();
+        private readonly List<double> _values = [];
+
+        internal IReadOnlyList<double> Values { get { lock (_values) return [.. _values]; } }
+
+        internal ScopedDurations(AsyncLocal<object?> scope)
+        {
+            _listener.InstrumentPublished = (published, listener) =>
+            {
+                if (published.Meter.Name == OutboxInstrumentation.MeterName && published.Name == "outbox.commit_duration")
+                    listener.EnableMeasurementEvents(published);
+            };
+            _listener.SetMeasurementEventCallback<double>((_, value, _, _) =>
+            {
+                if (scope.Value is null) return;
+                lock (_values) _values.Add(value);
+            });
+            _listener.Start();
+        }
+
+        public void Dispose() => _listener.Dispose();
+    }
+
     private sealed class FailingTransactionFactory(DbContextOptions<FirstMicroserviceDbContext> options)
         : IDbContextFactory<FirstMicroserviceDbContext>
     {
@@ -1134,6 +1481,31 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         public override ValueTask<InterceptionResult<DbTransaction>> TransactionStartingAsync(DbConnection connection,
             TransactionStartingEventData eventData, InterceptionResult<DbTransaction> result, CancellationToken cancellationToken = default) =>
             throw new InvalidOperationException("Injected transaction startup failure.");
+    }
+
+    /// <summary>Fails the first command it sees, once, inside EF's save.</summary>
+    private sealed class FailFirstCommand : DbCommandInterceptor
+    {
+        private int _failed;
+
+        public override InterceptionResult<DbDataReader> ReaderExecuting(DbCommand command, CommandEventData eventData,
+            InterceptionResult<DbDataReader> result) =>
+            Interlocked.Exchange(ref _failed, 1) == 0 ? throw new InvalidOperationException("Injected command failure.") : result;
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command, CommandEventData eventData,
+            InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default) =>
+            new(ReaderExecuting(command, eventData, result));
+    }
+
+    private sealed class SleepingNotifier(TimeSpan sleep) : IOutboxNotifier
+    {
+        public ValueTask WaitAsync(CancellationToken ct) => throw new NotSupportedException();
+        public int Calls { get; private set; }
+        public void SignalNewMessages()
+        {
+            Calls++;
+            Thread.Sleep(sleep);
+        }
     }
 
     private sealed class RecordingNotifier(NpgsqlDataSource source, OutboxTestTables tables) : IOutboxNotifier

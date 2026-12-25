@@ -90,8 +90,10 @@ registration for the provider, so the application constructs or registers it its
   [EFCoreOutboxUnitOfWork.cs:SaveChangesAsync]
 - A successful commit with at least one added message increases the counter `outbox.messages_enqueued` by the message
   count and calls `IOutboxNotifier.SignalNewMessages` once, if a notifier was given. Notifier exceptions are
-  swallowed, because the rows are already committed and polling still finds them.
-  [EFCoreOutboxUnitOfWork.cs:Committed]
+  swallowed, because the rows are already committed and polling still finds them. It also records
+  `outbox.commit_duration`, from the start of `CommitAsync` to the end of COMMIT, which includes the save of the
+  context's other changes. Only the unit's own messages count: a commit whose messages all came from the interceptor
+  on the same context records no value. [EFCoreOutboxUnitOfWork.cs:Committed]
 - A commit without added messages still saves and commits the context's other changes, but records no metric and sends
   no signal. [EFCoreOutboxUnitOfWork.cs:_messages]
 - Creating a row reads the process-wide type registry in `MessageTypeHelper` and the current `Activity`, whose W3C

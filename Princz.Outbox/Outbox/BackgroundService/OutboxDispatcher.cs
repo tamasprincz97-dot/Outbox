@@ -66,6 +66,8 @@ public sealed class OutboxDispatcher(
     // Type ids already logged as unknown, each with its boxed id for the counter's tag and the error text a deferral stores
     // (UnknownTypeOf), so a warm batch of them allocates nothing.
     private static readonly ConcurrentDictionary<int, (object Tag, string Error)> s_unknownTypes = new();
+    // Boxed type ids for the outbox.type_id tag of the failure counters and outbox.unknown_type, boxed once per type id.
+    private static readonly ConcurrentDictionary<int, object> s_typeTags = new();
     private const long ShortestDeferralMilliseconds = 60_000, LongestDeferralMilliseconds = 15 * 60_000;
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Auto)]
     private readonly struct PublishResult(PublishState state, string? error, TimeSpan? retryAfter = null)
@@ -408,11 +410,12 @@ public sealed class OutboxDispatcher(
             if (deadLettered > 0) LogDeadLetters(batch, failures.AsSpan(0, failedCount));
             RecordAgeAtPublish(successes.AsSpan(0, successful));
             // A store's Retried counts every failure it recorded, the dead-lettered and deferred ones too; the counter counts
-            // only the rows that wait for another attempt after a charged failure. Clamped, so a custom store that already left
-            // out its dead letters adds no negative.
-            OutboxInstrumentation.MessagesRetried.Add(Math.Max(0, outcome.Retried - deadLettered - deferred));
-            OutboxInstrumentation.MessagesFailedPermanently.Add(deadLettered);
-            OutboxInstrumentation.MessagesDeferred.Add(deferred);
+            // only the rows that wait for another attempt after a charged failure. The built-in stores report every failure
+            // they were given, so each row is counted under its type. A store that reports another number keeps the untagged
+            // count it gave, clamped, so one that already left out its dead letters adds no negative.
+            if (outcome.Retried != failedCount)
+                OutboxInstrumentation.MessagesRetried.Add(Math.Max(0, outcome.Retried - deadLettered - deferred));
+            CountFailures(batch, outcomes.AsSpan(0, count), failures.AsSpan(0, failedCount), countRetried: outcome.Retried == failedCount);
             ct.ThrowIfCancellationRequested();
             // Released rows of an unknown type come straight back on the next read, so they do not count as work left to do;
             // otherwise they would make the drain read them again in a tight loop. Deferred rows are in Retried: the lane
@@ -988,6 +991,35 @@ public sealed class OutboxDispatcher(
         _ => $"The publisher reported {result.Status}.",
     };
 
+    private static object TypeTag(int typeId) => s_typeTags.GetOrAdd(typeId, static id => id);
+
+    /// <summary>
+    /// Counts each saved failure under its row's <c>outbox.type_id</c>: dead-lettered (no delay), deferred (saved with the row's
+    /// count minus one, see <see cref="OutboxRetry"/>) or, when <paramref name="countRetried"/>, retried.
+    /// </summary>
+    private static void CountFailures(IReadOnlyList<OutboxStoredMessage> batch, ReadOnlySpan<PublishResult> outcomes,
+        ReadOnlySpan<OutboxRetry> failures, bool countRetried)
+    {
+        if (!OutboxInstrumentation.MessagesRetried.Enabled && !OutboxInstrumentation.MessagesFailedPermanently.Enabled
+            && !OutboxInstrumentation.MessagesDeferred.Enabled)
+        {
+            return;
+        }
+        // The failures were added in batch order, so one pass pairs each with its row; a published row is skipped unfetched.
+        for (int i = 0, j = 0; j < failures.Length && i < outcomes.Length; i++)
+        {
+            if (outcomes[i].State == PublishState.Published) continue;
+            var row = batch[i];
+            ref readonly var failure = ref failures[j];
+            if (row.Id != failure.Id) continue;
+            j++;
+            var tag = new KeyValuePair<string, object?>("outbox.type_id", TypeTag(row.TypeId));
+            if (failure.RetryAfter is null) OutboxInstrumentation.MessagesFailedPermanently.Add(1, tag);
+            else if (failure.RetryCount < row.RetryCount) OutboxInstrumentation.MessagesDeferred.Add(1, tag);
+            else if (countRetried) OutboxInstrumentation.MessagesRetried.Add(1, tag);
+        }
+    }
+
     /// <summary>
     /// The boxed type id for the counter's tag and the text a deferral stores, made once per type id; the first sighting logs,
     /// so a row that keeps coming back logs once per process and allocates nothing more.
@@ -995,7 +1027,7 @@ public sealed class OutboxDispatcher(
     private (object Tag, string Error) UnknownTypeOf(int typeId)
     {
         if (s_unknownTypes.TryGetValue(typeId, out var known)) return known;
-        known = (typeId, string.Create(CultureInfo.InvariantCulture, $"Type id {typeId} has no registered type or route in this process."));
+        known = (TypeTag(typeId), string.Create(CultureInfo.InvariantCulture, $"Type id {typeId} has no registered type or route in this process."));
         if (s_unknownTypes.TryAdd(typeId, known)) OutboxLogger.LogUnknownMessageType(logger, typeId);
         return known;
     }

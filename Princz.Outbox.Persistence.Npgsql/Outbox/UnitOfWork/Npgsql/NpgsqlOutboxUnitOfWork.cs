@@ -92,7 +92,7 @@ public sealed class NpgsqlOutboxUnitOfWork(
     {
         // A canceled token leaves the unit active, as it did when commits waited on a semaphore.
         ct.ThrowIfCancellationRequested();
-        _lifetime.BeginCommit();
+        var started = _lifetime.BeginCommit();
         try
         {
             if (_count > 0 && UseBinaryCopy)
@@ -116,7 +116,7 @@ public sealed class NpgsqlOutboxUnitOfWork(
                 }
             }
             if (!CommitWithInsert || _count == 0) await transaction.CommitAsync(ct);
-            _lifetime.Committed(notifier, _count);
+            _lifetime.Committed(notifier, _count, started);
         }
         catch
         {

@@ -65,7 +65,7 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
     {
         // A canceled token leaves the unit active, as it did when commits waited on a semaphore.
         ct.ThrowIfCancellationRequested();
-        _lifetime.BeginCommit();
+        var started = _lifetime.BeginCommit();
         try
         {
             if (_buffer.Count > 0)
@@ -76,7 +76,7 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
                 await using (await command.ExecuteReaderAsync(ct)) { }
             }
             if (!CommitWithInsert || _buffer.Count == 0) await _transaction.CommitAsync(ct);
-            _lifetime.Committed(_notifier, _buffer.Count);
+            _lifetime.Committed(_notifier, _buffer.Count, started);
         }
         catch { _lifetime.CommitFailed(); throw; }
     }
@@ -106,7 +106,7 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
     {
         ArgumentNullException.ThrowIfNull(business);
         ct.ThrowIfCancellationRequested();
-        _lifetime.BeginCommit();
+        var started = _lifetime.BeginCommit();
         try
         {
             // A command prepared in an earlier unit keeps the statement name of that unit's connection, which can name another
@@ -127,7 +127,7 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
             if (rows != expectedRows)
                 throw new DBConcurrencyException($"The business command affected {rows} row(s), not the {expectedRows} expected. Nothing was committed.");
             await _transaction.CommitAsync(ct);
-            _lifetime.Committed(_notifier, _buffer.Count);
+            _lifetime.Committed(_notifier, _buffer.Count, started);
         }
         catch { _lifetime.CommitFailed(); throw; }
     }

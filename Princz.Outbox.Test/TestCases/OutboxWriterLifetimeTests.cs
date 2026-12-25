@@ -21,7 +21,7 @@ public sealed class OutboxWriterLifetimeTests
         Assert.False(first.IsCompleted);
         Assert.False(second.IsCompleted);
 
-        lifetime.Committed(notifier: null, messages: 0);
+        lifetime.Committed(notifier: null, messages: 0, commitStarted: 0);
 
         var claims = await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(1, claims.Count(claimed => claimed));
@@ -34,11 +34,11 @@ public sealed class OutboxWriterLifetimeTests
     {
         var committing = new OutboxWriterLifetime();
         committing.BeginCommit();
-        Assert.Throws<InvalidOperationException>(committing.BeginCommit);
+        Assert.Throws<InvalidOperationException>(() => committing.BeginCommit());
 
         var disposed = new OutboxWriterLifetime();
         Assert.True(disposed.BeginDisposeAsync().AsTask().Result);
-        Assert.Throws<ObjectDisposedException>(disposed.BeginCommit);
+        Assert.Throws<ObjectDisposedException>(() => disposed.BeginCommit());
     }
 
     [Fact]
@@ -46,7 +46,7 @@ public sealed class OutboxWriterLifetimeTests
     {
         var lifetime = new OutboxWriterLifetime();
         lifetime.BeginCommit();
-        lifetime.Committed(notifier: null, messages: 0);
+        lifetime.Committed(notifier: null, messages: 0, commitStarted: 0);
         Assert.True(await lifetime.BeginDisposeAsync());
 
         lifetime.CommitFailed();

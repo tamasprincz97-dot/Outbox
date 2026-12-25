@@ -6,10 +6,11 @@ Everything here is optional. The library never calls an extension, and the queri
 
 - `outbox.oldest_pending_age` (seconds): age of the oldest message that could be dispatched now, meaning fresh rows plus retries already due. Rows still waiting for a retry delay do not count. The gauge computes age from the last observed row timestamp, so it can keep growing through a database refresh failure. A successful refresh of an empty backlog reports zero.
 - `outbox.unknown_type` (counter): rows this process could not publish because it does not know their type id. They are released or deferred without spending a retry and stay pending for a process (for example a newer version) that knows the type. See [Rows that cannot be sent](#rows-that-cannot-be-sent).
-- `outbox.messages_deferred` (counter): rows put off for one to fifteen minutes without spending a retry, because this process cannot send them now (an unknown type id, or a destination the transport reports missing). A retry-lane row without a spent attempt whose send was `Unavailable` (a publish timeout, say) is deferred and counted here too. Counted after the save. A steady rate means such rows are waiting; see [Rows that cannot be sent](#rows-that-cannot-be-sent).
+- `outbox.messages_deferred` (counter, tagged `outbox.type_id`): rows put off for one to fifteen minutes without spending a retry, because this process cannot send them now (an unknown type id, or a destination the transport reports missing). A retry-lane row without a spent attempt whose send was `Unavailable` (a publish timeout, say) is deferred and counted here too. Counted after the save. A steady rate means such rows are waiting; see [Rows that cannot be sent](#rows-that-cannot-be-sent).
 - `outbox.dead_letters` (gauge): dead-lettered rows still stored, refreshed by the same query as the oldest-pending age (an index-only count over the dead-letter index). No sample is emitted before the worker has a count, after a failed refresh, or when the store does not count dead letters. Alert separately on absent samples if your deployment expects this count.
 - `outbox.messages_enqueued` and `outbox.messages_published` (counters): inflow and outflow. A gap that keeps widening means dispatch is falling behind. The units of work count after their commit. `NpgsqlOutboxWriter` counts at its insert, before the caller commits, and the EF interceptor at `SaveChanges` inside an enclosing transaction, so with those two a rolled-back transaction leaves its messages counted.
-- `outbox.messages_retried` (counter): messages scheduled for another attempt after a failed publish. A failure that dead-letters its message is not counted here, only in `outbox.messages_failed_permanently`, and a deferred row only in `outbox.messages_deferred`. A steady rate means some messages keep failing; they end in `outbox.dead_letters` when their attempts run out.
+- `outbox.messages_retried` (counter, tagged `outbox.type_id`): messages scheduled for another attempt after a failed publish. A failure that dead-letters its message is not counted here, only in `outbox.messages_failed_permanently` (counter, tagged `outbox.type_id`), and a deferred row only in `outbox.messages_deferred`. A steady rate means some messages keep failing; they end in `outbox.dead_letters` when their attempts run out. The tag is the row's type id, as on `outbox.unknown_type`, so each type id is its own series: sum over the tag for the total. A series appears with the first failure of its type id in a process and starts at that count; there is no series at zero before it, so a missing series means no such failure in this process yet. A custom store whose save reports another number of failures than the dispatcher gave it counts its retries in `outbox.messages_retried` without the tag.
+- `outbox.commit_duration` (histogram, seconds): how long a producer's commit took, one value per successful commit that saved at least one message. Failed and canceled commits record nothing. See [The producer's commit time](#the-producers-commit-time) for what each writer measures and what the value leaves out.
 - `outbox.publisher_outages` (counter): dispatch attempts that found the broker unavailable and spent no retry. While it rises the broker is unreachable, or fresh rows find their destination missing (see [Rows that cannot be sent](#rows-that-cannot-be-sent)), and dispatch waits up to 5 seconds between attempts.
 - `outbox.publish_duration` (histogram, milliseconds): the time one batch spent publishing, including messages it had to publish again alone.
 - `outbox.message_age_at_publish` (histogram, seconds): from enqueue (the time in the id) to the saved completion, per message. It includes the offset of the producer's clock ([Producer clocks](guide.md#guarantees-ordering-tracing-and-correlation)).
@@ -30,10 +31,34 @@ Which metric shows which limit:
 |---|---|---|
 | Dispatch falls behind the writers | `outbox.messages_enqueued` against `outbox.messages_published`, `outbox.oldest_pending_age` | A widening gap, an age that keeps growing |
 | Publish to the broker | `outbox.publish_duration`, `outbox.publisher_outages` | Slow batches, an unreachable broker or a missing destination |
+| The producer's commit, a part of the 100 ms from request to commit | `outbox.commit_duration` | Time per commit with messages; see [The producer's commit time](#the-producers-commit-time) |
 | Producer to publish | `outbox.message_age_at_publish` | Time from the id to the saved completion |
 | Small inbox groups (each costs a commit) | `inbox.messages_processed` / count of `inbox.handler_duration` | Mean group size; near 1 means a commit per message |
 | Inbox handler and commit | `inbox.handler_duration` | Time per attempt, also for failed ones |
 | Producer to consumer | `inbox.message_age_at_handler` | Upper bound of the end-to-end time, apart from the clock offset; rising while `outbox.message_age_at_publish` stays flat means the consumers fall behind |
+| Messages that keep failing, by event | `outbox.messages_retried`, `outbox.messages_failed_permanently`, `outbox.messages_deferred` by `outbox.type_id` | Which type ids fail |
+
+### The producer's commit time
+
+`outbox.commit_duration` shows the commit's part of the time from request to commit. A p99 above 100 ms breaks a limit such as a p99 of 100 ms from request to commit; a p99 below it does not prove that the whole time is under the limit, because the value leaves out the waits listed below. Its bucket limits (0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.25, 0.5, 1, 2.5, 5 and 10 seconds) reach OpenTelemetry as advice, with the same rules as the age histograms above. What one value covers depends on the writer. The histogram has no tag for the writer, so a process that uses both paths mixes them in one series:
+
+- A unit of work (the Npgsql unit of work in every `OutboxWriterMode`, and the EF Core unit of work): from the start of `CommitAsync` to the end of COMMIT. The business command overload `CommitAsync(command, expectedRows)`, which only the Array writer's unit `NpgsqlArrayOutboxUnitOfWork` has, includes its command. Statements the application sent on the unit's connection before `CommitAsync` are not included, and neither is the wait for a pooled connection: the unit has its connection before `CommitAsync`. A unit counts only the messages added through it, so a commit of the EF Core unit whose messages all came from the interceptor on the same context records no value.
+- The EF Core interceptor: from the start of its SavingChanges work to SavedChanges, which includes EF's own statements of the save. Only a save that EF committed itself records a value. A save inside a transaction of the application (`BeginTransaction`, `UseTransaction`, a `TransactionScope` or `EnlistTransaction`) records nothing, because its rows are not durable until that transaction commits, which the interceptor does not time. When the context has no open connection, EF opens one inside the save, so the value includes the wait for a pooled connection. When a save made from inside another save writes the rows, the value starts with that inner save. When that inner save fails, is caught, and the outer save writes the rows, the value also starts with the inner save, so it leaves out the outer save's time before it and is too short.
+- `NpgsqlOutboxWriter`: nothing. The application sends the COMMIT, so measure it there.
+
+Not included in any value: the wait in the application's own queue before the commit, business statements sent before `CommitAsync`, and the notifier, which runs after COMMIT. The clock is read only while something listens to the histogram. With the OpenTelemetry .NET Prometheus exporter the p99 over five minutes is:
+
+```promql
+histogram_quantile(0.99, sum by (le) (rate(outbox_commit_duration_seconds_bucket[5m])))
+```
+
+and the dead letters per type id are:
+
+```promql
+sum by (outbox_type_id) (rate(outbox_messages_failed_permanently_messages_total[5m]))
+```
+
+That exporter appends the unit to the counter's name; an exporter that does not writes `outbox_messages_failed_permanently_total`. Check the names yours writes. `rate()` and `increase()` need an earlier sample of a series, and a type id's series appears only with its first failure, so the first dead letters of each type id in each process do not show in this expression. Alert on the gauge `outbox.dead_letters` to see the first dead letter. The p99 is interpolated within its bucket, so near 100 ms it is an estimate between 0.075 and 0.15 s. Because 0.1 is a bucket limit, the share of commits under 100 ms is exact: the `le="0.1"` bucket divided by the count.
 
 ### Partitioned tables
 
@@ -201,7 +226,7 @@ Limits:
   that knows it is deployed, or until you remove them.
 - Fewer than half of a full read are released, not deferred, and come back with each batch: up to just under half of
   every fresh batch can be taken by such rows. The `outbox.unknown_type` counter then rises while
-  `outbox.messages_deferred` stays at zero, and the query below, which shows only deferred rows, finds nothing.
+  `outbox.messages_deferred` does not rise (it has no series until a row is deferred), and the query below, which shows only deferred rows, finds nothing.
 - Rows of an unknown type at the head of the fresh lane are usually deferred at their second full read. With
   `ConcurrentBatches` 1 (the default), when the first read published nothing else, the drain waits in between for the
   next commit signal or `PollInterval` (five seconds by default), so a long run of such rows clears one batch per wait:

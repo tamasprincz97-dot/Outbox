@@ -62,7 +62,7 @@ public sealed class EFCoreOutboxUnitOfWork<T>(
     public async ValueTask CommitAsync(CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
-        _lifetime.BeginCommit();
+        var started = _lifetime.BeginCommit();
         try
         {
             // A failed save ends this unit and rolls the transaction back, so EF Core's savepoint around the save would
@@ -73,7 +73,7 @@ public sealed class EFCoreOutboxUnitOfWork<T>(
             try { await _context.SaveChangesAsync(ct); }
             finally { database.AutoSavepointsEnabled = savepoints; }
             await _dbTransaction.CommitAsync(ct);
-            _lifetime.Committed(_notifier, _messages);
+            _lifetime.Committed(_notifier, _messages, started);
         }
         catch { _lifetime.CommitFailed(); throw; }
     }

@@ -774,6 +774,7 @@ Limits:
   trips. The first call on a physical connection also prepares the insert there, one more round trip, and so does the
   first call there whose events differ in serializer format, because that uses a second form of the insert.
 - `outbox.messages_enqueued` counts the events at the insert, before your commit, so a rollback leaves them counted.
+  `outbox.commit_duration` has no value for your commit.
 - The collection is your allocation, and struct events are boxed in it. The payloads are serialized into a pooled buffer
   before the insert is sent.
 - It writes with the Array statement whatever `OutboxWriterMode` is registered.

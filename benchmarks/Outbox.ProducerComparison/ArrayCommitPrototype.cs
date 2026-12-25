@@ -75,7 +75,7 @@ internal sealed class ArrayCommitPrototype(NpgsqlDataSource source, IOutboxSeria
                         if (inserted != _buffer.Count) ThrowHelper.ThrowInvalidOperationException("Insert count mismatch.");
                         if (!oneTrip) await transaction.CommitAsync(ct);
                     }
-                    _lifetime.Committed(null, _buffer.Count);
+                    _lifetime.Committed(null, _buffer.Count, 0);
                 }
                 catch { _lifetime.CommitFailed(); throw; }
             }

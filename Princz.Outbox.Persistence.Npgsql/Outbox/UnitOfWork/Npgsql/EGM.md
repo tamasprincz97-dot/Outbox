@@ -137,6 +137,11 @@ events in the caller's transaction with the Array statement and leaves the commi
 - `NpgsqlOutboxWriter.InsertAsync` adds to the same counter at the insert, before the caller commits, so a rollback leaves
   its messages counted. The first call on a physical connection prepares the insert there, and the first call whose events
   differ in serializer format prepares its second form. [NpgsqlOutboxWriter.cs:MessagesEnqueued]
+- After a commit with messages it records `outbox.commit_duration`, from the start of `CommitAsync` (`BeginCommit`
+  returns it) to the end of COMMIT, before the notifier. The business command overload includes its command. Failed and
+  canceled commits record nothing, and the clock is read only while the histogram has a listener, so the commit path
+  allocates nothing for it. `NpgsqlOutboxWriter` records no value, because the caller sends the COMMIT.
+  [OutboxWriterLifetime.cs:Committed] [OutboxWriterLifetime.cs:BeginCommit]
 - After a commit with messages it calls `IOutboxNotifier.SignalNewMessages()`. [OutboxWriterLifetime.cs:SignalNewMessages]
 - `AddOutboxMessage` reads the ambient `Activity` and stores its W3C traceparent when the activity is recorded.
   [NpgsqlOutboxUnitOfWork.cs:CurrentTraceParent]
