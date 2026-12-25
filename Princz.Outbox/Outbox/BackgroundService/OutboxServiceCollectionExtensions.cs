@@ -17,6 +17,7 @@ public static class OutboxServiceCollectionExtensions
     public static IServiceCollection AddOutboxProcessorBackgroundService(this IServiceCollection services)
     {
         EnsureSingletonDispatcherIfRegistered(services);
+        services.TryAddSingleton(new OutboxWorkerMarker());
         services.TryAddSingleton<IOutboxNotifier, OutboxNotifier>();
         services.TryAddSingleton<OutboxDispatchState>();
         services.TryAddSingleton<OutboxPipeline>();

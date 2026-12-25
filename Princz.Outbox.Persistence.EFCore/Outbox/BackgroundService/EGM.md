@@ -30,6 +30,11 @@ not run the dispatch queries.
   [Princz.Outbox.Persistence.Npgsql/Outbox/Storage/OutboxSchemaCheck.cs:StartAsync]
 - The first `IOutboxStore` registration wins. A repeated call is safe, but its `connections` value is ignored.
   [EFCoreOutboxServiceCollectionExtensions.cs:TryAddSingleton]
+- Each call records the context type as an `OutboxRegistration` (once per type) with the factory's connection and the
+  model's layout. A host with the worker logs an Error at start when that context is on another database or layout than
+  the dispatched store. The factory is resolved in a scope, so a scoped factory works. Without a registered
+  `IDbContextFactory<T>` (`AddDbContext` or `AddDbContextPool` only) the context is not checked, silently.
+  [EFCoreOutboxServiceCollectionExtensions.cs:OutboxRegistration.Add]
 - One singleton store serves every batch, on connections that are independent of the application's contexts.
   [EFCoreOutboxServiceCollectionExtensions.cs:ConnectionTemplate]
 - `Lanes` clears the pool of its data source when a lane breaks, so give it a dedicated dispatch data source. This is
@@ -46,7 +51,7 @@ not run the dispatch queries.
   `NpgsqlLaneOutboxStore`. [EFCoreOutboxServiceCollectionExtensions.cs:IOutboxStore]
 - It also gets a singleton `IOutboxRetention` and the hosted service `OutboxSchemaCheck`, which queries the database
   catalog once when the host starts and stops startup on an unusable schema. If the database cannot be reached, it logs
-  a warning and startup continues.
+  a warning and startup continues. In a host with the worker it also compares the registrations with the store.
   [Princz.Outbox.Persistence.Npgsql/Outbox/Storage/OutboxSchemaCheck.cs:OutboxSchemaCheck]
 - `AddOutboxDispatcher` adds the options with their validator, the default notifier, the dispatcher, its state and the
   pipeline. [EFCoreOutboxServiceCollectionExtensions.cs:AddOutboxDispatcher]
@@ -57,6 +62,6 @@ not run the dispatch queries.
 
 ## Verification
 - Run:
-  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~OutboxRegistrationCompatibilityTests|FullyQualifiedName~BringYourOwnDbContextTests"`
+  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~OutboxRegistrationCompatibilityTests|FullyQualifiedName~BringYourOwnDbContextTests|FullyQualifiedName~OutboxDispatchTargetCheckTests"`
 - Full suite: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release`
 - Run both from the repository root. They need Docker (Testcontainers).

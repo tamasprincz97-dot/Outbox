@@ -26,9 +26,9 @@ Worth keeping in view, because the gaps below should not cost these:
 - **An inbox for any transport.** `InboxProcessor.ProcessAsync` deduplicates inside the handler's transaction for
   RabbitMQ.Client, Kafka, NATS or anything else; `InboxConsumer<T>` is its MassTransit wrapper. MassTransit's and
   NServiceBus's inboxes work only inside their own pipelines.
-- **Outages do not spend retries.** `Outage`, `Unavailable`, `Interrupted` and `NotSent` are separate outcomes, and
-  a batch with no success pauses dispatch instead of charging its messages. The other libraries retry with their
-  normal policy.
+- **Outages do not spend retries of fresh messages.** `Outage`, `Unavailable`, `Interrupted` and `NotSent` are separate
+  outcomes, and a fresh batch with no success pauses dispatch instead of charging its messages. A message that already
+  waits for a retry is charged for `Unavailable`, never for `Outage`. The other libraries retry with their normal policy.
 - **Separate lanes for fresh messages and retries**, so a retry backlog does not slow fresh dispatch (E1).
 - **Wake-ups without producer cost**: the WAL watcher wakes the dispatcher from logical replication, with no NOTIFY
   lock in producer commits (E13).

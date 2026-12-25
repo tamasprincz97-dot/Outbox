@@ -102,6 +102,15 @@ idempotent deployment scripts; a test compares them with the migrations. Postgre
 is required, and the tests run against 17. Bring-your-own contexts call `modelBuilder.AddOutboxEntities(layout)`
 (the entity no longer carries `[EntityTypeConfiguration]`), need the corresponding model migration in
 their own migration assembly, and run `OutboxSchema.PostCreateSql(layout)` once after it.
+
+One host dispatches one outbox: the first of these registrations decides which database and layout the worker reads. A
+context registered with `AddOutboxServices<T>()` for another database or layout, or a writer from
+`AddNpgsqlOutboxServices` on another database, still writes its events, but this host never sends them. A host that runs the
+worker logs an error at startup that names both outboxes; dispatch the second one from a host of its own. The check does not
+see a context without a registered `IDbContextFactory<T>` or with only `UseOutbox`, a store or unit-of-work provider that is
+not one of the library's Npgsql types, a unit-of-work provider in a host that registers no `IOutboxSerializer`, or a host
+that calls `OutboxDispatcher` itself instead of running the worker.
+
 Upgrading from 0.1.x to 0.2.0, which uses `lz4` for the payload column: the library's migrations
 (`20261224000000_OutboxPayloadCompression`, or `20261224000001_OutboxSplitPayloadCompression` under Split) and the
 deployment scripts switch an existing database themselves. 0.2.0 also works before the migration ran, with the payload
@@ -130,8 +139,12 @@ ids (through `MessageTypeHelper`, at once, so a conflicting id throws at startup
 `OutboxSaveChangesInterceptor`, which takes the registered `TimeProvider`, `OutboxOptions` id checks and
 `IOutboxNotifier`. Leave `Serializer` unset to reuse a registered serializer. A different explicit serializer is a
 configuration error, and the interceptor validates the ID limits when first resolved. `options.UseOutbox(serviceProvider)`
-on a `DbContextOptionsBuilder` attaches the interceptor. A context built
-without the interceptor drops its pending messages silently, so give every factory of an outbox context the same call.
+on a `DbContextOptionsBuilder` attaches the interceptor. Give every factory of an outbox context the same call:
+`AddPendingMessage(dbContext, ...)` throws `InvalidOperationException` on a context without the interceptor, because the
+event would never be written. The first such call uses the context and runs its `OnConfiguring`, so set a tenant or a
+connection before it. The overloads without a context cannot check for the interceptor. Their message waits for the next
+context with the interceptor that is saved in the same async flow, and is lost without an error when there is none, so
+prefer the overloads that take the context.
 If another interceptor generates domain events, [register it before `UseOutbox`](#ef-core-save-rules).
 `options.UseCommitWithInsert()`, off unless called, lets a save that only inserts and runs without a transaction take one
 round trip instead of two; see [its limits](../README.md#ef-core-usecommitwithinsert).
@@ -231,17 +244,26 @@ cancellation: `Published`; `Failed` (charged; an optional `RetryAfter` replaces 
 delay but adds no attempt); `Rejected` (dead-lettered now); `Unavailable` (the broker could not
 be reached); `Outage` (broker-wide, never charged); `Interrupted` (another message broke a shared
 channel, so the dispatcher republishes this one through `PublishAloneAsync`); `NotSent` (held
-back until the deadline); `UnknownType`. An unexpected exception counts as `Failed`. A broker
-outage does not spend retries: when no message in a batch succeeds and the failures are
+back until the deadline); `UnknownType`. An unexpected exception counts as `Failed`. For fresh
+messages a broker outage does not spend retries: when no message in a batch succeeds and the failures are
 `PublishBatchTimeout` expiries or `Unavailable`, the rows return to the queue and the worker
 retries with a growing pause of up to 30 seconds, then resumes on its own. If a batch had a
-success, `Unavailable` counts against its message too, while `Outage` never does. Retries are
-therefore reserved for messages that fail while the broker is working. One case looks the
-same: as many messages hanging on their own as `PublishParallelism` allows (or a whole small
+success, `Unavailable` counts against its message too, while `Outage` never does.
+
+Messages that already wait for a retry are different: there every `Unavailable` result spends an attempt, a publish
+timeout included. The default `RetryIntervals` allow 5 attempts in all, spread over 12 minutes 35 seconds plus the publish
+timeouts, and such a message has already spent at least one. An outage that the publisher reports as `Unavailable`
+dead-letters it when the outage outlasts its remaining delays; on its last attempt one failed publish is enough. Examples
+are a RabbitMQ memory or disk alarm, and a Kafka or MassTransit broker that is down. To ride out longer outages, add
+intervals or lengthen the earlier ones (the last one is never waited), and replay what was dead-lettered.
+
+One case looks like an outage: as many messages hanging on their own as `PublishParallelism` allows (or a whole small
 batch of them) stall the fresh lane on those rows until they are removed. Set
 `OutboxOptions.ChargeUnavailableAfter` to end such an outage: once fresh batches have published
 nothing for that long, their `Unavailable` messages are charged as on the retry lane. A real
-stall reported only as `Unavailable` that lasts longer then spends retries; `Outage` never does.
+stall reported only as `Unavailable` that lasts longer then spends retries; `Outage` never does. So leave it unset when a
+RabbitMQ alarm, or an outage of a Kafka or MassTransit broker, may last longer than the limit you would set: it would charge
+healthy messages.
 
 `IOutboxStore` separates persistence from `IOutboxPublisher`. Register a custom store
 or publisher before the normal registration helpers. Application-defined stores can
@@ -916,13 +938,17 @@ flow of `InboxConsumer<T>` for any client (RabbitMQ.Client, Confluent.Kafka, NAT
   (`consumer.Seek(result.TopicPartitionOffset)`) before storing any later offset, because storing a
   later one skips it.
 - **Concurrency.** RabbitMQ.Client runs one callback at a time per channel (`ConsumerDispatchConcurrency` defaults to
-  1). In the [table above](#processing-deliveries-in-groups) (one Windows workstation) one consumer reached 531
-  messages/s and eight concurrent ones 2,671/s (eight workers behind one callback, not this setting). For more, set
-  `new ConnectionFactory { ConsumerDispatchConcurrency = 8 }` and
-  `await channel.BasicQosAsync(prefetchSize: 0, prefetchCount: 16, global: false)`. Messages then lose their order, the
-  handler must be thread-safe, and the callbacks share the channel for their acknowledgements. Acknowledge each delivery
+  1). In the [table above](#processing-deliveries-in-groups) (one Windows workstation, draining a burst) one consumer
+  reached 531 messages/s, eight concurrent ones 2,671/s and sixteen 3,970/s (workers behind one callback, not this
+  setting). At a steady 3,000 messages/s eight fell behind there. For that rate with one message per transaction start
+  with `new ConnectionFactory { ConsumerDispatchConcurrency = 16 }` and
+  `await channel.BasicQosAsync(prefetchSize: 0, prefetchCount: 32, global: false)`, and measure it on your own host:
+  sixteen were measured only while draining a burst, and this prefetch count was not measured.
+  [Groups](#processing-deliveries-in-groups) did hold a steady 3,000 messages/s. Each running callback holds a database
+  connection, so keep the pool (`Maximum Pool Size`, 100 by default in Npgsql) above that number. Messages then lose
+  their order, the handler must be thread-safe, and the callbacks share the channel for their acknowledgements. Acknowledge each delivery
   alone (`multiple: false`), because `multiple: true` also acknowledges deliveries that are still running. A channel
-  created with `new CreateChannelOptions(...)` does not take the factory's value: pass `consumerDispatchConcurrency: 8`
+  created with `new CreateChannelOptions(...)` does not take the factory's value: pass `consumerDispatchConcurrency: 16`
   there. For groups, see [RabbitMQ.Client in groups](#rabbitmqclient-in-groups).
 - **With EF `EnableRetryOnFailure()`**, a transient failure that outlasts the retries surfaces as
   `RetryLimitExceededException` with the last failure as `InnerException`; unwrap it if you sort
@@ -1377,6 +1403,10 @@ Each such row is counted in `outbox.unknown_type`, tagged with `outbox.type_id`,
 type id is logged once per process. The counter rising briefly during a deploy is expected;
 alert when it keeps rising, because then no running version knows that type.
 
+Deploy the dispatcher that knows a new type before the producers that write it. A full batch of unknown rows at the head
+of the lane holds back every type behind it, until a dispatcher knows the type or you
+[set the rows aside](monitoring.md#rows-that-cannot-be-sent).
+
 ## Direct RabbitMQ publishing
 
 For new direct RabbitMQ setups, reference the optional
@@ -1400,6 +1430,13 @@ burst rate rose from 6,458 to 7,757 messages per second, but the ranges overlap 
 3,000 per second showed no gain
 ([results](performance/e2e-matrix-results-2026-12-04.md#result-3-the-publishers-connection-and-the-queue-type)).
 
+Give the publisher's connection a short heartbeat:
+`new ConnectionFactory { RequestedHeartbeat = TimeSpan.FromSeconds(10) }`. When the broker or the network goes silent
+without closing the connection, each attempt hangs until `PublishBatchTimeout`, keeps its transaction open and counts as
+`Unavailable`. Once the client has closed the connection, an attempt fails at once as an `Outage`, which never spends a
+retry. In one test with a paused broker the client closed the connection after 30 s with this setting. With the default of
+60 s, ten earlier runs with a pause of 300 s show only that it closed between 211 and 241 s after the pause.
+
 The adapter shares a fixed set of channels (default four) between concurrent
 publishes, with persistent messages, mandatory routing, and broker confirmation
 tracking. A publisher is called once per message by default. With `OutboxOptions.BatchPublish`
@@ -1409,10 +1446,12 @@ one message in a single `PublishBatchAsync` call and reports one result per mess
 reads the confirmations together; a message that closes that channel then interrupts up to
 `PublishParallelism` messages of its batch, which are sent again. `PublishParallelism` (default 16), not `ChannelCount`, sets how many
 publishes each batch has in flight on either path; with `ConcurrentBatches` above one, the batches add up. 16 is about 2x faster than 4 (confirm p99 0.85 -> 1.21 ms on localhost), but a broker
-stall charges a retry only to the messages still in flight in a batch that had a confirmed publish,
+stall charges a retry only to the messages still in flight in a fresh batch that had a confirmed publish,
 so up to 16 messages per stalled batch rather than 4. See [the measurements](performance/experiments-2026-11-08.md#e3-publish-parallelism). Mandatory returns and nacks fail only
-their own publish, except that a batch where nothing was confirmed and messages came back returned
-(a missing binding) counts as an outage and spends no retries. A closed channel fails everything in flight on it (a batch shares one channel, so up to `PublishParallelism` of its messages): those messages
+their own publish, except that a fresh batch where nothing was confirmed and messages came back returned
+(a missing binding) counts as an outage and spends no retries, but holds back every row behind it
+([set the rows aside](monitoring.md#rows-that-cannot-be-sent) if the binding has to wait). Messages that already wait for
+a retry are charged in both cases. A closed channel fails everything in flight on it (a batch shares one channel, so up to `PublishParallelism` of its messages): those messages
 are republished one at a time, which can produce duplicates, and only a message that
 closes a channel while alone spends a retry. A closed connection, or a missing or
 forbidden exchange, counts as an outage and pauses dispatch until it is fixed, even if
@@ -1523,7 +1562,8 @@ var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new() { Wi
 - **Every type id must be registered** in the dispatching host once `WireFormats` is set, also the types without a
   format: a row of a type id that `MessageTypeHelper` does not know is `UnknownType`, released without a retry, because
   the publisher cannot tell which format it needs. A batch of them at the head of the lane is read again and again and
-  stops the drain for every type, so alert on the `outbox.unknown_type` counter.
+  stops the drain for every type, so alert on the `outbox.unknown_type` counter
+  ([what to do with such rows](monitoring.md#rows-that-cannot-be-sent)).
 - **A missing destination is the message's failure.** The library declares no topology. A format's queue that does not
   exist, a format's exchange that does not exist, and a format's exchange with nothing bound to it (including a
   `Publish()` before the first subscriber, where MassTransit's own publish succeeds silently) are `Failed`: charged,
@@ -1719,7 +1759,7 @@ services.AddSingleton<IOutboxPublisher>(sp => new KafkaDekafOutboxPublisher(
 - **The same records.** Topic, null key or `KeyByCorrelationId`, the stored bytes as the value, the send time as the timestamp, and the headers of `KafkaDekafOutboxHeaders`, which are the names and values of `KafkaOutboxHeaders`. A consumer cannot tell the two publishers apart, with one exception below. With `KeyByCorrelationId` a key also lands on the partition the Confluent publisher puts it on: the publisher then asks Dekaf for librdkafka's placement (CRC32) in place of Dekaf's own (Murmur2, as the Java client). Set another partitioner in the delegate if your other producers are Java clients.
 - **Configuration.** The delegate configures Dekaf's `ProducerBuilder`: servers, TLS and SASL, compression, linger, a logger factory. It runs once per producer the publisher builds (two at most), so it must not depend on running once. The publisher sets a delivery timeout of 20 seconds, a maximum block of 10 seconds, a buffer of 64 MiB and no topic auto-creation before your delegate, and `acks=all` with idempotence after it. Keep the delivery timeout below `OutboxOptions.PublishBatchTimeout`. Dekaf has no error event; its errors go to the logger factory.
 - **Start.** The constructor connects to nothing. The first publish starts the producer; until a broker answers, every publish is an outage, which spends no retry.
-- **Outcomes.** A record over a size limit is dead-lettered alone; the client splits the batch it was in. A batch the broker rejects for another reason interrupts its records, and the dispatcher retries each alone on a second producer that sends one record at a time. A missing topic, a delivery timeout and replica or leader trouble charge a row only when another row of the batch was published. Authentication and cluster authorization failures are outages.
+- **Outcomes.** A record over a size limit is dead-lettered alone; the client splits the batch it was in. A batch the broker rejects for another reason interrupts its records, and the dispatcher retries each alone on a second producer that sends one record at a time. A missing topic, a delivery timeout and replica or leader trouble charge a row only when another row of the batch was published or the row already waits for a retry. Authentication and cluster authorization failures are outages.
 - **A missing topic** is reported after the maximum block, because the client keeps asking for its metadata that long. The publisher remembers it: for a second every publish to that topic gets the same result at once, then one publish asks again.
 
 Limits to know before choosing it:

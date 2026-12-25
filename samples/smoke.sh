@@ -2,7 +2,7 @@
 # End-to-end check of the samples. Starts PostgreSQL and RabbitMQ (compose.yml) unless SMOKE_REUSE_SERVICES=true, builds
 # Samples.sln unless SMOKE_NO_BUILD=true, and runs the four apps. Then, each against its own orders:
 #   1. SMOKE_ORDERS orders (interceptor, bound overload) get one shipment and one pending payment each;
-#   2. a bulk request (interceptor, ambient overload) ships every order in it;
+#   2. a bulk request (interceptor, bound overload) ships every order in it;
 #   3. a cancellation (explicit EF unit of work, routed by type id) cancels its shipment, with the order's version;
 #   4. a payment capture (Npgsql unit of work, Split layout, zstd MemoryPack, MassTransit publisher) marks the shipment paid,
 #      and the billing outbox keeps no row (DeleteMessage);
@@ -135,7 +135,7 @@ wait_until "$orders pending payments" equals billing "SELECT count(*) FROM payme
   || fail "expected $orders inbox markers in billing"
 step "   $orders orders shipped and billed, one inbox marker each in both consumers"
 
-# 2. The ambient overload: three orders and their events in one SaveChanges.
+# 2. Bulk: three orders and their events in one SaveChanges.
 step "2. placing three orders in one request"
 bulk=$(http -X POST "$api/orders/bulk" -H 'Content-Type: application/json' \
   -d '[{"customer":"bulk-1","total":1},{"customer":"bulk-2","total":2},{"customer":"bulk-3","total":3}]')

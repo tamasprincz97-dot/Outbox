@@ -9,7 +9,7 @@ Everything here is optional. The library never calls an extension, and the queri
 - `outbox.dead_letters` (gauge): dead-lettered rows still stored, refreshed by the same query as the oldest-pending age (an index-only count over the dead-letter index). No sample is emitted before the worker has a count, after a failed refresh, or when the store does not count dead letters. Alert separately on absent samples if your deployment expects this count.
 - `outbox.messages_enqueued` and `outbox.messages_published` (counters): inflow and outflow. A gap that keeps widening means dispatch is falling behind.
 - `outbox.messages_retried` (counter): messages scheduled for another attempt after a failed publish. A failure that dead-letters its message is not counted here, only in `outbox.messages_failed_permanently`. A steady rate means some messages keep failing; they end in `outbox.dead_letters` when their attempts run out.
-- `outbox.publisher_outages` (counter): dispatch attempts that found the broker unavailable and spent no retry. While it rises the broker is unreachable and dispatch waits up to 30 seconds between attempts.
+- `outbox.publisher_outages` (counter): dispatch attempts that found the broker unavailable and spent no retry, or a fresh batch in which nothing was confirmed because its messages have no destination ([rows that cannot be sent](#rows-that-cannot-be-sent)). While it rises, dispatch waits up to 30 seconds between attempts.
 - `outbox.publish_duration` (histogram, milliseconds): the time one batch spent publishing, including messages it had to publish again alone.
 - `outbox.message_age_at_publish` (histogram, seconds): from enqueue (the time in the id) to the saved completion, per message. It includes the producer's clock offset, at most `MaxIdClockSkew`.
 - `inbox.messages_processed` (counter): the new messages of each inbox attempt that started its handler, failed attempts included: one per delivery, the new ids of a group. Divided by the count of `inbox.handler_duration`, which records one value per such attempt, it gives the mean group size. Duplicates are counted in `inbox.duplicates_detected` instead.
@@ -28,7 +28,7 @@ Which metric shows which limit:
 | Limit | Metric | What it shows |
 |---|---|---|
 | Dispatch falls behind the writers | `outbox.messages_enqueued` against `outbox.messages_published`, `outbox.oldest_pending_age` | A widening gap, an age that keeps growing |
-| Publish to the broker | `outbox.publish_duration`, `outbox.publisher_outages` | Slow batches, an unreachable broker |
+| Publish to the broker | `outbox.publish_duration`, `outbox.publisher_outages` | Slow batches, an unreachable broker or a missing destination |
 | Producer to publish | `outbox.message_age_at_publish` | Time from the id to the saved completion |
 | Small inbox groups (each costs a commit) | `inbox.messages_processed` / count of `inbox.handler_duration` | Mean group size; near 1 means a commit per message |
 | Inbox handler and commit | `inbox.handler_duration` | Time per attempt, also for failed ones |
@@ -151,6 +151,52 @@ FROM outbox.outbox_messages
 WHERE failed_permanently_on_utc IS NOT NULL
 ORDER BY failed_permanently_on_utc, id LIMIT 50;
 ```
+
+### Rows that cannot be sent
+
+Some fresh rows are released without spending a retry and stay first in the lane:
+
+- Rows whose type id no running dispatcher knows. `outbox.unknown_type` rises, tagged with the type id. The MassTransit and
+  Wolverine publishers report this (Wolverine also for a type without an endpoint). The RabbitMQ, Kafka and NATS publishers
+  do so only with `WireFormats`; without it they send every type id.
+- A batch in which nothing was confirmed because its messages have no destination: nothing is bound to their RabbitMQ
+  routing key, the Kafka topic does not exist, or no JetStream stream captures the NATS subject.
+  `outbox.publisher_outages` rises although the broker is up. (A missing destination that a `WireFormats` format names is
+  charged as a failure instead.)
+
+A full batch of them (`BatchSize`, 100 by default) is read again and again, and the rows behind it are not sent. With
+`ConcurrentBatches` above 1, the lane stops once there are that many full batches of them. For rows without a destination a
+single such batch already slows the lane: it ends the drain, and dispatch waits up to 30 seconds before it reads again. The
+cure is a dispatcher version that knows the type, or the missing binding, topic or stream; the rows then go out by
+themselves. If that has to wait, set the rows aside as dead letters, here for type id 42:
+
+```sql
+-- SingleTable
+UPDATE outbox.outbox_messages
+SET failed_permanently_on_utc = clock_timestamp(), next_retry_at = NULL, error = 'set aside by hand'
+WHERE type_id = 42 AND processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL;
+
+-- Split
+UPDATE outbox.outbox_message_state s
+SET failed_permanently_on_utc = clock_timestamp(), next_retry_at = NULL, error = 'set aside by hand'
+FROM outbox.outbox_message_records r
+WHERE r.id = s.id AND r.type_id = 42 AND s.processed_on_utc IS NULL AND s.failed_permanently_on_utc IS NULL;
+```
+
+The statement waits for a batch that is being published. No index covers `type_id`, so it reads the whole table, retained
+rows included, and takes a while on a large one. It also takes the rows of that type that wait for a retry. Rows
+written after it need another run. When the cause is gone, bring the rows back:
+
+```sql
+UPDATE outbox.outbox_messages   -- Split: outbox.outbox_message_state
+SET failed_permanently_on_utc = NULL, error = NULL, retry_count = 0
+WHERE failed_permanently_on_utc IS NOT NULL AND processed_on_utc IS NULL AND error = 'set aside by hand';
+```
+
+The error text keeps them apart from messages that failed by themselves. `ReplayAsync` does the same for one id. Bring them
+back before `FailedRetentionDuration` (30 days by default) ends, because cleanup deletes dead letters after that. They go
+out later than newer messages, and until then `outbox.dead_letters` counts them. `OutboxLayoutContractTests` runs a copy
+of these statements in both layouts; change both together.
 
 ## 4. Per-statement cost with pg_stat_statements
 

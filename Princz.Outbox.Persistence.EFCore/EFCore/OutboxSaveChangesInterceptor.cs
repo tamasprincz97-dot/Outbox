@@ -3,14 +3,15 @@ using System.Runtime.CompilerServices;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.EntityFrameworkCore.Infrastructure;
 using Npgsql;
 
 namespace Princz.Outbox.Persistence.EFCore;
 
 /// <summary>
 /// Adds pending messages to the same SaveChanges transaction as the application's entities.
-/// Register via optionsBuilder.AddInterceptors(...). Prefer the context-bound overloads
-/// when an async flow uses more than one DbContext.
+/// Register via optionsBuilder.AddInterceptors(...). Prefer the context-bound overloads: they throw on a context without
+/// this interceptor and cannot reach another context of the flow.
 /// </summary>
 /// <param name="serializer">Serializes the pending messages at save.</param>
 /// <param name="timeProvider">The clock the id check (<see cref="OutboxOptions.MaxIdClockSkew"/>) uses.</param>
@@ -58,11 +59,16 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
     /// Buffers a message for the next outbox-enabled context saved in this async flow.
     /// Inherited messages are consumed once; additions in a child flow stay in that child.
     /// Use the context-bound overload to select a particular context. <typeparamref name="T"/> must match the runtime type.
+    /// This overload does not know the context, so it cannot check that one has the interceptor: a flow whose contexts all
+    /// lack it loses the message without an error. Prefer the context-bound overload, which checks.
     /// </summary>
     public static void AddPendingMessage<T>(T message) where T : IOutboxEvent =>
         AddPendingMessage(typeof(T), message);
 
-    /// <summary>Buffers a message by runtime type for the next save in this async flow.</summary>
+    /// <summary>
+    /// Buffers a message by runtime type for the next save in this async flow. Like the generic ambient overload it cannot
+    /// check for the interceptor; prefer the context-bound overload.
+    /// </summary>
     public static void AddPendingMessage(Type messageType, object message)
     {
         var id = ValidateMessage(messageType, message);
@@ -72,12 +78,24 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
     /// <summary>
     /// Buffers a message exclusively for <paramref name="dbContext"/>. Failed or canceled saves
     /// retain it for a retry on that same context; disposing the context abandons its pending work.
-    /// <typeparamref name="T"/> must match the runtime type.
+    /// <typeparamref name="T"/> must match the runtime type. The first add on a context is a use of it: it runs
+    /// OnConfiguring and fixes the options, so set the tenant or connection before it, and do not run it at the same time as
+    /// another first use of the context.
     /// </summary>
+    /// <exception cref="InvalidOperationException">
+    /// The context has no <see cref="OutboxSaveChangesInterceptor"/>, so the message would never be written. Nothing is buffered.
+    /// </exception>
     public static void AddPendingMessage<T>(DbContext dbContext, T message) where T : IOutboxEvent =>
         AddPendingMessage(dbContext, typeof(T), message);
 
-    /// <summary>Buffers a message by runtime type exclusively for the specified context.</summary>
+    /// <summary>
+    /// Buffers a message by runtime type exclusively for the specified context. The first add on a context is a use of it:
+    /// it runs OnConfiguring and fixes the options, so set the tenant or connection before it, and do not run it at the same
+    /// time as another first use of the context.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">
+    /// The context has no <see cref="OutboxSaveChangesInterceptor"/>, so the message would never be written. Nothing is buffered.
+    /// </exception>
     public static void AddPendingMessage(DbContext dbContext, Type messageType, object message)
     {
         ArgumentNullException.ThrowIfNull(dbContext);
@@ -88,8 +106,32 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         lock (state)
         {
             state.ResetForLease(dbContext.ContextId);
+            // Under the lock, not in the factory above: that can run on several threads at once, and this may be the
+            // context's first use, which EF initialises without a lock. A pooled instance keeps its options, so once is enough.
+            if (!state.Intercepted)
+            {
+                EnsureIntercepted(dbContext);
+                state.Intercepted = true;
+            }
             state.Pending.Add(new PendingEntry(messageType, message, id, OutboxEventId.CurrentTraceParent()));
         }
+    }
+
+    /// <summary>Throws unless the context has an outbox interceptor: without one its bound events are never written.</summary>
+    private static void EnsureIntercepted(DbContext dbContext)
+    {
+        // The second list: interceptors registered in EF's internal service provider (UseInternalServiceProvider, an options
+        // extension).
+        if (dbContext.GetService<IDbContextOptions>().FindExtension<CoreOptionsExtension>()?.Interceptors
+                ?.Any(static interceptor => interceptor is OutboxSaveChangesInterceptor) == true
+            || dbContext.GetService<IEnumerable<IInterceptor>>().Any(static interceptor => interceptor is OutboxSaveChangesInterceptor))
+        {
+            return;
+        }
+
+        ThrowHelper.ThrowInvalidOperationException($"The context {dbContext.GetType().FullName} has no {nameof(OutboxSaveChangesInterceptor)}, "
+            + "so this event would never be written. Add it where the context is configured: options.UseOutbox(serviceProvider) after "
+            + "services.AddOutboxWriter(), or options.AddInterceptors(interceptor).");
     }
 
     /// <summary>Returns the message's id, read once here so a retried save writes the same row id.</summary>
@@ -647,6 +689,8 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         public EntityEntry<OutboxMessageEntity>? AttemptEntry { get; set; }
         /// <summary>The transaction that holds saved, not yet committed messages; its commit signals the notifier.</summary>
         public Guid? SavedIn { get; set; }
+        /// <summary>A bound add found the outbox interceptor on this context. Not reset per lease: a pool keeps the options.</summary>
+        public bool Intercepted { get; set; }
 
         public void ResetForLease(DbContextId currentContextId)
         {
