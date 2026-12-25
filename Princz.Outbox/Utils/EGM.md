@@ -64,6 +64,8 @@ Only `MessageTypeHelper` is public, and some of its members are internal. All ot
 - The log methods write to the logger that the caller passes. Two messages are at Critical level; both say that inserts
   into partitioned tables fail, or will fail, because partitions are missing.
   [OutboxLogger.cs:LogPartitionsNotMaintained] [OutboxLogger.cs:LogPartitionHeadroomCritical]
+- One message is at Error level at startup: an outbox registration whose messages this host never dispatches.
+  [OutboxLogger.cs:LogOutboxNotDispatched]
 
 ## Verification
 - Run: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release` from the repository root. The test project

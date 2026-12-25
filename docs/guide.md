@@ -219,6 +219,15 @@ idempotent deployment scripts; a test compares them with the migrations. Postgre
 is required, and the tests run against 17. Bring-your-own contexts call `modelBuilder.AddOutboxEntities(layout)`
 (the entity no longer carries `[EntityTypeConfiguration]`), need the corresponding model migration in
 their own migration assembly, and run `OutboxSchema.PostCreateSql(layout)` once after it.
+
+One host dispatches one outbox: the first of these registrations decides which database and layout the worker reads. A
+context registered with `AddOutboxServices<T>()` for another database or layout, or a writer from
+`AddNpgsqlOutboxServices` on another database, still writes its events, but this host never sends them. A host that runs the
+worker logs an error at startup that names both outboxes; dispatch the second one from a host of its own. The check does not
+see a context without a registered `IDbContextFactory<T>` or with only `UseOutbox`, a store or unit-of-work provider that is
+not one of the library's Npgsql types, a unit-of-work provider in a host that registers no `IOutboxSerializer`, or a host
+that calls `OutboxDispatcher` itself instead of running the worker.
+
 Upgrading from 0.1.x to 0.2.0, which uses `lz4` for the payload column: the library's migrations
 (`20261224000000_OutboxPayloadCompression`, or `20261224000001_OutboxSplitPayloadCompression` under Split) and the
 deployment scripts switch an existing database themselves. 0.2.0 also works before the migration ran, with the payload
@@ -247,8 +256,12 @@ ids (through `MessageTypeHelper`, at once, so a conflicting id throws at startup
 `OutboxSaveChangesInterceptor`, which takes the registered `TimeProvider`, `OutboxOptions` id checks and
 `IOutboxNotifier`. Leave `Serializer` unset to reuse a registered serializer. A different explicit serializer is a
 configuration error, and the interceptor validates the ID limits when first resolved. `options.UseOutbox(serviceProvider)`
-on a `DbContextOptionsBuilder` attaches the interceptor. A context built
-without the interceptor drops its pending messages silently, so give every factory of an outbox context the same call.
+on a `DbContextOptionsBuilder` attaches the interceptor. Give every factory of an outbox context the same call:
+`AddPendingMessage(dbContext, ...)` throws `InvalidOperationException` on a context without the interceptor, because the
+event would never be written. The first such call uses the context and runs its `OnConfiguring`, so set a tenant or a
+connection before it. The overloads without a context cannot check for the interceptor. Their message waits for the next
+context with the interceptor that is saved in the same async flow, and is lost without an error when there is none, so
+prefer the overloads that take the context.
 If another interceptor generates domain events, [register it before `UseOutbox`](#ef-core-save-rules).
 `options.UseCommitWithInsert()`, off unless called, lets a save that only inserts and runs without a transaction take one
 round trip instead of two; see [its limits](../README.md#ef-core-usecommitwithinsert).
@@ -348,17 +361,26 @@ cancellation: `Published`; `Failed` (charged; an optional `RetryAfter` replaces 
 delay but adds no attempt); `Rejected` (dead-lettered now); `Unavailable` (the broker could not
 be reached); `Outage` (broker-wide, never charged); `Interrupted` (another message broke a shared
 channel, so the dispatcher republishes this one through `PublishAloneAsync`); `NotSent` (held
-back until the deadline); `UnknownType`. An unexpected exception counts as `Failed`. A broker
-outage does not spend retries: when no message in a batch succeeds and the failures are
+back until the deadline); `UnknownType`. An unexpected exception counts as `Failed`. For fresh
+messages a broker outage does not spend retries: when no message in a batch succeeds and the failures are
 `PublishBatchTimeout` expiries or `Unavailable`, the rows return to the queue and the worker
 retries with a growing pause of up to 30 seconds, then resumes on its own. If a batch had a
-success, `Unavailable` counts against its message too, while `Outage` never does. Retries are
-therefore reserved for messages that fail while the broker is working. One case looks the
-same: as many messages hanging on their own as `PublishParallelism` allows (or a whole small
+success, `Unavailable` counts against its message too, while `Outage` never does.
+
+Messages that already wait for a retry are different: there every `Unavailable` result spends an attempt, a publish
+timeout included. The default `RetryIntervals` allow 5 attempts in all, spread over 12 minutes 35 seconds plus the publish
+timeouts, and such a message has already spent at least one. An outage that the publisher reports as `Unavailable`
+dead-letters it when the outage outlasts its remaining delays; on its last attempt one failed publish is enough. Examples
+are a RabbitMQ memory or disk alarm, and a Kafka or MassTransit broker that is down. To ride out longer outages, add
+intervals or lengthen the earlier ones (the last one is never waited), and replay what was dead-lettered.
+
+One case looks like an outage: as many messages hanging on their own as `PublishParallelism` allows (or a whole small
 batch of them) stall the fresh lane on those rows until they are removed. Set
 `OutboxOptions.ChargeUnavailableAfter` to end such an outage: once fresh batches have published
 nothing for that long, their `Unavailable` messages are charged as on the retry lane. A real
-stall reported only as `Unavailable` that lasts longer then spends retries; `Outage` never does.
+stall reported only as `Unavailable` that lasts longer then spends retries; `Outage` never does. So leave it unset when a
+RabbitMQ alarm, or an outage of a Kafka or MassTransit broker, may last longer than the limit you would set: it would charge
+healthy messages.
 
 `IOutboxStore` separates persistence from `IOutboxPublisher`. Register a custom store
 or publisher before the normal registration helpers. Application-defined stores can
@@ -944,13 +966,16 @@ await InboxProcessor.ProcessBatchAsync(inbox, ids, InboxConsumerId.Of(typeof(Shi
 
 `session.NewMessageIds` holds the ids the group claimed. The handler does not run when none is new. The group is atomic:
 when the handler or the commit throws, every marker and write rolls back, so acknowledge nothing and either let the
-broker redeliver the group or process its deliveries one at a time with `ProcessAsync` to get past the failing one.
+broker redeliver the group or process its deliveries one at a time with `ProcessAsync` to get past the failing one. On
+a RabbitMQ quorum queue a rejected group counts towards the delivery limit of its healthy messages too, so process them
+one at a time instead, as [RabbitMQ.Client in groups](#rabbitmqclient-in-groups) does.
 Write the group's business rows with one statement, as above, or with tracked entities, which the session saves when it
 commits. A handler that sends one statement per delivery needs 18 round trips
 for a group of 16 instead of 3. A handler that calls `SaveChangesAsync` itself adds a savepoint, which costs more round
 trips. The [Shipping sample](../samples/Shipping.Consumer/OrderPlacedConsumer.cs) has the EF form.
 Markers are claimed in id order, so overlapping groups wait for each other and do not deadlock. A group holds its
-markers until it commits: keep it small enough to commit quickly, 8 to 32 deliveries is a good start.
+markers until it commits: keep it small enough to commit quickly, up to 16 deliveries. A limit above 4 has shown no
+further gain at a steady 3,000 messages per second.
 
 With MassTransit, derive from `InboxBatchConsumer<T>` (an `IConsumer<Batch<T>>`) and override `ConsumeMessages`; it
 receives only the new messages. Set the batch options as well. In MassTransit 8.5.12 they default to 10 messages, a wait
@@ -987,8 +1012,12 @@ producer's commit to the first entry into the consumer's business code, for 8 Ki
 | 8 concurrent consumers, groups of up to 16 | 7,554 | 6,821 | 4,773 |
 
 The rows drain a burst with `ConcurrentBatches = 4`. At a steady 3,000 messages per second through RabbitMQ, 8
-consumers without groups fell behind (2,781 per second reached, p99 1.5 s), and with groups of up to 16 they kept up
-with a p99 of 28 ms. Results: [the end-to-end matrix](performance/e2e-matrix-results-2026-12-04.md). Commands:
+consumers without groups fell behind, and with groups of up to 16 they kept up. With one dispatcher batch, 2,781 per
+second were reached with a p99 of 1.5 s without groups, and the p99 was 28 ms with groups. With four batches, 2,623 per
+second were reached with a p99 of 3.5 s without groups, and 2,995 per second with a p99 of 44 ms with groups. The
+measured groups sent one business insert per message, so these figures do not show the form above with one insert for
+the group. [RabbitMQ.Client in groups](#rabbitmqclient-in-groups) has a consumer loop with failure rules.
+Results: [the end-to-end matrix](performance/e2e-matrix-results-2026-12-04.md). Commands:
 [the end-to-end benchmark](../benchmarks/Outbox.EndToEnd/README.md).
 
 ### Limiting inbox claim lock waits
@@ -1026,14 +1055,18 @@ flow of `InboxConsumer<T>` for any client (RabbitMQ.Client, Confluent.Kafka, NAT
   (`consumer.Seek(result.TopicPartitionOffset)`) before storing any later offset, because storing a
   later one skips it.
 - **Concurrency.** RabbitMQ.Client runs one callback at a time per channel (`ConsumerDispatchConcurrency` defaults to
-  1). In the [table above](#processing-deliveries-in-groups) (one Windows workstation) one consumer reached 531
-  messages/s and eight concurrent ones 2,671/s (eight workers behind one callback, not this setting). For more, set
-  `new ConnectionFactory { ConsumerDispatchConcurrency = 8 }` and
-  `await channel.BasicQosAsync(prefetchSize: 0, prefetchCount: 16, global: false)`. Messages then lose their order, the
-  handler must be thread-safe, and the callbacks share the channel for their acknowledgements. Acknowledge each delivery
+  1). In the [table above](#processing-deliveries-in-groups) (one Windows workstation, draining a burst) one consumer
+  reached 531 messages/s, eight concurrent ones 2,671/s and sixteen 3,970/s (workers behind one callback, not this
+  setting). At a steady 3,000 messages/s eight fell behind there. For that rate with one message per transaction start
+  with `new ConnectionFactory { ConsumerDispatchConcurrency = 16 }` and
+  `await channel.BasicQosAsync(prefetchSize: 0, prefetchCount: 32, global: false)`, and measure it on your own host:
+  sixteen were measured only while draining a burst, and this prefetch count was not measured.
+  [Groups](#processing-deliveries-in-groups) did hold a steady 3,000 messages/s. Each running callback holds a database
+  connection, so keep the pool (`Maximum Pool Size`, 100 by default in Npgsql) above that number. Messages then lose
+  their order, the handler must be thread-safe, and the callbacks share the channel for their acknowledgements. Acknowledge each delivery
   alone (`multiple: false`), because `multiple: true` also acknowledges deliveries that are still running. A channel
-  created with `new CreateChannelOptions(...)` does not take the factory's value: pass `consumerDispatchConcurrency: 8`
-  there.
+  created with `new CreateChannelOptions(...)` does not take the factory's value: pass `consumerDispatchConcurrency: 16`
+  there. For groups, see [RabbitMQ.Client in groups](#rabbitmqclient-in-groups).
 - **With EF `EnableRetryOnFailure()`**, a transient failure that outlasts the retries surfaces as
   `RetryLimitExceededException` with the last failure as `InnerException`; unwrap it if you sort
   failures by type.
@@ -1131,18 +1164,195 @@ public sealed class OrderPlacedHandler(IChannel channel, IServiceScopeFactory sc
     }
 
     // The database is away: a socket or IO failure of its connection, or the server shutting down or starting.
-    private static bool DatabaseAway(Exception? exception) =>
+    internal static bool DatabaseAway(Exception? exception) =>
         exception is NpgsqlException { InnerException: SocketException or IOException }
             or PostgresException { SqlState: "57P01" or "57P02" or "57P03" }
         || exception?.InnerException is { } inner && DatabaseAway(inner);
 
-    private static OrderPlaced? Decode(ReadOnlySpan<byte> body)
+    internal static OrderPlaced? Decode(ReadOnlySpan<byte> body)
     {
         try { return System.Text.Json.JsonSerializer.Deserialize<OrderPlaced>(body); }
         catch (System.Text.Json.JsonException) { return null; }
     }
 }
 ```
+
+### RabbitMQ.Client in groups
+
+The class below processes RabbitMQ.Client deliveries in [groups](#processing-deliveries-in-groups). It reuses
+`OrderPlaced` and the `DatabaseAway` and `Decode` methods of the handler above, and needs that block's `using` lines
+besides its own. The callback only checks and decodes a delivery and queues it. Eight workers each take what is queued,
+up to 16, without waiting for more, and settle the group by these rules:
+
+- After the commit, acknowledge each delivery alone.
+- When the database is away, wait one second and nack the whole group with requeue, as the single handler does. Never
+  go one by one here.
+- When the group fails for another reason, process its deliveries one at a time through the same method. A single
+  delivery that fails is rejected with requeue, so the queue's delivery limit counts it. When the database goes away
+  meanwhile, the rest are nacked without a try.
+- At shutdown settle nothing, whatever a group fails with then. The broker redelivers what is not acknowledged when the
+  channel closes.
+- When an acknowledgement fails because the connection was lost, log it and go on. The client recovers the connection,
+  the redelivery finds the committed marker, and the worker keeps running.
+
+```csharp
+using System.Threading.Channels;
+
+public sealed class OrderPlacedGroups(IChannel channel, IServiceScopeFactory scopes, ILogger<OrderPlacedGroups> logger)
+{
+    // The single handler's consumer id: a service that changes from OrderPlacedHandler to groups keeps its markers.
+    private static readonly int ConsumerId = InboxConsumerId.Of(typeof(OrderPlacedHandler));
+
+    private readonly record struct Delivery(ulong Tag, Guid MessageId, OrderPlaced Order);
+
+    private readonly Channel<Delivery> _pending = Channel.CreateUnbounded<Delivery>(); // the prefetch count bounds it
+
+    public async Task OnReceivedAsync(object sender, BasicDeliverEventArgs delivery)
+    {
+        var order = Guid.TryParse(delivery.BasicProperties.MessageId, out var messageId) && messageId != Guid.Empty
+            ? OrderPlacedHandler.Decode(delivery.Body.Span) // the body is valid only inside this callback
+            : null;
+        if (order is null)
+            await channel.BasicRejectAsync(delivery.DeliveryTag, requeue: false);
+        else
+            _pending.Writer.TryWrite(new Delivery(delivery.DeliveryTag, messageId, order));
+    }
+
+    public async Task RunWorkerAsync(CancellationToken ct)
+    {
+        var group = new List<Delivery>(16);
+        try
+        {
+            while (await _pending.Reader.WaitToReadAsync(ct))
+            {
+                group.Clear();
+                while (group.Count < 16 && _pending.Reader.TryRead(out var delivery)) group.Add(delivery);
+                if (group.Count > 0) await SettleGroupAsync(group, ct);
+            }
+        }
+        catch (Exception) when (ct.IsCancellationRequested) { } // the service stops; the broker redelivers what is unsettled
+    }
+
+    // False: the database is away, so stop trying.
+    private async Task<bool> SettleGroupAsync(IReadOnlyList<Delivery> group, CancellationToken ct)
+    {
+        try
+        {
+            await using var scope = scopes.CreateAsyncScope();
+            await InboxProcessor.ProcessBatchAsync(scope.ServiceProvider.GetRequiredService<IInboxRepository>(),
+                [.. group.Select(static delivery => delivery.MessageId)], ConsumerId,
+                static async (group, session, ct) =>
+                {
+                    // Leave out committed duplicates and the second copy of an id in the group.
+                    var remaining = new HashSet<Guid>(session.NewMessageIds);
+                    long[] orderIds = [.. group.Where(d => remaining.Remove(d.MessageId)).Select(static d => d.Order.OrderId)];
+                    var transaction = (NpgsqlTransaction)session.Transaction;
+                    await using var insert = new NpgsqlCommand("INSERT INTO billing.invoices (order_id) SELECT unnest($1)",
+                        transaction.Connection, transaction) { Parameters = { new() { Value = orderIds } } };
+                    await insert.ExecuteNonQueryAsync(ct);
+                }, group, ct);
+        }
+        catch (Exception) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception) when (OrderPlacedHandler.DatabaseAway(exception))
+        {
+            logger.LogWarning(exception, "A group of {Count} waits for the database", group.Count);
+            await Task.Delay(TimeSpan.FromSeconds(1), ct);
+            await SettleAsync(group, static (channel, tag) => channel.BasicNackAsync(tag, multiple: false, requeue: true));
+            return false;
+        }
+        catch (Exception exception) when (group.Count > 1)
+        {
+            logger.LogWarning(exception, "A group of {Count} failed; its deliveries go one at a time", group.Count);
+            for (var index = 0; index < group.Count; index++)
+            {
+                if (!await SettleGroupAsync([group[index]], ct))
+                {
+                    await SettleAsync(group.Skip(index + 1),
+                        static (channel, tag) => channel.BasicNackAsync(tag, multiple: false, requeue: true));
+                    return false;
+                }
+            }
+            return true;
+        }
+        catch (Exception exception)
+        {
+            logger.LogError(exception, "Message {MessageId} failed; the broker redelivers it", group[0].MessageId);
+            await SettleAsync(group, static (channel, tag) => channel.BasicRejectAsync(tag, requeue: true));
+            return true;
+        }
+
+        await SettleAsync(group, static (channel, tag) => channel.BasicAckAsync(tag, multiple: false));
+        return true;
+    }
+
+    private async Task SettleAsync(IEnumerable<Delivery> deliveries, Func<IChannel, ulong, ValueTask> settle)
+    {
+        foreach (var delivery in deliveries)
+        {
+            try { await settle(channel, delivery.Tag); }
+            catch (Exception exception) { logger.LogWarning(exception, "Message {MessageId} stays unsettled", delivery.MessageId); }
+        }
+    }
+}
+```
+
+Wire it to a quorum queue with a delivery limit and a dead-letter exchange, as in the
+[bullets above](#consumers-on-other-transports). `ConsumerDispatchConcurrency` stays at its default of 1, because the
+callback only decodes and queues:
+
+```csharp
+await channel.BasicQosAsync(prefetchSize: 0, prefetchCount: 128, global: false); // 8 workers times groups of 16
+var groups = new OrderPlacedGroups(channel, scopes, logger);
+var consumer = new AsyncEventingBasicConsumer(channel);
+consumer.ReceivedAsync += groups.OnReceivedAsync;
+await channel.BasicConsumeAsync(queue, autoAck: false, consumer);
+Task[] workers = [.. Enumerable.Range(0, 8).Select(_ => groups.RunWorkerAsync(stopping))];
+// At shutdown: cancel stopping, await the workers, then close the channel.
+await Task.WhenAll(workers);
+```
+
+`ConsumerOutageTests` runs the same worker loop and settlement rules against RabbitMQ 4.4 (quorum queue,
+`x-delivery-limit` 5, delayed retry `all`): a message that timed out on every delivery reached the dead-letter queue
+after exactly 6 deliveries, while the 20 good messages, 15 of them in its group, were each delivered once; a 10 s
+PostgreSQL stop dead-lettered nothing; the same id twice in one group made one row and both deliveries were
+acknowledged; after the broker closed the connection between a commit and its acknowledgement, the redelivered messages
+were skipped and the same workers went on after the client's automatic recovery; and a failure during shutdown, of the
+database or of the handler, ended the worker without an exception, settled nothing and left its message in the queue.
+
+Limits:
+
+- Groups run at the same time, so messages lose their order.
+- A failing message costs one failed group plus up to 16 single transactions on each of its deliveries. In a release in
+  which many messages fail, groups lose their gain.
+- The handler can run twice for a healthy message: once in the failed group and once alone. It may write only through
+  the session, which rolls back with the group.
+- Only a lost connection recovers by itself. When the broker closes the channel alone (a channel error, or up to 4.2 the
+  acknowledgement timeout) or cancels the consumer (the acknowledgement timeout from 4.3, or a deleted queue), the
+  connection stays open, no delivery arrives any more, and the eight workers wait without an error. Unless the service is
+  stopping, handle `channel.ChannelShutdownAsync` while `connection.IsOpen` (the channel was closed alone) and
+  `consumer.UnregisteredAsync` while `channel.IsOpen` (the consumer was cancelled): start again with a new channel,
+  consumer, class and workers, or stop the process so that it is restarted. Keep both conditions, because the client
+  raises both events for a lost connection too, which it recovers itself.
+- A closed channel or a lost connection counts towards the delivery limit for every unacknowledged delivery, up to 128
+  here. With a limit of 5, the sixth close in a row dead-lettered all 20 waiting messages on RabbitMQ 4.4. Set the limit
+  above the number of restarts you expect in a row.
+- A nack is free of the delivery limit only from RabbitMQ 4.3 on. Before that each return counts, a quorum queue from
+  4.0 has a limit of 20 when none is set, and a message over the limit is dropped without a dead-letter exchange.
+  Configure a dead-letter exchange; see the [bullets above](#consumers-on-other-transports).
+- Set a command timeout shorter than Npgsql's default of 30 s. With a slow but reachable database, one group of 16 can
+  hold a worker for about 8.5 minutes: 17 timeouts of 30 s, one for the group and one for each delivery.
+- The workers acknowledge on one shared channel. RabbitMQ.Client 7.3.1 sends each acknowledgement as one frame, so they
+  need no lock; check that again when you change the client.
+- This recipe makes no claim of its own about speed. The figures in
+  [Processing deliveries in groups](#processing-deliveries-in-groups) come from the benchmark harness, whose loop has
+  the same shape without these failure rules, on a classic queue with a prefetch of 256. A quorum queue on one node was
+  compared with four dispatcher batches only: against its classic control it drained the burst at 4,977 per second instead
+  of 6,458, and the p99 at a steady 3,000 per second was 213 ms instead of 28 ms. These are medians of five rounds, and the
+  ranges overlap ([Result 3](performance/e2e-matrix-results-2026-12-04.md#result-3-the-publishers-connection-and-the-queue-type)).
+  The 44 ms for four batches above comes from other runs with the control's settings.
 
 ## Retention at a high rate
 
@@ -1310,6 +1520,10 @@ Each such row is counted in `outbox.unknown_type`, tagged with `outbox.type_id`,
 type id is logged once per process. The counter rising briefly during a deploy is expected;
 alert when it keeps rising, because then no running version knows that type.
 
+Deploy the dispatcher that knows a new type before the producers that write it. A full batch of unknown rows at the head
+of the lane holds back every type behind it, until a dispatcher knows the type or you
+[set the rows aside](monitoring.md#rows-that-cannot-be-sent).
+
 ## Direct RabbitMQ publishing
 
 For new direct RabbitMQ setups, reference the optional
@@ -1333,6 +1547,13 @@ burst rate rose from 6,458 to 7,757 messages per second, but the ranges overlap 
 3,000 per second showed no gain
 ([results](performance/e2e-matrix-results-2026-12-04.md#result-3-the-publishers-connection-and-the-queue-type)).
 
+Give the publisher's connection a short heartbeat:
+`new ConnectionFactory { RequestedHeartbeat = TimeSpan.FromSeconds(10) }`. When the broker or the network goes silent
+without closing the connection, each attempt hangs until `PublishBatchTimeout`, keeps its transaction open and counts as
+`Unavailable`. Once the client has closed the connection, an attempt fails at once as an `Outage`, which never spends a
+retry. In one test with a paused broker the client closed the connection after 30 s with this setting. With the default of
+60 s, ten earlier runs with a pause of 300 s show only that it closed between 211 and 241 s after the pause.
+
 The adapter shares a fixed set of channels (default four) between concurrent
 publishes, with persistent messages, mandatory routing, and broker confirmation
 tracking. A publisher is called once per message by default. With `OutboxOptions.BatchPublish`
@@ -1342,10 +1563,12 @@ one message in a single `PublishBatchAsync` call and reports one result per mess
 reads the confirmations together; a message that closes that channel then interrupts up to
 `PublishParallelism` messages of its batch, which are sent again. `PublishParallelism` (default 16), not `ChannelCount`, sets how many
 publishes each batch has in flight on either path; with `ConcurrentBatches` above one, the batches add up. 16 is about 2x faster than 4 (confirm p99 0.85 -> 1.21 ms on localhost), but a broker
-stall charges a retry only to the messages still in flight in a batch that had a confirmed publish,
+stall charges a retry only to the messages still in flight in a fresh batch that had a confirmed publish,
 so up to 16 messages per stalled batch rather than 4. See [the measurements](performance/experiments-2026-11-08.md#e3-publish-parallelism). Mandatory returns and nacks fail only
-their own publish, except that a batch where nothing was confirmed and messages came back returned
-(a missing binding) counts as an outage and spends no retries. A closed channel fails everything in flight on it (a batch shares one channel, so up to `PublishParallelism` of its messages): those messages
+their own publish, except that a fresh batch where nothing was confirmed and messages came back returned
+(a missing binding) counts as an outage and spends no retries, but holds back every row behind it
+([set the rows aside](monitoring.md#rows-that-cannot-be-sent) if the binding has to wait). Messages that already wait for
+a retry are charged in both cases. A closed channel fails everything in flight on it (a batch shares one channel, so up to `PublishParallelism` of its messages): those messages
 are republished one at a time, which can produce duplicates, and only a message that
 closes a channel while alone spends a retry. A closed connection, or a missing or
 forbidden exchange, counts as an outage and pauses dispatch until it is fixed, even if
@@ -1456,7 +1679,8 @@ var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new() { Wi
 - **Every type id must be registered** in the dispatching host once `WireFormats` is set, also the types without a
   format: a row of a type id that `MessageTypeHelper` does not know is `UnknownType`, released without a retry, because
   the publisher cannot tell which format it needs. A batch of them at the head of the lane is read again and again and
-  stops the drain for every type, so alert on the `outbox.unknown_type` counter.
+  stops the drain for every type, so alert on the `outbox.unknown_type` counter
+  ([what to do with such rows](monitoring.md#rows-that-cannot-be-sent)).
 - **A missing destination is the message's failure.** The library declares no topology. A format's queue that does not
   exist, a format's exchange that does not exist, and a format's exchange with nothing bound to it (including a
   `Publish()` before the first subscriber, where MassTransit's own publish succeeds silently) are `Failed`: charged,
@@ -1652,7 +1876,7 @@ services.AddSingleton<IOutboxPublisher>(sp => new KafkaDekafOutboxPublisher(
 - **The same records.** Topic, null key or `KeyByCorrelationId`, the stored bytes as the value, the send time as the timestamp, and the headers of `KafkaDekafOutboxHeaders`, which are the names and values of `KafkaOutboxHeaders`. A consumer cannot tell the two publishers apart, with one exception below. With `KeyByCorrelationId` a key also lands on the partition the Confluent publisher puts it on: the publisher then asks Dekaf for librdkafka's placement (CRC32) in place of Dekaf's own (Murmur2, as the Java client). Set another partitioner in the delegate if your other producers are Java clients.
 - **Configuration.** The delegate configures Dekaf's `ProducerBuilder`: servers, TLS and SASL, compression, linger, a logger factory. It runs once per producer the publisher builds (two at most), so it must not depend on running once. The publisher sets a delivery timeout of 20 seconds, a maximum block of 10 seconds, a buffer of 64 MiB and no topic auto-creation before your delegate, and `acks=all` with idempotence after it. Keep the delivery timeout below `OutboxOptions.PublishBatchTimeout`. Dekaf has no error event; its errors go to the logger factory.
 - **Start.** The constructor connects to nothing. The first publish starts the producer; until a broker answers, every publish is an outage, which spends no retry.
-- **Outcomes.** A record over a size limit is dead-lettered alone; the client splits the batch it was in. A batch the broker rejects for another reason interrupts its records, and the dispatcher retries each alone on a second producer that sends one record at a time. A missing topic, a delivery timeout and replica or leader trouble charge a row only when another row of the batch was published. Authentication and cluster authorization failures are outages.
+- **Outcomes.** A record over a size limit is dead-lettered alone; the client splits the batch it was in. A batch the broker rejects for another reason interrupts its records, and the dispatcher retries each alone on a second producer that sends one record at a time. A missing topic, a delivery timeout and replica or leader trouble charge a row only when another row of the batch was published or the row already waits for a retry. Authentication and cluster authorization failures are outages.
 - **A missing topic** is reported after the maximum block, because the client keeps asking for its metadata that long. The publisher remembers it: for a second every publish to that topic gets the same result at once, then one publish asks again.
 
 Limits to know before choosing it:
@@ -1679,6 +1903,38 @@ workers at 3,000 offered events per second, transactions of 5 or 10 events kept 
 dropped offers ([results](performance/e2e-local-results-and-decisions-2026-12-04.md#first-local-screen-with-1-3-5-and-10-events-per-transaction)).
 In five longer rounds at that rate, 5 events per transaction held only once. Measure your own commit rate before you size
 the producers.
+
+### How many saves at once
+
+This matters where your code decides how many business transactions run at the same time: an importer, a worker, or a
+consumer that writes events. In a web API the requests decide it. One saver runs one transaction at a time, so the
+smallest number that can keep up is
+
+`events per second ÷ events per transaction × seconds per transaction`
+
+At 3,000 events/s, 5 events and 4.9 ms per transaction that is 2.94. Do not stop at the next whole number: 4 savers are
+then busy 74% of the time, and while slow commits hold them up, new work waits. Five runs of one minute each at that rate
+(8 KB JSON through RabbitMQ, one WSL2 host, 2026-12-07):
+
+| Concurrent savers | p99 from request to commit, median run | Runs with that p99 up to 100 ms and no request dropped | Of those, runs with p99 from commit to handler under 100 ms |
+| ---: | ---: | ---: | ---: |
+| 4 | 671 ms | 1 of 5 | 1 |
+| 8 | 643 ms | 1 of 5 | 1 |
+| 16 | 40 ms | 4 of 5 | 3 |
+
+So start with about five times the calculated number, then measure both times on your own disk. Why 8 did not help is not
+known, and a higher number is not free:
+
+- The savers share the disk, so each transaction gets slower. With 16 the load of each saver halved instead of falling to
+  a quarter.
+- The load moves to the consumers. In two of the runs with 16 savers the p99 from commit to handler rose to 401 and 824 ms.
+  [Process deliveries in groups](#processing-deliveries-in-groups) to give them room.
+- Each saver holds a connection. Keep the pool (`Maximum Pool Size`, 100 by default in Npgsql) above the number of savers
+  plus everything else that uses the data source.
+- Savers that update the same row wait for each other, so more of them do not help there.
+
+More savers do not replace events per transaction: with one event each, 16 savers missed the target in 5 of 5 runs. These
+runs used workstation GC and a version before 0.2.0 ([results](performance/quiet-session-wsl-2026-12-07.md#5-producer-five-rounds-at-3000)).
 
 ## Payload formats
 

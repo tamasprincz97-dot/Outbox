@@ -41,7 +41,8 @@ internal static class Amqp10Outcomes
             case OutcomeState.Accepted:
                 return OutboxPublishResult.Published;
             // The exchange and routing key are fixed, so a missing binding releases every message. As with a basic.return on
-            // AMQP 0.9.1, the dispatcher charges it only when another message of the batch was published.
+            // AMQP 0.9.1, the dispatcher charges it only when another message of the batch was published or it already waits for a
+            // retry.
             // A link the publisher closed because its connection went down or was replaced releases what it still held:
             // the connection's fault, not the message's.
             case OutcomeState.Released:
@@ -78,7 +79,8 @@ internal static class Amqp10Outcomes
         if (Refused(outcome))
         {
             linkDead = true;
-            // Alone there is nobody to republish it; Unavailable is charged only when the broker took another message.
+            // Alone there is nobody to republish it; Unavailable is charged only when the broker took another
+            // message of the batch or the message already waits for a retry.
             return alone ? OutboxPublishResult.Unavailable(text) : OutboxPublishResult.Interrupted(text);
         }
         if (code.StartsWith(LinkPrefix, StringComparison.Ordinal))
@@ -133,7 +135,8 @@ internal static class Amqp10Outcomes
 
     /// <summary>
     /// A link whose target is gone. With one target no message can be sent: an outage. With a target per type it is that
-    /// target's own trouble, which the dispatcher charges only when another message of the batch was published.
+    /// target's own trouble, which the dispatcher charges only when another message of the batch was published or the message
+    /// already waits for a retry.
     /// </summary>
     internal static OutboxPublishResult TargetGone(string text, bool onlyTarget) =>
         onlyTarget ? OutboxPublishResult.Outage(text) : OutboxPublishResult.Unavailable(text);

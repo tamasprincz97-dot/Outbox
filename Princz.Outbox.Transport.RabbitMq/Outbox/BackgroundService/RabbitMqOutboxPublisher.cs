@@ -671,7 +671,8 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                     : OutboxPublishResult.Interrupted(alone ? OutboxErrorText.Describe(ex) : OutboxErrorText.NameOf(ex));
                 return true;
             // The exchange and routing key are fixed, so a missing binding returns every message. Reported as unavailable,
-            // the dispatcher charges a return only when another message of the batch was confirmed; otherwise it is an outage.
+            // the dispatcher charges a return only when another message of the batch was confirmed or the message already waits for
+            // a retry; otherwise it is an outage.
             // A format's queue that does not exist, or a format's exchange with nothing bound: the message's own failure.
             case PublishReturnException when wire?.ExchangeName is not null:
                 result = wire.Missing(OutboxErrorText.Describe(
