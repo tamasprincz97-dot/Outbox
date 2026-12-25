@@ -43,8 +43,8 @@ internal static class Amqp10Outcomes
         {
             case OutcomeState.Accepted:
                 return OutboxPublishResult.Published;
-            // As with a basic.return on AMQP 0.9.1, the dispatcher charges a release only when another message of the batch was
-            // published. With a fixed exchange and routing key a missing binding releases every message; with several
+            // As with a basic.return on AMQP 0.9.1, the dispatcher charges a release as Unavailable beside a published message,
+            // and on the retry lane outside an outage. With a fixed exchange and routing key a missing binding releases every message; with several
             // destinations the others may be bound, so the dispatcher puts such rows off instead of letting them block.
             // A link the publisher closed because its connection went down or was replaced releases what it still held:
             // the connection's fault, not the message's.
@@ -83,8 +83,7 @@ internal static class Amqp10Outcomes
         if (Refused(outcome))
         {
             linkDead = true;
-            // Alone there is nobody to republish it; Unavailable is charged only when the broker took another
-            // message of the batch or the message already waits for a retry.
+            // Alone there is nobody to republish it, so the dispatcher charges it as Unavailable.
             return alone ? OutboxPublishResult.Unavailable(text) : OutboxPublishResult.Interrupted(text);
         }
         if (code.StartsWith(LinkPrefix, StringComparison.Ordinal))

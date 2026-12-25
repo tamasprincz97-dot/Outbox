@@ -19,7 +19,8 @@ public sealed class OutboxHealthCheckOptions
     /// <list type="bullet">
     /// <item><see cref="OutboxOptions.BatchReadTimeout"/>, <see cref="OutboxOptions.PublishBatchTimeout"/> and 30 seconds (the
     /// save limit): the time limits of one batch.</item>
-    /// <item>30 seconds: the longest pause after an outage or an error. The next batch starts right after it.</item>
+    /// <item>30 seconds: the longest pause after a worker error; an outage pauses at most 5 seconds. The next batch starts right
+    /// after it.</item>
     /// <item><see cref="OutboxOptions.PollInterval"/>: the wait for the next poll after a drain that ended idle.</item>
     /// <item>30 seconds of margin for what has no limit of its own: a batch's rollback and connection return, the database
     /// driver's cancellation grace, and building the publisher for the first batch.</item>

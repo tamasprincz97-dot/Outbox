@@ -75,9 +75,9 @@ public enum OutboxPublishStatus : byte
     /// <summary>
     /// The broker could not be reached for this send. Charged as <see cref="Failed"/> when another message of the same batch
     /// was published, or for a due retry of a row that failed before (such rows may share no batch with a message that
-    /// publishes); otherwise the batch counts as an outage and spends no retry. A due row that was only ever deferred is
-    /// deferred again instead. With <see cref="OutboxPublishResult.DestinationMissing"/> such a row may also be put off; see
-    /// there.
+    /// publishes) unless the dispatcher's own fresh lane is in an outage; otherwise the batch counts as an outage and spends no
+    /// retry. Outside an outage, a due row that was only ever deferred is deferred again instead. With
+    /// <see cref="OutboxPublishResult.DestinationMissing"/> such a row may also be put off; see there.
     /// </summary>
     Unavailable = 3,
     /// <summary>A broker-wide outage that does not depend on the message: released, never charged, and dispatch pauses.</summary>
@@ -96,8 +96,11 @@ public enum OutboxPublishStatus : byte
 
 /// <summary>
 /// What a publisher reports for one message. <paramref name="Error"/> is stored with a charged failure (a generic text
-/// replaces a missing one). <paramref name="RetryAfter"/> is a hint for <see cref="OutboxPublishStatus.Failed"/>: it replaces
-/// the configured delay while attempts remain, and never adds an attempt.
+/// replaces a missing one). For an <see cref="OutboxPublishStatus.Unavailable"/> or <see cref="OutboxPublishStatus.Outage"/>
+/// that is not charged, the dispatcher logs the text once per reason, so it must hold no secret and no value that changes
+/// from message to message or batch to batch. The text of a missing destination may name the destination; the warning is
+/// then logged for each one that comes first in a batch. <paramref name="RetryAfter"/> is a hint for
+/// <see cref="OutboxPublishStatus.Failed"/>: it replaces the configured delay while attempts remain, and never adds an attempt.
 /// </summary>
 public readonly record struct OutboxPublishResult(OutboxPublishStatus Status, string? Error = null, TimeSpan? RetryAfter = null)
 {
