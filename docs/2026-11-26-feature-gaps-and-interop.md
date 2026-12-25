@@ -1,11 +1,11 @@
-> **Archived 2026-12-02.** Copied from `docs/2026-11-26-feature-gaps-and-interop.md` at commit `9ee4f31`, branch origin/feat/health-checks (head b78c7f6), with `git show 9ee4f31:docs/2026-11-26-feature-gaps-and-interop.md`. Until this copy it existed only on unmerged branches. The text below is unchanged: it is a historical record, not current guidance, and its relative links may not resolve here. The release notes link to it at this path.
+> **Archived 2026-12-02.** Copied from `docs/2026-11-26-feature-gaps-and-interop.md` at commit `9ee4f31`, branch origin/feat/health-checks (head b78c7f6), with `git show 9ee4f31:docs/2026-11-26-feature-gaps-and-interop.md`. Until this copy it existed only on unmerged branches. Apart from the notes dated 2026-12-01 and 2026-12-09 and four references to files that are no longer in the repository, the text below is unchanged: it is a historical record, not current guidance, and its relative links may not resolve here. The release notes link to it at this path. Since then G2 shipped in 0.2.0 as `Princz.Outbox.Diagnostics.HealthChecks`.
 
 # Feature gaps against other libraries, streams, and interop (2026-11-26)
 
 What Princz.Outbox lacks to be useful for many use cases, measured against the libraries a .NET team would otherwise
 pick, plus where it stands on streams (RabbitMQ and Kafka) and on interop with MassTransit and Wolverine. This is an
 analysis, not a plan: nothing here is built, measured or decided. Each gap ends with a design sketch that fits the
-current architecture, so a plan (`docs/superpowers/plans/`) can start from it once the owner picks an item.
+current architecture, so a plan can start from it once the owner picks an item.
 
 ## 1. Method and sources
 
@@ -225,7 +225,7 @@ is the better way to reach those users.
 
 - **What is missing.** PostgreSQL only. CAP, MassTransit, Wolverine, NServiceBus and Brighter all support SQL Server;
   most support MySQL.
-- **Why it is the biggest item.** The backlog already defers it (`docs/superpowers/plans/2026-11-08-merged-backlog.md:97`)
+- **Why it is the biggest item.** The backlog of 2026-11-08 already defers it
   because `Guid.CreateVersion7` sorts badly in SQL Server's `uniqueidentifier` order. Beyond the ids:
   - the claim (`FOR NO KEY UPDATE SKIP LOCKED` becomes `WITH (UPDLOCK, READPAST, ROWLOCK)`, with different lock
     escalation behavior);
@@ -234,7 +234,7 @@ is the better way to reach those users.
   - the WAL watcher and LISTEN/NOTIFY have no direct equivalent (Change Tracking or polling only);
   - every measurement that justifies a default was taken on PostgreSQL.
 - **Design sketch.** A `Princz.Outbox.Persistence.SqlServer` package behind the existing store and writer seams
-  (`docs/superpowers/plans/2026-11-12-package-split.md` already plans for a host that implements the seam). Store ids
+  (the package-split plan of 2026-11-12 already provides for a host that implements the seam). Store ids
   in a byte order SQL Server sorts by time (the backlog's note). Start with SingleTable, mark processed, polling only.
 - **Advice.** Only if a real user needs it; it doubles the test matrix.
 

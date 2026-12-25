@@ -10,7 +10,7 @@ A transactional outbox and inbox for .NET 10 on PostgreSQL. Messages are written
 
 | | |
 |---|---|
-| Status | Preview (`0.1.0`). Reference the projects or [install from nuget.org](#install). |
+| Status | Preview (`0.2.0`). Reference the projects or [install from nuget.org](#install). |
 | Runtime | .NET 10 only (`net10.0`) |
 | Database | PostgreSQL 14 or later. The tests run on PostgreSQL 17. |
 | RabbitMQ | RabbitMQ.Client 7.3.1 or later. The AMQP 1.0 publisher needs RabbitMQ 4.0 or later (4.4 for delayed delivery). |
@@ -32,8 +32,8 @@ A transactional outbox and inbox for .NET 10 on PostgreSQL. Messages are written
 |---|---|
 | [Documentation index](docs/README.md) | Every page, including the tutorial and integration recipes |
 | [User guide](docs/guide.md) | Every option, guarantee and transport limit |
-| [Options and measurements](docs/performance/options.md) | Each option and the measurement behind it |
-| [Release notes](docs/performance/release-notes.md) | Changes and breaking changes |
+| [Options and measurements](docs/performance/options.md) | The performance options and the measurements behind them |
+| [Release notes](docs/performance/release-notes.md) | Changes and breaking changes; from 0.1.x, read [Upgrading from 0.1.1](docs/performance/release-notes.md#upgrading-from-011) first |
 | [Storage layouts](docs/storage-layouts.md) | `SingleTable` vs `Split`, partitioning |
 | [Monitoring](docs/monitoring.md) | Metrics, long transactions, bloat |
 | [Samples](samples/README.md) | Four runnable apps with a compose file |
@@ -195,7 +195,7 @@ versions are disabled by default. Preview versions need `--prerelease` (or an ex
 
 PostgreSQL with the Npgsql writer and the RabbitMQ publisher.
 
-**1. Create the schema.** Run `Princz.Outbox.Persistence.Npgsql/outbox.sql` (or apply the EF migrations).
+**1. Create the schema.** Run `Princz.Outbox.Persistence.Npgsql/outbox.sql` from this repository (or apply the EF migrations).
 
 **2. Declare an event and register its type id.**
 
@@ -219,6 +219,7 @@ var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new Rabbit
 });
 
 builder.Services.AddSingleton<IOutboxPublisher>(_ => publisher); // no default publisher; a factory lets the container dispose it
+builder.Services.AddSystemTextJsonSerializer(new(JsonSerializerDefaults.Web)); // how payloads are stored; no default
 builder.Services.AddNpgsqlOutboxServices(dataSource);
 builder.Services.AddOutboxProcessorBackgroundService();     // only in the dispatching host
 builder.Services.AddOutboxCleanupService();                 // in one host: deletes processed rows, dead letters and inbox rows past retention
@@ -241,7 +242,7 @@ unitOfWork.AddOutboxMessage(new OrderPlaced(Guid.CreateVersion7(), orderId));
 await unitOfWork.CommitAsync(ct); // both or neither
 ```
 
-With EF Core, register the writer and attach it to the context, then call `OutboxSaveChangesInterceptor.AddPendingMessage(db, message)` before `SaveChangesAsync`:
+With EF Core, derive your context from `OutboxDbContext` (or implement `IOutboxDbContext` and map the tables with `modelBuilder.AddOutboxEntities(layout)`). Register the writer and attach it to the context, then call `OutboxSaveChangesInterceptor.AddPendingMessage(db, message)` before `SaveChangesAsync`:
 
 ```csharp
 builder.Services.AddOutboxWriter(o => o.Serializer = new SystemTextJsonOutboxSerializer(new(JsonSerializerDefaults.Web)));
@@ -286,7 +287,7 @@ The defaults target messages of about 4-8 KB: a domain event that a MassTransit 
 | Option | Default | Change it when |
 |---|---|---|
 | [Completion mode](#completion-mode) | `MarkProcessed` | Messages are small (under about 4 KB of JSON) and you need no history: `DeleteMessage` |
-| [Compression](#compression) | none in the app; PostgreSQL's lz4 above about 2 KB (pglz in databases not yet upgraded to this version, or on a server without lz4) | Repetitive text bodies over RabbitMQ: MessagePack LZ4. Stable schemas where bytes matter: Zstd with a dictionary |
+| [Compression](#compression) | none in the app; PostgreSQL's lz4 above about 2 KB since 0.2.0 (pglz in 0.1.x databases that are not upgraded, or on a server without lz4) | Repetitive text bodies over RabbitMQ: MessagePack LZ4. Stable schemas where bytes matter: Zstd with a dictionary |
 | [Waking the dispatcher](#waking-the-dispatcher) | in-process signal, plus a 5 s poll | The dispatcher runs in its own process: `AddOutboxListenNotify`, or the WAL watcher |
 | [Dispatch data source](#dispatch-data-source-no-reset-on-close) | the shared data source | Batches are small and the database is close: a separate source with `UseOutboxDispatchSettings` (No Reset On Close, a warm pool) saved 0.05-0.10 ms per one-message read without added network delay. No end-to-end gain is established |
 | [Async dispatch commits](#async-dispatch-commits) | off | Consumers are idempotent and dispatch commits are the bottleneck |
@@ -355,6 +356,8 @@ The outbox stores the bare message, not the MassTransit envelope: `MassTransitOu
 | 4,806 B | 8,437 B | 2,757 B, out of line (TOAST) |
 | 9,360 B | 15,631 B | 4,973 B, out of line (TOAST) |
 
+These sizes were measured with pglz. Since 0.2.0 the column uses lz4, which stores envelopes within a few percent of pglz ([by payload shape](docs/performance/options.md#payload-column-compression)). The table was not measured again.
+
 MassTransit adds about 1 KB of headers and re-indents the nested message, so a 4-8 KB envelope is a 2.5-4.8 KB stored message. PostgreSQL moves a value out of line once the compressed row passes about 2 KB, and that boundary falls inside the 4-8 KB range. It is the reason the completion mode below depends on size. The existing experiments' "4 KiB JSON" cells were synthetic and compressed enough to stay in the row; no outbox run used envelope-shaped JSON yet.
 
 ### Completion mode
@@ -374,7 +377,7 @@ After a batch publishes, its save either marks each message processed or deletes
 | Drain (E12, Windows) | 46.9k vs 44.2k msg/s | 49.2k vs 39.7k | 34.4k vs 30.5k | not measured | 4.1k vs **6.0k** |
 | Cleanup run (E4, Windows, retention 0) | **28** vs 225 ms | not measured | not measured | **27** vs 1,356 ms | not measured |
 
-For a message kept in the row, a mark rewrites the whole row, payload included, so deleting wins. For a message stored out of line, a mark rewrites only the small row and the payload is not copied, while a delete must also delete its TOAST chunks, so marking wins. With realistic envelope-sized JSON the crossover is around 4.5 KB of bare JSON (see the table above). `DeleteInline` follows that rule per row, but it has only one Windows lead.
+For a message kept in the row, a mark rewrites the whole row, payload included, so deleting wins. For a message stored out of line, a mark rewrites only the small row and the payload is not copied, while a delete must also delete its TOAST chunks, so marking wins. With realistic envelope-sized JSON the crossover is around 4.5 KB of bare JSON (see the table above). `DeleteInline` follows that rule per row, but there is only one lead from a Windows host, no measurement.
 
 Drawbacks: `MarkProcessed` keeps rows for 7 days, so the table is larger and the cleanup service must run, or the table grows without bound; it writes more WAL for rows kept in the row. `DeleteMessage` keeps no history. `DeleteInline`'s 2,000-byte limit approximates "stored in the row" under the default TOAST settings.
 
@@ -402,7 +405,7 @@ builder.Services.AddOutboxCompletion(OutboxCompletion.DeleteInline);
 
 ### Compression
 
-Nothing is compressed in the application by default. PostgreSQL compresses a stored payload with pglz once the row passes about 2 KB, which halves JSON (2.06x at 16 KB, E14). Two opt-in layers compress before the insert, so they shrink the row, the WAL and the bytes sent to the broker.
+Nothing is compressed in the application by default. PostgreSQL compresses a stored payload with lz4 once the row passes about 2 KB, which nearly halves JSON (1.90x at 16 KB, E14). Databases from 0.1.x that are not upgraded, and servers without lz4, use pglz (2.06x). Two opt-in layers compress before the insert, so they shrink the row, the WAL and the bytes sent to the broker.
 
 | Payload | MessagePack LZ4, repetitive text | MessagePack LZ4, random data | Zstd with a trained dictionary (stored size) |
 |---|---|---|---|
@@ -415,7 +418,7 @@ LZ4 pays off only for compressible bodies: on random or already compressed data 
 
 A direct RabbitMQ consumer must understand the `x-msgpack-lz4blockarray` or `x-zstd-dictionary` content encoding. Through `MassTransitOutboxPublisher` the dispatcher decodes the row and the bus sends its usual envelope, so consumers need nothing. A wire format (`.MassTransit<T>()`) needs JSON rows, so it cannot use either.
 
-On the PostgreSQL side, the payload column uses `lz4` in databases created or upgraded with the current migrations or scripts (on a server without lz4 it keeps the default, pglz). lz4 stores JSON slightly larger than pglz (1.90x against 2.06x at 16 KB) but compresses it much faster: for 8 KB JSON one insert statement took 32.0 instead of 84.6 µs per row. Only rows written afterwards change, and rows below about 2 KB are not compressed at all. See [payload column compression](docs/performance/options.md#payload-column-compression). `SET STORAGE EXTERNAL` (no server compression) cut the dispatch WAL of 3 KB JSON under `MarkProcessed` from 3,555 to 418 B per message, but doubled the table and the insert WAL. It helps only rows whose compressed size is 2-4 KB; larger rows are out of line already.
+On the PostgreSQL side, the payload column uses `lz4` in databases created or upgraded with the current migrations or scripts (on a server without lz4 it keeps the default, pglz). Against pglz, lz4 stores structured JSON between 16% smaller and 3% larger, and long prose or series of numbers up to about 23% larger, but compresses it much faster: for 8 KB JSON one insert statement took 32.0 instead of 84.6 µs per row. Only rows written afterwards change, and rows below about 2 KB are not compressed at all. See [payload column compression](docs/performance/options.md#payload-column-compression). `SET STORAGE EXTERNAL` (no server compression) cut the dispatch WAL of 3 KB JSON under `MarkProcessed` from 3,555 to 418 B per message, but doubled the table and the insert WAL. It helps only rows whose compressed size is 2-4 KB; larger rows are out of line already.
 
 ```csharp
 // MessagePack with LZ4 for bodies from 1 KB (Princz.Outbox.Serialization.MessagePack)
@@ -638,7 +641,7 @@ Green is the usual choice, amber a choice for a specific need.
 | Publisher | Consumers it reaches | Measured | Pick it when | Know before you pick it |
 |---|---|---|---|---|
 | `RabbitMq` (AMQP 0.9.1) | Any RabbitMQ client; MassTransit and Wolverine with `WireFormats` | 7,408 msg/s, 3.5 KB per message | You use RabbitMQ. Start here. | You declare exchanges, queues and bindings. Has a batch path (`BatchPublish`). |
-| `RabbitMqAmqp10` | Same as above; a 0.9.1 reader sees the same message | Not measured; about 4 KB per message in one smoke run | You need the broker's refusal reason (full queue), delayed delivery or stream filtering | RabbitMQ 4.0 or later (4.4 for delays). Opens its own connection. No batch path. |
+| `RabbitMqAmqp10` | Same as above; a 0.9.1 reader sees the same message | About 3.3 KB per message at 512 B for the publisher alone (2026-12-02), against about 0.35 KB for AMQP 0.9.1; throughput not separable | You need the broker's refusal reason (full queue), delayed delivery or stream filtering | RabbitMQ 4.0 or later (4.4 for delays). Opens its own connection. No batch path. |
 | `MassTransit` | MassTransit consumers | 2,811 msg/s, 27.5 KB per message | The dispatcher already hosts a MassTransit bus and you want its topology and conventions | Deserializes and reserializes each row. One failure on the bus's shared channel is charged to every message in flight. |
 | `Wolverine` | Wolverine handlers | Not measured | The dispatcher already hosts Wolverine and you want its endpoint routing | Endpoints must `SendInline()`, with confirms and `UseSyncRetryBlock`. Without `mandatory`, an unroutable message is confirmed. |
 | `Kafka` (Confluent) | Any Kafka client; MassTransit riders and Wolverine with `WireFormats` | See [the comparisons](docs/performance/options.md#kafka-and-nats-jetstream-publishers) | You use Kafka. Start here. | Needs librdkafka (native). `acks=all` and idempotence on. No order across partitions. |

@@ -6,7 +6,7 @@ a stalled worker. The checks read the in-process `OutboxDispatchState` that the 
 query neither the database nor the broker, so a probe adds no load to either.
 
 Project facts, from `Princz.Outbox.Diagnostics.HealthChecks.csproj`:
-- The target framework is `net10.0` and the package version is 0.1.0.
+- The target framework is `net10.0` and the package version is 0.2.0.
 - The only package dependency is `Microsoft.Extensions.Diagnostics.HealthChecks`. Its version is set in
   `Directory.Packages.props` at the repository root.
 - The only project dependency is [Princz.Outbox](../Princz.Outbox/EGM.md).

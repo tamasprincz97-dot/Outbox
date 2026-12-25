@@ -7,7 +7,7 @@ supplies an open connection, and the outbox dispatcher supplies the rows. For AM
 [Princz.Outbox.Transport.RabbitMqAmqp10](../Princz.Outbox.Transport.RabbitMqAmqp10/EGM.md).
 
 Project facts, from `Princz.Outbox.Transport.RabbitMq.csproj`:
-- The target framework is `net10.0` and the package version is 0.1.0.
+- The target framework is `net10.0` and the package version is 0.2.0.
 - The only package dependency is `RabbitMQ.Client`. Its version is set in `Directory.Packages.props` at the repository root.
 - The only project dependency is [Princz.Outbox](../Princz.Outbox/EGM.md).
 - The project has no README of its own, so the package contains the repository's README.

@@ -11,7 +11,7 @@ The project root contains only `Global.cs`, which holds assembly attributes. All
 - Subdirectory Outbox: [./Outbox/EGM.md](./Outbox/EGM.md). The public types are `KafkaOutboxPublisher`,
   `KafkaOutboxPublisherOptions` and `KafkaOutboxHeaders`.
   [Princz.Outbox.Transport.Kafka/Outbox/BackgroundService/KafkaOutboxPublisher.cs:KafkaOutboxPublisher]
-- The package is `Princz.Outbox.Transport.Kafka`, version 0.1.0, licensed under MIT.
+- The package is `Princz.Outbox.Transport.Kafka`, version 0.2.0, licensed under MIT.
   [Princz.Outbox.Transport.Kafka.csproj:PackageId]
 - The target framework is `net10.0`. [Princz.Outbox.Transport.Kafka.csproj:TargetFramework]
 - The only package dependency is `Confluent.Kafka`. Its version is set in `Directory.Packages.props`.

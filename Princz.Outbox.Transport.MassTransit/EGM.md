@@ -14,7 +14,7 @@ The two sides can be used separately: a service that only consumes needs only th
   [Princz.Outbox.Transport.MassTransit/Outbox/BackgroundService/MassTransitOutboxServiceCollectionExtensions.cs:AddMassTransitOutboxPublisher]
 - Subdirectory Inbox: [./Inbox/EGM.md](./Inbox/EGM.md). It holds the public `InboxConsumer<T>`, `InboxBatchConsumer<T>`
   and `InboxFilter<T>`. [Princz.Outbox.Transport.MassTransit/Inbox/InboxConsumer.cs:InboxConsumer]
-- The package is `Princz.Outbox.Transport.MassTransit`, version 0.1.0, licensed under MIT.
+- The package is `Princz.Outbox.Transport.MassTransit`, version 0.2.0, licensed under MIT.
   [Princz.Outbox.Transport.MassTransit.csproj:PackageId]
 - The target framework is `net10.0`. [Princz.Outbox.Transport.MassTransit.csproj:TargetFramework]
 - The package dependencies are `MassTransit` and `CommunityToolkit.Diagnostics`. Their versions are set in

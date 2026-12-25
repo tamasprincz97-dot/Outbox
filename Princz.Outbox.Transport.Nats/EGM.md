@@ -11,7 +11,7 @@ The project root contains only `Global.cs`, which holds assembly attributes. All
 - Subdirectory Outbox: [./Outbox/EGM.md](./Outbox/EGM.md). The public types are `NatsOutboxPublisher`,
   `NatsOutboxPublisherOptions` and `NatsOutboxHeaders`.
   [Princz.Outbox.Transport.Nats/Outbox/BackgroundService/NatsOutboxPublisher.cs:NatsOutboxPublisher]
-- The package is `Princz.Outbox.Transport.Nats`, version 0.1.0, licensed under MIT.
+- The package is `Princz.Outbox.Transport.Nats`, version 0.2.0, licensed under MIT.
   [Princz.Outbox.Transport.Nats.csproj:PackageId]
 - The target framework is `net10.0`. [Princz.Outbox.Transport.Nats.csproj:TargetFramework]
 - The only package dependency is `NATS.Client.JetStream`. Its version is set in `Directory.Packages.props`.

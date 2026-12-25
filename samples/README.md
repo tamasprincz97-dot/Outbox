@@ -121,11 +121,11 @@ messages wait in the queues. A new consumer queue goes in that list too.
 
 `samples/smoke.sh` checks all of this, in eight scenarios listed at its top: orders through the interceptor, a bulk
 request, a cancellation, a payment capture, a flaky order, a poison order with replay, a forced redelivery the inboxes
-skip, and the traceparent, correlation id and metrics. CI runs it (`.latchkey/workflows/samples.yml`). Options are at the top
-of the script. `SMOKE_REUSE_SERVICES=true` uses the `outbox-sample-*` containers from `compose.yml` that already run and
-leaves them running. Most checks count only the rows of the run's own orders, but the billing outbox must be empty, so
-reuse needs an idle billing service. `SMOKE_TIMEOUT` (default 300 s) bounds the waits after the build, and each HTTP
-request has a 10 s limit.
+skip, and the traceparent, correlation id and metrics. No CI job runs it at present (`.latchkey/workflows/samples.yml`
+is dormant), so run it by hand before a release. Options are at the top of the script. `SMOKE_REUSE_SERVICES=true` uses
+the `outbox-sample-*` containers from `compose.yml` that already run and leaves them running. Most checks count only the
+rows of the run's own orders, but the billing outbox must be empty, so reuse needs an idle billing service.
+`SMOKE_TIMEOUT` (default 300 s) bounds the waits after the build, and each HTTP request has a 10 s limit.
 
 ## Kept out on purpose
 

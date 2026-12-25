@@ -11,6 +11,8 @@ The new evidence is a different analysis of [the December 7 disk session, §5](q
 1. **Keep the two clocks.** Four producers with the longer queue passed the original screen five times.
    Only once did the scheduled-to-handler p99 also fit 100 ms. Do not prescribe a deeper queue without a
    separate limit on wait before the producer commits.
+   **2026-12-24:** the owner set that limit: p99 up to 100 ms from offer to commit, and no dropped events. The
+   longer queue met it in 1 of 5 rounds ([data](data/tail-2026-12-23/producer.csv)).
 2. **For four producers, measure lost service across all workers.** The great majority of late events were
    already late when a worker started their transaction. A sampler restricted to transactions over 50 ms
    can miss the interval that created the queue.
@@ -161,19 +163,6 @@ traffic again meets its latency budget, and maximum queue age at each stage. A s
 workers can commit out of order. Treat undrained runs as censored, list missing IDs and count drops separately.
 Compare recovery modes only with a no-outage consumer that already sustains the offered load. Retain the old
 outbox drain metric for comparison. Reject a faster outbox drain that leaves consumer recovery slower.
-
-## Skills worth using
-
-Available locally; no installation required. Names are for finding the guides, not evidence for the numbers.
-
-| Skill | Specific use |
-|---|---|
-| `database-performance-at-scale` + `akinshin-benchmarking` | Review queue accounting and coordinated omission; separate pilots, diagnostic comparisons and decision runs. |
-| `rabbitmq-publishing` (repository) | Distinguish callback, consumer ack submission and publisher confirm; check flow control before touching parallelism. |
-| `dotnet-db-performance` | Review set-based inserts, number of round trips and equivalent row/transaction semantics for 23. |
-| `maoni-dotnet-memory-analysis` | Attribute GC pauses to affected intervals for 24; verify actual GC mode, not only the requested environment variable. |
-| `rogov-postgresql-internals` + `lahdenmaki-index-design` | Review MVCC, dead index scans and whether 26 actually bounds the index range in a real plan. |
-| `designing-distributed-system-tests` | Turn replay, partial failure, cancellation, stale cursors and out-of-order recovery into explicit invariants for 23, 26 and 27. |
 
 ## Evidence and reproduction
 

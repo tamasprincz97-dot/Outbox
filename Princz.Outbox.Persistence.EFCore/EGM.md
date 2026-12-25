@@ -13,7 +13,7 @@ A typical application derives its context from `OutboxDbContext`, calls `AddOutb
 messages, `AddOutboxServices<T>` to dispatch them, and `AddInboxServices<T>` to consume them.
 
 ## Interface
-- Target framework: `net10.0`. The package is `Princz.Outbox.Persistence.EFCore`, version 0.1.0. The root namespace is
+- Target framework: `net10.0`. The package is `Princz.Outbox.Persistence.EFCore`, version 0.2.0. The root namespace is
   `Princz.Outbox`, which differs from the project name. [Princz.Outbox.Persistence.EFCore.csproj:TargetFramework]
 - Project dependency: [Princz.Outbox.Persistence.Npgsql](../Princz.Outbox.Persistence.Npgsql/EGM.md), which is the
   only project reference. [Princz.Outbox.Persistence.EFCore.csproj:ProjectReference]

@@ -10,7 +10,7 @@ the dictionary by that id, so dictionaries can be rotated while old rows are sti
 setup are described in [README.md](./README.md).
 
 Project facts, from `Princz.Outbox.Compression.Zstd.csproj`:
-- The target framework is `net10.0`, the package version is 0.1.0, and unsafe blocks are allowed.
+- The target framework is `net10.0`, the package version is 0.2.0, and unsafe blocks are allowed.
 - The package dependencies are `ZstdSharp.Port`, `Microsoft.Extensions.ObjectPool`,
   `Microsoft.Extensions.DependencyInjection.Abstractions` and `CommunityToolkit.Diagnostics`. Their versions are set in
   `Directory.Packages.props` at the repository root.

@@ -11,7 +11,7 @@ options and has no legacy serializer unless one is given. Usage and the choice o
 [README.md](./README.md).
 
 Project facts, from `Princz.Outbox.Serialization.MessagePack.csproj`:
-- The target framework is `net10.0` and the package version is 0.1.0.
+- The target framework is `net10.0` and the package version is 0.2.0.
 - The only package dependency is `MessagePack`. Its version is set in `Directory.Packages.props` at the repository root.
 - The only project dependency is [Princz.Outbox](../Princz.Outbox/EGM.md).
 

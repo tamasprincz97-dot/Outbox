@@ -93,7 +93,6 @@ These trackers exist only on unmerged branches; copies are in [docs/archive](../
 
 | Item | Source | State in the code | Needs |
 |---|---|---|---|
-| Confluent `linger.ms` default 0 when the caller sets no linger (workstream G) | [ideas-review-2026-11-22.md](../archive/ideas-review-2026-11-22.md) §1; [backlog plan](../archive/2026-11-22-review-fixes-and-perf-backlog.md) G, M6 | `KafkaOutboxPublisher` sets no `linger.ms` (librdkafka default 5 ms) | The `-linger0` rows, sparse and saturated, on a quiet host; owner decision |
 | One end-to-end row pair under Server GC, DATAS on and off (M5) | [ideas-review second pass](../archive/ideas-review-2026-11-22-second-pass.md) §3; backlog plan M5 | No run under server GC on any host | Owner decision O6, then a plan entry |
 | Bound the fresh claim by id (`AND id > $2`), with an unbounded pass as the fallback | ideas-review second pass §1; backlog plan F | The fresh claim is `ORDER BY id LIMIT $1` with no lower bound (`OutboxStorageLayout.cs`) | M3 (corrected E5) first |
 | K6: delete `OutboxWriterLifetime.Operation` and `BeginDispose()` | backlog plan, workstream K | Both still present, used only by benchmarks | Owner: N20 is a measurement control |
@@ -102,7 +101,7 @@ These trackers exist only on unmerged branches; copies are in [docs/archive](../
 | MassTransit raw-JSON interop (`UseRawJsonDeserializer`) documented as the plain-JSON receiver | [2026-11-23-dropped-items.md](../archive/2026-11-23-dropped-items.md) | `OutboxWireFormatBuilders.cs:33` and two tests cover it; no guide section | A guide line, if the owner wants one |
 | Zstd dictionary: each pooled `Compressor` loads its own copy of the dictionary | open-changes item 15 | `ZstdDictionaryOutboxSerializer.cs:53` | An allocation and memory measurement with a large dictionary |
 | A positional `NpgsqlBatch` for `CommitWithInsert` instead of one command with seven named parameters | [performance-ideas-2026-12-22.md](performance-ideas-2026-12-22.md#closed) | Npgsql parses the named parameters again whenever the command moves to another connection, about 770 B by an estimate. The option is off by default | `InsertOutboxMessagesInBusinessTransactionBenchmark` first; change the code only if it saves at least 500 B per operation |
-| Lead 1: RabbitMQ batch path, settle parked waiters inline | `docs/handover-2026-11-22-review-round3.md:180` on `origin/feat/health-checks` | Not done | Re-evaluate after D1 (`2edf8ba`) lands on `main` |
+| Lead 1: RabbitMQ batch path, settle parked waiters inline | `docs/handover-2026-11-22-review-round3.md:180` on `origin/feat/health-checks` | Not done | D1 is in `main` now, so this lead can be evaluated again |
 
 Rulings still open from [2026-11-25-round3-open-items.md](../archive/2026-11-25-round3-open-items.md) (each has a recommendation; the owner decides):
 
@@ -131,7 +130,8 @@ Decided and not carried over: K1 (owner decision O5), K2 (keep ULID, decided 202
 | Distributed wakeups over LISTEN/NOTIFY | Shipped as `NpgsqlOutboxNotifier`, with reconnect and backoff | `NpgsqlOutboxNotifier.cs` |
 | A batch's three time-limit token sources | One reused `OutboxPhaseDeadline` (2026-11-12, not measured in the lanes) | [decision-gates-2026-11-12.md](decision-gates-2026-11-12.md) |
 | AMQP type string per publish | Made once per type id | 2026-11-12, same source |
-| Delete on complete | The default completion mode | `8477393` |
+| Delete on complete | Shipped as `OutboxCompletion.DeleteMessage`: the default in 0.1.0 only, opt-in since 0.1.1 | `8477393` |
+| Confluent `linger.ms` default 0 | Shipped in 0.1.1. The comparison run against the new default is still owed | [ideas-review-2026-11-22.md](../archive/ideas-review-2026-11-22.md) §1 |
 | Fillfactor on the churn table | Opt-in helper only; scoped to rows the save updates | [experiments-2026-11-12-pr10.md](experiments-2026-11-12-pr10.md) |
 | `lz4` column compression, `STORAGE EXTERNAL` | Sizes measured in E14. Insert and read time measured on 2026-12-22: `lz4` is faster for JSON above about 2 KB. Adopted on 2026-12-24 for the payload column of new and existing databases; `STORAGE EXTERNAL` not adopted | [experiments-2026-11-11-e14.md](experiments-2026-11-11-e14.md), [options.md](options.md#payload-column-compression) |
 
@@ -139,4 +139,4 @@ Decided and not carried over: K1 (owner decision O5), K2 (keep ULID, decided 202
 
 Before each experiment, choose a representative workload, the latency/recovery objective, and a memory/connection budget. Adopt a change only when repeated comparisons show a useful improvement outside normal variation and it meets those constraints with the delivery contract intact. Include failure/recovery evidence where the design changes ownership or coordination. Keep the smallest successful change and retain raw measurements outside source control.
 
-Status 2026-12-24: the latency objective is p99 under 100 ms from the producer's commit to the handler at 3,000 events/s. The wait before the commit gets a separate limit, which is not set yet.
+Status 2026-12-24: the latency objective is p99 under 100 ms from the producer's commit to the handler at 3,000 events/s. The wait before the commit has a separate limit: p99 up to 100 ms and no dropped events.

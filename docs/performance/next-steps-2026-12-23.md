@@ -1,5 +1,8 @@
 # Outbox performance: next experiments, 2026-12-23
 
+> **Status 0.2.0:** the tools and library changes described here are in `main`; use it for new work. Run C (§9) and
+> the archived pilots (§2) still need the revisions named there.
+
 **Start here.** This is the operator and implementation guide for
 `feature/performance-improvements-2026-12-22`. The branch contains benchmark code, tests,
 compact evidence and analysis. **It does not change library behavior or defaults.** The short
@@ -14,9 +17,9 @@ library change, the EF unit-of-work change of `31d6e705` (no automatic savepoint
 
 | Priority | Who / where | Next action | Deliverable or stop condition |
 |---|---|---|---|
-| 0 | Owner | Define the latency clock, retention requirement and typical production transaction | 2026-12-24: the clock runs from the producer's commit to the handler, and the wait before the commit gets a separate limit, not set yet. Retention is not decided. Production is an own Linux server whose disk is still to be measured with `pg_test_fsync` |
+| 0 | Owner | Define the latency clock, retention requirement and typical production transaction | 2026-12-24: the clock runs from the producer's commit to the handler (p99 under 100 ms). The wait before the commit has its own limit: p99 up to 100 ms and no dropped events. Retention is not decided. Production is an own Linux server whose disk is still to be measured with `pg_test_fsync` |
 | 1 | Developer, this branch | Check the evidence offline; run the Release smoke checks on disposable services | 4 timeline tests, 10 producer stage tests, 9 harness tests; no missing effects, duplicate business writes or false passes |
-| 2 | Built and measured as E25 on the local branch `perf/inbox-purge-cursor` (`9438d9df`). Two of its rules failed, so the owner decides about adoption | Was: extend the **row cursor** to an aged, partly expired inbox with concurrent work | Correctness first, then pass time, buffer visits and impact on live traffic; see §6 |
+| 2 | Done: measured as E25, adopted by the owner on 2026-12-24 although two of its rules failed, and shipped in 0.2.0 | Was: extend the **row cursor** to an aged, partly expired inbox with concurrent work | Correctness first, then pass time, buffer visits and impact on live traffic; see §6 |
 | 3 | Operator, this branch | Repeat the grouped SQL pilot with 60 s offer windows | Eight reports per session. A second independent session is needed for a timing decision; see §5 |
 | 4 | Operator, this branch | The instrumentation is built: `--producer-diagnostics 1`. Run `producer-stages.sh` for 60 s per run on a disk host | Attribute completion deficits, not just individual slow calls; see §7 |
 | 5 | Developer, recovery fixture | Measure outage recovery through the last consumer commit | No success on faster outbox drain alone; see §8 |
@@ -28,11 +31,9 @@ replaces the existing dispatcher gate or changes its threshold.
 
 ### Questions to settle before the next decision run
 
-1. **Decided 2026-12-24:** from the producer's commit to the handler; the wait before the commit gets a separate limit,
-   not set yet. Does 100 ms begin at the scheduled offer, or after the producer sees commit return? End at handler
-   entry, business commit, or settlement? Record **both** scheduled-to-business-commit and
-   scheduled-to-settlement, even when the product target starts later. Give producer waiting its own
-   budget if excluded. Never call a dropped offer a fast response.
+1. **Decided 2026-12-24:** from the producer's commit to the handler, p99 under 100 ms. The wait before the commit has a
+   separate limit: p99 up to 100 ms and no dropped events. Still record **both** scheduled-to-business-commit and
+   scheduled-to-settlement. Never call a dropped offer a fast response.
 2. How many producer transactions actually run concurrently? How many events and business rows per
    transaction? What sizes, payload formats, broker, disk, and shared PostgreSQL traffic are normal?
    **2026-12-24:** production is an own Linux server; its disk is still to be measured with `pg_test_fsync`.
@@ -68,7 +69,7 @@ replaces the existing dispatcher gate or changes its threshold.
 
 For this guide's local commands use Bash in the repository root, not the other performance checkout.
 Use a new sibling worktree if your current checkout has unrelated changes. Do not reset a dirty tree.
-The producer diagnostics of §7 exist only on `perf/producer-stages-2026-12-23`, a local branch until it is pushed. To
+The producer diagnostics of §7 are in `main`. To
 reproduce the archived pilots at their own revision, use `origin/feature/performance-improvements-2026-12-22` instead.
 
 ```bash
