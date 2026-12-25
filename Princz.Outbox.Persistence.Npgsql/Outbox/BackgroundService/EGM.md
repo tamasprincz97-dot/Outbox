@@ -46,6 +46,12 @@ Registration:
 
 - The store, unit-of-work provider, retention, completion, layout and partitioning registrations use `TryAdd`, so the first
   call wins. [NpgsqlOutboxServiceCollectionExtensions.cs:TryAddSingleton]
+- `AddNpgsqlOutboxServices` also records the unit-of-work provider as an `OutboxRegistration`, once however often it is
+  called. The record resolves the provider at the startup check, so it compares the writer the host really uses, also one
+  that the application registered or replaced itself. A provider that is not an `NpgsqlOutboxUnitOfWorkProvider`, and any
+  provider in a host without a registered `IOutboxSerializer`, are not compared. Only the first store is dispatched, so a host with
+  the worker logs an Error at start for a writer on another database or layout than the store reads. Nothing throws at
+  registration. [NpgsqlOutboxServiceCollectionExtensions.cs:OutboxRegistration.Add]
 - The two notifier registrations use `Replace`, so the last call wins. [NpgsqlOutboxServiceCollectionExtensions.cs:Replace]
 - The producer and the dispatcher must use the same LISTEN/NOTIFY channel on the same database. This is not checked.
   With different names, the messages of another process wait for the next poll or for a wake-up that something else causes.
@@ -133,4 +139,4 @@ Write-ahead log watcher:
 Both commands run from the repository root and need Docker (Testcontainers).
 
 - Run: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release`
-- Narrowed: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~OutboxWalWatcherTests|FullyQualifiedName~OutboxWriterPerformanceContractTests|FullyQualifiedName~OutboxRegistrationCompatibilityTests|FullyQualifiedName~OutboxDispatchDataSourceTests|FullyQualifiedName~OutboxPartitioningTests|FullyQualifiedName~OutboxOptionsValidatorTests"`
+- Narrowed: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~OutboxWalWatcherTests|FullyQualifiedName~OutboxWriterPerformanceContractTests|FullyQualifiedName~OutboxRegistrationCompatibilityTests|FullyQualifiedName~OutboxDispatchDataSourceTests|FullyQualifiedName~OutboxPartitioningTests|FullyQualifiedName~OutboxOptionsValidatorTests|FullyQualifiedName~OutboxDispatchTargetCheckTests"`

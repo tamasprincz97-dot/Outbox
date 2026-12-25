@@ -26,8 +26,9 @@ messages the context claimed and which rows it added. Nested saves can replace a
 - The interceptor's constructor takes the serializer, a `TimeProvider`, and the optional `maxIdClockSkew` (null means 1
   minute), `maxIdAge` (null means only the fixed limit of 2020-01-01) and `notifier` (null means no signal). It does not
   read `OutboxOptions`. [OutboxSaveChangesInterceptor.cs:maxIdClockSkew]
-- `AddPendingMessage(dbContext, message)` is public and static and buffers an event for one context. Prefer it when an
-  async flow uses more than one context. [OutboxSaveChangesInterceptor.cs:AddPendingMessage]
+- `AddPendingMessage(dbContext, message)` is public and static and buffers an event for one context. Prefer it: it
+  throws on a context without the interceptor, and it cannot reach another context of the flow.
+  [OutboxSaveChangesInterceptor.cs:AddPendingMessage]
 - `AddPendingMessage(message)` is public and static and buffers an ambient event. Both forms also have an overload
   that takes the message type as a `Type`. [OutboxSaveChangesInterceptor.cs:AddPendingMessage]
 - The public callback methods for saving, saved, canceled and committed events are called by EF Core, not by
@@ -57,8 +58,17 @@ changes now. [OutboxSaveChangesInterceptor.cs:AddPendingMessages] [OutboxSaveCha
    save around it fails instead of committing the business changes without the event. [OutboxSaveChangesInterceptor.cs:Block]
 
 ### Buffering and save lifecycle
-- Each writing context needs `UseOutbox` or `AddInterceptors`. A context without the interceptor does not write its
-  pending messages and reports no error. [OutboxWriterServiceCollectionExtensions.cs:UseOutbox]
+- Each writing context needs `UseOutbox` or `AddInterceptors`. The first context-bound add on a context instance looks
+  for an `OutboxSaveChangesInterceptor` in the context's options, then in EF's internal service provider, and throws
+  `InvalidOperationException` without buffering the event when neither has one; the next add checks again. Once found,
+  the context, also a pooled instance on later leases, is not checked again. An ambient add cannot check: a flow whose
+  saves all run on contexts without the interceptor loses its ambient messages and reports no error. The check uses the
+  context: the first bound add runs `OnConfiguring` and fixes the options, so the tenant or connection must be set before
+  it, and it must not run at the same time as another first use of the context. Only an `OutboxSaveChangesInterceptor`
+  attached to the context counts, not one that another interceptor calls.
+  [OutboxSaveChangesInterceptor.cs:EnsureIntercepted] [OutboxWriterServiceCollectionExtensions.cs:UseOutbox]
+  [Princz.Outbox.Test/TestCases/OutboxInterceptorPresenceTests.cs:ContextWithoutTheInterceptor_TheAddThrows_TheSaveStoresTheBusinessRowOnly_TheNextAddThrowsAgain]
+  [Princz.Outbox.Test/TestCases/OutboxInterceptorPresenceTests.cs:ContextWithTheInterceptor_StoresTheEventWithTheBusinessRow]
 - The context must implement `IOutboxDbContext`. A context-bound add throws `ArgumentException` otherwise, and the
   interceptor ignores a save on any other context. [OutboxSaveChangesInterceptor.cs:IOutboxDbContext]
 - Every add requires an event that implements `IOutboxEvent`, has a non-empty `OutboxMessageId` and has exactly the
@@ -271,6 +281,6 @@ changes now. [OutboxSaveChangesInterceptor.cs:AddPendingMessages] [OutboxSaveCha
 
 ## Verification
 - Run:
-  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~OutboxInterceptorLifecycleTests|FullyQualifiedName~OutboxWriterRegistrationTests|FullyQualifiedName~OutboxWriterOptionsTests|FullyQualifiedName~OutboxWriterPerformanceContractTests|FullyQualifiedName~MessageIdentityTests|FullyQualifiedName~OutboxMessageIdTimeTests|FullyQualifiedName~EFCoreCommitWithInsertTests"`
+  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~OutboxInterceptorLifecycleTests|FullyQualifiedName~OutboxInterceptorPresenceTests|FullyQualifiedName~OutboxWriterRegistrationTests|FullyQualifiedName~OutboxWriterOptionsTests|FullyQualifiedName~OutboxWriterPerformanceContractTests|FullyQualifiedName~MessageIdentityTests|FullyQualifiedName~OutboxMessageIdTimeTests|FullyQualifiedName~EFCoreCommitWithInsertTests"`
 - Full suite: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release`
 - Run both from the repository root. They need Docker (Testcontainers).
