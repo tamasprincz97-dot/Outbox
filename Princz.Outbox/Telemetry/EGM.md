@@ -62,7 +62,8 @@ cached gauge values are internal, and so is `TraceParentUtf8`.
   one message. The units of work measure from the start of `CommitAsync` to the end of COMMIT; the EF interceptor from
   the start of its SavingChanges work to SavedChanges, only for a save that EF committed itself. It has no tag, so a
   process that uses both paths mixes them in one series. A unit counts only the messages added through it: a commit
-  whose messages all came from the interceptor records nothing.
+  whose messages all came from the interceptor records nothing. `NpgsqlOutboxWriter` records nothing, because the
+  application sends the COMMIT.
   [OutboxInstrumentation.cs:CommitDuration]
   [Princz.Outbox.Persistence.Npgsql/Outbox/UnitOfWork/Npgsql/OutboxWriterLifetime.cs:Committed]
   [Princz.Outbox.Persistence.EFCore/EFCore/OutboxSaveChangesInterceptor.cs:FinishSave]

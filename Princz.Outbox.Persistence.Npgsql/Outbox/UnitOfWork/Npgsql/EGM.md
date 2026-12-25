@@ -12,6 +12,9 @@ visible to the dispatcher only if the business writes commit too.
 serialized when they are added and written when the unit commits. `OutboxWriterLifetime` is the state machine that
 coordinates commit and dispose, and the EF Core writer shares it.
 
+`NpgsqlOutboxWriter` serves code whose transaction is opened elsewhere. It owns no connection or transaction: it inserts
+events in the caller's transaction with the Array statement and leaves the commit to the caller.
+
 ## Interface
 
 - `INpgsqlOutboxUnitOfWork` (public) extends `IOutboxUnitOfWork` with `Connection` and `Transaction`, so that business
@@ -36,6 +39,12 @@ coordinates commit and dispose, and the EF Core writer shares it.
   insert in one batch, throws `DBConcurrencyException` without committing when the command's row count is not
   `expectedRows`, and otherwise commits: two round trips. It ignores `CommitWithInsert`.
   [NpgsqlArrayOutboxUnitOfWork.cs:DBConcurrencyException]
+- `NpgsqlOutboxWriter` (public, public constructor) takes the serializer, clock, optional notifier, table layout and the
+  two id-time limits. `AddNpgsqlOutboxServices` registers it as a singleton. [NpgsqlOutboxWriter.cs:NpgsqlOutboxWriter]
+- `InsertAsync(connection, transaction, messages, ct)` serializes the messages, of any types, and inserts them in the caller's
+  transaction with one Array statement, whatever `OutboxWriterMode` is registered. An empty collection sends nothing.
+  [NpgsqlOutboxWriter.cs:InsertAsync]
+- `NotifyCommitted()` signals the notifier for the caller, after its commit. [NpgsqlOutboxWriter.cs:NotifyCommitted]
 - `OutboxContentMetadata` (public struct) describes one buffered row: id, type id, payload position, encoding, format,
   traceparent and correlation id. [OutboxContentMetadata.cs:OutboxContentMetadata]
 - `OutboxWriterLifetime` (internal) offers `EnsureActive`, `BeginCommit`, `Committed`, `CommitFailed` and
@@ -97,6 +106,22 @@ coordinates commit and dispose, and the EF Core writer shares it.
   cancels the copy. [NpgsqlOutboxUnitOfWork.cs:CompleteAsync]
 - Rented row metadata is cleared before it is returned to the shared pool, because the rows hold traceparent strings.
   [NpgsqlOutboxUnitOfWork.cs:ReturnRows]
+- `NpgsqlOutboxWriter.InsertAsync` never commits, rolls back, closes or disposes the caller's objects, and ignores
+  `CommitWithInsert`. It checks every argument, every id and type, and serializes every payload before it sends anything,
+  so an argument error or a token canceled before the call leaves the transaction usable. An ended transaction throws
+  `InvalidOperationException` before anything is serialized. A transaction that is not the active one of the connection
+  throws `ArgumentException`: Npgsql hands one transaction object to every `BeginTransaction` on a physical connection,
+  so a reference kept after disposal can be another caller's. A failed insert, and a cancellation or timeout while it
+  runs, leave the transaction aborted; Npgsql's `CommitAsync` then rolls back without throwing.
+  [NpgsqlOutboxWriter.cs:IsolationLevel] [NpgsqlOutboxWriter.cs:ReferenceEquals]
+  [Princz.Outbox.Test/TestCases/NpgsqlOutboxWriterTests.cs:DisposedTransactionReusedByAnotherCaller_IsRefused]
+  [Princz.Outbox.Test/TestCases/NpgsqlOutboxWriterTests.cs:CanceledWhileTheInsertRuns_AbortsTheTransaction_AndASavepointBeforeItKeepsIt]
+  [Princz.Outbox.Test/TestCases/NpgsqlOutboxWriterTests.cs:RefusedOrEmptyCall_SendsNothing_AndTheTransactionStaysUsable]
+- The writer rents a buffer per call and returns it in a `finally` block after the command has finished, so concurrent
+  calls never share payloads. The transaction must be on the database the dispatcher reads; this is not checked.
+  [NpgsqlOutboxWriter.cs:_buffers]
+  [Princz.Outbox.Test/TestCases/NpgsqlOutboxWriterTests.cs:ManyTasksAtOnce_EachInItsOwnTransaction_StoreTheirOwnPayloads]
+- `NotifyCommitted` swallows an exception of the notifier, as `Committed` does. [NpgsqlOutboxWriter.cs:NotifyCommitted]
 - If opening the connection, beginning the transaction or building the unit fails, the provider releases both and rethrows.
   [NpgsqlOutboxUnitOfWorkProvider.cs:CreateUnitOfWorkAsync]
 
@@ -109,14 +134,18 @@ coordinates commit and dispose, and the EF Core writer shares it.
   [NpgsqlOutboxUnitOfWork.cs:CommitAsync]
 - After a commit with messages it adds the message count to the `outbox.messages_enqueued` counter.
   [OutboxWriterLifetime.cs:MessagesEnqueued]
+- `NpgsqlOutboxWriter.InsertAsync` adds to the same counter at the insert, before the caller commits, so a rollback leaves
+  its messages counted. The first call on a physical connection prepares the insert there, and the first call whose events
+  differ in serializer format prepares its second form. [NpgsqlOutboxWriter.cs:MessagesEnqueued]
 - After a commit with messages it records `outbox.commit_duration`, from the start of `CommitAsync` (`BeginCommit`
   returns it) to the end of COMMIT, before the notifier. The business command overload includes its command. Failed and
   canceled commits record nothing, and the clock is read only while the histogram has a listener, so the commit path
-  allocates nothing for it. [OutboxWriterLifetime.cs:Committed] [OutboxWriterLifetime.cs:BeginCommit]
+  allocates nothing for it. `NpgsqlOutboxWriter` records no value, because the caller sends the COMMIT.
+  [OutboxWriterLifetime.cs:Committed] [OutboxWriterLifetime.cs:BeginCommit]
 - After a commit with messages it calls `IOutboxNotifier.SignalNewMessages()`. [OutboxWriterLifetime.cs:SignalNewMessages]
 - `AddOutboxMessage` reads the ambient `Activity` and stores its W3C traceparent when the activity is recorded.
   [NpgsqlOutboxUnitOfWork.cs:CurrentTraceParent]
-- Each provider keeps two buffer pools of at most twice the processor count each.
+- Each provider keeps two buffer pools of at most twice the processor count each, and each writer one such pool.
   [NpgsqlOutboxUnitOfWorkProvider.cs:WriteBuffersRetained]
 - The Batch and Copy writer rents row metadata and payload memory from the process-wide array pools.
   [NpgsqlOutboxUnitOfWork.cs:ArrayPool]
@@ -126,4 +155,4 @@ coordinates commit and dispose, and the EF Core writer shares it.
 Both commands run from the repository root and need Docker (Testcontainers).
 
 - Run: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release`
-- Narrowed: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~OutboxWriterPerformanceContractTests|FullyQualifiedName~NpgsqlBusinessCommandCommitTests|FullyQualifiedName~OutboxWriterLifetimeTests|FullyQualifiedName~MessageIdentityTests|FullyQualifiedName~OutboxContentColumnsTests"`
+- Narrowed: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~OutboxWriterPerformanceContractTests|FullyQualifiedName~NpgsqlBusinessCommandCommitTests|FullyQualifiedName~NpgsqlOutboxWriterTests|FullyQualifiedName~OutboxWriterLifetimeTests|FullyQualifiedName~MessageIdentityTests|FullyQualifiedName~OutboxContentColumnsTests"`

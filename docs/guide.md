@@ -12,7 +12,7 @@ The library is fifteen packages, named by what they do and then by the technolog
 | `Princz.Outbox` | The dispatcher, the hosted services, options, telemetry, the type registry, the System.Text.Json serializer and the transport-neutral inbox processor (`InboxProcessor`, `InboxConsumerId`) | no database and no broker client |
 | `Princz.Outbox.Persistence.Npgsql` | `AddNpgsqlOutboxServices`, `AddNpgsqlInboxServices`, the Npgsql stores and writers, retention, partitioning, LISTEN/NOTIFY and the WAL watcher, `outbox.sql` and `outbox-split.sql` | Npgsql |
 | `Princz.Outbox.Persistence.EFCore` | `AddOutboxServices<TContext>`, `AddInboxServices`, `OutboxDbContext`, the mappings and migrations, the SaveChanges interceptor. PostgreSQL only | EF Core, the Npgsql EF provider and `Princz.Outbox.Persistence.Npgsql` |
-| `Princz.Outbox.Transport.RabbitMq` | `RabbitMqOutboxPublisher` (AMQP 0.9.1) | RabbitMQ.Client |
+| `Princz.Outbox.Transport.RabbitMq` | `AddRabbitMqOutboxPublisher`, `RabbitMqOutboxPublisher` (AMQP 0.9.1) | RabbitMQ.Client |
 | `Princz.Outbox.Transport.Wolverine` | `WolverineOutboxPublisher` | WolverineFx.RabbitMQ |
 | `Princz.Outbox.Transport.RabbitMqAmqp10` | `RabbitMqAmqp10OutboxPublisher` (AMQP 1.0) | RabbitMQ.AMQP.Client |
 | `Princz.Outbox.Transport.MassTransit` | `AddMassTransitOutboxPublisher`, `MassTransitOutboxPublisher`, `InboxConsumer<T>` (a wrapper over `InboxProcessor`) | MassTransit 8 (`[8.3.6, 9.0)`; v9 needs a paid licence, and `OutboxWireFormats` reaches v9 consumers without this package) |
@@ -26,7 +26,7 @@ The library is fifteen packages, named by what they do and then by the technolog
 
 A namespace is its package's name. The two exceptions are `Princz.Outbox.Abstractions` and `Princz.Outbox`, which share the namespace `Princz.Outbox`, and the EF migrations, which are in `Princz.Outbox.Persistence.EFCore.Migrations`. A typical host imports `Princz.Outbox` plus one namespace per package it uses, for example `Princz.Outbox.Persistence.Npgsql` and `Princz.Outbox.Transport.RabbitMq`. An assembly that only declares events references `Princz.Outbox.Abstractions` alone.
 
-Register a publisher yourself: the dispatcher has no default one. Call `AddMassTransitOutboxPublisher()`, or register a `RabbitMqOutboxPublisher` or your own `IOutboxPublisher` as a singleton. Without one, a host whose service provider is validated on build (`ValidateOnBuild`, the default in Development) fails at startup with an error that names `IOutboxPublisher`. Any other host starts, dispatches nothing, and its workers log that error and try again.
+Register a publisher yourself: the dispatcher has no default one. Call `AddMassTransitOutboxPublisher()` or `AddRabbitMqOutboxPublisher(connect, configure)`, or register a `RabbitMqOutboxPublisher` or your own `IOutboxPublisher` as a singleton. Without one, a host whose service provider is validated on build (`ValidateOnBuild`, the default in Development) fails at startup with an error that names `IOutboxPublisher`. Any other host starts, dispatches nothing, and its workers log that error and try again.
 
 ## Projects
 
@@ -588,6 +588,59 @@ connections for 500 ms. A product without a stock row throws and stores no event
 took the stock again, and only the event's reused id stopped it: the caller got a duplicate key error (23505) although
 the first attempt had saved everything.
 
+### Events in your own transaction
+
+The units of work open their own connection and transaction. When your transaction is opened elsewhere, for example by
+repositories written with Dapper or by an inbox handler, insert the events in it with `NpgsqlOutboxWriter`.
+`AddNpgsqlOutboxServices` registers it as a singleton with the same options, layout, clock and notifier as the
+unit-of-work provider; a host without a container builds it with `new NpgsqlOutboxWriter(serializer, TimeProvider.System,
+notifier, layout)`.
+
+```csharp
+// writer: the injected NpgsqlOutboxWriter
+await using var connection = await dataSource.OpenConnectionAsync(ct);
+await using var transaction = await connection.BeginTransactionAsync(ct);
+await using (var ship = new NpgsqlCommand("UPDATE orders SET status = 'shipped' WHERE id = $1", connection, transaction))
+{
+    ship.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = orderId });
+    await ship.ExecuteNonQueryAsync(ct);
+}
+await writer.InsertAsync(connection, transaction, [new OrderShipped { OutboxMessageId = messageId, OrderId = orderId }], ct);
+await transaction.CommitAsync(ct); // the order and the event, or neither
+writer.NotifyCommitted();
+```
+
+`InsertAsync` serializes every event, whatever its type, and inserts them all with one statement in the caller's
+transaction, as the Array writer does: the same ids, type ids, payloads, trace parent and correlation. The rows are in
+the transaction when it returns; nothing is kept for a later call. It never commits, rolls back, closes or disposes
+anything of yours. An empty collection sends nothing. A null argument or element, an unregistered type, an empty or
+out-of-range id, an ended transaction, a transaction that is not the active one of the connection, and a token that is
+already canceled when the call starts throw before anything is sent, so the transaction stays usable. Pass the connection
+too, and never a transaction after its disposal: Npgsql hands the same transaction object to the next caller that
+begins a transaction on that physical connection, and the check of the pair is what refuses it. `NotifyCommitted()`
+wakes the dispatcher; call it after your commit. Without it, polling finds the rows, and a call before the commit does
+no harm. An exception of the notifier is swallowed.
+
+Limits:
+
+- The transaction must be on the database the dispatcher reads. The writer cannot check this.
+- A failed insert, for example a duplicate id, aborts your transaction, as any failed statement does, and so does a
+  cancellation or a command timeout while the insert runs. Roll it back, or back to a savepoint set before the call
+  (`await transaction.SaveAsync("events", ct)` before it, and after the exception
+  `await transaction.RollbackAsync("events", CancellationToken.None)`, because `ct` may be the token that was
+  canceled). Do not commit it: Npgsql's `CommitAsync` on an aborted transaction
+  rolls back without throwing, so your business rows are lost without an error.
+- Retrying is your work: after a lost connection, find out how the attempt ended before you repeat it, with the same
+  event ids, as in [Retrying with the Npgsql writer](#retrying-with-the-npgsql-writer).
+- `OutboxOptions.CommitWithInsert` does not apply: you send the `COMMIT`, so the insert and the commit take two round
+  trips. The first call on a physical connection also prepares the insert there, one more round trip, and so does the
+  first call there whose events differ in serializer format, because that uses a second form of the insert.
+- `outbox.messages_enqueued` counts the events at the insert, before your commit, so a rollback leaves them counted.
+  `outbox.commit_duration` has no value for your commit.
+- The collection is your allocation, and struct events are boxed in it. The payloads are serialized into a pooled buffer
+  before the insert is sent.
+- It writes with the Array statement whatever `OutboxWriterMode` is registered.
+
 ### EF Core save rules
 
 For a typical operation, make the business changes, call `AddPendingMessage(dbContext, message)` for each event, then
@@ -830,7 +883,10 @@ releases a new claim so redelivery can claim it again. Under PostgreSQL's defaul
 claim of the same key waits for the transaction that holds it. At higher isolation levels, handle serialization failures
 by retrying the entire transaction. The EF overload requires an active Npgsql transaction tracked by the context, started
 with `BeginTransaction` or enlisted with `UseTransaction` on the same connection. The Npgsql overload rejects a
-transaction from a different connection. Both reject `Guid.Empty`.
+transaction from a different connection. Both reject `Guid.Empty`. A handler on the Npgsql overload adds its events to
+the same transaction with [`NpgsqlOutboxWriter`](#events-in-your-own-transaction), so the marker, the business rows and
+the events commit or roll back together:
+`await writer.InsertAsync(connection, transaction, [new ShipmentStarted { OutboxMessageId = OutboxMessageIds.New(), OrderId = orderId }], ct);`.
 
 ```csharp
 await using var strategyContext = await factory.CreateDbContextAsync(ct);
@@ -1388,7 +1444,10 @@ app.MapHealthChecks("/health/ready", new() { Predicate = r => r.Name == "outbox-
   same refresh as the `outbox.oldest_pending_age` gauge (at most every 5 seconds, kept when a refresh fails), but per host.
 - The broker check is not tagged `ready`. Every instance shares the broker, so a readiness check on it would take every
   instance out of service at once, while the outbox is what keeps producers working through an outage. Map it to
-  readiness yourself, by name as above, only if that is what you want; otherwise alert on it.
+  readiness yourself, by name as above, only if that is what you want; otherwise alert on it. Healthy does not prove a
+  connection. With `AddRabbitMqOutboxPublisher` nothing connects before the first message, and a wrong password then
+  reads Healthy until that outage has lasted longer than `UnhealthyOutage`; look for the publisher's warning in the log
+  instead.
 - The worker check is for liveness: a restart is the fix for a dispatcher that stopped starting batches. Empty batches
   count, so an idle worker starts one every `PollInterval`. The default `StallAfter` is the sum of:
   - `BatchReadTimeout`, `PublishBatchTimeout` and 30 s (the save limit): the limits of one batch;
@@ -1467,11 +1526,63 @@ requires generated event contracts. Payload formats: MemoryPack, MessagePack (St
 resolver), and either of them with Zstandard level 3 and a trained dictionary through the optional
 [Zstd integration](../Princz.Outbox.Compression.Zstd/README.md). See the [codec and incremental-reader measurements](performance/rabbitmq-codecs-streaming-2026-11-05.md), including the large-message allocation fix and compression tradeoffs.
 
-Create `RabbitMqOutboxPublisher` at asynchronous host startup using a caller-owned
-`RabbitMQ.Client.IConnection` and `RabbitMqOutboxPublisherOptions`. Register the
-result as `IOutboxPublisher` before the normal outbox helpers. A singleton DI factory
-returning the created instance lets the container own its asynchronous disposal;
-dispose the publisher before the connection. If the same process also consumes from
+Register the publisher with `services.AddRabbitMqOutboxPublisher(connect, configure)`. `connect` is a function of the
+service provider and a token that opens the connection and returns it; `configure` sets
+`RabbitMqOutboxPublisherOptions`. Nothing connects while the host starts. The first publish calls `connect` and then
+opens the channels, and every publish that arrives meanwhile waits for that same attempt, each until its own deadline.
+A publish whose deadline ends first is released as an outage, and the attempt goes on for the next batch. So the host
+starts, and an application that also writes the outbox keeps writing, while the broker is down.
+
+- **Ownership.** The publisher owns the connection that `connect` returns. The container disposes the publisher, which
+  waits for an attempt in progress, disposes its channels and then the connection. Disposal cancels the token passed to
+  `connect`; a connection that arrives after disposal has begun is disposed too. Do not use the connection elsewhere.
+  Pass the token on to `CreateConnectionAsync` and the declarations: disposal waits for the attempt without a limit, so a
+  `connect` that ignores the token holds up the end of the process for as long as it runs.
+- **A `connect` that throws.** The publisher sees only a connection that `connect` returns. If `connect` opened one and
+  then threw, for example because a declaration was refused (406 `PRECONDITION_FAILED` for an exchange that exists with
+  another type, or 403 for a missing permission), it must dispose that connection itself before throwing, as the README
+  quick start does in a `catch`. Otherwise every failed attempt leaves an open connection, which the client's heartbeat
+  keeps alive, until the broker's connection limit refuses other applications too.
+- **One attempt, without retries inside.** Make `connect` try once and let the publisher repeat it. The first batch
+  waits for the attempt until its `PublishBatchTimeout`, inside its database transaction, holding its rows and its
+  database connection. Once an attempt has outlived one such deadline, later publishes do not wait for it: they are
+  answered at once as an outage until it ends, and that is logged once. Give the connection factory a connect timeout
+  well below `PublishBatchTimeout` (both are 30 seconds by default), so that an unreachable address ends as a failed
+  attempt with its own reason in the log. Give every step inside `connect` a time limit: an attempt that never ends is
+  never replaced, and every publish stays an outage until the process restarts.
+- **Topology.** Declare exchanges, queues and bindings in `connect`, on a channel of the new connection, before you
+  return it; the publisher declares nothing. `connect` runs again only after a failed attempt, so the declarations must
+  be repeatable (the same arguments each time), as RabbitMQ requires anyway. Without them, a missing exchange is an
+  outage, as with `CreateAsync`.
+- **Broker down or a wrong password.** Until the publisher is connected, every message of a batch is an `Outage`: it is
+  released, spends no retry, and the dispatcher pauses as for any outage. The error text is
+  `RabbitMQ is not connected: ` followed by the type and message of the exception `connect` threw. RabbitMQ.Client's
+  messages name neither the password nor the connection string (a wrong password reads `BrokerUnreachableException:
+  None of the specified endpoints were reachable`). A failed attempt answers for one second, so the messages of one
+  batch do not each try. The publisher logs the text once at Warning level, and again only when the text or the type of
+  the innermost exception changes, under the category `Princz.Outbox.Transport.RabbitMq.RabbitMqOutboxPublisher`. Keep
+  secrets, and values that change with every attempt such as request ids or times, out of the messages of your own
+  `connect`: each new text is logged again. With `AddOutboxChecks`, the `outbox-broker` health check
+  reports the outage once it has lasted longer than `UnhealthyOutage`. A wrong password or an unknown host therefore
+  shows in the log and in that check, no longer as a failed start. With an empty outbox nothing connects, so such a
+  mistake stays unseen until the first message is dispatched: write a test message after a deployment, or keep
+  `CreateAsync` where the start must prove the connection. A `connect` that throws, returns null, or returns a
+  connection on which the channels cannot be opened counts the same; the connection of the last case is disposed.
+- **After the first connection.** `connect` is never called again. A later drop is handled by the client's automatic
+  recovery, as with `CreateAsync`, and messages are outages meanwhile. If you set `AutomaticRecoveryEnabled = false`,
+  a closed connection stays closed until the process restarts. The client does not recover a connection that the broker
+  closed with `ACCESS_REFUSED` either: it too stays closed until the process restarts, and the `outbox-broker` check
+  reports the outage.
+- **Cost.** Once connected, a publish costs one more null check and allocates nothing more than through
+  `RabbitMqOutboxPublisher` itself.
+- **Registration.** The options are checked when you call it, so a wrong value fails before the host is built. A
+  `WireFormats` registry this transport cannot send fails when the publisher is first resolved. An `IOutboxPublisher`
+  registered earlier wins, as with the other transports, and `AddOutboxWireFormats` finds the registry in the options.
+
+Keep `RabbitMqOutboxPublisher.CreateAsync(connection, options)` when the application owns the connection: when it shares
+the connection with other code, or must not start without the broker. Then register the result as `IOutboxPublisher`
+before the normal outbox helpers. A singleton DI factory returning the created instance lets the container own its
+asynchronous disposal; dispose the publisher before the connection. If the same process also consumes from
 RabbitMQ, consider a connection of its own for the publisher: in one Windows screen the
 burst rate rose from 6,458 to 7,757 messages per second, but the ranges overlap and a steady
 3,000 per second showed no gain

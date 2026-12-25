@@ -7,8 +7,9 @@ Changes after 0.2.0.
   limit breaks it, a p99 below it does not prove the whole time is under it. A unit of work (every Npgsql writer mode,
   the business command overload and the EF Core unit of work) measures from the start of `CommitAsync` to the end of
   COMMIT; the EF Core interceptor from the start of its SavingChanges work to SavedChanges, and only for a save that EF
-  committed itself. A save inside a transaction of the application (EF's, a `TransactionScope` or an enlisted one), a
-  failed commit and a canceled one record nothing. Not included: the wait in the application's queue, business
+  committed itself. A save inside a transaction of the application (EF's, a `TransactionScope` or an enlisted one),
+  events inserted with `NpgsqlOutboxWriter` (the application sends the COMMIT), a failed commit and a canceled one
+  record nothing. Not included: the wait in the application's queue, business
   statements sent before `CommitAsync`, and the notifier. The wait for a pooled connection is not in a unit's value, but
   is in the interceptor's when EF opens the connection for the save. Its bucket limits run from 1 ms to 10 s with eight
   at or below 100 ms. The clock is read only while the histogram has a listener. The writers' allocation tests keep
@@ -61,6 +62,14 @@ Changes after 0.2.0.
   under 100 ms in 1 of 5 runs each, and 16 savers in 4 of 5. See the guide, "How many saves at once".
 - Documented: the README's quick start and option table name `AddPooledDbContextFactory`, which saves about 42 KB of garbage
   per save for a context that takes only its options and keeps no state between uses.
+- Added (Npgsql writer): `NpgsqlOutboxWriter`, for events in a transaction the application owns, for example one opened by
+  Dapper repositories or by an inbox handler that claims with `NpgsqlInbox.TryClaimAsync`. `InsertAsync(connection,
+  transaction, messages, ct)` serializes the events, of any types, and inserts them in that transaction with one statement, as the
+  Array writer does; it never commits, rolls back or disposes anything of the caller. `NotifyCommitted()` wakes the
+  dispatcher after the caller's commit. `AddNpgsqlOutboxServices` registers it as a singleton with the same options,
+  layout, clock and notifier as the unit-of-work provider. `outbox.messages_enqueued` counts its messages at the insert,
+  before the commit. `CommitWithInsert` does not apply. The transaction must be on the database the dispatcher reads; the
+  writer cannot check this. Tests: `NpgsqlOutboxWriterTests`. See docs/guide.md, "Events in your own transaction".
 - Added (Npgsql writer): `NpgsqlArrayOutboxUnitOfWork.CommitAsync(NpgsqlBatchCommand business, int expectedRows,
   CancellationToken ct)`. It sends one business statement and the outbox insert in one batch, checks the statement's row
   count, and only then sends `COMMIT`: two round trips instead of the default three. A different count throws
@@ -69,6 +78,18 @@ Changes after 0.2.0.
   the unit. In experiment e26 the median commit was faster in every round, by about 0.2 ms over loopback and 1.5 ms with
   1 ms added per round trip, and allocated about 2 KB more. Tests: `NpgsqlBusinessCommandCommitTests`. See
   docs/guide.md, "One business statement: send it with the insert".
+- Added (RabbitMQ): `services.AddRabbitMqOutboxPublisher(connect, configure)` registers the AMQP 0.9.1 publisher with a
+  connection it opens itself, on its first publish, through `connect`, which may also declare the topology. The host
+  starts while the broker is down. Until the publisher is connected, every message is an outage (`RabbitMQ is not
+  connected: ...`), which spends no retry, shows in the `outbox-broker` health check and is logged once per reason; a
+  failed attempt is repeated at most once a second, and once an attempt has outlived a publish deadline, later
+  publishes are outages at once until it ends. The publisher owns and disposes the connection it receives; a `connect`
+  that opened a connection and then threw must dispose it itself. After the first
+  connection, the client's automatic recovery handles drops, as before; with recovery off, a closed connection stays
+  closed. The options are checked at registration. Once connected, a publish allocates nothing more than through
+  `RabbitMqOutboxPublisher`. `CreateAsync` is unchanged, for a connection the application owns. The README quick start
+  uses the new call. Tests: `RabbitMqConnectOnFirstUseTests`, `RabbitMqConnectOnFirstUseHostTests`. See docs/guide.md,
+  "Direct RabbitMQ publishing".
 - Changed (dispatch during a broker outage): a retry-lane batch spends no attempt on `Unavailable` while the fresh lane
   of the same process is in an outage: a fresh batch released a message as `Unavailable` (not for a missing destination)
   or `Outage` within the last

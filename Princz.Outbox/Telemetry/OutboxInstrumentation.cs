@@ -36,7 +36,8 @@ public static class OutboxInstrumentation
 
     /// <summary>
     /// Messages committed to the outbox by the writers (inflow, to compare with <see cref="MessagesPublished"/>). The EF
-    /// interceptor counts at SaveChanges, inside any enclosing transaction. Instrument name: <c>outbox.messages_enqueued</c>.
+    /// interceptor counts at SaveChanges, inside any enclosing transaction, and <c>NpgsqlOutboxWriter</c> at its insert, before
+    /// the caller commits; both count messages that a later rollback removes. Instrument name: <c>outbox.messages_enqueued</c>.
     /// </summary>
     public static readonly Counter<long> MessagesEnqueued =
         Meter.CreateCounter<long>("outbox.messages_enqueued", unit: MessagesUnit, description: "Outbox messages committed by the writers.");
@@ -78,7 +79,8 @@ public static class OutboxInstrumentation
     /// to SavedChanges, and only for a save that EF committed itself: a save inside the application's transaction (EF's, a
     /// TransactionScope, or one the context was enlisted in) records nothing. The interceptor's value includes the wait for
     /// a pooled connection when EF opens the connection for the save; a unit's value does not, because the unit has its
-    /// connection before <c>CommitAsync</c>. Not included either way: the wait in the application's own queue and the
+    /// connection before <c>CommitAsync</c>. <c>NpgsqlOutboxWriter</c> records nothing, because the application sends the
+    /// COMMIT. Not included either way: the wait in the application's own queue and the
     /// notifier. The clock is read only while the histogram has a listener. Instrument name: <c>outbox.commit_duration</c>.
     /// </summary>
     public static readonly Histogram<double> CommitDuration =
