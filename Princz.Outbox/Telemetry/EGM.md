@@ -21,10 +21,13 @@ cached gauge values are internal, and so is `TraceParentUtf8`.
 - Only after a successful save does the dispatcher count `outbox.messages_retried` (rows waiting for another
   attempt after a charged failure), `outbox.messages_failed_permanently` (dead letters, whether attempts ran out or the
   publisher rejected the message outright) and `outbox.messages_deferred` (rows put off without
-  a charge, because this process cannot send them). [OutboxInstrumentation.cs:MessagesFailedPermanently]
+  a charge, because this process cannot send them). Each row is counted with the tag `outbox.type_id`, its type id, as
+  on `outbox.unknown_type`; a series per type id, so a total sums over the tag. A series appears with the first
+  failure of its type id and starts at that count, with no zero before it, so `rate()` misses that first step. A store that reports another number of
+  saved failures than it was given gets an untagged retry count, clamped at zero. [OutboxInstrumentation.cs:MessagesFailedPermanently]
   [OutboxInstrumentation.cs:MessagesDeferred]
+  [Princz.Outbox/Outbox/BackgroundService/OutboxDispatcher.cs:CountFailures]
   [Princz.Outbox/Outbox/BackgroundService/OutboxDispatcher.cs:MessagesRetried]
-  [Princz.Outbox/Outbox/BackgroundService/OutboxDispatcher.cs:MessagesFailedPermanently]
 - `outbox.publisher_outages` counts batches in which at least one message was released without a charge because the
   broker was unavailable. Other messages of that batch can still have spent a retry. It is counted before the save, so a
   batch whose save fails counts too. [OutboxInstrumentation.cs:PublisherOutages]
@@ -55,6 +58,17 @@ cached gauge values are internal, and so is `TraceParentUtf8`.
   locked. [Princz.Outbox/Outbox/BackgroundService/OutboxDispatcher.cs:OutboxReadDuration]
 - `outbox.message_age_at_publish` measures the time from enqueue to the saved completion in seconds.
   [OutboxInstrumentation.cs:MessageAgeAtPublish]
+- `outbox.commit_duration` measures a producer's commit in seconds, one value per successful commit that saved at least
+  one message. The units of work measure from the start of `CommitAsync` to the end of COMMIT; the EF interceptor from
+  the start of its SavingChanges work to SavedChanges, only for a save that EF committed itself. It has no tag, so a
+  process that uses both paths mixes them in one series. A unit counts only the messages added through it: a commit
+  whose messages all came from the interceptor records nothing.
+  [OutboxInstrumentation.cs:CommitDuration]
+  [Princz.Outbox.Persistence.Npgsql/Outbox/UnitOfWork/Npgsql/OutboxWriterLifetime.cs:Committed]
+  [Princz.Outbox.Persistence.EFCore/EFCore/OutboxSaveChangesInterceptor.cs:FinishSave]
+- Internal: `StartCommit` returns the start of a commit, or 0 when nobody listens to `outbox.commit_duration`, and
+  `RecordCommit` records the time since a start that is not 0. [OutboxInstrumentation.cs:StartCommit]
+  [OutboxInstrumentation.cs:RecordCommit]
 - The gauges `outbox.oldest_pending_age` (seconds) and `outbox.dead_letters` show the backlog. With the built-in stores
   the dead-letter gauge stops at 10001, so read that value as 10001 or more. [OutboxInstrumentation.cs:OldestPendingAge]
   [OutboxInstrumentation.cs:DeadLetters]
@@ -67,8 +81,14 @@ cached gauge values are internal, and so is `TraceParentUtf8`.
   traceparent. [TraceParentUtf8.cs:TryParse]
 
 ## Invariants
-- Units differ: phase and handler durations are in milliseconds, while message age, pending age and partition headroom
-  are in seconds. [OutboxInstrumentation.cs:OutboxPublishDuration]
+- Units differ: phase and handler durations are in milliseconds, while message age, pending age, partition headroom and
+  the commit time are in seconds. [OutboxInstrumentation.cs:OutboxPublishDuration]
+- `outbox.commit_duration` leaves out the wait in the application's own queue, business statements sent before
+  `CommitAsync`, and the notifier. A unit's value leaves out the wait for a pooled connection; the interceptor's includes
+  it when EF opens the connection for the save. Failed and canceled commits, and a save inside a transaction of the
+  application (EF's, a `TransactionScope` or an enlisted one), record nothing. Its bucket advice is 0.001 to 10 s with eight limits at or below 0.1.
+  The clock is read only while the histogram has a listener; without one the cost is that check.
+  [OutboxInstrumentation.cs:CommitAdvice] [OutboxInstrumentation.cs:StartCommit]
 - Reading a gauge never queries the database. The worker refreshes the pending age and the dead-letter count at most
   every 5 seconds. The partition headroom comes from the last partition maintenance of this process and does not shrink
   between two passes. [OutboxInstrumentation.cs:OldestPendingAgeSeconds] [OutboxInstrumentation.cs:PartitionHeadroom]
@@ -110,5 +130,5 @@ cached gauge values are internal, and so is `TraceParentUtf8`.
 - Run: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release` from the repository root. The test project
   needs Docker, because it uses Testcontainers.
 - Run:
-  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~TraceParentUtf8Tests|FullyQualifiedName~OutboxOldestPendingAgeTests|FullyQualifiedName~OutboxIntegrationBundleTests|FullyQualifiedName~OutboxDrainAndMetricsTests|FullyQualifiedName~OutboxDispatcherDetailTests|FullyQualifiedName~InboxProcessingTests|FullyQualifiedName~OutboxContentColumnsTests"`
+  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~TraceParentUtf8Tests|FullyQualifiedName~OutboxOldestPendingAgeTests|FullyQualifiedName~OutboxIntegrationBundleTests|FullyQualifiedName~OutboxDrainAndMetricsTests|FullyQualifiedName~OutboxDispatcherDetailTests|FullyQualifiedName~InboxProcessingTests|FullyQualifiedName~OutboxContentColumnsTests|FullyQualifiedName~OutboxWriterPerformanceContractTests.CommitDuration"`
   from the repository root, for the tests that cover this directory.

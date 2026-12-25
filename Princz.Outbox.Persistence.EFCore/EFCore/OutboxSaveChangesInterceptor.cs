@@ -264,6 +264,7 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         if (dbContext is not IOutboxDbContext outboxContext)
             return false;
 
+        var started = OutboxInstrumentation.StartCommit();
         var ambientHead = TrimConsumedHead();
         if (!Contexts.TryGetValue(dbContext, out var state))
         {
@@ -331,6 +332,10 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
             if (attempt.Messages.Count == 0)
                 return false;
             state.Attempt = attempt;
+            // A nested save that replaces an open attempt reports from its own start. When it writes the rows, that is the save
+            // that committed them; when it fails and the save around it writes them, the value is too short, because the outer
+            // save's time before the nested save is left out.
+            state.SaveStarted = started;
             // A save from a Tracked handler can end the previous attempt after its first row was taken as the evidence.
             state.AttemptEntry = null;
             attempt.EnclosingSaves = enclosingSaves;
@@ -644,6 +649,8 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
             }
             saved = succeeded ? attempt.Messages.Count : 0;
             state.Attempt = null;
+            var started = state.SaveStarted;
+            state.SaveStarted = 0;
             state.AttemptEntry = null;
             if (attempt.Owner is { } owner)
             {
@@ -661,6 +668,15 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
             {
                 // Saved, not necessarily committed: an enclosing transaction may still roll back.
                 OutboxInstrumentation.MessagesEnqueued.Add(attempt.Messages.Count);
+                // A commit time only for a save that EF committed itself: inside a transaction (EF's, an ambient one or one the
+                // context was enlisted in) the rows are not durable yet. The enlistment is read without the extension method,
+                // which throws for a provider without enlistment.
+                if (started != 0 && dbContext.Database.CurrentTransaction is null && System.Transactions.Transaction.Current is null
+                    && dbContext.GetService<Microsoft.EntityFrameworkCore.Storage.IDbContextTransactionManager>()
+                        is not Microsoft.EntityFrameworkCore.Storage.ITransactionEnlistmentManager { EnlistedTransaction: not null })
+                {
+                    OutboxInstrumentation.RecordCommit(started);
+                }
                 state.Pending.RemoveRange(0, attempt.BoundCount);
             }
         }
@@ -687,6 +703,11 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         /// flow's chain, and an entry reaches the context and its whole tracked graph.
         /// </summary>
         public EntityEntry<OutboxMessageEntity>? AttemptEntry { get; set; }
+        /// <summary>
+        /// The commit-time start of the open attempt's save (0 when nobody listened at its start). Kept here, not on the
+        /// attempt, so the attempt keeps its size; the context's state is allocated once per context.
+        /// </summary>
+        public long SaveStarted { get; set; }
         /// <summary>The transaction that holds saved, not yet committed messages; its commit signals the notifier.</summary>
         public Guid? SavedIn { get; set; }
         /// <summary>A bound add found the outbox interceptor on this context. Not reset per lease: a pool keeps the options.</summary>
@@ -708,6 +729,7 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
             Pending.Clear();
             Attempt = null;
             AttemptEntry = null;
+            SaveStarted = 0;
             SavedIn = null;
             _contextId = currentContextId;
         }

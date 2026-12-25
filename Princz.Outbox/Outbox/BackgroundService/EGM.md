@@ -136,6 +136,12 @@ Public types are `OutboxServiceCollectionExtensions`, `OutboxDispatcher`, `Outbo
   DeferralDelay)`, so the stored count does not change; the error is the publisher's text, or `Type id N has no
   registered type or route in this process.`. Deferred rows are counted in `outbox.messages_deferred`, not in
   `outbox.messages_retried`. [OutboxDispatcher.cs:deferFresh]
+- After the save, each failure is counted once, with the tag `outbox.type_id` of its row: dead-lettered (no delay),
+  deferred (saved with the row's count minus one) or retried. The retried rows are counted this way only when the
+  store's `Retried` equals the number of failures it was given, as with the built-in stores; otherwise the dispatcher
+  adds that count minus the dead letters and deferrals, clamped at zero, without the tag. The boxed tag is cached per
+  type id, shared with `outbox.unknown_type`, and nothing is counted when no listener is enabled on the three counters.
+  [OutboxDispatcher.cs:CountFailures] [OutboxDispatcher.cs:TypeTag]
 - An uncharged `NoDestination` row in the fresh lane reports the batch as `PublisherUnavailable`, deferred or not; in the
   due lane it does not. Unknown types never do. A `NoDestination` result does not stop the serial pass of interrupted
   messages. [OutboxDispatcher.cs:publisherUnavailable]

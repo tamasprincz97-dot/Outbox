@@ -2,6 +2,29 @@
 
 Changes after 0.2.0.
 
+- Added: the histogram `outbox.commit_duration` (seconds), one value per successful producer commit that saved at least
+  one message. It shows the commit's part of a limit such as a p99 of 100 ms from request to commit: a p99 above the
+  limit breaks it, a p99 below it does not prove the whole time is under it. A unit of work (every Npgsql writer mode,
+  the business command overload and the EF Core unit of work) measures from the start of `CommitAsync` to the end of
+  COMMIT; the EF Core interceptor from the start of its SavingChanges work to SavedChanges, and only for a save that EF
+  committed itself. A save inside a transaction of the application (EF's, a `TransactionScope` or an enlisted one), a
+  failed commit and a canceled one record nothing. Not included: the wait in the application's queue, business
+  statements sent before `CommitAsync`, and the notifier. The wait for a pooled connection is not in a unit's value, but
+  is in the interceptor's when EF opens the connection for the save. Its bucket limits run from 1 ms to 10 s with eight
+  at or below 100 ms. The clock is read only while the histogram has a listener. The writers' allocation tests keep
+  their numbers without a listener, and a new test finds no extra allocation per commit with one.
+  Tests: `OutboxWriterPerformanceContractTests` (`CommitDuration_*`). See docs/monitoring.md, "The producer's commit
+  time".
+  **Behaviour change (metrics):** `outbox.messages_retried`, `outbox.messages_failed_permanently` and
+  `outbox.messages_deferred` carry the tag `outbox.type_id`, as `outbox.unknown_type` does, so an alert names the
+  failing event. This changes the identity of their series: one series per type id replaces the single one, so
+  dashboards and alerts must sum over the tag (for example `sum(rate(...))` or `sum by (outbox_type_id)`). Summed, the
+  raw totals are as before, but the series no longer exist at zero: a type id's series appears with its first failure,
+  so `rate()` and `increase()` miss that first step, and panels or `absent()` alerts that expect a zero find no series.
+  Alert on the gauge `outbox.dead_letters` for the first dead letter. A custom store whose save reports another number
+  of failures than it was given still counts its retries without the tag.
+  Tests: `OutboxDispatcherDetailTests.FailureCounters_AreTaggedWithEachRowsTypeId_AndSumToTheUntaggedCounts`.
+
 - **Behaviour change (EF Core):** `OutboxSaveChangesInterceptor.AddPendingMessage(dbContext, ...)` throws
   `InvalidOperationException` when the context has no `OutboxSaveChangesInterceptor`. Before, the save committed the business
   row and the event was lost without an error. Attach the interceptor where the context is configured, with

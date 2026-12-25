@@ -90,7 +90,9 @@ public readonly record struct OutboxStoredMessage(Guid Id, int TypeId, ReadOnlyM
     IOutboxContentLease? ContentLease = null);
 /// <summary>Counts known to be durable, because the commit that saved them succeeded. <paramref name="Retried"/> is the
 /// number of failures saved, the dead-lettered ones (a null <see cref="OutboxRetry.RetryAfter"/>) included, as the built-in
-/// stores report it; the dispatcher subtracts the dead letters and the deferrals for <c>outbox.messages_retried</c>.</summary>
+/// stores report it. A store should return the number of failures it was given: only then does the dispatcher count each
+/// retry under its row's <c>outbox.type_id</c>. For another number it subtracts the dead letters and the deferrals and
+/// counts <c>outbox.messages_retried</c> without the tag.</summary>
 [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Auto)]
 public readonly record struct OutboxSavedOutcomes(int Completed, int Retried, int Released);
 /// <summary>What <see cref="IOutboxReadBatch.SaveAndReadNextAsync"/> returns: the durable counts, and the batch claimed with the

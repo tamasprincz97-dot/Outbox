@@ -109,6 +109,10 @@ coordinates commit and dispose, and the EF Core writer shares it.
   [NpgsqlOutboxUnitOfWork.cs:CommitAsync]
 - After a commit with messages it adds the message count to the `outbox.messages_enqueued` counter.
   [OutboxWriterLifetime.cs:MessagesEnqueued]
+- After a commit with messages it records `outbox.commit_duration`, from the start of `CommitAsync` (`BeginCommit`
+  returns it) to the end of COMMIT, before the notifier. The business command overload includes its command. Failed and
+  canceled commits record nothing, and the clock is read only while the histogram has a listener, so the commit path
+  allocates nothing for it. [OutboxWriterLifetime.cs:Committed] [OutboxWriterLifetime.cs:BeginCommit]
 - After a commit with messages it calls `IOutboxNotifier.SignalNewMessages()`. [OutboxWriterLifetime.cs:SignalNewMessages]
 - `AddOutboxMessage` reads the ambient `Activity` and stores its W3C traceparent when the activity is recorded.
   [NpgsqlOutboxUnitOfWork.cs:CurrentTraceParent]

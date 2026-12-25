@@ -164,6 +164,18 @@ public sealed class OutboxDispatcherAllocationTests(ITestOutputHelper output)
         // One message is published, so an unavailable one is charged as the failure it then is.
         var dispatcher = Dispatcher(store, new DelegatePublisher((message, _) =>
             new(message.Content.Span[0] == 0 ? OutboxPublishResult.Published : reported)), parallelism: 1);
+        // A listener on the failure counters makes the dispatcher build their outbox.type_id tag, which must not allocate.
+        using var listener = new System.Diagnostics.Metrics.MeterListener();
+        listener.InstrumentPublished = (published, l) =>
+        {
+            if (published.Meter.Name == OutboxInstrumentation.MeterName && published.Name is "outbox.messages_retried"
+                or "outbox.messages_failed_permanently" or "outbox.messages_deferred")
+            {
+                l.EnableMeasurementEvents(published);
+            }
+        };
+        listener.SetMeasurementEventCallback<long>(static (_, _, _, _) => { });
+        listener.Start();
         // A single 50-dispatch warm-up can finish before tiered compilation promotes this path.
         const int Limit = 24;
         var perBatch = await WarmAllocation.MeasureAsync(async () =>

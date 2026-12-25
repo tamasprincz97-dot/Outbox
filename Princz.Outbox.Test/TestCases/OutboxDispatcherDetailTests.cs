@@ -187,6 +187,37 @@ public sealed class OutboxDispatcherDetailTests
         });
     }
 
+    /// <summary>
+    /// The retried, dead-lettered and deferred counters carry each row's <c>outbox.type_id</c>, so an alert names the failing
+    /// event; summed over the tag they count what they counted without it.
+    /// </summary>
+    [Fact]
+    public async Task FailureCounters_AreTaggedWithEachRowsTypeId_AndSumToTheUntaggedCounts()
+    {
+        var (first, second) = (UniqueTypeId(), UniqueTypeId());
+        OutboxPublishResult[] outcomes =
+        [
+            OutboxPublishResult.Failed("busy"), OutboxPublishResult.Rejected("poison"), OutboxPublishResult.UnknownType,
+            OutboxPublishResult.Failed("busy"), OutboxPublishResult.Failed("busy"), OutboxPublishResult.Rejected("poison"),
+            OutboxPublishResult.Rejected("poison"), OutboxPublishResult.UnknownType,
+        ];
+        var rows = outcomes.Select((_, i) => new OutboxStoredMessage(Guid.NewGuid(), i < 3 ? first : second, new[] { (byte)i }, 0,
+            OutboxContentFormat.Raw, OutboxContentEncoding.None)).ToArray();
+        using var retried = new ScopedCounter("outbox.messages_retried", Scope, "outbox.type_id");
+        using var deadLettered = new ScopedCounter("outbox.messages_failed_permanently", Scope, "outbox.type_id");
+        using var deferred = new ScopedCounter("outbox.messages_deferred", Scope, "outbox.type_id");
+
+        // The due lane defers every unknown type and charges every failure.
+        var result = await InScope(() => Dispatcher(new QueueStore(rows), new DelegatePublisher(m => outcomes[m.Content.Span[0]]))
+            .DispatchAsync(OutboxReadLane.Due));
+
+        Assert.Equal(8, result.Retried);
+        Assert.Equal((3L, 3L, 2L), (retried.Total, deadLettered.Total, deferred.Total));
+        Assert.Equal($"{first}:1 {second}:2", retried.SumByTag);
+        Assert.Equal($"{first}:1 {second}:2", deadLettered.SumByTag);
+        Assert.Equal($"{first}:1 {second}:1", deferred.SumByTag);
+    }
+
     /// <summary>A deferral waits as long as the row is old, from one to fifteen minutes.</summary>
     [Theory]
     [InlineData(0, 1)]
@@ -398,15 +429,26 @@ public sealed class OutboxDispatcherDetailTests
         public ValueTask<OutboxBacklog> GetBacklogAsync(CancellationToken ct = default) => throw new NotSupportedException();
     }
 
-    /// <summary>Sums one counter's measurements made inside the scope, and keeps the given tag's values.</summary>
+    /// <summary>Sums one counter's measurements made inside the scope, and keeps the given tag's values and the sum of each.</summary>
     private sealed class ScopedCounter : IDisposable
     {
         private readonly MeterListener _listener = new();
         private readonly List<object?> _tags = [];
+        private readonly List<(object? Tag, long Value)> _tagged = [];
         private long _total;
 
         internal long Total => Interlocked.Read(ref _total);
         internal IReadOnlyList<object?> Tags { get { lock (_tags) return [.. _tags]; } }
+
+        /// <summary>The sum of each tag value, ordered by the value: "value:sum value:sum".</summary>
+        internal string SumByTag
+        {
+            get
+            {
+                lock (_tags)
+                    return string.Join(" ", _tagged.GroupBy(t => t.Tag).OrderBy(g => g.Key).Select(g => $"{g.Key}:{g.Sum(t => t.Value)}"));
+            }
+        }
 
         internal ScopedCounter(string instrument, AsyncLocal<object?> scope, string? tag = null)
         {
@@ -422,7 +464,11 @@ public sealed class OutboxDispatcherDetailTests
                 foreach (var pair in tags)
                 {
                     if (pair.Key != tag) continue;
-                    lock (_tags) _tags.Add(pair.Value);
+                    lock (_tags)
+                    {
+                        _tags.Add(pair.Value);
+                        _tagged.Add((pair.Value, value));
+                    }
                 }
             });
             _listener.Start();

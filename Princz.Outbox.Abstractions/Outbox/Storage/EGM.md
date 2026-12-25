@@ -85,8 +85,10 @@ unless they say that the code enforces them.
 - The dispatcher has already removed NUL characters from `OutboxRetry.Error`, cut it to 2,048 characters and replaced
   unpaired surrogates with U+FFFD. The struct does not check this, so another caller of `SaveAsync` must do the same.
   [IOutboxStore.cs:Error]
-- `OutboxSavedOutcomes.Retried` counts every failure saved, the dead-lettered ones included. The dispatcher subtracts
-  the dead letters for its metric. [IOutboxStore.cs:OutboxSavedOutcomes]
+- `OutboxSavedOutcomes.Retried` counts every failure saved, the dead-lettered ones included. A store should return the
+  number of failures it was given: only then does the dispatcher count each retry under its row's `outbox.type_id`. For
+  another number it subtracts the dead letters and deferrals and counts `outbox.messages_retried` without the tag.
+  [IOutboxStore.cs:OutboxSavedOutcomes]
 - `OutboxBacklog.OldestPending` covers only messages that could be dispatched now, and is null when there is none. A
   retry that is still waiting does not count. [IOutboxStore.cs:GetBacklogAsync]
 - The built-in stores read `OldestPending` from two rows: the fresh message with the lowest id and the retry that has

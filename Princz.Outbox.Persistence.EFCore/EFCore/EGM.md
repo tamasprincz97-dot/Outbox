@@ -265,6 +265,15 @@ changes now. [OutboxSaveChangesInterceptor.cs:AddPendingMessages] [OutboxSaveCha
   [OutboxSaveChangesInterceptor.cs:Detached] [OutboxSaveChangesInterceptor.cs:Block]
 - The counter `outbox.messages_enqueued` grows by the number of messages when a save succeeds, which can be before the
   enclosing transaction commits or rolls back. [OutboxSaveChangesInterceptor.cs:MessagesEnqueued]
+- `outbox.commit_duration` records, for a save with messages that EF committed itself (no current transaction, no
+  `TransactionScope` and no enlisted transaction), the time from the start of the interceptor's SavingChanges work to the
+  end of the save, which includes the wait for a pooled connection when EF opens the connection for the save. A save
+  inside a transaction of the application records nothing, and so does a failed, canceled or blocked save. The start is
+  kept on the per-context state (`SaveStarted`), not on `SaveAttempt`, so the attempt keeps its size; it is set when an
+  attempt opens, so a nested save that writes the rows reports from its own start, and a new lease clears it. When a
+  nested save fails, is caught, and the outer save writes the rows, the value still starts with the nested save and is
+  too short.
+  [OutboxSaveChangesInterceptor.cs:SaveStarted] [OutboxSaveChangesInterceptor.cs:FinishSave]
 - `IOutboxNotifier.SignalNewMessages` is called as described above, if a notifier was given or, with `AddOutboxWriter`,
   is registered in DI. Its exceptions are swallowed and not logged.
   [OutboxSaveChangesInterceptor.cs:SignalNewMessages]

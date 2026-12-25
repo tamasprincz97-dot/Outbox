@@ -27,11 +27,15 @@ internal sealed class OutboxWriterLifetime
             ThrowHelper.ThrowInvalidOperationException("The outbox unit of work is no longer accepting changes.");
     }
 
-    /// <summary>Claims the commit. A lost race throws, because the state never returns to active.</summary>
-    internal void BeginCommit()
+    /// <summary>
+    /// Claims the commit and returns its start for <see cref="Committed"/> (0 when nobody listens to the commit time). A lost
+    /// race throws, because the state never returns to active.
+    /// </summary>
+    internal long BeginCommit()
     {
         if (Interlocked.CompareExchange(ref _state, Committing, Active) != Active)
             EnsureActive();
+        return OutboxInstrumentation.StartCommit();
     }
 
     internal void CommitFailed() => EndCommit(Failed);
@@ -66,12 +70,17 @@ internal sealed class OutboxWriterLifetime
         }
     }
 
-    /// <summary>Marks the unit committed, counts its <paramref name="messages"/> as enqueued and wakes the dispatcher.</summary>
-    internal void Committed(IOutboxNotifier? notifier, int messages)
+    /// <summary>
+    /// Marks the unit committed, counts its <paramref name="messages"/> as enqueued, records the commit time since
+    /// <paramref name="commitStarted"/> (from <see cref="BeginCommit"/>) and wakes the dispatcher.
+    /// </summary>
+    internal void Committed(IOutboxNotifier? notifier, int messages, long commitStarted)
     {
         EndCommit(Done);
         if (messages == 0)
             return;
+        // Before the notifier, so the time ends with COMMIT.
+        OutboxInstrumentation.RecordCommit(commitStarted);
         OutboxInstrumentation.MessagesEnqueued.Add(messages);
         if (notifier is null)
             return;

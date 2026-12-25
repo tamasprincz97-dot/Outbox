@@ -63,6 +63,37 @@ public static class OutboxInstrumentation
         Meter.CreateHistogram("outbox.message_age_at_publish", unit: "s", description: "Time from enqueue to completed publish.",
             tags: null, advice: AgeAdvice);
 
+    // Bucket limits in seconds for the commit time, finer than the ages around a 100 ms limit before the commit.
+    private static readonly InstrumentAdvice<double> CommitAdvice = new()
+    {
+        HistogramBucketBoundaries = [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.25, 0.5, 1, 2.5, 5, 10],
+    };
+
+    /// <summary>
+    /// Seconds a producer's commit took, one value per successful commit that saved at least one message; failed and
+    /// canceled commits record nothing. A unit of work (Npgsql or EF Core) measures from the start of <c>CommitAsync</c> to
+    /// the end of COMMIT, so its business statements sent before <c>CommitAsync</c> are not included; the business command
+    /// overload includes its command. A unit counts only the messages added through it, so a commit whose messages all
+    /// came from the interceptor records nothing. The EF Core interceptor measures from the start of its SavingChanges work
+    /// to SavedChanges, and only for a save that EF committed itself: a save inside the application's transaction (EF's, a
+    /// TransactionScope, or one the context was enlisted in) records nothing. The interceptor's value includes the wait for
+    /// a pooled connection when EF opens the connection for the save; a unit's value does not, because the unit has its
+    /// connection before <c>CommitAsync</c>. Not included either way: the wait in the application's own queue and the
+    /// notifier. The clock is read only while the histogram has a listener. Instrument name: <c>outbox.commit_duration</c>.
+    /// </summary>
+    public static readonly Histogram<double> CommitDuration =
+        Meter.CreateHistogram("outbox.commit_duration", unit: "s", description: "Time a producer's commit with outbox messages took.",
+            tags: null, advice: CommitAdvice);
+
+    /// <summary>A start for <see cref="RecordCommit"/>: the timestamp, or 0 when nobody listens.</summary>
+    internal static long StartCommit() => CommitDuration.Enabled ? Stopwatch.GetTimestamp() : 0;
+
+    /// <summary>Records the time since <paramref name="started"/>; nothing for a start of 0 (no listener at the start).</summary>
+    internal static void RecordCommit(long started)
+    {
+        if (started != 0) CommitDuration.Record(Stopwatch.GetElapsedTime(started).TotalSeconds);
+    }
+
     private const long UnknownDeadLetterCount = -1;
     private static long s_deadLetters = UnknownDeadLetterCount;
 
@@ -157,7 +188,8 @@ public static class OutboxInstrumentation
             description: "Outbox messages successfully published to the broker.");
 
     /// <summary>
-    /// Number of outbox messages scheduled for retry after a publish failure.
+    /// Number of outbox messages scheduled for retry after a publish failure, tagged with <c>outbox.type_id</c>. A custom
+    /// store whose <c>Retried</c> differs from the number of failures it was given is counted without the tag.
     /// Instrument name: <c>outbox.messages_retried</c>.
     /// </summary>
     public static readonly Counter<long> MessagesRetried =
@@ -191,8 +223,8 @@ public static class OutboxInstrumentation
     /// <summary>
     /// Number of outbox rows deferred: put off for one to fifteen minutes without spending a retry,
     /// because this process cannot send them (an unknown type, or a destination the transport says is missing) and they
-    /// would otherwise stay first in their lane. Not counted in <c>outbox.messages_retried</c>. Counted once the save that
-    /// records it has succeeded. Instrument name: <c>outbox.messages_deferred</c>.
+    /// would otherwise stay first in their lane. Not counted in <c>outbox.messages_retried</c>. Tagged with
+    /// <c>outbox.type_id</c>. Counted once the save that records it has succeeded. Instrument name: <c>outbox.messages_deferred</c>.
     /// </summary>
     public static readonly Counter<long> MessagesDeferred =
         Meter.CreateCounter<long>(
@@ -202,7 +234,7 @@ public static class OutboxInstrumentation
 
     /// <summary>
     /// Number of outbox messages that were dead-lettered: their attempts are used up, or the publisher rejected them, on
-    /// whichever attempt. Counted once the save that records it has succeeded.
+    /// whichever attempt, tagged with <c>outbox.type_id</c>. Counted once the save that records it has succeeded.
     /// Instrument name: <c>outbox.messages_failed_permanently</c>.
     /// </summary>
     public static readonly Counter<long> MessagesFailedPermanently =
