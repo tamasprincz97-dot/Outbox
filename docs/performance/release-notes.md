@@ -2,6 +2,14 @@
 
 Changes after 0.2.0.
 
+- Added (Npgsql writer): `NpgsqlOutboxWriter`, for events in a transaction the application owns, for example one opened by
+  Dapper repositories or by an inbox handler that claims with `NpgsqlInbox.TryClaimAsync`. `InsertAsync(connection,
+  transaction, messages, ct)` serializes the events, of any types, and inserts them in that transaction with one statement, as the
+  Array writer does; it never commits, rolls back or disposes anything of the caller. `NotifyCommitted()` wakes the
+  dispatcher after the caller's commit. `AddNpgsqlOutboxServices` registers it as a singleton with the same options,
+  layout, clock and notifier as the unit-of-work provider. `outbox.messages_enqueued` counts its messages at the insert,
+  before the commit. `CommitWithInsert` does not apply. The transaction must be on the database the dispatcher reads; the
+  writer cannot check this. Tests: `NpgsqlOutboxWriterTests`. See docs/guide.md, "Events in your own transaction".
 - Added (Npgsql writer): `NpgsqlArrayOutboxUnitOfWork.CommitAsync(NpgsqlBatchCommand business, int expectedRows,
   CancellationToken ct)`. It sends one business statement and the outbox insert in one batch, checks the statement's row
   count, and only then sends `COMMIT`: two round trips instead of the default three. A different count throws

@@ -36,7 +36,8 @@ public static class OutboxInstrumentation
 
     /// <summary>
     /// Messages committed to the outbox by the writers (inflow, to compare with <see cref="MessagesPublished"/>). The EF
-    /// interceptor counts at SaveChanges, inside any enclosing transaction. Instrument name: <c>outbox.messages_enqueued</c>.
+    /// interceptor counts at SaveChanges, inside any enclosing transaction, and <c>NpgsqlOutboxWriter</c> at its insert, before
+    /// the caller commits; both count messages that a later rollback removes. Instrument name: <c>outbox.messages_enqueued</c>.
     /// </summary>
     public static readonly Counter<long> MessagesEnqueued =
         Meter.CreateCounter<long>("outbox.messages_enqueued", unit: MessagesUnit, description: "Outbox messages committed by the writers.");

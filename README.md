@@ -242,6 +242,8 @@ unitOfWork.AddOutboxMessage(new OrderPlaced(Guid.CreateVersion7(), orderId));
 await unitOfWork.CommitAsync(ct); // both or neither
 ```
 
+When the transaction is opened elsewhere, for example by Dapper repositories or an inbox handler, the registered `NpgsqlOutboxWriter` inserts the events in it with `InsertAsync(connection, transaction, events, ct)`, and you commit; see [Events in your own transaction](docs/guide.md#events-in-your-own-transaction).
+
 With EF Core, derive your context from `OutboxDbContext` (or implement `IOutboxDbContext` and map the tables with `modelBuilder.AddOutboxEntities(layout)`). Register the writer and attach it to the context, then call `OutboxSaveChangesInterceptor.AddPendingMessage(db, message)` before `SaveChangesAsync`:
 
 ```csharp

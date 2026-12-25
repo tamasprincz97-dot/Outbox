@@ -7,9 +7,9 @@ serves the Array writer mode: it collects one value list per column and sends a 
 `INSERT ... SELECT FROM unnest(...)`. `NpgsqlBatchWriteBuffer` serves the Batch writer mode: it keeps one prepared insert
 command per message inside one `NpgsqlBatch`. The Copy writer mode uses neither.
 
-Each provider owns one pool of each buffer. A buffer follows the cycle rent, fill, `Bind`, (the caller prepares and
-executes), `TryReset`, return. The buffers only build commands and attach them to a connection; the units of work in the
-parent directory do the database calls. The SQL text comes from `OutboxLayoutSql` in the Storage directory, so the same
+Each provider owns one pool of each buffer, and each `NpgsqlOutboxWriter` one pool of the Array buffer. A buffer follows the cycle rent, fill, `Bind`, (the caller prepares and
+executes), `TryReset`, return. The buffers only build commands and attach them to a connection; the units of work and the
+writer in the parent directory do the database calls. The SQL text comes from `OutboxLayoutSql` in the Storage directory, so the same
 buffer code serves both table layouts.
 
 ## Interface

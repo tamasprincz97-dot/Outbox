@@ -54,7 +54,10 @@ public static class NpgsqlOutboxServiceCollectionExtensions
         return services;
     }
 
-    /// <summary>Registers a transaction-bound Npgsql writer and the row-locking dispatcher.</summary>
+    /// <summary>
+    /// Registers a transaction-bound Npgsql writer, <see cref="NpgsqlOutboxWriter"/> for transactions the application owns,
+    /// and the row-locking dispatcher.
+    /// </summary>
     /// <remarks>The caller owns the data sources. Configure the serializer and MassTransit separately.</remarks>
     /// <param name="services">The service collection.</param>
     /// <param name="dataSource">Saves messages, and dispatches them too unless <paramref name="dispatchDataSource"/> is given.</param>
@@ -87,6 +90,12 @@ public static class NpgsqlOutboxServiceCollectionExtensions
             return new NpgsqlOutboxUnitOfWorkProvider(dataSource, sp.GetRequiredService<IOutboxSerializer>(),
                 sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<IOutboxNotifier>(), writerMode,
                 options.CommitWithInsert, Layout(sp), options.MaxIdClockSkew, options.MaxIdAge);
+        });
+        services.TryAddSingleton(sp =>
+        {
+            var options = sp.GetRequiredService<IOptions<OutboxOptions>>().Value;
+            return new NpgsqlOutboxWriter(sp.GetRequiredService<IOutboxSerializer>(), sp.GetRequiredService<TimeProvider>(),
+                sp.GetRequiredService<IOutboxNotifier>(), Layout(sp), options.MaxIdClockSkew, options.MaxIdAge);
         });
         AddRetention(services);
         return services.AddOutboxDispatcher();

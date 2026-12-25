@@ -13,7 +13,7 @@ shorten the delay. The dispatcher keeps polling, so a lost signal delays a messa
 ## Interface
 
 - `AddNpgsqlOutboxServices(services, dataSource, writerMode, dispatchDataSource, connections)` (public) registers the store,
-  the unit-of-work provider, retention, the startup schema check and the dispatcher. It registers no serializer, no
+  the unit-of-work provider, the `NpgsqlOutboxWriter` singleton, retention, the startup schema check and the dispatcher. It registers no serializer, no
   publisher, no hosted dispatch worker and no cleanup service; the application adds those itself.
   [NpgsqlOutboxServiceCollectionExtensions.cs:AddNpgsqlOutboxServices]
 - `AddOutboxListenNotify(services, listenDataSource, channel)` (public) replaces the registered `IOutboxNotifier` with
