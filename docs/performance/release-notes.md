@@ -54,6 +54,18 @@ Changes after 0.2.0.
   the unit. In experiment e26 the median commit was faster in every round, by about 0.2 ms over loopback and 1.5 ms with
   1 ms added per round trip, and allocated about 2 KB more. Tests: `NpgsqlBusinessCommandCommitTests`. See
   docs/guide.md, "One business statement: send it with the insert".
+- Added (RabbitMQ): `services.AddRabbitMqOutboxPublisher(connect, configure)` registers the AMQP 0.9.1 publisher with a
+  connection it opens itself, on its first publish, through `connect`, which may also declare the topology. The host
+  starts while the broker is down. Until the publisher is connected, every message is an outage (`RabbitMQ is not
+  connected: ...`), which spends no retry, shows in the `outbox-broker` health check and is logged once per reason; a
+  failed attempt is repeated at most once a second, and once an attempt has outlived a publish deadline, later
+  publishes are outages at once until it ends. The publisher owns and disposes the connection it receives; a `connect`
+  that opened a connection and then threw must dispose it itself. After the first
+  connection, the client's automatic recovery handles drops, as before; with recovery off, a closed connection stays
+  closed. The options are checked at registration. Once connected, a publish allocates nothing more than through
+  `RabbitMqOutboxPublisher`. `CreateAsync` is unchanged, for a connection the application owns. The README quick start
+  uses the new call. Tests: `RabbitMqConnectOnFirstUseTests`, `RabbitMqConnectOnFirstUseHostTests`. See docs/guide.md,
+  "Direct RabbitMQ publishing".
 - Changed (dispatch during a broker outage): a retry-lane batch spends no attempt on `Unavailable` while the fresh lane
   of the same process is in an outage: a fresh batch released a message as `Unavailable` (not for a missing destination)
   or `Outage` within the last
