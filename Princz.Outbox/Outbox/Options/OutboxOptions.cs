@@ -29,7 +29,8 @@ public sealed class OutboxOptions
     /// Publishes wait on the broker, so this bounds in-flight messages rather than CPU work or database connections.
     /// Raising it speeds batches, but when a broker stalls after the batch had a confirmed publish, the batch charges a retry to
     /// each of its messages still in flight. A fresh batch with nothing confirmed counts as an outage and spends no retries; a
-    /// batch of the retry lane is charged for its <c>Unavailable</c> messages even then, and only an <c>Outage</c> is free there.
+    /// batch of the retry lane is charged for its <c>Unavailable</c> messages even then, unless this process's fresh lane is
+    /// in an outage. An <c>Outage</c> is always free.
     /// A closed channel republishes what was in flight on it.
     /// </summary>
     public int PublishParallelism { get; set; } = 16;
@@ -67,7 +68,8 @@ public sealed class OutboxOptions
     /// instances × ConcurrentBatches × PublishParallelism, and nothing caps that total.
     /// A broker stall is classified per batch: a fresh batch with nothing confirmed spends no retries, and a batch that had a
     /// confirmed publish charges a retry to its own messages still in flight. A batch of the retry lane charges its
-    /// <c>Unavailable</c> messages either way; only an <c>Outage</c> spends no retry there.
+    /// <c>Unavailable</c> messages either way, unless this process's fresh lane is in an outage; an <c>Outage</c> spends no
+    /// retry anywhere.
     /// An interrupted message is republished through <see cref="IOutboxPublisher.PublishAloneAsync"/>;
     /// <c>RabbitMqOutboxPublisher</c> (Princz.Outbox.Transport.RabbitMq) holds back every other send, from all batches, while it runs.
     /// </summary>
@@ -117,8 +119,10 @@ public sealed class OutboxOptions
     /// Maximum duration of publishing one batch, which holds its connection and row locks throughout.
     /// Keep PostgreSQL's <c>idle_in_transaction_session_timeout</c> above this, or the server ends the transaction and its publishes are sent again.
     /// A fresh batch that reaches this with no successful publish counts as a broker outage: dispatch pauses and spends no
-    /// retries. A batch of the retry lane, or one with a successful publish, charges a retry to each message still in flight
-    /// when the limit passes, since such a message counts as <c>Unavailable</c>.
+    /// retries. A batch with a successful publish charges a retry to each message still in flight when the limit passes, since
+    /// such a message counts as <c>Unavailable</c>. A batch of the retry lane does too, unless a fresh batch of this process
+    /// met an outage within this limit plus 30 seconds and since then nothing was published and no fresh batch was charged
+    /// through <see cref="ChargeUnavailableAfter"/>.
     /// The open transaction holds back vacuum database-wide for this long during a broker stall, so keep it short on busy databases.
     /// </summary>
     public TimeSpan PublishBatchTimeout { get; set; } = TimeSpan.FromSeconds(30);
@@ -129,7 +133,8 @@ public sealed class OutboxOptions
     /// same rows again after a pause. As many messages hanging on their own as <see cref="PublishParallelism"/> allows (or a whole
     /// small batch of them) look the same, so without a limit they stall the fresh lane until they are removed. With a limit,
     /// once such batches have published nothing for this long, their <c>Unavailable</c> messages are charged a retry, as on the
-    /// retry lane, and move there. A batch with a success, or a publisher's <c>Outage</c>, restarts the clock; an <c>Outage</c> is
+    /// retry lane, and move there; such a charged batch also ends the outage that spared the retry lane. A batch with a
+    /// success, or a publisher's <c>Outage</c>, restarts the clock; an <c>Outage</c> is
     /// never charged. The cost: a real broker stall that the publisher reports only as <c>Unavailable</c> and that lasts longer
     /// than this spends retries and can dead-letter messages. Keep it well above the longest stall to ride out.
     /// </summary>

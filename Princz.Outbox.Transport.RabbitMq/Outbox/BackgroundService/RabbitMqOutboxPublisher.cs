@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using RabbitMQ.Client;
+using RabbitMQ.Client.Events;
 using RabbitMQ.Client.Exceptions;
 
 namespace Princz.Outbox.Transport.RabbitMq;
@@ -66,6 +67,10 @@ public sealed class RabbitMqOutboxPublisherOptions
 /// With <see cref="RabbitMqOutboxPublisherOptions.WireFormats"/>, a registered type is sent in its MassTransit or Wolverine
 /// format instead (the MassTransit envelope, raw JSON with MassTransit's headers, or Wolverine's type name), to the
 /// destination the format names; a missing destination of a format is the message's failure, not an outage.
+/// While the broker blocks the connection (a memory or disk alarm), a new publish or batch is an
+/// <see cref="OutboxPublishStatus.Outage"/> at once, and a message in flight whose wait the token ends is one too; a
+/// connection already blocked before <see cref="CreateAsync(IConnection, RabbitMqOutboxPublisherOptions, CancellationToken)"/>
+/// is noticed only at the broker's next notice.
 /// </remarks>
 public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposable, IOutboxWireFormatsPublisher
 {
@@ -77,6 +82,8 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
     {
         internal volatile RabbitMqConfirmedChannel? Current = channel;
         internal readonly SemaphoreSlim Replacing = new(1, 1);
+        // Why the last replacement failed, for the outage it causes; read only after a replacement returned null.
+        internal volatile string? OpenFailure;
     }
     private readonly IConnection _connection;
     private readonly ChannelSlot[] _slots;
@@ -111,6 +118,13 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
     private TaskCompletionSource? _quiet;
     private bool _disposed;
     private Task? _disposeTask;
+    // The outage text while the broker blocks publishing on the connection (a memory or disk alarm), null otherwise. Made once
+    // per blocked period, so a publish refused while blocked allocates nothing.
+    private volatile string? _blocked;
+    // Kept, so disposal removes exactly these from the caller's connection and it does not keep this publisher alive.
+    private readonly AsyncEventHandler<ConnectionBlockedEventArgs> _onBlocked;
+    private readonly AsyncEventHandler<AsyncEventArgs> _onUnblocked;
+    private readonly AsyncEventHandler<ShutdownEventArgs> _onShutdown;
 
     private RabbitMqOutboxPublisher(IConnection connection, RabbitMqConfirmedChannel[] channels, RabbitMqOutboxPublisherOptions options,
         OutboxWireCache<RabbitMqWireFormat>? wire)
@@ -127,6 +141,28 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
 #pragma warning restore CS0618
         _wire = wire;
         _missingDelayMs = (long)Math.Ceiling(options.MissingExchangeRetryDelay.TotalMilliseconds);
+        // A blocked connection takes every send and confirms none until the alarm clears, so each would wait for the
+        // dispatcher's deadline. ponytail: a connection that was already blocked before this publisher subscribed is noticed
+        // only at the broker's next notice; probe it at creation if that matters.
+        _onBlocked = (_, args) =>
+        {
+            _blocked = "RabbitMQ blocks publishing on this connection: " + args.Reason;
+            return Task.CompletedTask;
+        };
+        _onUnblocked = (_, _) =>
+        {
+            _blocked = null;
+            return Task.CompletedTask;
+        };
+        // A recovered connection starts unblocked; the broker notifies again if its alarm still holds.
+        _onShutdown = (_, _) =>
+        {
+            _blocked = null;
+            return Task.CompletedTask;
+        };
+        connection.ConnectionBlockedAsync += _onBlocked;
+        connection.ConnectionUnblockedAsync += _onUnblocked;
+        connection.ConnectionShutdownAsync += _onShutdown;
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
@@ -175,6 +211,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
         if (ct.IsCancellationRequested) return ValueTask.FromCanceled<OutboxPublishResult>(ct);
         // Before TryEnter: a message that is not sent is not counted in flight.
         if (!TryWire(message, out var wire, out var outcome)) return new ValueTask<OutboxPublishResult>(outcome);
+        if (IsBlocked(out var blocked)) return new ValueTask<OutboxPublishResult>(blocked);
         if (!TryEnter(out var isolation))
             return isolation is null ? new ValueTask<OutboxPublishResult>(Disposed) : PublishHeldBackAsync(message, wire, isolation, ct);
         var slot = _slots[Interlocked.Increment(ref _nextSlot) % (uint)_slots.Length];
@@ -295,6 +332,11 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxInFlight);
         ct.ThrowIfCancellationRequested();
         if (messages.Count == 0) return;
+        if (IsBlocked(out var blocked))
+        {
+            results.Span[..messages.Count].Fill(blocked);
+            return;
+        }
         while (!TryEnter(out var isolation))
         {
             if (isolation is null)
@@ -340,7 +382,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                         catch (OperationCanceledException) { stopped = true; }
                         // No message was involved, as on the single path.
                         if (replacement is null && !stopped)
-                            results.Span[sent..count].Fill(OutboxPublishResult.Outage("A RabbitMQ channel could not be opened."));
+                            results.Span[sent..count].Fill(OutboxPublishResult.Outage(slot.OpenFailure));
                     }
                     channel = replacement;
                     broken = false;
@@ -378,7 +420,11 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                         Found(wire);
                         result = OutboxPublishResult.Published;
                     }
-                    catch (OperationCanceledException ex) { result = OutboxPublishResult.Unavailable(OutboxErrorText.Describe(ex)); }
+                    // A blocked connection confirms nothing, so a message in flight when the block began is the same outage.
+                    catch (OperationCanceledException ex)
+                    {
+                        result = _blocked is { } blocked ? OutboxPublishResult.Outage(blocked) : OutboxPublishResult.Unavailable(OutboxErrorText.Describe(ex));
+                    }
                     catch (Exception ex) { result = TryClassify(ex, wire, out var failure) ? failure : OutboxPublishResult.Failed(OutboxErrorText.Describe(ex)); }
                     // The channel closed under this message, so everything else in flight on it is settled too.
                     if (result.Status == OutboxPublishStatus.Interrupted) broken = draining = true;
@@ -479,6 +525,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
     {
         ct.ThrowIfCancellationRequested();
         if (!TryWire(message, out var wire, out var outcome)) return outcome;
+        if (IsBlocked(out var blocked)) return blocked;
         var isolation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Task quiet;
         while (true)
@@ -544,6 +591,18 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
     // Nothing was sent, so a dispatcher still running during host shutdown must not charge the message.
     private static readonly OutboxPublishResult Disposed = OutboxPublishResult.Outage("The publisher is disposed.");
 
+    /// <summary>
+    /// True with an <see cref="OutboxPublishStatus.Outage"/> while the broker blocks publishing on the connection. A disposed
+    /// publisher answers as disposed instead.
+    /// </summary>
+    private bool IsBlocked(out OutboxPublishResult outage)
+    {
+        outage = default;
+        if (_blocked is not { } text || Volatile.Read(ref _disposed)) return false;
+        outage = OutboxPublishResult.Outage(text);
+        return true;
+    }
+
     /// <summary>The caller has counted this send in <see cref="_active"/>; this ends it.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<OutboxPublishResult> SendAsync(ChannelSlot slot, OutboxStoredMessage message, RabbitMqWireFormat? wire, CancellationToken ct,
@@ -556,7 +615,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
             {
                 // No message was involved; the slot stays empty and the next attempt tries again.
                 channel = await ReplaceClosedChannelAsync(slot, ct);
-                if (channel is null) return OutboxPublishResult.Outage("A RabbitMQ channel could not be opened.");
+                if (channel is null) return OutboxPublishResult.Outage(slot.OpenFailure);
             }
             // Faults on broker nacks and mandatory returns, both classified below. The dispatch batch owns the memory until this
             // await completes; with ZeroCopyBody the client's hold on the batch's lease keeps it alive until the body is written.
@@ -626,16 +685,22 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
     private static string TypeOf(RabbitMqWireFormat? wire, int typeId) => wire?.TypeName ?? OutboxWireText.TypeName(typeId);
 
     /// <summary>
-    /// The result of a failure this publisher can name. False for a cancellation and for anything it does not know, which are
-    /// the caller's. <paramref name="wire"/> is the message's format: a destination it chose that does not exist is the
-    /// message's failure, where the publisher's own fixed destination is an outage.
+    /// The result of a failure this publisher can name. False for anything it does not know and for a cancellation while the
+    /// connection is not blocked, which are the caller's. <paramref name="wire"/> is the message's format: a destination it
+    /// chose that does not exist is the message's failure, where the publisher's own fixed destination is an outage.
     /// </summary>
     internal bool TryClassify(Exception ex, RabbitMqWireFormat? wire, out OutboxPublishResult result) => TryClassify(ex, wire, alone: false, out result);
 
     internal bool TryClassify(Exception ex, RabbitMqWireFormat? wire, bool alone, out OutboxPublishResult result)
     {
         result = default;
-        if (ex is OperationCanceledException) return false;
+        if (ex is OperationCanceledException)
+        {
+            // A blocked connection confirms nothing, so a send in flight when the block began is the same outage.
+            if (_blocked is not { } blocked) return false;
+            result = OutboxPublishResult.Outage(blocked);
+            return true;
+        }
         // No message can be sent, whatever succeeded earlier, so this must not charge one.
         if (!_connection.IsOpen)
         {
@@ -671,7 +736,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                     : OutboxPublishResult.Interrupted(alone ? OutboxErrorText.Describe(ex) : OutboxErrorText.NameOf(ex));
                 return true;
             // The exchange and routing key are fixed, so a missing binding returns every message. Reported as unavailable,
-            // the dispatcher charges a return only when another message of the batch was confirmed; otherwise it is an outage.
+            // the dispatcher charges a return as Unavailable.
             // A format's queue that does not exist, or a format's exchange with nothing bound: the message's own failure.
             case PublishReturnException when wire?.ExchangeName is not null:
                 result = wire.Missing(OutboxErrorText.Describe(
@@ -715,7 +780,11 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
             slot.Current = channel;
             return channel;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException) { return null; }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            slot.OpenFailure = OutboxErrorText.Describe("A RabbitMQ channel could not be opened. ", ex);
+            return null;
+        }
         finally { slot.Replacing.Release(); }
     }
 
@@ -730,6 +799,16 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
         Interlocked.Exchange(ref _gated, 1);
         if (Volatile.Read(ref _active) == 0) _drained.TrySetResult();
         await _drained.Task;
+        try
+        {
+            _connection.ConnectionBlockedAsync -= _onBlocked;
+            _connection.ConnectionUnblockedAsync -= _onUnblocked;
+            _connection.ConnectionShutdownAsync -= _onShutdown;
+        }
+        catch (Exception)
+        {
+            // The caller owns the connection and may have disposed it already; a dead connection raises nothing more.
+        }
         List<Exception>? errors = null;
         foreach (var slot in _slots)
         {

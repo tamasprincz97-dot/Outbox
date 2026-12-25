@@ -229,19 +229,32 @@ run against the new schema.
 A publisher reports each message as an `OutboxPublishResult`, and throws only for bugs and
 cancellation: `Published`; `Failed` (charged; an optional `RetryAfter` replaces the configured
 delay but adds no attempt); `Rejected` (dead-lettered now); `Unavailable` (the broker could not
-be reached); `Outage` (broker-wide, never charged); `Interrupted` (another message broke a shared
-channel, so the dispatcher republishes this one through `PublishAloneAsync`); `NotSent` (held
-back until the deadline); `UnknownType`. An unexpected exception counts as `Failed`. A broker
-outage does not spend retries: when no message in a batch succeeds and the failures are
+be reached); `Outage` (broker-wide, never charged); `Interrupted` (another message broke a
+shared channel, so the dispatcher republishes this one through `PublishAloneAsync`); `NotSent`
+(held back until the deadline); `UnknownType`. An unexpected exception counts as `Failed`. A
+broker outage does not spend retries: when no message in a batch succeeds and the failures are
 `PublishBatchTimeout` expiries or `Unavailable`, the rows return to the queue and the worker
-retries with a growing pause of up to 30 seconds, then resumes on its own. If a batch had a
-success, `Unavailable` counts against its message too, while `Outage` never does. Retries are
-therefore reserved for messages that fail while the broker is working. One case looks the
-same: as many messages hanging on their own as `PublishParallelism` allows (or a whole small
-batch of them) stall the fresh lane on those rows until they are removed. Set
-`OutboxOptions.ChargeUnavailableAfter` to end such an outage: once fresh batches have published
-nothing for that long, their `Unavailable` messages are charged as on the retry lane. A real
-stall reported only as `Unavailable` that lasts longer then spends retries; `Outage` never does.
+retries with a growing pause of 1, 2, 4 and then 5 seconds, then resumes on its own. If a batch
+had a success, `Unavailable` counts against its message too, while `Outage` never does. On the
+retry lane a batch has no fresh message to prove the broker reachable, so its `Unavailable`
+messages are charged unless a fresh batch of this process met an outage within
+`PublishBatchTimeout` + 30 s, and since then nothing was published and no fresh batch was
+charged through `ChargeUnavailableAfter`. Retries are therefore reserved for messages that fail
+while the broker is working. Three limits. First, the evidence belongs to one process: an
+instance whose fresh lane reads nothing, also because another instance holds the fresh rows,
+charges its retries during an outage, so with several instances and few fresh rows a publisher
+that reports an outage only through timeouts (MassTransit, Kafka) is protected only in part.
+Second, a retry-lane batch that ends before the first fresh batch of the outage is charged.
+Third, one case looks like a broker outage: as many messages hanging on their own as `PublishParallelism` allows (or a whole small batch of them) stall the fresh lane on those
+rows until they are removed, and while the fresh lane meets them, retry-lane rows that fail the
+same way are not charged either, so they stay first in the retry lane and hold back the rows
+behind them. Set `OutboxOptions.ChargeUnavailableAfter` to end such an outage: once fresh
+batches have published nothing for that long, their `Unavailable` messages are charged as on
+the retry lane, and the retry lane charges its own again. A real stall reported only as
+`Unavailable` that lasts longer then spends retries; `Outage` never does. The log says why
+dispatch stopped: one warning per outage reason, with the first message it released, and again
+when the reason changes or after a publish. Each dead-lettered message gets an error line with
+its id, type id, attempts and error, once its batch is saved.
 
 `IOutboxStore` separates persistence from `IOutboxPublisher`. Register a custom store
 or publisher before the normal registration helpers. Application-defined stores can
@@ -1135,7 +1148,7 @@ app.MapHealthChecks("/health/ready", new() { Predicate = r => r.Name == "outbox-
 - The worker check is for liveness: a restart is the fix for a dispatcher that stopped starting batches. Empty batches
   count, so an idle worker starts one every `PollInterval`. The default `StallAfter` is the sum of:
   - `BatchReadTimeout`, `PublishBatchTimeout` and 30 s (the save limit): the limits of one batch;
-  - 30 s: the longest pause after an outage or an error, after which the next batch starts at once;
+  - 30 s: the longest pause after a worker error (an outage pauses at most 5 s), after which the next batch starts at once;
   - `PollInterval`: the wait for the next poll after a drain that ended idle;
   - 30 s of margin for what has no limit of its own: a batch's rollback and connection return, the database driver's
     cancellation grace, and building the publisher for the first batch.
@@ -1227,12 +1240,18 @@ reads the confirmations together; a message that closes that channel then interr
 publishes each batch has in flight on either path; with `ConcurrentBatches` above one, the batches add up. 16 is about 2x faster than 4 (confirm p99 0.85 -> 1.21 ms on localhost), but a broker
 stall charges a retry only to the messages still in flight in a batch that had a confirmed publish,
 so up to 16 messages per stalled batch rather than 4. See [the measurements](performance/experiments-2026-11-08.md#e3-publish-parallelism). Mandatory returns and nacks fail only
-their own publish, except that a batch where nothing was confirmed and messages came back returned
-(a missing binding) counts as an outage and spends no retries. A closed channel fails everything in flight on it (a batch shares one channel, so up to `PublishParallelism` of its messages): those messages
+their own publish, except that a fresh batch where nothing was confirmed and messages came back returned
+(a missing binding) counts as an outage and spends no retries; on the retry lane such messages are charged unless the fresh lane is in an outage. A closed channel fails everything in flight on it (a batch shares one channel, so up to `PublishParallelism` of its messages): those messages
 are republished one at a time, which can produce duplicates, and only a message that
 closes a channel while alone spends a retry. A closed connection, or a missing or
 forbidden exchange, counts as an outage and pauses dispatch until it is fixed, even if
-earlier messages in the batch were confirmed, so alert on `PublisherOutages`. It sends stored bytes without deserializing and serializing again. The
+earlier messages in the batch were confirmed, so alert on `PublisherOutages`. So does a connection that the
+broker blocks during a memory or disk alarm: from the broker's `connection.blocked` notice until its unblocked
+notice every publish that starts after the notice returns `Outage` at once, instead of holding its batch's
+transaction until `PublishBatchTimeout`. The broker sends the notice only after a publish arrives, so the batch in
+progress when the alarm starts still holds its transaction until `PublishBatchTimeout`; its messages in flight
+then count as `Outage` too and spend no retry. A connection that was already blocked before the publisher was
+created is noticed only at the broker's next notice. It sends stored bytes without deserializing and serializing again. The
 application owns topology declarations/bindings and supplies a valid routing key.
 Broker-closed channels are recreated on the next attempt, so a repaired exchange or
 binding can recover through the same publisher instance.
@@ -1535,7 +1554,7 @@ services.AddSingleton<IOutboxPublisher>(sp => new KafkaDekafOutboxPublisher(
 - **The same records.** Topic, null key or `KeyByCorrelationId`, the stored bytes as the value, the send time as the timestamp, and the headers of `KafkaDekafOutboxHeaders`, which are the names and values of `KafkaOutboxHeaders`. A consumer cannot tell the two publishers apart, with one exception below. With `KeyByCorrelationId` a key also lands on the partition the Confluent publisher puts it on: the publisher then asks Dekaf for librdkafka's placement (CRC32) in place of Dekaf's own (Murmur2, as the Java client). Set another partitioner in the delegate if your other producers are Java clients.
 - **Configuration.** The delegate configures Dekaf's `ProducerBuilder`: servers, TLS and SASL, compression, linger, a logger factory. It runs once per producer the publisher builds (two at most), so it must not depend on running once. The publisher sets a delivery timeout of 20 seconds, a maximum block of 10 seconds, a buffer of 64 MiB and no topic auto-creation before your delegate, and `acks=all` with idempotence after it. Keep the delivery timeout below `OutboxOptions.PublishBatchTimeout`. Dekaf has no error event; its errors go to the logger factory.
 - **Start.** The constructor connects to nothing. The first publish starts the producer; until a broker answers, every publish is an outage, which spends no retry.
-- **Outcomes.** A record over a size limit is dead-lettered alone; the client splits the batch it was in. A batch the broker rejects for another reason interrupts its records, and the dispatcher retries each alone on a second producer that sends one record at a time. A missing topic, a delivery timeout and replica or leader trouble charge a row only when another row of the batch was published. Authentication and cluster authorization failures are outages.
+- **Outcomes.** A record over a size limit is dead-lettered alone; the client splits the batch it was in. A batch the broker rejects for another reason interrupts its records, and the dispatcher retries each alone on a second producer that sends one record at a time. A missing topic, a delivery timeout and replica or leader trouble are `Unavailable`, charged as that status describes. Authentication and cluster authorization failures are outages.
 - **A missing topic** is reported after the maximum block, because the client keeps asking for its metadata that long. The publisher remembers it: for a second every publish to that topic gets the same result at once, then one publish asks again.
 
 Limits to know before choosing it:

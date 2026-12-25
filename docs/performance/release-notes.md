@@ -10,6 +10,42 @@ Changes after 0.2.0.
   the unit. In experiment e26 the median commit was faster in every round, by about 0.2 ms over loopback and 1.5 ms with
   1 ms added per round trip, and allocated about 2 KB more. Tests: `NpgsqlBusinessCommandCommitTests`. See
   docs/guide.md, "One business statement: send it with the insert".
+- Changed (dispatch during a broker outage): a retry-lane batch spends no attempt on `Unavailable` while the fresh lane of
+  the same process is in an outage: a fresh batch released a message as an outage within `PublishBatchTimeout` + 30 s, and
+  since then nothing was published and no fresh batch was charged through `ChargeUnavailableAfter`. Before, each
+  retry-lane batch was charged, so during a long outage that the publisher reports as `Unavailable` (a Kafka or
+  MassTransit broker that is down, and before this version a RabbitMQ memory or disk alarm) healthy messages were
+  dead-lettered once the outage outlasted their remaining delays. Limits: the evidence belongs to one process, so an
+  instance whose fresh lane reads nothing, also because another instance holds the fresh rows, charges its retries during
+  an outage, and with several instances and few fresh rows a publisher that reports an outage only through timeouts is
+  protected only in part; a retry-lane batch that ends before the outage's first fresh batch is still charged; and while
+  the fresh lane stalls on its own unavailable rows on a working broker, retry-lane rows that fail the same way are not
+  charged either and hold back the retry lane until something is published, which `ChargeUnavailableAfter` ends for both
+  lanes. Tests: `OutboxDispatcherContractTests.DueLane_*`,
+  `FreshBatchChargedThroughChargeUnavailableAfter_EndsTheFreshOutageForTheDueLane` and
+  `FreshBatchWithoutBrokerEvidence_KeepsTheFreshOutageForTheDueLane`.
+- Changed (pause after an outage): the worker and the retry lane pause 1, 2, 4 and then 5 seconds between outage
+  batches, instead of 1, 2, 4, 8, 16 and then 30, so dispatch resumes at most about 5 seconds after the broker is back.
+  The pause after a worker error still grows to 30 seconds, and the health check limits are unchanged. The warning
+  "Broker unavailable; outbox dispatch is paused" starts as before but explains the charging rule in new words, so an
+  alert that matches its second sentence must be updated. `outbox.publisher_outages` rises up to about six times as fast
+  when publishes fail at once, and also counts retry-lane batches that an outage of the fresh lane spared.
+- Changed (RabbitMQ): while the broker blocks publishing on the publisher's connection (`connection.blocked`, a memory or
+  disk alarm), every publish that starts after the broker's notice returns `Outage` at once with the broker's reason,
+  instead of holding its batch's transaction until `PublishBatchTimeout`. The broker sends the notice only after a
+  publish arrives, so the batch in progress when the alarm starts still holds its transaction until
+  `PublishBatchTimeout`; its messages in flight then count as `Outage` too and spend no attempt. The connection stays
+  open, and publishing resumes with the broker's unblocked notice. A connection that was already blocked before the
+  publisher was created is noticed only at the broker's next notice. A channel that cannot be replaced now names the
+  error in its `Outage` text. Test:
+  `RabbitMqOutboxPublisherTests.BlockedConnection_IsAnOutageAtOnce_AndPublishesAgainWhenUnblocked` and
+  `RabbitMqPublisherFastPathTests.BlockedConnection_SendsInFlightEndAsAnOutage_AndShutdownAndDisposalLetGo`.
+- Added (logs): one warning when dispatch stops at an outage, with the publisher's reason and the first message it
+  released, logged again only when the reason changes or after a publish; and one error per dead-lettered message, with
+  its id, type id, attempts and error, after its batch is saved. A `Rejected` or `Failed` result keeps its own error line
+  as well, so a message dead-lettered by one now logs two lines. The warning carries the publisher's `Outage` or
+  `Unavailable` text, which was not logged before, so a custom publisher must keep secrets and values that change per
+  message or batch out of it. Tests: `OutboxDispatcherDetailTests`.
 
 # 0.2.0
 

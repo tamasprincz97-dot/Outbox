@@ -74,8 +74,8 @@ public enum OutboxPublishStatus : byte
     Rejected = 2,
     /// <summary>
     /// The broker could not be reached for this send. Charged as <see cref="Failed"/> when another message of the same batch
-    /// was published, or for a due retry (those rows already failed and may share no batch with a message that publishes);
-    /// otherwise the batch counts as an outage and spends no retry.
+    /// was published, or for a due retry (those rows already failed and may share no batch with a message that publishes)
+    /// unless the dispatcher's own fresh lane is in an outage; otherwise the batch counts as an outage and spends no retry.
     /// </summary>
     Unavailable = 3,
     /// <summary>A broker-wide outage that does not depend on the message: released, never charged, and dispatch pauses.</summary>
@@ -91,8 +91,10 @@ public enum OutboxPublishStatus : byte
 
 /// <summary>
 /// What a publisher reports for one message. <paramref name="Error"/> is stored with a charged failure (a generic text
-/// replaces a missing one). <paramref name="RetryAfter"/> is a hint for <see cref="OutboxPublishStatus.Failed"/>: it replaces
-/// the configured delay while attempts remain, and never adds an attempt.
+/// replaces a missing one). For an <see cref="OutboxPublishStatus.Unavailable"/> or <see cref="OutboxPublishStatus.Outage"/>
+/// that is not charged, the dispatcher logs the text once per reason, so it must hold no secret and no value that changes
+/// from message to message or batch to batch. <paramref name="RetryAfter"/> is a hint for
+/// <see cref="OutboxPublishStatus.Failed"/>: it replaces the configured delay while attempts remain, and never adds an attempt.
 /// </summary>
 public readonly record struct OutboxPublishResult(OutboxPublishStatus Status, string? Error = null, TimeSpan? RetryAfter = null)
 {

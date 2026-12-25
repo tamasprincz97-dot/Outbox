@@ -537,7 +537,7 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
                 or ErrorCode.NotEnoughReplicasAfterAppend or ErrorCode.LeaderNotAvailable or ErrorCode.NotLeaderForPartition
                 or ErrorCode.BrokerNotAvailable or ErrorCode.NetworkException or ErrorCode.KafkaStorageError
                 // One topic is missing or closed to this client. TopicForType can name others that work, so as with an
-                // unroutable RabbitMQ message the dispatcher charges it only when another message of the batch was published.
+                // unroutable RabbitMQ message the dispatcher charges it as Unavailable.
                 or ErrorCode.UnknownTopicOrPart or ErrorCode.Local_UnknownTopic or ErrorCode.Local_UnknownPartition
                 or ErrorCode.TopicAuthorizationFailed => OutboxPublishStatus.Unavailable,
             // Access, protocol or producer state: no message can be sent until someone fixes it.

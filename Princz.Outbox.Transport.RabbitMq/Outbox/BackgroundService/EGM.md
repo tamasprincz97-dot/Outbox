@@ -92,6 +92,18 @@ Outcomes:
   clears the mark. [RabbitMqOutboxPublisher.cs:_missingUntil] [RabbitMqOutboxPublisher.cs:MissingExchangeRetryDelay]
 - A failure that the publisher cannot classify on an open connection is thrown by a single publish and reported as `Failed`
   by a batch. [RabbitMqOutboxPublisher.cs:TryClassify]
+- While the broker blocks publishing on the connection (a memory or disk alarm, announced with `connection.blocked`), a
+  single publish, a lone republish and a whole batch return `Outage` at once and send nothing. The text is "RabbitMQ blocks
+  publishing on this connection: " and the broker's reason, made once per blocked period. A message that its wire format
+  keeps from being sent still gets its own outcome on the single paths. The block ends with the broker's unblocked notice
+  or a shutdown of the connection. Messages already in flight keep waiting for their confirmations; one whose wait the
+  caller's token ends while the connection is blocked is the same `Outage`, so it is not charged, but its batch holds its
+  transaction until the deadline. A disposed publisher answers as disposed. [RabbitMqOutboxPublisher.cs:IsBlocked]
+  [RabbitMqOutboxPublisher.cs:TryClassify]
+- A connection that was already blocked before the publisher was created is noticed only at the broker's next notice; until
+  then its publishes wait for the dispatcher's deadline. [RabbitMqOutboxPublisher.cs:_onBlocked]
+- A channel that cannot be replaced gives `Outage` with "A RabbitMQ channel could not be opened. " and the type and message
+  of the error that prevented it. [RabbitMqOutboxPublisher.cs:OpenFailure]
 
 Batches:
 - `results` must be at least as long as `messages`, and `maxInFlight` must be positive. Violations throw, and so does a token
@@ -101,9 +113,9 @@ Batches:
 - A closed channel is replaced only after everything sent on it has been settled. A second closed channel with no message
   sent in between ends the batch, which prevents an endless replacement loop. [RabbitMqOutboxPublisher.cs:replacedAt]
 - Messages that were not sent keep the result that the caller put into `results`, so the caller must fill it with a
-  meaningful initial value; the dispatcher uses `NotSent`. There are two exceptions. A replacement channel that cannot be
-  opened and a disposed publisher both write `Outage`, and a message that its wire format keeps from being sent gets
-  `UnknownType`, `Rejected` or `Failed`. [RabbitMqOutboxPublisher.cs:SendRunAsync]
+  meaningful initial value; the dispatcher uses `NotSent`. There are two exceptions. A blocked connection, a replacement
+  channel that cannot be opened and a disposed publisher write `Outage`, and a message that its wire format keeps from
+  being sent gets `UnknownType`, `Rejected` or `Failed`. [RabbitMqOutboxPublisher.cs:SendRunAsync]
 
 Isolation and disposal:
 - `PublishAloneAsync` is exclusive for the whole publisher. It waits for all sends in flight, and new sends wait until it
@@ -153,6 +165,9 @@ Message shape and memory:
   empty and the next send tries again. [RabbitMqOutboxPublisher.cs:ReplaceClosedChannelAsync]
 - Each channel wrapper subscribes to the ack, nack, return and shutdown events of its channel and never unsubscribes.
   [RabbitMqConfirmedChannel.cs:ChannelShutdownAsync]
+- The publisher subscribes to the blocked, unblocked and shutdown events of the caller's connection and unsubscribes when it
+  is disposed. An error from a connection that the caller has already disposed is ignored there.
+  [RabbitMqOutboxPublisher.cs:DisposeCoreAsync]
 - Each settled waiter is queued to the thread pool, and the awaiting code may continue on that thread.
   [RabbitMqConfirmedChannel.cs:UnsafeQueueUserWorkItem]
 - Each channel holds a lock over its pending ring and free stack, and a send semaphore that is deliberately never disposed.

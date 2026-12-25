@@ -206,6 +206,197 @@ public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, O
         Assert.Single(await store.GetDeadLettersAsync(10));
     }
 
+    /// <summary>Seeds <paramref name="due"/> rows on their last attempt, due now (content 0, 1 ...), then one fresh row (content 0).</summary>
+    private async Task SeedDueAndFreshAsync(int due)
+    {
+        await SeedAsync(due);
+        await using (var db = TestDbContextFactory.CreateDbContext())
+        {
+            await db.Database.ExecuteSqlRawAsync(
+                $"UPDATE {Tables.State} SET retry_count = 1, next_retry_at = now() - interval '1 minute'");
+        }
+        await SeedAsync(1, truncate: false);
+    }
+
+    private static OutboxDispatcher ClockedDispatcher(IOutboxStore store, Func<OutboxStoredMessage, OutboxPublishResult> outcome,
+        ManualClock clock, TimeSpan? chargeUnavailableAfter = null) =>
+        new(store, new DelegatePublisher(outcome), Options.Create(new OutboxOptions
+        {
+            BatchSize = 10, PublishParallelism = 2, PublishBatchTimeout = TimeSpan.FromSeconds(5),
+            RetryIntervals = [TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2)], ChargeUnavailableAfter = chargeUnavailableAfter,
+        }), NullLogger<OutboxDispatcher>.Instance, clock);
+
+    private async Task<int> DueRetryCountAsync()
+    {
+        await using var db = TestDbContextFactory.CreateDbContext();
+        return (await db.OutboxMessages.AsNoTracking().ToListAsync()).Max(m => m.RetryCount);
+    }
+
+    [Fact]
+    public async Task DueLane_DuringAFreshOutageOfThisProcess_SpendsNoRetry()
+    {
+        await SeedDueAndFreshAsync(1);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        var dispatcher = ClockedDispatcher(store, static _ => OutboxPublishResult.Unavailable("broker down"), new ManualClock());
+
+        Assert.True((await dispatcher.DispatchAsync()).PublisherUnavailable);
+        var due = await dispatcher.DispatchAsync(OutboxReadLane.Due);
+
+        Assert.True(due.PublisherUnavailable);
+        Assert.Equal(0, due.Retried);
+        Assert.Empty(await store.GetDeadLettersAsync(10));
+        Assert.Equal(1, await DueRetryCountAsync());
+    }
+
+    [Fact]
+    public async Task DueLane_AfterAFreshPublishEndedTheOutage_IsCharged()
+    {
+        await SeedDueAndFreshAsync(1);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        var outcome = OutboxPublishResult.Unavailable("broker down");
+        var dispatcher = ClockedDispatcher(store, _ => outcome, new ManualClock());
+
+        Assert.True((await dispatcher.DispatchAsync()).PublisherUnavailable);
+        outcome = OutboxPublishResult.Published;
+        Assert.Equal(1, (await dispatcher.DispatchAsync()).Acknowledged);
+        outcome = OutboxPublishResult.Unavailable("unroutable");
+        var due = await dispatcher.DispatchAsync(OutboxReadLane.Due);
+
+        Assert.False(due.PublisherUnavailable);
+        Assert.Single(await store.GetDeadLettersAsync(10));
+    }
+
+    [Fact]
+    public async Task DueLane_AfterTheFreshOutageMarkIsOld_IsCharged()
+    {
+        await SeedDueAndFreshAsync(1);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        var clock = new ManualClock();
+        var dispatcher = ClockedDispatcher(store, static _ => OutboxPublishResult.Unavailable("broker down"), clock);
+
+        Assert.True((await dispatcher.DispatchAsync()).PublisherUnavailable);
+        // PublishBatchTimeout (5 s) + 31 s: the fresh lane has not read for longer than a batch and the worker's longest pause.
+        clock.Advance(TimeSpan.FromSeconds(5 + 31));
+        var due = await dispatcher.DispatchAsync(OutboxReadLane.Due);
+
+        Assert.False(due.PublisherUnavailable);
+        Assert.Single(await store.GetDeadLettersAsync(10));
+    }
+
+    [Fact]
+    public async Task DueLane_DuringAFreshOutage_ChargesUnavailableBesideAPublishedSibling()
+    {
+        await SeedDueAndFreshAsync(2);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        Func<OutboxStoredMessage, OutboxPublishResult> outcome = static _ => OutboxPublishResult.Unavailable("broker down");
+        var dispatcher = ClockedDispatcher(store, m => outcome(m), new ManualClock());
+
+        Assert.True((await dispatcher.DispatchAsync()).PublisherUnavailable);
+        outcome = static m => m.Content.Span[0] == 0 ? OutboxPublishResult.Published : OutboxPublishResult.Unavailable("unroutable");
+        var due = await dispatcher.DispatchAsync(OutboxReadLane.Due);
+
+        Assert.False(due.PublisherUnavailable);
+        Assert.Equal(1, due.Acknowledged);
+        Assert.Equal("unroutable", Assert.Single(await store.GetDeadLettersAsync(10)).Error);
+    }
+
+    [Fact]
+    public async Task FreshBatchChargedThroughChargeUnavailableAfter_EndsTheFreshOutageForTheDueLane()
+    {
+        await SeedDueAndFreshAsync(1);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        var clock = new ManualClock();
+        var dispatcher = ClockedDispatcher(store, static _ => OutboxPublishResult.Unavailable("hangs"), clock,
+            chargeUnavailableAfter: TimeSpan.FromSeconds(10));
+
+        Assert.True((await dispatcher.DispatchAsync()).PublisherUnavailable);
+        // Well inside the mark's age limit (5 + 30 s), so only the charged batch can have ended it.
+        clock.Advance(TimeSpan.FromSeconds(10));
+        var charged = await dispatcher.DispatchAsync();
+        Assert.False(charged.PublisherUnavailable);
+        Assert.Equal(1, charged.Retried);
+
+        var due = await dispatcher.DispatchAsync(OutboxReadLane.Due);
+        Assert.False(due.PublisherUnavailable);
+        Assert.Single(await store.GetDeadLettersAsync(10));
+    }
+
+    [Fact]
+    public async Task DueLane_JustInsideTheFreshOutageMarkAge_SpendsNoRetry()
+    {
+        await SeedDueAndFreshAsync(1);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        var clock = new ManualClock();
+        var dispatcher = ClockedDispatcher(store, static _ => OutboxPublishResult.Unavailable("broker down"), clock);
+
+        Assert.True((await dispatcher.DispatchAsync()).PublisherUnavailable);
+        // PublishBatchTimeout (5 s) + 29 s: the fresh lane may still be in its pause or its next batch.
+        clock.Advance(TimeSpan.FromSeconds(5 + 29));
+        var due = await dispatcher.DispatchAsync(OutboxReadLane.Due);
+
+        Assert.True(due.PublisherUnavailable);
+        Assert.Empty(await store.GetDeadLettersAsync(10));
+    }
+
+    [Fact]
+    public async Task DueLane_WithAClockThatStartsAtZero_StillSeesTheFreshOutage()
+    {
+        await SeedDueAndFreshAsync(1);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        var dispatcher = ClockedDispatcher(store, static _ => OutboxPublishResult.Unavailable("broker down"), new ManualClock(start: 0));
+
+        Assert.True((await dispatcher.DispatchAsync()).PublisherUnavailable);
+        Assert.True((await dispatcher.DispatchAsync(OutboxReadLane.Due)).PublisherUnavailable);
+        Assert.Empty(await store.GetDeadLettersAsync(10));
+    }
+
+    [Fact]
+    public async Task DueLane_AfterADuePublishEndedTheFreshOutage_IsCharged()
+    {
+        await SeedDueAndFreshAsync(2);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        Func<OutboxStoredMessage, OutboxPublishResult> outcome = static _ => OutboxPublishResult.Unavailable("broker down");
+        var dispatcher = ClockedDispatcher(store, m => outcome(m), new ManualClock());
+
+        Assert.True((await dispatcher.DispatchAsync()).PublisherUnavailable);
+        // Content 0 is published; content 1 is released by an outage and read again by the next due batch.
+        outcome = static m => m.Content.Span[0] == 0 ? OutboxPublishResult.Published : OutboxPublishResult.Outage("closed");
+        Assert.Equal(1, (await dispatcher.DispatchAsync(OutboxReadLane.Due)).Acknowledged);
+        outcome = static _ => OutboxPublishResult.Unavailable("unroutable");
+        var due = await dispatcher.DispatchAsync(OutboxReadLane.Due);
+
+        Assert.False(due.PublisherUnavailable);
+        Assert.Equal("unroutable", Assert.Single(await store.GetDeadLettersAsync(10)).Error);
+    }
+
+    [Fact]
+    public async Task FreshBatchWithoutBrokerEvidence_KeepsTheFreshOutageForTheDueLane()
+    {
+        await SeedDueAndFreshAsync(1);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        var outcome = OutboxPublishResult.Unavailable("broker down");
+        var dispatcher = ClockedDispatcher(store, _ => outcome, new ManualClock());
+
+        Assert.True((await dispatcher.DispatchAsync()).PublisherUnavailable);
+        // Another version may know this type; the batch reached no broker.
+        outcome = OutboxPublishResult.UnknownType;
+        Assert.False((await dispatcher.DispatchAsync()).PublisherUnavailable);
+        outcome = OutboxPublishResult.Unavailable("broker down");
+        var due = await dispatcher.DispatchAsync(OutboxReadLane.Due);
+
+        Assert.True(due.PublisherUnavailable);
+        Assert.Empty(await store.GetDeadLettersAsync(10));
+    }
+
     [Fact]
     public async Task Rejected_DeadLettersAtOnce_WhateverAttemptsRemain()
     {
@@ -307,9 +498,9 @@ public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, O
         Assert.True((await dispatcher.DispatchAsync()).PublisherUnavailable);
     }
 
-    private sealed class ManualClock : TimeProvider
+    private sealed class ManualClock(long start = 1) : TimeProvider
     {
-        private long _ticks = 1;
+        private long _ticks = start;
         public override long TimestampFrequency => TimeSpan.TicksPerSecond;
         public override long GetTimestamp() => _ticks;
         public void Advance(TimeSpan by) => _ticks += by.Ticks;

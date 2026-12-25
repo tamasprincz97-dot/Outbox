@@ -29,7 +29,7 @@ namespace Princz.Outbox.Transport.Nats;
 /// that no stream captures, a store that refused the message (10077: a stream or subject limit with DiscardNew), a
 /// duplicate id still being stored (10158: an earlier send of the row is in flight), an ack timeout and a blocked writer
 /// are <see cref="OutboxPublishStatus.Unavailable"/>, which
-/// the dispatcher charges only when another message of the batch was published. Other PubAck errors, an unreadable reply
+/// the dispatcher charges as that status describes. Other PubAck errors, an unreadable reply
 /// and a reply from a responder that is not JetStream are <see cref="OutboxPublishStatus.Failed"/>. So is an error before the
 /// send, when <see cref="NatsOutboxPublisherOptions.SubjectForType"/> or the serializer's content type throws or the subject is
 /// not usable: it belongs to that message, also on a connection that has not connected yet.
@@ -169,7 +169,7 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
                 OutboxPublishResult result;
                 try { result = await sends[settled % window]; }
                 // ponytail: canceled on an open connection, so written (the stream may hold it) or still queued for the client's
-                // writer; NATS.Net does not say which, so a queued one is charged when another message of the batch was published.
+                // writer; NATS.Net does not say which, so a queued one is charged as Unavailable is.
                 // Upgrade if the client ever reports whether the write happened.
                 catch (OperationCanceledException ex) { result = OutboxPublishResult.Unavailable(OutboxErrorText.Describe(ex)); }
                 results.Span[settled++] = result;
@@ -288,7 +288,7 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
             StreamMessageExceedsMaximum => OutboxPublishResult.Rejected(text),
             // 10158: the server is still storing an earlier send of the same id, so the outcome is unknown, as with an ack
             // timeout. 10077: the store refused it (limits with DiscardNew), which a per-subject limit does for one subject
-            // only. The dispatcher charges either only when another message of the batch was published.
+            // only. The dispatcher charges either as Unavailable.
             StreamDuplicateMessageConflict or StreamStoreFailed => OutboxPublishResult.Unavailable(text),
             // Insufficient storage, memory or resources, JetStream unavailable or disabled.
             StorageResourcesExceeded or MemoryResourcesExceeded or InsufficientResources or ClusterNotAvailable or NotEnabled
