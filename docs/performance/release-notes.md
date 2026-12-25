@@ -26,6 +26,17 @@ Changes after 0.2.0.
   A broker outage that the publisher reports as `Unavailable` does spend retries of messages that already wait for a retry.
   With a heartbeat of 10 s on its connection the publisher notices a silent RabbitMQ broker sooner. docs/monitoring.md says
   that `outbox.publisher_outages` also rises for a missing binding, topic or stream while the broker is up.
+- Documented, with tests: a RabbitMQ.Client consumer that processes deliveries in groups of up to 16 with
+  `InboxProcessor.ProcessBatchAsync` and settles failures by rules: after a database outage it nacks the whole group, after
+  another failure it processes the group's deliveries one at a time and rejects only the failing one, so the delivery limit
+  counts only that message. `ConsumerOutageTests` covers a message that always times out, a PostgreSQL restart, the same id
+  twice in one group, a connection closed between a commit and its acknowledgement, and a failure during shutdown. See the guide, "RabbitMQ.Client in groups". The section "Processing deliveries in groups" now states the steady-rate figures for one and for four dispatcher
+  batches, that the measured groups sent one business insert per message, and a group size of up to 16.
+- Documented: how many business transactions to run at the same time. The smallest number that the event rate needs is not
+  enough: at 3,000 events/s and 5 events per transaction, 4 and 8 concurrent savers kept the p99 from request to commit
+  under 100 ms in 1 of 5 runs each, and 16 savers in 4 of 5. See the guide, "How many saves at once".
+- Documented: the README's quick start and option table name `AddPooledDbContextFactory`, which saves about 42 KB of garbage
+  per save for a context that takes only its options and keeps no state between uses.
 - Added (Npgsql writer): `NpgsqlArrayOutboxUnitOfWork.CommitAsync(NpgsqlBatchCommand business, int expectedRows,
   CancellationToken ct)`. It sends one business statement and the outbox insert in one batch, checks the statement's row
   count, and only then sends `COMMIT`: two round trips instead of the default three. A different count throws
