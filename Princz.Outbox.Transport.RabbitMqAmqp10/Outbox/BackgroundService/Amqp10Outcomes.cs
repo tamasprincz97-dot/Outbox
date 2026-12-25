@@ -83,7 +83,8 @@ internal static class Amqp10Outcomes
         if (Refused(outcome))
         {
             linkDead = true;
-            // Alone there is nobody to republish it; Unavailable is charged only when the broker took another message.
+            // Alone there is nobody to republish it; Unavailable is charged only when the broker took another
+            // message of the batch or the message already waits for a retry.
             return alone ? OutboxPublishResult.Unavailable(text) : OutboxPublishResult.Interrupted(text);
         }
         if (code.StartsWith(LinkPrefix, StringComparison.Ordinal))

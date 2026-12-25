@@ -30,7 +30,8 @@ Public types are `OutboxServiceCollectionExtensions`, `OutboxDispatcher`, `Outbo
   the dispatcher, the dispatch state and the pipeline, all as singletons. The application registers `IOutboxStore` and
   `IOutboxPublisher` itself. [OutboxServiceCollectionExtensions.cs:AddOutboxDispatcher]
 - `AddOutboxProcessorBackgroundService(this IServiceCollection)` registers the two hosted workers with the notifier,
-  state, pipeline and validator that they need. It does not register `OutboxDispatcher`, so call `AddOutboxDispatcher`
+  state, pipeline and validator that they need, and the internal `OutboxWorkerMarker`, which tells the PostgreSQL startup
+  check that this host dispatches. It does not register `OutboxDispatcher`, so call `AddOutboxDispatcher`
   too. [OutboxServiceCollectionExtensions.cs:AddOutboxProcessorBackgroundService]
 - `AddOutboxCleanupService(this IServiceCollection)` registers the hosted cleanup service, its marker, a
   `TimeProvider.System` fallback and the options validator. It needs a registered `IOutboxRetention`.

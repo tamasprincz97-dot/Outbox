@@ -65,13 +65,12 @@ app.MapPost("/orders", async (PlaceOrder request, OrdersDbContext db, Cancellati
     return Results.Created($"/orders/{order.Id}", new { order.Id });
 });
 
-// 2. The interceptor's ambient overload: the messages wait in an AsyncLocal until the next SaveChanges on this flow,
-// whichever context it is. Kept for compatibility; prefer the bound overload above, which cannot reach another context.
+// 2. Several orders and their events in one SaveChanges, each event bound to the context as above.
 app.MapPost("/orders/bulk", async (PlaceOrder[] requests, OrdersDbContext db, CancellationToken ct) =>
 {
     var orders = requests.Select(r => r.ToOrder()).ToList();
     db.Orders.AddRange(orders);
-    foreach (var order in orders) OutboxSaveChangesInterceptor.AddPendingMessage(order.Placed());
+    foreach (var order in orders) OutboxSaveChangesInterceptor.AddPendingMessage(db, order.Placed());
     await db.SaveChangesAsync(ct); // every order and every event in one transaction
     return Results.Ok(orders.Select(o => new { o.Id }));
 });

@@ -29,7 +29,7 @@ Which metric shows which limit:
 | Limit | Metric | What it shows |
 |---|---|---|
 | Dispatch falls behind the writers | `outbox.messages_enqueued` against `outbox.messages_published`, `outbox.oldest_pending_age` | A widening gap, an age that keeps growing |
-| Publish to the broker | `outbox.publish_duration`, `outbox.publisher_outages` | Slow batches, an unreachable broker |
+| Publish to the broker | `outbox.publish_duration`, `outbox.publisher_outages` | Slow batches, an unreachable broker or a missing destination |
 | Producer to publish | `outbox.message_age_at_publish` | Time from the id to the saved completion |
 | Small inbox groups (each costs a commit) | `inbox.messages_processed` / count of `inbox.handler_duration` | Mean group size; near 1 means a commit per message |
 | Inbox handler and commit | `inbox.handler_duration` | Time per attempt, also for failed ones |
@@ -156,7 +156,8 @@ ORDER BY failed_permanently_on_utc, id LIMIT 50;
 ### Rows that cannot be sent
 
 Two kinds of row cannot be sent by a process even though the broker works: a row whose type id the process does not
-know (`outbox.unknown_type`), and a row whose destination the transport reports missing, such as a queue with no binding
+know (`outbox.unknown_type`; the RabbitMQ, Kafka and NATS publishers report it only with `WireFormats`, and without it
+send every type id), and a row whose destination the transport reports missing, such as a queue with no binding
 for its routing key, a topic that does not exist or is closed to the client, or a subject no stream captures. The second
 kind is reported only by publishers with more than one destination: RabbitMQ (AMQP 0.9.1 and 1.0) with `RoutingKeyForType`,
 the Confluent and Dekaf Kafka publishers with `TopicForType`, NATS with `SubjectForType`, and each of them with
@@ -242,8 +243,39 @@ WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_re
   AND error = 'Type id 42 has no registered type or route in this process.';
 ```
 
-The retry worker reads due rows every `RetryPollInterval` (one second by default). The `UPDATE` waits for rows a dispatcher holds at that moment; it changes
-only the due time, so it is safe while the workers run.
+The retry worker reads due rows every `RetryPollInterval` (one second by default). The `UPDATE` waits for rows a dispatcher
+holds at that moment; it changes only the due time, so it is safe while the workers run.
+
+If the cause will last, for example because no version will know the type again, set the rows aside as dead letters, so that
+they are no longer read every few minutes. Here for type id 42:
+
+```sql
+-- SingleTable
+UPDATE outbox.outbox_messages
+SET failed_permanently_on_utc = clock_timestamp(), next_retry_at = NULL, error = 'set aside by hand'
+WHERE type_id = 42 AND processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL;
+
+-- Split
+UPDATE outbox.outbox_message_state s
+SET failed_permanently_on_utc = clock_timestamp(), next_retry_at = NULL, error = 'set aside by hand'
+FROM outbox.outbox_message_records r
+WHERE r.id = s.id AND r.type_id = 42 AND s.processed_on_utc IS NULL AND s.failed_permanently_on_utc IS NULL;
+```
+
+The statement waits for a batch that is being published. No index covers `type_id`, so it reads the whole table, retained
+rows included, and takes a while on a large one. It also takes the deferred rows of that type and those that wait for a
+retry. Rows written after it need another run. When the cause is gone, bring the rows back:
+
+```sql
+UPDATE outbox.outbox_messages   -- Split: outbox.outbox_message_state
+SET failed_permanently_on_utc = NULL, error = NULL, retry_count = 0
+WHERE failed_permanently_on_utc IS NOT NULL AND processed_on_utc IS NULL AND error = 'set aside by hand';
+```
+
+The error text keeps them apart from messages that failed by themselves. `ReplayAsync` does the same for one id. Bring them
+back before `FailedRetentionDuration` (30 days by default) ends, because cleanup deletes dead letters after that. They go
+out later than newer messages, and until then `outbox.dead_letters` counts them. `OutboxLayoutContractTests` runs a copy
+of these statements in both layouts; change both together.
 
 ## 4. Per-statement cost with pg_stat_statements
 
