@@ -476,7 +476,8 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
                     continue;
                 }
                 var outcome = Amqp10Outcomes.Classify(result.Outcome, alone, IsOpen(link, sender), OnlyTarget,
-                    _queueFullRetryDelay, out var linkDead, destination, sender.Connection.State == State.Open, abandonedBeside);
+                    _queueFullRetryDelay, out var linkDead, destination, sender.Connection.State == State.Open, abandonedBeside,
+                    manyDestinations: !OnlyTarget);
                 // Every message that was in flight on the dead link gets here; the first one drops the link, and the next send
                 // opens another.
                 if (linkDead) Drop(link, sender);
@@ -641,8 +642,11 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
         return false;
     }
 
-    /// <summary>Whether every plain message goes to one target.</summary>
-    private bool OnlyTarget => _routingKeyForType is null;
+    /// <summary>
+    /// Whether every message goes to one target: no routing key per type and no wire formats. Otherwise a target that is gone
+    /// leaves the others, so it is a missing destination and not an outage.
+    /// </summary>
+    private bool OnlyTarget => _routingKeyForType is null && _wires is null;
 
     /// <summary>
     /// Whether the sender's own connection and the sender report open. A sender this publisher dropped as dead counts as

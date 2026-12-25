@@ -30,7 +30,7 @@ public sealed class OutboxOptions
     /// Raising it speeds batches, but when a broker stalls after the batch had a confirmed publish, the batch charges a retry to
     /// each of its messages still in flight. A fresh batch with nothing confirmed counts as an outage and spends no retries; a
     /// batch of the retry lane is charged for its <c>Unavailable</c> messages even then, unless this process's fresh lane is
-    /// in an outage. An <c>Outage</c> is always free.
+    /// in an outage or the row was only ever deferred. An <c>Outage</c> is always free.
     /// A closed channel republishes what was in flight on it.
     /// </summary>
     public int PublishParallelism { get; set; } = 16;
@@ -68,8 +68,8 @@ public sealed class OutboxOptions
     /// instances × ConcurrentBatches × PublishParallelism, and nothing caps that total.
     /// A broker stall is classified per batch: a fresh batch with nothing confirmed spends no retries, and a batch that had a
     /// confirmed publish charges a retry to its own messages still in flight. A batch of the retry lane charges its
-    /// <c>Unavailable</c> messages either way, unless this process's fresh lane is in an outage; an <c>Outage</c> spends no
-    /// retry anywhere.
+    /// <c>Unavailable</c> messages either way, unless this process's fresh lane is in an outage or the row was only ever
+    /// deferred; an <c>Outage</c> spends no retry anywhere.
     /// An interrupted message is republished through <see cref="IOutboxPublisher.PublishAloneAsync"/>;
     /// <c>RabbitMqOutboxPublisher</c> (Princz.Outbox.Transport.RabbitMq) holds back every other send, from all batches, while it runs.
     /// </summary>
@@ -122,7 +122,8 @@ public sealed class OutboxOptions
     /// retries. A batch with a successful publish charges a retry to each message still in flight when the limit passes, since
     /// such a message counts as <c>Unavailable</c>. A batch of the retry lane does too, unless a fresh batch of this process
     /// met an outage within the last 30 seconds plus this limit, no batch that started to publish after that fresh batch has
-    /// published, and no fresh batch has been charged through <see cref="ChargeUnavailableAfter"/> since.
+    /// published, and no fresh batch has been charged through <see cref="ChargeUnavailableAfter"/> since, or unless the row
+    /// was only ever deferred.
     /// The open transaction holds back vacuum database-wide for this long during a broker stall, so keep it short on busy databases.
     /// </summary>
     public TimeSpan PublishBatchTimeout { get; set; } = TimeSpan.FromSeconds(30);

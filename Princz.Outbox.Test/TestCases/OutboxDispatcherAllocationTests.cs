@@ -144,7 +144,8 @@ public sealed class OutboxDispatcherAllocationTests(ITestOutputHelper output)
 
     /// <summary>
     /// Outcomes that recur on every read allocate nothing per message once warm: a failure the publisher gave no text gets a
-    /// fixed one (the formatted text was built twice per message), and an unknown type's counter tag is boxed once per type id.
+    /// fixed one (the formatted text was built twice per message), and an unknown type's counter tag and deferral text are
+    /// made once per type id.
     /// </summary>
     // The absolute bound holds for optimized code only; Debug builds allocate more in the async state machines.
 #if DEBUG
@@ -180,8 +181,8 @@ public sealed class OutboxDispatcherAllocationTests(ITestOutputHelper output)
             var measured = (GC.GetAllocatedBytesForCurrentThread() - before) / 200.0;
 
             Assert.Equal(200, acknowledged);
-            // Every outcome but an unknown type is charged.
-            Assert.Equal(status == OutboxPublishStatus.UnknownType ? 0 : 200 * 99, retried);
+            // Every outcome is charged, but an unknown type's rows fill most of a full read and are deferred: both count as retried.
+            Assert.Equal(200 * 99, retried);
             return measured;
         }, Limit);
 

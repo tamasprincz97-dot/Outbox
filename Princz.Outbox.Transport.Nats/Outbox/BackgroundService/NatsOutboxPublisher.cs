@@ -307,7 +307,10 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
         if (ex is NatsNoRespondersException)
         {
             var text = OutboxErrorText.Describe("No JetStream stream captures the subject. ", ex);
-            return destination?.Missing(text) ?? OutboxPublishResult.Unavailable(text);
+            // With one subject no message can be sent: an outage, unless the dispatcher finds the broker reachable. With a
+            // subject per type or wire formats, other subjects may have a stream: this message's destination is missing.
+            return destination?.Missing(text) ?? (_subjectForType is null && _wires is null
+                ? OutboxPublishResult.Unavailable(text) : OutboxPublishResult.MissingDestination(text));
         }
         return ex switch
         {

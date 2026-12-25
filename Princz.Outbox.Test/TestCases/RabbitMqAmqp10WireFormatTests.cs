@@ -112,6 +112,37 @@ public sealed class RabbitMqAmqp10WireFormatTests(RabbitMqPublisherFixture fixtu
         Assert.Equal(Retry, results[3].RetryAfter);
     }
 
+    /// <summary>
+    /// With wire formats the publisher's own queue is not its only target: while that queue is missing, formatted messages
+    /// still go to theirs, so a plain message finds its destination missing instead of reporting an outage.
+    /// </summary>
+    [Fact]
+    public async Task MissingOwnQueue_WithWireFormats_IsAMissingDestination_AndFormattedMessagesStillPublish()
+    {
+        await using var broker = await OpenAsync();
+        var own = await broker.DeclareQueueAsync();
+        var formatQueue = await broker.DeclareQueueAsync();
+        var formats = new OutboxWireFormats().Wolverine<AmqpNativeOrder>(w => w.SendToQueue(formatQueue));
+        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(broker.Settings, new()
+        {
+            RoutingKey = own, WireFormats = formats,
+        });
+        Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(Message(PlainType))).Status);
+
+        await broker.Channel.QueueDeleteAsync(own);
+        // The first sends after the delete may meet the old link, which the client refuses; the link is then opened again.
+        var plain = await publisher.PublishAsync(Message(PlainType));
+        for (var i = 0; i < 10 && !plain.DestinationMissing; i++)
+        {
+            await Task.Delay(50);
+            plain = await publisher.PublishAsync(Message(PlainType));
+        }
+
+        Assert.Equal(OutboxPublishStatus.Unavailable, plain.Status);
+        Assert.True(plain.DestinationMissing, plain.Status + ": " + plain.Error);
+        Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(Message(NativeType))).Status);
+    }
+
     [Fact]
     public async Task UnboundFormatExchange_IsFailed_WhileTheConnectionIsOpen()
     {

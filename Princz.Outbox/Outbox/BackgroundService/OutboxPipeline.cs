@@ -126,8 +126,9 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
     /// A partial batch means no other row of its lane was eligible and unlocked, so another read would come back empty. New
     /// commits signal the notifier. Released rows still need another pass; retried rows leave for the due lane, which the
     /// retry worker polls. It looks only at rows: the drain stops on an outage itself. A full batch counts only if it made
-    /// progress: one that published, failed and released nothing held only rows of unknown types, which the next read would
-    /// return again, so the drain waits for the next signal or poll and leaves them to a process that knows them.
+    /// progress (published, failed or deferred a row): otherwise the next read would return the same rows, such as a full
+    /// read of unknown types released at its first read, so the drain waits for the next signal or poll and leaves them to a
+    /// process that knows them meanwhile.
     /// </summary>
     internal static bool MayHaveMore(in OutboxDispatchResult result, int batchSize) =>
         result.Released > 0 || (result.Acquired >= batchSize && result.Acknowledged + result.Retried > 0);
@@ -447,8 +448,8 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
         public void Dispose() => _grace?.Dispose();
 
         // A full read, before its publish: a hung publish must not keep the other slots empty while rows are left. Not after
-        // full batches that made no progress (rows of types this process cannot publish): fanning out on those would read
-        // them again and again, which MayHaveMore exists to prevent.
+        // full batches that made no progress (rows released without an attempt, which stay readable): fanning out on those
+        // would read them again and again, which MayHaveMore exists to prevent.
         void IOutboxFullReadObserver.OnFullRead()
         {
             // One lock for the check and the request: between two, the batch that makes no progress could end its lane, and

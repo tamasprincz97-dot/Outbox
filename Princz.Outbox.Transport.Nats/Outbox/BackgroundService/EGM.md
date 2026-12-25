@@ -101,6 +101,8 @@ Outcomes:
   [NatsOutboxPublisher.cs:NatsTimeoutException]
 - A subject that no stream captures is `Unavailable`. When a wire format named the subject, it is `Failed` with the
   format's `RetryMissingDestinationAfter` delay. [NatsWireFormat.cs:Missing]
+- With `SubjectForType` or `WireFormats` set, a subject that no stream captures and that no format named is
+  `Unavailable` with `DestinationMissing`, so the dispatcher can defer those rows. [NatsOutboxPublisher.cs:Classify]
 - The publisher never reports `Interrupted`, because an error belongs to its own message. It therefore keeps the default
   `PublishAloneAsync`; a change that adds `Interrupted` must override that method.
   [NatsOutboxPublisher.cs:PublishAloneAsync]

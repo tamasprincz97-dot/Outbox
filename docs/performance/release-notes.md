@@ -17,8 +17,8 @@ Changes after 0.2.0.
   stranded are sent once a host dispatches that outbox. A context without an `IDbContextFactory<T>` is not checked. The check
   builds the `IOutboxUnitOfWorkProvider` at startup, not at its first use.
   Tests: `OutboxDispatchTargetCheckTests`. See docs/guide.md, "Durable processing".
-- Documented: statements that set aside rows which cannot be sent (an unknown type id, a missing binding), so that the rows
-  behind them go out, and that bring them back. `OutboxLayoutContractTests` runs them in both layouts. See
+- Documented: statements that set aside rows which cannot be sent (an unknown type id, a missing binding), and that bring
+  them back. `OutboxLayoutContractTests` runs them in both layouts. See
   docs/monitoring.md, "Rows that cannot be sent".
 - Corrected in docs/guide.md: for about 3,000 messages per second with one message per transaction, a RabbitMQ.Client
   consumer should start with 16 concurrent callbacks and a prefetch count of 32, not 8 and 16, because eight workers fell
@@ -47,7 +47,8 @@ Changes after 0.2.0.
   1 ms added per round trip, and allocated about 2 KB more. Tests: `NpgsqlBusinessCommandCommitTests`. See
   docs/guide.md, "One business statement: send it with the insert".
 - Changed (dispatch during a broker outage): a retry-lane batch spends no attempt on `Unavailable` while the fresh lane
-  of the same process is in an outage: a fresh batch released a message as an outage within the last
+  of the same process is in an outage: a fresh batch released a message as `Unavailable` (not for a missing destination)
+  or `Outage` within the last
   `PublishBatchTimeout` + 30 s, no batch that started to publish after that fresh batch has published, and no fresh batch
   has been charged through `ChargeUnavailableAfter` since. A batch that started earlier does not count, because its
   success can be older than the outage. Before, each retry-lane batch was charged, so during a long outage that the
@@ -87,6 +88,48 @@ Changes after 0.2.0.
   as well, so a message dead-lettered by one now logs two lines. The warning carries the publisher's `Outage` or
   `Unavailable` text, which was not logged before, so a custom publisher must keep secrets and values that change per
   message or batch out of it. Tests: `OutboxDispatcherDetailTests`.
+- Fixed (dispatcher): a time limit that passed at the very moment its phase ended could cancel the next phase of the same
+  batch. After `PublishBatchTimeout` that phase is the save, so a published batch was rolled back and sent again; after
+  `BatchReadTimeout` it is the publishing. No event was lost, and it needs the limit to pass within nanoseconds of the end of
+  the phase. Test: `OutboxPhaseDeadlineTests`.
+- Fixed (dispatcher): rows this process cannot send no longer stop the rows behind them for good. A full fresh read of
+  rows of an unknown type id was released unchanged and read again, so it stopped the drain for every type until another
+  version took them; with `RoutingKeyForType`, `TopicForType`, `SubjectForType` or wire formats, a full read of rows whose
+  destination was missing did the same. When such rows fill at least half of a full fresh read, and always on the retry
+  lane while they were never charged, they are now deferred: `next_retry_at` is set to their age, at least one and at
+  most fifteen minutes ahead, `error` names the cause, and `retry_count` stays as it was. Rows of an unknown type are
+  usually deferred when the same process reads them a second time, so that during a rolling deploy another version can
+  take them first. Fewer of them in a fresh read are released. Rows of an unknown type are never charged; a missing
+  destination is charged beside a published message, after `ChargeUnavailableAfter`, and on the retry lane once it was
+  charged before, so it can be dead-lettered while the destination is still missing. A due row that was only ever
+  deferred and meets a plain `Unavailable` is deferred again, not charged; during an outage of the fresh lane it is
+  released. The worker's outage pause no longer grows over
+  drains that published, charged or deferred rows. The RabbitMQ 0.9.1 return text names the exchange and routing key, so the
+  warning that names an outage's reason is logged again when another destination is the first one missing,
+  and the AMQP 1.0 publisher treats its own deleted target as a missing destination also when only wire formats are set.
+  The stored text for an unknown type is `Type id N has no registered type or route in this process.`, because Wolverine
+  reports a type without a route this way too. New: `OutboxPublishResult.DestinationMissing` and
+  `OutboxPublishResult.MissingDestination(error)`, set by the RabbitMQ (0.9.1 and 1.0), Confluent Kafka, Dekaf and NATS
+  publishers only when they have more than one destination; the counter `outbox.messages_deferred`, whose rows are not in
+  `outbox.messages_retried`; and `OutboxDispatchResult.Retried`, which now includes deferred rows. A missing destination
+  that was reported as plain `Unavailable` before is reported with `DestinationMissing` now, so it is still charged
+  beside a published message. Limits: a deferred row waits up to fifteen minutes after its cause is gone and is not in
+  `outbox.oldest_pending_age` meanwhile; each fresh batch that defers missing destinations still counts as an outage in
+  `outbox.publisher_outages` and is followed by a one-second pause, but it does not spare the retry lane, so with several
+  destinations an outage that the transport reports as a missing destination spends the retries of due rows; in a rolling deploy, a row of a new type that an old process reads a second time is
+  late by at least a minute, and each time an old process takes it again when due by as long again as it has waited, at
+  most fifteen minutes; Dekaf does not detect a missing topic behind a metadata timeout or a produce error without a
+  code; the MassTransit and Wolverine publishers report no missing destination, and with no binding or subscriber their
+  publish succeeds and the row is completed. No SQL, schema or option changed. Tests:
+  `OutboxDispatcherContractTests`, `OutboxDispatcherDetailTests`, `OutboxDrainAndMetricsTests`,
+  `OutboxStoreContractTests` and the publisher tests of each transport. See docs/monitoring.md, "Rows that cannot be
+  sent".
+- Breaking (custom stores): the dispatcher saves a deferral as an `OutboxRetry` whose `RetryCount` is the row's count
+  minus one, -1 for a row never charged, so that the stored `count + 1` keeps the count. `IOutboxReadBatch.SaveAsync`
+  and `SaveAndReadNextAsync` must accept -1; the Npgsql store now refuses only values below -1. A store that refuses -1
+  throws from the save, the batch rolls back, and the messages it published are sent again with every read of the same
+  rows. A store that increments its own column instead of storing the given count + 1 must change too: it would charge
+  every deferral.
 
 # 0.2.0
 

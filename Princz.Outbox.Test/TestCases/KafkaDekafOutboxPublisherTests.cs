@@ -631,6 +631,37 @@ public sealed class KafkaDekafHandOverTests(KafkaPublisherFixture fixture)
         Assert.Equal(0, publisher.InFlight);
     }
 
+    /// <summary>
+    /// The broker's answer that a topic is unknown reaches the result as a missing destination on every path when TopicForType
+    /// is set, and as a plain Unavailable with one topic.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnknownTopicAnswer_IsAMissingDestination_OnEveryPath_OnlyWithSeveralTopics(bool topicForType)
+    {
+        var topic = await fixture.CreateTopicAsync();
+        static KafkaException Unknown() => new(ErrorCode.UnknownTopicOrPartition, "unknown topic");
+        await using var publisher = fixture.Publisher(topic,
+            options => { if (topicForType) options.TopicForType = static _ => null; },
+            fire: (_, _, _, _, _, report) =>
+            {
+                report(default, Unknown());
+                return ValueTask.CompletedTask;
+            },
+            produce: (_, _, _, _, _, _) => throw Unknown());
+
+        var single = await publisher.PublishAsync(Message());
+        var batch = KafkaPublisherFixture.Unset(2);
+        await publisher.PublishBatchAsync([Message(), Message()], batch, 4);
+
+        Assert.All(batch.Append(single), result =>
+        {
+            AssertStatus(OutboxPublishStatus.Unavailable, result);
+            Assert.Equal(topicForType, result.DestinationMissing);
+        });
+    }
+
     /// <summary>A second report for one record is against the client's contract; it must not count the record out twice.</summary>
     [Fact]
     public async Task ASecondReportForOneRecord_IsIgnored()
@@ -938,6 +969,33 @@ public sealed class KafkaDekafHandOverTests(KafkaPublisherFixture fixture)
             Assert.True(shared == whenShared.Status, $"{error?.GetType().Name} {(error as KafkaException)?.ErrorCode}: expected {shared}, got {whenShared.Status}");
             Assert.True(alone == whenAlone.Status, $"{error?.GetType().Name} {(error as KafkaException)?.ErrorCode} alone: expected {alone}, got {whenAlone.Status}");
             if (error is not null) Assert.Contains(error.Message, whenShared.Error);
+        }
+    }
+
+    /// <summary>
+    /// The broker's answer that a topic is missing or closed says that the destination is missing when the publisher has more
+    /// than one. A metadata timeout and a produce error without a code do not: brokers that are down look the same.
+    /// </summary>
+    [Fact]
+    public void Classify_ABrokersAnswerThatATopicIsMissing_IsAMissingDestination_OnlyWithSeveralTopics()
+    {
+        static KafkaTimeoutException Metadata() => new(TimeoutKind.Metadata, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1), "metadata");
+        (Exception Error, bool Missing)[] cases =
+        [
+            (new KafkaException(ErrorCode.UnknownTopicOrPartition, "x"), true),
+            (new KafkaException(ErrorCode.InvalidTopicException, "x"), true),
+            (new AuthorizationException(ErrorCode.TopicAuthorizationFailed, "x"), true),
+            (Metadata(), false),
+            (new ProduceException("Topic 'x' not found or has no partitions"), false),
+            (new KafkaException(ErrorCode.RequestTimedOut, "x"), false),
+        ];
+
+        foreach (var (error, missing) in cases)
+        {
+            var several = KafkaDekafOutboxPublisher.Classify(error, isolated: false, manyDestinations: true);
+            Assert.Equal(OutboxPublishStatus.Unavailable, several.Status);
+            Assert.True(missing == several.DestinationMissing, $"{error.GetType().Name} {(error as KafkaException)?.ErrorCode}: expected {missing}");
+            Assert.False(KafkaDekafOutboxPublisher.Classify(error, isolated: false).DestinationMissing);
         }
     }
 
