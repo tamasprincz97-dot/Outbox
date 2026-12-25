@@ -201,9 +201,11 @@ public sealed class OutboxDispatcher(
             // Rows this process cannot send (unknown types, and missing destinations not charged) that stay first in the
             // fresh lane would be read again and again, and a full batch of them would stop every row behind it. So they are
             // deferred when they fill at least half of a full read; with fewer, the other rows still get most of each batch,
-            // and in a partial read nothing waits behind them. Rows of unknown types are deferred only when this process reads
-            // them again: during a rolling deploy another version takes released rows at once, while a deferral delays them by
-            // a minute or more.
+            // and in a partial read nothing waits behind them. Both kinds count together towards the half. Rows of unknown
+            // types are released first: during a rolling deploy another version takes released rows at once, while a deferral
+            // delays them by a minute or more. A full read defers them when it brings back such a row (an id at or below the
+            // newest one that such a full read of this dispatcher released, which a late commit can also have) or a missing
+            // destination, and then defers all its rows of unknown types, also those it sees for the first time.
             var deferFresh = false;
             var noteReleasedUnknown = false;
             if (lane == OutboxReadLane.Fresh && count >= _options.BatchSize)

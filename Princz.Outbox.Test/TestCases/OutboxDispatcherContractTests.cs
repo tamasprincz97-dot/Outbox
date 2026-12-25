@@ -377,6 +377,88 @@ public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, O
     }
 
     /// <summary>
+    /// A full read that brings back one row of an unknown type this process released before defers all its rows of unknown
+    /// types, also those it reads for the first time.
+    /// </summary>
+    [Fact]
+    public async Task FullReadWithOneReleasedUnknownType_DefersEveryUnknownTypeInIt()
+    {
+        await SeedAsync(10);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        var old = Dispatcher(store, new DelegatePublisher(static _ => OutboxPublishResult.UnknownType));
+        var current = Dispatcher(store, new DelegatePublisher(static m =>
+            m.Content.Span[0] < 9 ? OutboxPublishResult.Published : OutboxPublishResult.UnknownType));
+
+        Assert.Equal(0, (await old.DispatchAsync()).Retried);
+        Assert.Equal(9, (await current.DispatchAsync()).Acknowledged);
+        await SeedAsync(9, truncate: false, fromSecond: 10);
+        Assert.Equal(10, (await old.DispatchAsync()).Retried);
+
+        await using var db = TestDbContextFactory.CreateDbContext();
+        var waiting = await db.OutboxMessages.Where(m => m.ProcessedOnUtc == null).ToListAsync();
+        Assert.Equal(10, waiting.Count);
+        Assert.All(waiting, m =>
+        {
+            Assert.Equal(0, m.RetryCount);
+            Assert.Equal(StoredError(UnknownTypeKind), m.Error);
+            Assert.NotNull(m.NextRetryAt);
+        });
+    }
+
+    /// <summary>
+    /// Rows are compared with the newest one this process released by id, so a row committed late with a lower id counts as
+    /// read before, although this process never saw it, and its full read is deferred.
+    /// </summary>
+    [Fact]
+    public async Task FullReadWithALateRowBelowTheNewestReleased_IsDeferred()
+    {
+        await SeedAsync(10, fromSecond: 10);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        var old = Dispatcher(store, new DelegatePublisher(static _ => OutboxPublishResult.UnknownType));
+        var current = Dispatcher(store, new DelegatePublisher(static _ => OutboxPublishResult.Published));
+
+        Assert.Equal(0, (await old.DispatchAsync()).Retried);
+        Assert.Equal(10, (await current.DispatchAsync()).Acknowledged);
+        await SeedAsync(1, truncate: false, fromSecond: 5);
+        await SeedAsync(9, truncate: false, fromSecond: 20);
+        Assert.Equal(10, (await old.DispatchAsync()).Retried);
+
+        await using var db = TestDbContextFactory.CreateDbContext();
+        var waiting = await db.OutboxMessages.Where(m => m.ProcessedOnUtc == null).ToListAsync();
+        Assert.Equal(10, waiting.Count);
+        Assert.All(waiting, m =>
+        {
+            Assert.Equal(0, m.RetryCount);
+            Assert.NotNull(m.NextRetryAt);
+        });
+    }
+
+    /// <summary>A due row of an unknown type that was charged before is deferred, not charged again, and keeps its count.</summary>
+    [Fact]
+    public async Task DueLane_UnknownTypeOfARowThatFailedBefore_IsDeferredAndKeepsItsCount()
+    {
+        await SeedAsync(1);
+        await using (var db = TestDbContextFactory.CreateDbContext())
+            await db.Database.ExecuteSqlRawAsync($"UPDATE {Tables.State} SET retry_count = 2, next_retry_at = now() - interval '1 minute'");
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+
+        var result = await Dispatcher(store, new DelegatePublisher(static _ => OutboxPublishResult.UnknownType))
+            .DispatchAsync(OutboxReadLane.Due);
+
+        Assert.Equal(1, result.Retried);
+        Assert.Empty(await store.GetDeadLettersAsync(10));
+        await using var verify = TestDbContextFactory.CreateDbContext();
+        var row = await verify.OutboxMessages.SingleAsync();
+        Assert.Equal(2, row.RetryCount);
+        Assert.Null(row.FailedPermanentlyOnUtc);
+        Assert.Equal(StoredError(UnknownTypeKind), row.Error);
+        Assert.True(row.NextRetryAt > DateTime.UtcNow);
+    }
+
+    /// <summary>
     /// A row that was only ever deferred and then meets a plain Unavailable in the due lane, such as a publish timeout, is
     /// deferred again. Otherwise it would count as a row that failed, and every later missing destination would be charged
     /// until it is dead-lettered while the destination is still missing.

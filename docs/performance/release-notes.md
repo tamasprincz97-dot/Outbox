@@ -78,8 +78,8 @@ Changes after 0.2.0.
   destination was missing did the same. When such rows fill at least half of a full fresh read, and always on the retry
   lane while they were never charged, they are now deferred: `next_retry_at` is set to their age, at least one and at
   most fifteen minutes ahead, `error` names the cause, and `retry_count` stays as it was. Rows of an unknown type are
-  deferred only when the same process reads them a second time, so that during a rolling deploy another version can take
-  them first. Fewer of them in a fresh read are released. Rows of an unknown type are never charged; a missing
+  usually deferred when the same process reads them a second time, so that during a rolling deploy another version can
+  take them first. Fewer of them in a fresh read are released. Rows of an unknown type are never charged; a missing
   destination is charged beside a published message, after `ChargeUnavailableAfter`, and on the retry lane once it was
   charged before, so it can be dead-lettered while the destination is still missing. A due row that was only ever
   deferred and meets a plain `Unavailable` is deferred again, not charged. The worker's outage pause no longer grows over
@@ -105,7 +105,8 @@ Changes after 0.2.0.
   minus one, -1 for a row never charged, so that the stored `count + 1` keeps the count. `IOutboxReadBatch.SaveAsync`
   and `SaveAndReadNextAsync` must accept -1; the Npgsql store now refuses only values below -1. A store that refuses -1
   throws from the save, the batch rolls back, and the messages it published are sent again with every read of the same
-  rows.
+  rows. A store that increments its own column instead of storing the given count + 1 must change too: it would charge
+  every deferral.
 
 # 0.2.0
 

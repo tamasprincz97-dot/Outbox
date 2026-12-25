@@ -6,7 +6,7 @@ Everything here is optional. The library never calls an extension, and the queri
 
 - `outbox.oldest_pending_age` (seconds): age of the oldest message that could be dispatched now, meaning fresh rows plus retries already due. Rows still waiting for a retry delay do not count. The gauge computes age from the last observed row timestamp, so it can keep growing through a database refresh failure. A successful refresh of an empty backlog reports zero.
 - `outbox.unknown_type` (counter): rows this process could not publish because it does not know their type id. They are released or deferred without spending a retry and stay pending for a process (for example a newer version) that knows the type. See [Rows that cannot be sent](#rows-that-cannot-be-sent).
-- `outbox.messages_deferred` (counter, tagged `outbox.type_id`): rows put off for one to fifteen minutes without spending a retry, because this process cannot send them now (an unknown type id, or a destination the transport reports missing). Counted after the save. A steady rate means such rows are waiting; see [Rows that cannot be sent](#rows-that-cannot-be-sent).
+- `outbox.messages_deferred` (counter, tagged `outbox.type_id`): rows put off for one to fifteen minutes without spending a retry, because this process cannot send them now (an unknown type id, or a destination the transport reports missing). A retry-lane row without a spent attempt whose send was `Unavailable` (a publish timeout, say) is deferred and counted here too. Counted after the save. A steady rate means such rows are waiting; see [Rows that cannot be sent](#rows-that-cannot-be-sent).
 - `outbox.dead_letters` (gauge): dead-lettered rows still stored, refreshed by the same query as the oldest-pending age (an index-only count over the dead-letter index). No sample is emitted before the worker has a count, after a failed refresh, or when the store does not count dead letters. Alert separately on absent samples if your deployment expects this count.
 - `outbox.messages_enqueued` and `outbox.messages_published` (counters): inflow and outflow. A gap that keeps widening means dispatch is falling behind.
 - `outbox.messages_retried` (counter, tagged `outbox.type_id`): messages scheduled for another attempt after a failed publish. A failure that dead-letters its message is not counted here, only in `outbox.messages_failed_permanently` (counter, tagged `outbox.type_id`), and a deferred row only in `outbox.messages_deferred`. A steady rate means some messages keep failing; they end in `outbox.dead_letters` when their attempts run out. The tag is the row's type id, as on `outbox.unknown_type`, so each type id is its own series: sum over the tag for the total. A series appears with the first failure of its type id in a process and starts at that count; there is no series at zero before it, so a missing series means no such failure in this process yet. A custom store whose save reports another number of failures than the dispatcher gave it counts its retries in `outbox.messages_retried` without the tag.
@@ -200,12 +200,15 @@ The rule, in one place:
   deferred row is charged for a `Failed` or `Rejected` result like any other.
 
 Rows that are not charged are released, and read again with a later batch, or deferred. They are deferred when they fill
-at least half of a full read, and always on the retry lane. Rows of an unknown type are deferred only when this process
-reads them a second time: at their first full read they are released, so that another version that knows the type can
-take them at once. Deferral sets `next_retry_at` to the row's age (now minus the time in its id), at least one and at
-most fifteen minutes ahead; `error` names the cause, and `retry_count` does not change. The rows behind them are then
-published. When a deferred row is due, it is tried again: a row of a type this process now knows, or whose destination
-now exists, is published; otherwise it is deferred again.
+at least half of a full read, and always on the retry lane. A full read is one that returns `BatchSize` rows, and rows of
+unknown types and missing destinations count together towards the half. Rows of an unknown type are released first, so
+that another version that knows the type can take them. A full read defers them when it brings back such a row (an id
+at or below the newest one that a full read of this process released, which a late commit can also have), or when a missing
+destination is among them. It then defers all its rows of unknown types, also those it sees for the first time.
+Deferral sets `next_retry_at` to the row's age (now minus the time in its id), at least one and at most fifteen minutes
+ahead; `error` names the cause, and `retry_count` does not change. The rows behind them are then published. When a
+deferred row is due, it is tried again: a row of a type this process now knows, or whose destination now exists, is
+published; otherwise it is deferred again.
 
 Limits:
 
@@ -217,9 +220,13 @@ Limits:
 - Fewer than half of a full read are released, not deferred, and come back with each batch: up to just under half of
   every fresh batch can be taken by such rows. The `outbox.unknown_type` counter then rises while
   `outbox.messages_deferred` does not rise (it has no series until a row is deferred), and the query below, which shows only deferred rows, finds nothing.
-- Rows of an unknown type at the head of the fresh lane are deferred only at their second full read. In between, the
-  drain waits for the next commit signal or `PollInterval` (five seconds by default), so a long run of such rows clears
-  one batch per wait.
+- Rows of an unknown type at the head of the fresh lane are usually deferred at their second full read. With
+  `ConcurrentBatches` 1 (the default), when the first read published nothing else, the drain waits in between for the
+  next commit signal or `PollInterval` (five seconds by default), so a long run of such rows clears one batch per wait:
+  10,000 rows take about eight minutes in a process that commits no events itself. When it published something, it reads
+  again at once, so another version has only a moment to take them. With more lanes, another lane can read the released
+  rows again at once, so they can be deferred within the same drain, and another version then has only a moment to take
+  them too.
 - Each fresh batch that defers missing destinations ends the drain as an outage, and the worker pauses for a second
   before it reads on. At most `ConcurrentBatches` × `BatchSize` such rows are deferred per pause, so 10,000 of them at the
   head of the lane hold back the rows behind them for about 100 seconds with the defaults.
