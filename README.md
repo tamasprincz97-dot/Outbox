@@ -536,7 +536,7 @@ A producer's save normally takes two round trips: the insert, then `COMMIT`. Wit
 
 One workstation, OS not recorded, localhost, so one saved round trip is about 0.28 ms; the gain grows with the distance to the database. 4 KB and a remote database are not measured.
 
-The ambiguous outcome window begins when the insert and commit are sent together. In `OneTrip_ConnectionLostDuringBlockedInsert_CallerFailsButTheRowCommits`, the proxy cuts the connection while the insert waits for a table lock. `CommitAsync` throws and the row commits after the lock is released. Retrying the whole operation can duplicate a business write and an event if each attempt uses a new event ID. [Retrying with the Npgsql writer](docs/guide.md#retrying-with-the-npgsql-writer) gives a tested loop: a unique business key inserted with `ON CONFLICT DO NOTHING`, or the transaction status, asked again while it is still in progress. The Copy writer is rejected at start-up, and the EF Core writer ignores the option. Business SQL must run on `INpgsqlOutboxUnitOfWork.Connection` and `.Transaction` before `CommitAsync`.
+The ambiguous outcome window begins when the insert and commit are sent together. In `OneTrip_ConnectionLostDuringBlockedInsert_CallerFailsButTheRowCommits`, the proxy cuts the connection while the insert waits for a table lock. `CommitAsync` throws and the row commits after the lock is released. Retrying the whole operation can duplicate a business write and an event if each attempt uses a new event ID. [Retrying with the Npgsql writer](docs/guide.md#retrying-with-the-npgsql-writer) gives a tested loop: a unique business key inserted with `ON CONFLICT DO NOTHING`, or the transaction status, asked again while it is still in progress. The Copy writer is rejected at start-up, and the EF Core writer ignores the option. With the option, business SQL must run on `INpgsqlOutboxUnitOfWork.Connection` and `.Transaction` before `CommitAsync(ct)`.
 
 It is not the default because it changes what a lost connection means for every caller's retries, and it would make the Copy writer fail at start-up with default options.
 
@@ -544,6 +544,8 @@ It is not the default because it changes what a lost connection means for every 
 builder.Services.AddNpgsqlOutboxServices(dataSource, writerMode: OutboxWriterMode.Array); // or Batch, not Copy
 builder.Services.Configure<OutboxOptions>(o => o.CommitWithInsert = true);
 ```
+
+A producer with one business statement can instead pass it to `NpgsqlArrayOutboxUnitOfWork.CommitAsync(command, expectedRows, ct)`, which sends it with the insert, checks its row count and then sends `COMMIT` on its own. Counting the business statement, that is two round trips where the default takes three (`BEGIN` with the statement, the insert, `COMMIT`) and the option takes two, and it does not change what a lost connection means. The median commit was about 0.2 ms faster over loopback and 1.5 ms faster with 1 ms added per round trip, on a shared host ([results](docs/performance/npgsql-business-command-2026-12-25.md)). See [One business statement: send it with the insert](docs/guide.md#one-business-statement-send-it-with-the-insert).
 
 #### EF Core: UseCommitWithInsert
 

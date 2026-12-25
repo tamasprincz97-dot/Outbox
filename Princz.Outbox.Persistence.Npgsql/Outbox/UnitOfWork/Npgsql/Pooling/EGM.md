@@ -26,6 +26,9 @@ Both types are internal. This directory declares no public type.
 - `Bind(connection, transaction, content, end)` on the Array buffer slices the payloads, selects the insert shape and
   returns the attached `NpgsqlCommand`. With `end: true` the command also carries `COMMIT`.
   [NpgsqlArrayWriteBuffer.cs:Bind]
+- `BindBatchCommand(content)` on the Array buffer slices the payloads like `Bind` and returns a new positional insert as an
+  `NpgsqlBatchCommand`, for the unit's commit that runs a business command in the same batch.
+  [NpgsqlArrayWriteBuffer.cs:BindBatchCommand]
 - `NpgsqlBatchWriteBuffer(OutboxLayoutSql sql)` holds the Batch writer's reusable `NpgsqlBatch`. `NpgsqlOutboxUnitOfWork`
   rents one only for the duration of a commit. [NpgsqlBatchWriteBuffer.cs:NpgsqlBatchWriteBuffer]
 - `Bind(connection, transaction, rows, content, end)` on the Batch buffer fills one insert per `OutboxContentMetadata`
@@ -46,7 +49,7 @@ Both types are internal. This directory declares no public type.
 - With `end: true` the Batch buffer adds `COMMIT` as the last batch command, after all inserts. With `end: false` neither
   buffer ends the transaction. [NpgsqlBatchWriteBuffer.cs:_commit]
 - The Array parameter order is fixed: ids, types, encodings, format or formats, traceparents, correlations, contents.
-  `Bind` sets the scalar format by position, at index 3. [NpgsqlArrayWriteBuffer.cs:FormatParameter]
+  `SetFormat` sets the scalar format by position, at index 3. [NpgsqlArrayWriteBuffer.cs:FormatParameter]
 - The Batch parameter order is fixed and differs from the Array order: id, type, format, encoding, correlation,
   traceparent, content. Both orders must match the statements in `OutboxLayoutSql`. [NpgsqlBatchWriteBuffer.cs:Insert]
 - The insert alone uses positional parameters, because Npgsql parses named ones again each time a command moves to another
@@ -56,8 +59,11 @@ Both types are internal. This directory declares no public type.
   differ in format. [NpgsqlArrayWriteBuffer.cs:ContainsAnyExcept]
 - All Array command shapes share the same list instances as parameter values. The lists may be cleared but never replaced.
   [NpgsqlArrayWriteBuffer.cs:TypedValue]
-- `TryReset` must run between two calls to `Bind`. Both `Bind` methods append without clearing, so a second call would
-  repeat payload slices or commands; there is no guard. [NpgsqlArrayWriteBuffer.cs:_contents]
+- `TryReset` must run between two binds (`Bind`, or `BindBatchCommand` on the Array buffer). They append without clearing,
+  so a second call would repeat payload slices or commands; there is no guard. [NpgsqlArrayWriteBuffer.cs:_contents]
+- The batch command of `BindBatchCommand` is built for each commit and the buffer keeps no reference to it, so it never
+  moves to another connection with a prepared statement, and `TryReset` releases its payload slices by clearing the
+  shared lists. [NpgsqlArrayWriteBuffer.cs:BindBatchCommand]
 - `content` must stay valid until the buffer is reset, because the commands refer to slices of it and do not copy it.
   [NpgsqlBatchWriteBuffer.cs:Slice]
 - The Array reset clears the payload slices and unbinds the command before it calls `Payload.Clear()`, which returns the
@@ -93,4 +99,4 @@ Both types are internal. This directory declares no public type.
 Both commands run from the repository root and need Docker (Testcontainers).
 
 - Run: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release`
-- Narrowed: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~NpgsqlBatchWriteBufferTests|FullyQualifiedName~NpgsqlBatchCommandResetTests|FullyQualifiedName~OutboxWriterPerformanceContractTests"`
+- Narrowed: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~NpgsqlBatchWriteBufferTests|FullyQualifiedName~NpgsqlBatchCommandResetTests|FullyQualifiedName~OutboxWriterPerformanceContractTests|FullyQualifiedName~NpgsqlBusinessCommandCommitTests"`

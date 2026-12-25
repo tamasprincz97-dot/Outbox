@@ -12,6 +12,8 @@ Factory-created Npgsql writers expose `INpgsqlOutboxUnitOfWork.Connection` and `
 
 Modes are `Array` (the default: typed UNNEST), `Batch` (formerly `Compatibility`: one INSERT per message in one pooled `NpgsqlBatch`, one SQL text with every value a parameter) and `Copy` (binary COPY). The `useArrayInsert` and `useBinaryCopy` flags were removed; `OutboxWriterMode` is the only selector.
 
+With one business statement whose result it does not read, a producer can pass the statement to `NpgsqlArrayOutboxUnitOfWork.CommitAsync(command, expectedRows, ct)` instead: it travels with the insert, so the transaction takes two round trips instead of the default three (`BEGIN` with the statement, the insert, `COMMIT`). See [One business statement: send it with the insert](../guide.md#one-business-statement-send-it-with-the-insert).
+
 Prepared statements remain attached to their owning connector. (The optional CommandPool adapter this paragraph used to mention was deleted in `03021df`.)
 
 ## Committing in the insert's round trip

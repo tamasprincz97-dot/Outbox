@@ -1,3 +1,4 @@
+using System.Data;
 using System.Runtime.CompilerServices;
 using DotNext.Buffers;
 using Microsoft.Extensions.ObjectPool;
@@ -75,6 +76,57 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
                 await using (await command.ExecuteReaderAsync(ct)) { }
             }
             if (!CommitWithInsert || _buffer.Count == 0) await _transaction.CommitAsync(ct);
+            _lifetime.Committed(_notifier, _buffer.Count);
+        }
+        catch { _lifetime.CommitFailed(); throw; }
+    }
+
+    /// <summary>
+    /// Runs <paramref name="business"/> and the outbox insert in one round trip, checks that the command affected
+    /// <paramref name="expectedRows"/> rows, and then commits: two round trips in all, where running the command on
+    /// <see cref="Connection"/> before <see cref="CommitAsync(CancellationToken)"/> takes three by default. Commands run on
+    /// <see cref="Connection"/> and <see cref="Transaction"/> before this call stay in the transaction.
+    /// </summary>
+    /// <remarks>
+    /// <para>The command text must be constant: each text stays prepared on its connection, so put the values in parameters.
+    /// Rows the command returns cannot be read; run such a command on <see cref="Connection"/> and <see cref="Transaction"/>
+    /// instead. A SELECT, or a WITH that ends in SELECT, counts as -1: Npgsql reports no affected rows for it.</para>
+    /// <para>When the count differs, nothing is committed and <see cref="DBConcurrencyException"/> names both numbers;
+    /// disposing the unit rolls the transaction back. The same command object may be passed again to a later unit.</para>
+    /// <para><see cref="OutboxOptions.CommitWithInsert"/> does not apply here: COMMIT is sent on its own, after the check, so a
+    /// connection lost during the batch leaves nothing committed. A connection lost during COMMIT leaves the outcome unknown,
+    /// as with <see cref="CommitAsync(CancellationToken)"/>.</para>
+    /// <para>The unit is this type when the provider writes with <see cref="OutboxWriterMode.Array"/>, the default: cast the
+    /// unit that <see cref="IOutboxUnitOfWorkProvider.CreateUnitOfWorkAsync"/> returns.</para>
+    /// </remarks>
+    /// <exception cref="DBConcurrencyException">The command affected another number of rows than
+    /// <paramref name="expectedRows"/>.</exception>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    public async ValueTask CommitAsync(NpgsqlBatchCommand business, int expectedRows, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(business);
+        ct.ThrowIfCancellationRequested();
+        _lifetime.BeginCommit();
+        try
+        {
+            // A command prepared in an earlier unit keeps the statement name of that unit's connection, which can name another
+            // statement here; assigning its text drops that statement (NpgsqlPreparation).
+#pragma warning disable S1656 // Deliberate: the setter is what drops the prepared statement.
+            business.CommandText = business.CommandText;
+#pragma warning restore S1656
+            int rows;
+            await using (var batch = new NpgsqlBatch(_connection, _transaction) { BatchCommands = { business } })
+            {
+                if (_buffer.Count > 0) batch.BatchCommands.Add(_buffer.BindBatchCommand(_writer.WrittenMemory));
+                await batch.PrepareAsync(ct);
+                // Reads every result and throws the insert's error or timeout. Disposing a reader is not enough after a command
+                // that returns rows: the dispose reads the insert's result too, but it swallows a timeout and a cancellation.
+                await batch.ExecuteNonQueryAsync(ct);
+                rows = business.RecordsAffected;
+            }
+            if (rows != expectedRows)
+                throw new DBConcurrencyException($"The business command affected {rows} row(s), not the {expectedRows} expected. Nothing was committed.");
+            await _transaction.CommitAsync(ct);
             _lifetime.Committed(_notifier, _buffer.Count);
         }
         catch { _lifetime.CommitFailed(); throw; }
