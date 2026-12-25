@@ -12,7 +12,7 @@ The library is fifteen packages, named by what they do and then by the technolog
 | `Princz.Outbox` | The dispatcher, the hosted services, options, telemetry, the type registry, the System.Text.Json serializer and the transport-neutral inbox processor (`InboxProcessor`, `InboxConsumerId`) | no database and no broker client |
 | `Princz.Outbox.Persistence.Npgsql` | `AddNpgsqlOutboxServices`, `AddNpgsqlInboxServices`, the Npgsql stores and writers, retention, partitioning, LISTEN/NOTIFY and the WAL watcher, `outbox.sql` and `outbox-split.sql` | Npgsql |
 | `Princz.Outbox.Persistence.EFCore` | `AddOutboxServices<TContext>`, `AddInboxServices`, `OutboxDbContext`, the mappings and migrations, the SaveChanges interceptor. PostgreSQL only | EF Core, the Npgsql EF provider and `Princz.Outbox.Persistence.Npgsql` |
-| `Princz.Outbox.Transport.RabbitMq` | `RabbitMqOutboxPublisher` (AMQP 0.9.1) | RabbitMQ.Client |
+| `Princz.Outbox.Transport.RabbitMq` | `AddRabbitMqOutboxPublisher`, `RabbitMqOutboxPublisher` (AMQP 0.9.1) | RabbitMQ.Client |
 | `Princz.Outbox.Transport.Wolverine` | `WolverineOutboxPublisher` | WolverineFx.RabbitMQ |
 | `Princz.Outbox.Transport.RabbitMqAmqp10` | `RabbitMqAmqp10OutboxPublisher` (AMQP 1.0) | RabbitMQ.AMQP.Client |
 | `Princz.Outbox.Transport.MassTransit` | `AddMassTransitOutboxPublisher`, `MassTransitOutboxPublisher`, `InboxConsumer<T>` (a wrapper over `InboxProcessor`) | MassTransit 8 (`[8.3.6, 9.0)`; v9 needs a paid licence, and `OutboxWireFormats` reaches v9 consumers without this package) |
@@ -26,7 +26,7 @@ The library is fifteen packages, named by what they do and then by the technolog
 
 A namespace is its package's name. The two exceptions are `Princz.Outbox.Abstractions` and `Princz.Outbox`, which share the namespace `Princz.Outbox`, and the EF migrations, which are in `Princz.Outbox.Persistence.EFCore.Migrations`. A typical host imports `Princz.Outbox` plus one namespace per package it uses, for example `Princz.Outbox.Persistence.Npgsql` and `Princz.Outbox.Transport.RabbitMq`. An assembly that only declares events references `Princz.Outbox.Abstractions` alone.
 
-Register a publisher yourself: the dispatcher has no default one. Call `AddMassTransitOutboxPublisher()`, or register a `RabbitMqOutboxPublisher` or your own `IOutboxPublisher` as a singleton. Without one, a host whose service provider is validated on build (`ValidateOnBuild`, the default in Development) fails at startup with an error that names `IOutboxPublisher`. Any other host starts, dispatches nothing, and its workers log that error and try again.
+Register a publisher yourself: the dispatcher has no default one. Call `AddMassTransitOutboxPublisher()` or `AddRabbitMqOutboxPublisher(connect, configure)`, or register a `RabbitMqOutboxPublisher` or your own `IOutboxPublisher` as a singleton. Without one, a host whose service provider is validated on build (`ValidateOnBuild`, the default in Development) fails at startup with an error that names `IOutboxPublisher`. Any other host starts, dispatches nothing, and its workers log that error and try again.
 
 ## Projects
 
@@ -1206,11 +1206,58 @@ requires generated event contracts. Payload formats: MemoryPack, MessagePack (St
 resolver), and either of them with Zstandard level 3 and a trained dictionary through the optional
 [Zstd integration](../Princz.Outbox.Compression.Zstd/README.md). See the [codec and incremental-reader measurements](performance/rabbitmq-codecs-streaming-2026-11-05.md), including the large-message allocation fix and compression tradeoffs.
 
-Create `RabbitMqOutboxPublisher` at asynchronous host startup using a caller-owned
-`RabbitMQ.Client.IConnection` and `RabbitMqOutboxPublisherOptions`. Register the
-result as `IOutboxPublisher` before the normal outbox helpers. A singleton DI factory
-returning the created instance lets the container own its asynchronous disposal;
-dispose the publisher before the connection. If the same process also consumes from
+Register the publisher with `services.AddRabbitMqOutboxPublisher(connect, configure)`. `connect` is a function of the
+service provider and a token that opens the connection and returns it; `configure` sets
+`RabbitMqOutboxPublisherOptions`. Nothing connects while the host starts. The first publish calls `connect` and then
+opens the channels, and every publish that arrives meanwhile waits for that same attempt, each until its own deadline.
+A publish whose deadline ends first is released as an outage, and the attempt goes on for the next batch. So the host
+starts, and an application that also writes the outbox keeps writing, while the broker is down.
+
+- **Ownership.** The publisher owns the connection that `connect` returns. The container disposes the publisher, which
+  waits for an attempt in progress, disposes its channels and then the connection. Disposal cancels the token passed to
+  `connect`; a connection that arrives after disposal has begun is disposed too. Do not use the connection elsewhere.
+  Pass the token on to `CreateConnectionAsync` and the declarations: disposal waits for the attempt without a limit, so a
+  `connect` that ignores the token holds up the end of the process for as long as it runs.
+- **A `connect` that throws.** The publisher sees only a connection that `connect` returns. If `connect` opened one and
+  then threw, for example because a declaration was refused (406 `PRECONDITION_FAILED` for an exchange that exists with
+  another type, or 403 for a missing permission), it must dispose that connection itself before throwing, as the README
+  quick start does in a `catch`. Otherwise every failed attempt leaves an open connection, which the client's heartbeat
+  keeps alive, until the broker's connection limit refuses other applications too.
+- **One attempt, without retries inside.** Make `connect` try once and let the publisher repeat it. The first batch
+  waits for the attempt until its `PublishBatchTimeout`, inside its database transaction, holding its rows and its
+  database connection. Once an attempt has outlived one such deadline, later publishes do not wait for it: they are
+  answered at once as an outage until it ends, and that is logged once. Give the connection factory a connect timeout
+  well below `PublishBatchTimeout` (both are 30 seconds by default), so that an unreachable address ends as a failed
+  attempt with its own reason in the log.
+- **Topology.** Declare exchanges, queues and bindings in `connect`, on a channel of the new connection, before you
+  return it; the publisher declares nothing. `connect` runs again only after a failed attempt, so the declarations must
+  be repeatable (the same arguments each time), as RabbitMQ requires anyway. Without them, a missing exchange is an
+  outage, as with `CreateAsync`.
+- **Broker down or a wrong password.** Until the publisher is connected, every message of a batch is an `Outage`: it is
+  released, spends no retry, and the dispatcher pauses as for any outage. The error text is
+  `RabbitMQ is not connected: ` followed by the type and message of the exception `connect` threw. RabbitMQ.Client's
+  messages name neither the password nor the connection string (a wrong password reads `BrokerUnreachableException:
+  None of the specified endpoints were reachable`); keep them out of the messages of your own `connect` too. A failed attempt answers for one second, so the messages of one batch do not each try. The
+  publisher logs the text once at Warning level, and again only when it changes, under the category
+  `Princz.Outbox.Transport.RabbitMq.RabbitMqOutboxPublisher`. With `AddOutboxChecks`, the `outbox-broker` health check
+  reports the outage once it has lasted longer than `UnhealthyOutage`. A wrong password or an unknown host therefore
+  shows in the log and in that check, no longer as a failed start. With an empty outbox nothing connects, so such a
+  mistake stays unseen until the first message is dispatched: write a test message after a deployment, or keep
+  `CreateAsync` where the start must prove the connection. A `connect` that throws, returns null, or returns a
+  connection on which the channels cannot be opened counts the same; the connection of the last case is disposed.
+- **After the first connection.** `connect` is never called again. A later drop is handled by the client's automatic
+  recovery, as with `CreateAsync`, and messages are outages meanwhile. If you set `AutomaticRecoveryEnabled = false`,
+  a closed connection stays closed until the process restarts.
+- **Cost.** Once connected, a publish costs one more null check and allocates nothing more than through
+  `RabbitMqOutboxPublisher` itself.
+- **Registration.** The options are checked when you call it, so a wrong value fails before the host is built. A
+  `WireFormats` registry this transport cannot send fails when the publisher is first resolved. An `IOutboxPublisher`
+  registered earlier wins, as with the other transports, and `AddOutboxWireFormats` finds the registry in the options.
+
+Keep `RabbitMqOutboxPublisher.CreateAsync(connection, options)` when the application owns the connection: when it shares
+the connection with other code, or must not start without the broker. Then register the result as `IOutboxPublisher`
+before the normal outbox helpers. A singleton DI factory returning the created instance lets the container own its
+asynchronous disposal; dispose the publisher before the connection. If the same process also consumes from
 RabbitMQ, consider a connection of its own for the publisher: in one Windows screen the
 burst rate rose from 6,458 to 7,757 messages per second, but the ranges overlap and a steady
 3,000 per second showed no gain

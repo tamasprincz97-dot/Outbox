@@ -134,16 +134,9 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
         RabbitMqOutboxPublisherOptions options, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(connection);
-        ArgumentNullException.ThrowIfNull(options);
-        ArgumentNullException.ThrowIfNull(options.Exchange);
-        ArgumentNullException.ThrowIfNull(options.RoutingKey);
-        if (options.ContentType is not null) ArgumentException.ThrowIfNullOrWhiteSpace(options.ContentType);
-        ArgumentOutOfRangeException.ThrowIfLessThan(options.ChannelCount, 1);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(options.ChannelCount, MaxChannelCount);
-        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(options.MissingExchangeRetryDelay, TimeSpan.Zero);
+        Validate(options);
         // Before any channel is opened: this throws for a registry the publisher cannot send.
-        var wire = options.WireFormats is { } formats
-            ? new OutboxWireCache<RabbitMqWireFormat>(formats, static format => new RabbitMqWireFormat(format)) : null;
+        var wire = WireCache(options);
         var channels = new RabbitMqConfirmedChannel[options.ChannelCount];
         var created = 0;
         try
@@ -164,6 +157,22 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
             throw;
         }
     }
+
+    /// <summary>The checks of the options that need no broker; <see cref="CreateAsync"/> and the registration both make them.</summary>
+    internal static void Validate(RabbitMqOutboxPublisherOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(options.Exchange);
+        ArgumentNullException.ThrowIfNull(options.RoutingKey);
+        if (options.ContentType is not null) ArgumentException.ThrowIfNullOrWhiteSpace(options.ContentType);
+        ArgumentOutOfRangeException.ThrowIfLessThan(options.ChannelCount, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(options.ChannelCount, MaxChannelCount);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(options.MissingExchangeRetryDelay, TimeSpan.Zero);
+    }
+
+    /// <summary>The resolved wire formats, or null without a registry. Throws for a registry this transport cannot send, and freezes it.</summary>
+    internal static OutboxWireCache<RabbitMqWireFormat>? WireCache(RabbitMqOutboxPublisherOptions options) => options.WireFormats is { } formats
+        ? new OutboxWireCache<RabbitMqWireFormat>(formats, static format => new RabbitMqWireFormat(format)) : null;
 
     /// <summary>Publishes one message and completes with its outcome once the broker has confirmed it.</summary>
     /// <remarks>
