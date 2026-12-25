@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Threading.Channels;
 using MassTransit;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -218,6 +219,276 @@ public sealed class ConsumerOutageTests(ConsumerOutageTests.Database database, R
         await DeleteQueuesAsync(queue, dead);
     }
 
+    // The workers start after all 21 deliveries are queued, so the first worker takes a group of 16 and the second one of 5:
+    // the poison shares a group with good messages wherever the broker put it.
+    [Fact]
+    public async Task RabbitMqClient_TheGuidesGroups_DeadLetterOnlyAMessageThatAlwaysTimesOut()
+    {
+        await using var source = await PrepareAsync();
+        var (queue, dead) = await DeclareAsync(delayedRetryMinimum: 100);
+        var poison = OutboxMessageIds.New();
+        var good = Enumerable.Range(0, 20).Select(_ => OutboxMessageIds.New()).ToList();
+        await PublishAsync(queue, good.Take(5).Append(poison).Concat(good.Skip(5)));
+        await using var connection = await broker.ConnectAmqp091Async();
+        var handler = await ConsumeInGroupsAsync(connection, queue, source, poison);
+        await WaitForAsync(() => Task.FromResult(Volatile.Read(ref handler.Deliveries) == 21), "every message queued");
+        using var stop = new CancellationTokenSource();
+        var workers = StartWorkers(handler, stop.Token);
+
+        await WaitForAsync(async () => await MessagesInAsync(dead) is var deadLettered && (deadLettered > 1
+            || deadLettered == 1 && await CountAsync(source, "SELECT count(*) FROM outage_rows") == good.Count),
+            "the poison dead-lettered and the rest processed, or a second message dead-lettered");
+
+        await StopAsync(stop, workers);
+        Assert.Equal(1u, await MessagesInAsync(dead));
+        Assert.True(handler.PoisonSharedAGroup);
+        Assert.Equal(6, handler.PoisonDeliveries); // the first delivery and five redeliveries
+        // No good message was returned, so none spent part of its delivery limit on the poison's group.
+        Assert.Equal(good.Count, handler.Deliveries - handler.PoisonDeliveries);
+        await using (var channel = await connection.CreateChannelAsync())
+            Assert.Equal(poison.ToString("D"), (await RabbitMqPublisherFixture.GetAsync(channel, dead, Patience)).BasicProperties.MessageId);
+        await AssertEveryMessageProcessedOnceAsync(source, good);
+        await DeleteQueuesAsync(queue, dead);
+    }
+
+    // As at the single handler's test: few messages and a short redelivery delay, so a reject in place of the nack would
+    // dead-letter a waiting group.
+    [Fact]
+    public async Task RabbitMqClient_TheGuidesGroups_ADatabaseRestartDeadLettersNoHealthyMessage()
+    {
+        const int messages = 12;
+        await using var source = await PrepareAsync();
+        var (queue, dead) = await DeclareAsync(delayedRetryMinimum: 100);
+        var ids = Enumerable.Range(0, messages).Select(_ => OutboxMessageIds.New()).ToArray();
+        await PublishAsync(queue, ids.Take(messages / 4));
+        await using var connection = await broker.ConnectAmqp091Async();
+        var handler = await ConsumeInGroupsAsync(connection, queue, source, poison: Guid.Empty);
+        using var stop = new CancellationTokenSource();
+        var workers = StartWorkers(handler, stop.Token);
+
+        await WaitForFirstQuarterAsync(source, messages);
+        await WhileDatabaseIsStoppedAsync(async () =>
+        {
+            await PublishAsync(queue, ids.Skip(messages / 4));
+            await handler.DatabaseFailure.Task.WaitAsync(Patience);
+        });
+        await WaitForAsync(async () => await CountAsync(source, "SELECT count(DISTINCT message_id) FROM outage_rows") == messages
+            || await MessagesInAsync(dead) > 0, "every message processed or one dead-lettered");
+
+        await StopAsync(stop, workers);
+        Assert.Equal(0u, await MessagesInAsync(dead));
+        await AssertEveryMessageProcessedOnceAsync(source, ids);
+        output.WriteLine($"OUTAGE RabbitMQ.Client groups messages={messages} deliveries={handler.Deliveries}");
+        await DeleteQueuesAsync(queue, dead);
+    }
+
+    [Fact]
+    public async Task RabbitMqClient_TheGuidesGroups_ProcessTheSameIdTwiceInOneGroupOnceAndAcknowledgeBoth()
+    {
+        await using var source = await PrepareAsync();
+        var (queue, dead) = await DeclareAsync(delayedRetryMinimum: 100);
+        var id = OutboxMessageIds.New();
+        await PublishAsync(queue, [id, id]);
+        await using var connection = await broker.ConnectAmqp091Async();
+        var handler = await ConsumeInGroupsAsync(connection, queue, source, poison: Guid.Empty);
+        // Listed before the workers start: until its first refresh the broker lists 0, which would pass without an acknowledgement.
+        await WaitForAsync(async () => Volatile.Read(ref handler.Deliveries) == 2 && await ReadyAndUnacknowledgedAsync(queue) == 2,
+            "both copies queued and listed");
+        using var stop = new CancellationTokenSource();
+        var workers = StartWorkers(handler, stop.Token);
+
+        await WaitForAsync(async () => await CountAsync(source, "SELECT count(*) FROM outage_rows") == 1
+            && await ReadyAndUnacknowledgedAsync(queue) == 0, "the id processed and both copies acknowledged");
+
+        await StopAsync(stop, workers);
+        Assert.Equal(2, handler.Deliveries);
+        Assert.Equal(0u, await MessagesInAsync(dead));
+        await AssertEveryMessageProcessedOnceAsync(source, [id]);
+        await DeleteQueuesAsync(queue, dead);
+    }
+
+    // A group fails while the service stops: the worker ends without an exception, so the service can close the channel,
+    // and the message returns to the queue without a settlement of its own.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RabbitMqClient_TheGuidesGroups_AFailureDuringShutdownEndsTheWorkerAndSettlesNothing(bool databaseAway)
+    {
+        await using var source = await PrepareAsync();
+        var (queue, dead) = await DeclareAsync(delayedRetryMinimum: 100);
+        await PublishAsync(queue, [OutboxMessageIds.New()]);
+        using var stop = new CancellationTokenSource();
+        await using (var connection = await broker.ConnectAmqp091Async())
+        {
+            var handler = await ConsumeInGroupsAsync(connection, queue, source, poison: Guid.Empty, new FailsWhileStopping(stop, databaseAway));
+
+            await Task.WhenAll(StartWorkers(handler, stop.Token)).WaitAsync(Patience);
+
+            Assert.Equal(1, handler.Deliveries);
+            Assert.Equal(0, handler.Settlements);
+        }
+        await WaitForAsync(async () => await MessagesInAsync(queue) == 1, "the message back in the queue");
+        Assert.Equal(0u, await MessagesInAsync(dead));
+        await DeleteQueuesAsync(queue, dead);
+    }
+
+    // The broker closes the consumer's connection after the first group commits and before it is acknowledged. The
+    // client's automatic recovery opens a new channel under the same IChannel and consumer, and the same workers go on.
+    [Fact]
+    public async Task RabbitMqClient_TheGuidesGroups_AConnectionClosedBeforeTheAcknowledgementLosesNoWorker()
+    {
+        const int messages = 20;
+        await using var source = await PrepareAsync();
+        var (queue, dead) = await DeclareAsync(delayedRetryMinimum: 100);
+        var ids = Enumerable.Range(0, messages).Select(_ => OutboxMessageIds.New()).ToList();
+        await PublishAsync(queue, ids);
+        await using var connection = await broker.ConnectAmqp091Async();
+        var handler = await ConsumeInGroupsAsync(connection, queue, source, poison: Guid.Empty);
+        handler.AfterCommit = () => broker.ExecAsync("rabbitmqctl", "close_all_connections", "test");
+        await WaitForAsync(() => Task.FromResult(Volatile.Read(ref handler.Deliveries) == messages), "every message queued");
+        using var stop = new CancellationTokenSource();
+        var workers = StartWorkers(handler, stop.Token);
+
+        await WaitForAsync(async () => Volatile.Read(ref handler.Redeliveries) > 0
+            && await CountAsync(source, "SELECT count(*) FROM outage_rows") == messages, "every message processed after a redelivery");
+        ids.Add(OutboxMessageIds.New());
+        await PublishAsync(queue, ids.TakeLast(1));
+        await WaitForAsync(async () => await CountAsync(source, "SELECT count(*) FROM outage_rows") == messages + 1,
+            "the message published after the recovery processed");
+
+        Assert.Null(handler.AfterCommit);
+        Assert.DoesNotContain(workers, worker => worker.IsCompleted);
+        await StopAsync(stop, workers);
+        Assert.Equal(0u, await MessagesInAsync(dead));
+        await AssertEveryMessageProcessedOnceAsync(source, ids);
+        output.WriteLine($"OUTAGE RabbitMQ.Client groups closed deliveries={handler.Deliveries} redeliveries={handler.Redeliveries}");
+        await DeleteQueuesAsync(queue, dead);
+    }
+
+    private sealed class FailsWhileStopping(CancellationTokenSource stop, bool databaseAway) : IInboxRepository
+    {
+        public ValueTask<IInboxProcessingSession?> BeginProcessingAsync(Guid messageId, int consumerId, CancellationToken ct = default) =>
+            throw new NotSupportedException();
+
+        public async ValueTask ExecuteProcessingAsync<TState>(Func<TState, CancellationToken, ValueTask> attempt, TState state,
+            CancellationToken ct = default)
+        {
+            await stop.CancelAsync();
+            throw databaseAway ? new NpgsqlException("The connection failed", new SocketException()) : new InvalidOperationException("The handler failed");
+        }
+    }
+
+    /// <summary>
+    /// docs/guide.md, "RabbitMQ.Client in groups": the worker loop and the settlement rules are the guide's
+    /// <c>OrderPlacedGroups</c>, with the shared Npgsql repository in place of a scope, <see cref="DatabaseOutageRetry.Matches"/>
+    /// as <c>DatabaseAway</c> and counters in place of the log. The callback queues every delivery, because the test sends
+    /// no poison body. The handler inserts the message ids, or times out when the group holds the poison message.
+    /// </summary>
+    private sealed class GroupHandler(IChannel channel, IInboxRepository inbox, Guid poison)
+    {
+        private readonly record struct Delivery(ulong Tag, Guid MessageId);
+
+        private readonly Channel<Delivery> _pending = Channel.CreateUnbounded<Delivery>();
+        public int Deliveries;
+        public int Redeliveries;
+        public int PoisonDeliveries;
+        public bool PoisonSharedAGroup;
+        public int Settlements;
+        public Func<Task>? AfterCommit;
+        public readonly TaskCompletionSource DatabaseFailure = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task OnReceivedAsync(object sender, BasicDeliverEventArgs delivery)
+        {
+            Interlocked.Increment(ref Deliveries);
+            if (delivery.Redelivered) Interlocked.Increment(ref Redeliveries);
+            var messageId = Guid.Parse(delivery.BasicProperties.MessageId!);
+            if (messageId == poison) Interlocked.Increment(ref PoisonDeliveries);
+            _pending.Writer.TryWrite(new Delivery(delivery.DeliveryTag, messageId));
+            return Task.CompletedTask;
+        }
+
+        public async Task RunWorkerAsync(CancellationToken ct)
+        {
+            var group = new List<Delivery>(16);
+            try
+            {
+                while (await _pending.Reader.WaitToReadAsync(ct))
+                {
+                    group.Clear();
+                    while (group.Count < 16 && _pending.Reader.TryRead(out var delivery)) group.Add(delivery);
+                    if (group.Count > 0) await SettleGroupAsync(group, ct);
+                }
+            }
+            catch (Exception) when (ct.IsCancellationRequested) { }
+        }
+
+        private async Task<bool> SettleGroupAsync(IReadOnlyList<Delivery> group, CancellationToken ct)
+        {
+            if (group.Count > 1 && group.Any(delivery => delivery.MessageId == poison)) PoisonSharedAGroup = true;
+            try
+            {
+                await ProcessAsync(group, ct);
+            }
+            catch (Exception) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception exception) when (DatabaseOutageRetry.Matches(exception))
+            {
+                DatabaseFailure.TrySetResult();
+                await Task.Delay(TimeSpan.FromSeconds(1), ct);
+                await SettleAsync(group, static (channel, tag) => channel.BasicNackAsync(tag, multiple: false, requeue: true));
+                return false;
+            }
+            catch (Exception) when (group.Count > 1)
+            {
+                for (var index = 0; index < group.Count; index++)
+                {
+                    if (!await SettleGroupAsync([group[index]], ct))
+                    {
+                        await SettleAsync(group.Skip(index + 1), static (channel, tag) => channel.BasicNackAsync(tag, multiple: false, requeue: true));
+                        return false;
+                    }
+                }
+                return true;
+            }
+            catch (Exception)
+            {
+                await SettleAsync(group, static (channel, tag) => channel.BasicRejectAsync(tag, requeue: true));
+                return true;
+            }
+
+            if (Interlocked.Exchange(ref AfterCommit, null) is { } hook) await hook();
+            await SettleAsync(group, static (channel, tag) => channel.BasicAckAsync(tag, multiple: false));
+            return true;
+        }
+
+        private async Task SettleAsync(IEnumerable<Delivery> deliveries, Func<IChannel, ulong, ValueTask> settle)
+        {
+            foreach (var delivery in deliveries)
+            {
+                Interlocked.Increment(ref Settlements);
+                try { await settle(channel, delivery.Tag); }
+                catch (Exception) { } // the guide logs it
+            }
+        }
+
+        private ValueTask ProcessAsync(IReadOnlyList<Delivery> group, CancellationToken ct) =>
+            InboxProcessor.ProcessBatchAsync(inbox, [.. group.Select(static delivery => delivery.MessageId)], 7,
+                static async (state, session, ct) =>
+                {
+                    var remaining = new HashSet<Guid>(session.NewMessageIds);
+                    Guid[] fresh = [.. state.Group.Where(delivery => remaining.Remove(delivery.MessageId)).Select(static delivery => delivery.MessageId)];
+                    if (fresh.Contains(state.Poison))
+                    {
+                        var transaction = (NpgsqlTransaction)session.Transaction;
+                        await using var sleep = new NpgsqlCommand("SELECT pg_sleep(5)", transaction.Connection, transaction) { CommandTimeout = 1 };
+                        await sleep.ExecuteNonQueryAsync(ct);
+                    }
+                    await InsertAsync(session, fresh, ct);
+                }, (Group: group, Poison: poison), ct);
+    }
+
     /// <summary>
     /// docs/guide.md, "Consumers on other transports": the catch blocks are the guide's. The handler inserts the message id,
     /// or times out on the poison message.
@@ -372,6 +643,38 @@ public sealed class ConsumerOutageTests(ConsumerOutageTests.Database database, R
         consumer.ReceivedAsync += handler.OnReceivedAsync;
         await channel.BasicConsumeAsync(queue, autoAck: false, consumer);
         return handler;
+    }
+
+    // The guide's wiring: prefetch 128 for 8 workers and groups of 16, ConsumerDispatchConcurrency left at 1.
+    private static async Task<GroupHandler> ConsumeInGroupsAsync(IConnection connection, string queue, NpgsqlDataSource source, Guid poison,
+        IInboxRepository? inbox = null)
+    {
+        var channel = await connection.CreateChannelAsync();
+        await channel.BasicQosAsync(prefetchSize: 0, prefetchCount: 128, global: false);
+        var handler = new GroupHandler(channel, inbox ?? new NpgsqlInboxRepository(source), poison);
+        var consumer = new AsyncEventingBasicConsumer(channel);
+        consumer.ReceivedAsync += handler.OnReceivedAsync;
+        await channel.BasicConsumeAsync(queue, autoAck: false, consumer);
+        return handler;
+    }
+
+    private static Task[] StartWorkers(GroupHandler handler, CancellationToken ct) =>
+        [.. Enumerable.Range(0, 8).Select(_ => handler.RunWorkerAsync(ct))];
+
+    // Cancellation at shutdown ends every worker without an exception.
+    private static async Task StopAsync(CancellationTokenSource stop, Task[] workers)
+    {
+        await stop.CancelAsync();
+        await Task.WhenAll(workers).WaitAsync(Patience);
+    }
+
+    // Ready and unacknowledged together; the AMQP passive declare counts only the ready ones. For a quorum queue the broker
+    // refreshes this number about every 5 s, and lists 0 before the first refresh.
+    private async Task<long> ReadyAndUnacknowledgedAsync(string queue)
+    {
+        var result = await broker.ExecAsync("rabbitmqctl", "list_queues", "--quiet", "--no-table-headers", "name", "messages");
+        var line = result.Stdout.Split('\n').Select(static line => line.Split('\t')).Single(fields => fields[0] == queue);
+        return long.Parse(line[1].Trim());
     }
 
     private async Task<uint> MessagesInAsync(string queue)

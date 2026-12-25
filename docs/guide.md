@@ -827,13 +827,16 @@ await InboxProcessor.ProcessBatchAsync(inbox, ids, InboxConsumerId.Of(typeof(Shi
 
 `session.NewMessageIds` holds the ids the group claimed. The handler does not run when none is new. The group is atomic:
 when the handler or the commit throws, every marker and write rolls back, so acknowledge nothing and either let the
-broker redeliver the group or process its deliveries one at a time with `ProcessAsync` to get past the failing one.
+broker redeliver the group or process its deliveries one at a time with `ProcessAsync` to get past the failing one. On
+a RabbitMQ quorum queue a rejected group counts towards the delivery limit of its healthy messages too, so process them
+one at a time instead, as [RabbitMQ.Client in groups](#rabbitmqclient-in-groups) does.
 Write the group's business rows with one statement, as above, or with tracked entities, which the session saves when it
 commits. A handler that sends one statement per delivery needs 18 round trips
 for a group of 16 instead of 3. A handler that calls `SaveChangesAsync` itself adds a savepoint, which costs more round
 trips. The [Shipping sample](../samples/Shipping.Consumer/OrderPlacedConsumer.cs) has the EF form.
 Markers are claimed in id order, so overlapping groups wait for each other and do not deadlock. A group holds its
-markers until it commits: keep it small enough to commit quickly, 8 to 32 deliveries is a good start.
+markers until it commits: keep it small enough to commit quickly, up to 16 deliveries. A limit above 4 has shown no
+further gain at a steady 3,000 messages per second.
 
 With MassTransit, derive from `InboxBatchConsumer<T>` (an `IConsumer<Batch<T>>`) and override `ConsumeMessages`; it
 receives only the new messages. Set the batch options as well. In MassTransit 8.5.12 they default to 10 messages, a wait
@@ -870,8 +873,12 @@ producer's commit to the first entry into the consumer's business code, for 8 Ki
 | 8 concurrent consumers, groups of up to 16 | 7,554 | 6,821 | 4,773 |
 
 The rows drain a burst with `ConcurrentBatches = 4`. At a steady 3,000 messages per second through RabbitMQ, 8
-consumers without groups fell behind (2,781 per second reached, p99 1.5 s), and with groups of up to 16 they kept up
-with a p99 of 28 ms. Results: [the end-to-end matrix](performance/e2e-matrix-results-2026-12-04.md). Commands:
+consumers without groups fell behind, and with groups of up to 16 they kept up. With one dispatcher batch, 2,781 per
+second were reached with a p99 of 1.5 s without groups, and the p99 was 28 ms with groups. With four batches, 2,623 per
+second were reached with a p99 of 3.5 s without groups, and 2,995 per second with a p99 of 44 ms with groups. The
+measured groups sent one business insert per message, so these figures do not show the form above with one insert for
+the group. [RabbitMQ.Client in groups](#rabbitmqclient-in-groups) has a consumer loop with failure rules.
+Results: [the end-to-end matrix](performance/e2e-matrix-results-2026-12-04.md). Commands:
 [the end-to-end benchmark](../benchmarks/Outbox.EndToEnd/README.md).
 
 ### Limiting inbox claim lock waits
@@ -916,7 +923,7 @@ flow of `InboxConsumer<T>` for any client (RabbitMQ.Client, Confluent.Kafka, NAT
   handler must be thread-safe, and the callbacks share the channel for their acknowledgements. Acknowledge each delivery
   alone (`multiple: false`), because `multiple: true` also acknowledges deliveries that are still running. A channel
   created with `new CreateChannelOptions(...)` does not take the factory's value: pass `consumerDispatchConcurrency: 8`
-  there.
+  there. For groups, see [RabbitMQ.Client in groups](#rabbitmqclient-in-groups).
 - **With EF `EnableRetryOnFailure()`**, a transient failure that outlasts the retries surfaces as
   `RetryLimitExceededException` with the last failure as `InnerException`; unwrap it if you sort
   failures by type.
@@ -1014,18 +1021,195 @@ public sealed class OrderPlacedHandler(IChannel channel, IServiceScopeFactory sc
     }
 
     // The database is away: a socket or IO failure of its connection, or the server shutting down or starting.
-    private static bool DatabaseAway(Exception? exception) =>
+    internal static bool DatabaseAway(Exception? exception) =>
         exception is NpgsqlException { InnerException: SocketException or IOException }
             or PostgresException { SqlState: "57P01" or "57P02" or "57P03" }
         || exception?.InnerException is { } inner && DatabaseAway(inner);
 
-    private static OrderPlaced? Decode(ReadOnlySpan<byte> body)
+    internal static OrderPlaced? Decode(ReadOnlySpan<byte> body)
     {
         try { return System.Text.Json.JsonSerializer.Deserialize<OrderPlaced>(body); }
         catch (System.Text.Json.JsonException) { return null; }
     }
 }
 ```
+
+### RabbitMQ.Client in groups
+
+The class below processes RabbitMQ.Client deliveries in [groups](#processing-deliveries-in-groups). It reuses
+`OrderPlaced` and the `DatabaseAway` and `Decode` methods of the handler above, and needs that block's `using` lines
+besides its own. The callback only checks and decodes a delivery and queues it. Eight workers each take what is queued,
+up to 16, without waiting for more, and settle the group by these rules:
+
+- After the commit, acknowledge each delivery alone.
+- When the database is away, wait one second and nack the whole group with requeue, as the single handler does. Never
+  go one by one here.
+- When the group fails for another reason, process its deliveries one at a time through the same method. A single
+  delivery that fails is rejected with requeue, so the queue's delivery limit counts it. When the database goes away
+  meanwhile, the rest are nacked without a try.
+- At shutdown settle nothing, whatever a group fails with then. The broker redelivers what is not acknowledged when the
+  channel closes.
+- When an acknowledgement fails because the connection was lost, log it and go on. The client recovers the connection,
+  the redelivery finds the committed marker, and the worker keeps running.
+
+```csharp
+using System.Threading.Channels;
+
+public sealed class OrderPlacedGroups(IChannel channel, IServiceScopeFactory scopes, ILogger<OrderPlacedGroups> logger)
+{
+    // The single handler's consumer id: a service that changes from OrderPlacedHandler to groups keeps its markers.
+    private static readonly int ConsumerId = InboxConsumerId.Of(typeof(OrderPlacedHandler));
+
+    private readonly record struct Delivery(ulong Tag, Guid MessageId, OrderPlaced Order);
+
+    private readonly Channel<Delivery> _pending = Channel.CreateUnbounded<Delivery>(); // the prefetch count bounds it
+
+    public async Task OnReceivedAsync(object sender, BasicDeliverEventArgs delivery)
+    {
+        var order = Guid.TryParse(delivery.BasicProperties.MessageId, out var messageId) && messageId != Guid.Empty
+            ? OrderPlacedHandler.Decode(delivery.Body.Span) // the body is valid only inside this callback
+            : null;
+        if (order is null)
+            await channel.BasicRejectAsync(delivery.DeliveryTag, requeue: false);
+        else
+            _pending.Writer.TryWrite(new Delivery(delivery.DeliveryTag, messageId, order));
+    }
+
+    public async Task RunWorkerAsync(CancellationToken ct)
+    {
+        var group = new List<Delivery>(16);
+        try
+        {
+            while (await _pending.Reader.WaitToReadAsync(ct))
+            {
+                group.Clear();
+                while (group.Count < 16 && _pending.Reader.TryRead(out var delivery)) group.Add(delivery);
+                if (group.Count > 0) await SettleGroupAsync(group, ct);
+            }
+        }
+        catch (Exception) when (ct.IsCancellationRequested) { } // the service stops; the broker redelivers what is unsettled
+    }
+
+    // False: the database is away, so stop trying.
+    private async Task<bool> SettleGroupAsync(IReadOnlyList<Delivery> group, CancellationToken ct)
+    {
+        try
+        {
+            await using var scope = scopes.CreateAsyncScope();
+            await InboxProcessor.ProcessBatchAsync(scope.ServiceProvider.GetRequiredService<IInboxRepository>(),
+                [.. group.Select(static delivery => delivery.MessageId)], ConsumerId,
+                static async (group, session, ct) =>
+                {
+                    // Leave out committed duplicates and the second copy of an id in the group.
+                    var remaining = new HashSet<Guid>(session.NewMessageIds);
+                    long[] orderIds = [.. group.Where(d => remaining.Remove(d.MessageId)).Select(static d => d.Order.OrderId)];
+                    var transaction = (NpgsqlTransaction)session.Transaction;
+                    await using var insert = new NpgsqlCommand("INSERT INTO billing.invoices (order_id) SELECT unnest($1)",
+                        transaction.Connection, transaction) { Parameters = { new() { Value = orderIds } } };
+                    await insert.ExecuteNonQueryAsync(ct);
+                }, group, ct);
+        }
+        catch (Exception) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception) when (OrderPlacedHandler.DatabaseAway(exception))
+        {
+            logger.LogWarning(exception, "A group of {Count} waits for the database", group.Count);
+            await Task.Delay(TimeSpan.FromSeconds(1), ct);
+            await SettleAsync(group, static (channel, tag) => channel.BasicNackAsync(tag, multiple: false, requeue: true));
+            return false;
+        }
+        catch (Exception exception) when (group.Count > 1)
+        {
+            logger.LogWarning(exception, "A group of {Count} failed; its deliveries go one at a time", group.Count);
+            for (var index = 0; index < group.Count; index++)
+            {
+                if (!await SettleGroupAsync([group[index]], ct))
+                {
+                    await SettleAsync(group.Skip(index + 1),
+                        static (channel, tag) => channel.BasicNackAsync(tag, multiple: false, requeue: true));
+                    return false;
+                }
+            }
+            return true;
+        }
+        catch (Exception exception)
+        {
+            logger.LogError(exception, "Message {MessageId} failed; the broker redelivers it", group[0].MessageId);
+            await SettleAsync(group, static (channel, tag) => channel.BasicRejectAsync(tag, requeue: true));
+            return true;
+        }
+
+        await SettleAsync(group, static (channel, tag) => channel.BasicAckAsync(tag, multiple: false));
+        return true;
+    }
+
+    private async Task SettleAsync(IEnumerable<Delivery> deliveries, Func<IChannel, ulong, ValueTask> settle)
+    {
+        foreach (var delivery in deliveries)
+        {
+            try { await settle(channel, delivery.Tag); }
+            catch (Exception exception) { logger.LogWarning(exception, "Message {MessageId} stays unsettled", delivery.MessageId); }
+        }
+    }
+}
+```
+
+Wire it to a quorum queue with a delivery limit and a dead-letter exchange, as in the
+[bullets above](#consumers-on-other-transports). `ConsumerDispatchConcurrency` stays at its default of 1, because the
+callback only decodes and queues:
+
+```csharp
+await channel.BasicQosAsync(prefetchSize: 0, prefetchCount: 128, global: false); // 8 workers times groups of 16
+var groups = new OrderPlacedGroups(channel, scopes, logger);
+var consumer = new AsyncEventingBasicConsumer(channel);
+consumer.ReceivedAsync += groups.OnReceivedAsync;
+await channel.BasicConsumeAsync(queue, autoAck: false, consumer);
+Task[] workers = [.. Enumerable.Range(0, 8).Select(_ => groups.RunWorkerAsync(stopping))];
+// At shutdown: cancel stopping, await the workers, then close the channel.
+await Task.WhenAll(workers);
+```
+
+`ConsumerOutageTests` runs the same worker loop and settlement rules against RabbitMQ 4.4 (quorum queue,
+`x-delivery-limit` 5, delayed retry `all`): a message that timed out on every delivery reached the dead-letter queue
+after exactly 6 deliveries, while the 20 good messages, 15 of them in its group, were each delivered once; a 10 s
+PostgreSQL stop dead-lettered nothing; the same id twice in one group made one row and both deliveries were
+acknowledged; after the broker closed the connection between a commit and its acknowledgement, the redelivered messages
+were skipped and the same workers went on after the client's automatic recovery; and a failure during shutdown, of the
+database or of the handler, ended the worker without an exception, settled nothing and left its message in the queue.
+
+Limits:
+
+- Groups run at the same time, so messages lose their order.
+- A failing message costs one failed group plus up to 16 single transactions on each of its deliveries. In a release in
+  which many messages fail, groups lose their gain.
+- The handler can run twice for a healthy message: once in the failed group and once alone. It may write only through
+  the session, which rolls back with the group.
+- Only a lost connection recovers by itself. When the broker closes the channel alone (a channel error, or up to 4.2 the
+  acknowledgement timeout) or cancels the consumer (the acknowledgement timeout from 4.3, or a deleted queue), the
+  connection stays open, no delivery arrives any more, and the eight workers wait without an error. Unless the service is
+  stopping, handle `channel.ChannelShutdownAsync` while `connection.IsOpen` (the channel was closed alone) and
+  `consumer.UnregisteredAsync` while `channel.IsOpen` (the consumer was cancelled): start again with a new channel,
+  consumer, class and workers, or stop the process so that it is restarted. Keep both conditions, because the client
+  raises both events for a lost connection too, which it recovers itself.
+- A closed channel or a lost connection counts towards the delivery limit for every unacknowledged delivery, up to 128
+  here. With a limit of 5, the sixth close in a row dead-lettered all 20 waiting messages on RabbitMQ 4.4. Set the limit
+  above the number of restarts you expect in a row.
+- A nack is free of the delivery limit only from RabbitMQ 4.3 on. Before that each return counts, a quorum queue from
+  4.0 has a limit of 20 when none is set, and a message over the limit is dropped without a dead-letter exchange.
+  Configure a dead-letter exchange; see the [bullets above](#consumers-on-other-transports).
+- Set a command timeout shorter than Npgsql's default of 30 s. With a slow but reachable database, one group of 16 can
+  hold a worker for about 8.5 minutes: 17 timeouts of 30 s, one for the group and one for each delivery.
+- The workers acknowledge on one shared channel. RabbitMQ.Client 7.3.1 sends each acknowledgement as one frame, so they
+  need no lock; check that again when you change the client.
+- This recipe makes no claim of its own about speed. The figures in
+  [Processing deliveries in groups](#processing-deliveries-in-groups) come from the benchmark harness, whose loop has
+  the same shape without these failure rules, on a classic queue with a prefetch of 256. A quorum queue on one node was
+  compared with four dispatcher batches only: against its classic control it drained the burst at 4,977 per second instead
+  of 6,458, and the p99 at a steady 3,000 per second was 213 ms instead of 28 ms. These are medians of five rounds, and the
+  ranges overlap ([Result 3](performance/e2e-matrix-results-2026-12-04.md#result-3-the-publishers-connection-and-the-queue-type)).
+  The 44 ms for four batches above comes from other runs with the control's settings.
 
 ## Retention at a high rate
 
@@ -1562,6 +1746,38 @@ workers at 3,000 offered events per second, transactions of 5 or 10 events kept 
 dropped offers ([results](performance/e2e-local-results-and-decisions-2026-12-04.md#first-local-screen-with-1-3-5-and-10-events-per-transaction)).
 In five longer rounds at that rate, 5 events per transaction held only once. Measure your own commit rate before you size
 the producers.
+
+### How many saves at once
+
+This matters where your code decides how many business transactions run at the same time: an importer, a worker, or a
+consumer that writes events. In a web API the requests decide it. One saver runs one transaction at a time, so the
+smallest number that can keep up is
+
+`events per second ÷ events per transaction × seconds per transaction`
+
+At 3,000 events/s, 5 events and 4.9 ms per transaction that is 2.94. Do not stop at the next whole number: 4 savers are
+then busy 74% of the time, and while slow commits hold them up, new work waits. Five runs of one minute each at that rate
+(8 KB JSON through RabbitMQ, one WSL2 host, 2026-12-07):
+
+| Concurrent savers | p99 from request to commit, median run | Runs with that p99 up to 100 ms and no request dropped | Of those, runs with p99 from commit to handler under 100 ms |
+| ---: | ---: | ---: | ---: |
+| 4 | 671 ms | 1 of 5 | 1 |
+| 8 | 643 ms | 1 of 5 | 1 |
+| 16 | 40 ms | 4 of 5 | 3 |
+
+So start with about five times the calculated number, then measure both times on your own disk. Why 8 did not help is not
+known, and a higher number is not free:
+
+- The savers share the disk, so each transaction gets slower. With 16 the load of each saver halved instead of falling to
+  a quarter.
+- The load moves to the consumers. In two of the runs with 16 savers the p99 from commit to handler rose to 401 and 824 ms.
+  [Process deliveries in groups](#processing-deliveries-in-groups) to give them room.
+- Each saver holds a connection. Keep the pool (`Maximum Pool Size`, 100 by default in Npgsql) above the number of savers
+  plus everything else that uses the data source.
+- Savers that update the same row wait for each other, so more of them do not help there.
+
+More savers do not replace events per transaction: with one event each, 16 savers missed the target in 5 of 5 runs. These
+runs used workstation GC and a version before 0.2.0 ([results](performance/quiet-session-wsl-2026-12-07.md#5-producer-five-rounds-at-3000)).
 
 ## Payload formats
 
