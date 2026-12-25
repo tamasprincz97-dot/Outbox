@@ -19,16 +19,18 @@ cached gauge values are internal, and so is `TraceParentUtf8`.
   [Princz.Outbox/Outbox/BackgroundService/OutboxDispatcher.cs:MessagesAcquired]
   [Princz.Outbox/Outbox/BackgroundService/OutboxDispatcher.cs:MessagesPublished]
 - Only after a successful save does the dispatcher count `outbox.messages_retried` (rows waiting for another
-  attempt) and `outbox.messages_failed_permanently` (dead letters, whether attempts ran out or the publisher
-  rejected the message outright). [OutboxInstrumentation.cs:MessagesFailedPermanently]
+  attempt after a charged failure), `outbox.messages_failed_permanently` (dead letters, whether attempts ran out or the
+  publisher rejected the message outright) and `outbox.messages_deferred` (rows put off without
+  a charge, because this process cannot send them). [OutboxInstrumentation.cs:MessagesFailedPermanently]
+  [OutboxInstrumentation.cs:MessagesDeferred]
   [Princz.Outbox/Outbox/BackgroundService/OutboxDispatcher.cs:MessagesRetried]
   [Princz.Outbox/Outbox/BackgroundService/OutboxDispatcher.cs:MessagesFailedPermanently]
 - `outbox.publisher_outages` counts batches in which at least one message was released without a charge because the
   broker was unavailable. Other messages of that batch can still have spent a retry. It is counted before the save, so a
   batch whose save fails counts too. [OutboxInstrumentation.cs:PublisherOutages]
   [Princz.Outbox/Outbox/BackgroundService/OutboxDispatcher.cs:PublisherOutages]
-- `outbox.unknown_type`, with the tag `outbox.type_id`, counts rows that were released because this process does not
-  know their type. It can rise for a short time in a rolling deploy; alert when it keeps rising.
+- `outbox.unknown_type`, with the tag `outbox.type_id`, counts rows that were released or deferred because this process
+  does not know their type. It can rise for a short time in a rolling deploy; alert when it keeps rising.
   [OutboxInstrumentation.cs:UnknownTypes]
 - `outbox.messages_purged`, tagged by `kind` (`processed`, `failed` or `inbox`), counts individual row deletions.
   It excludes rows removed by dropping a partition. A flat counter alone does not mean cleanup has stalled.

@@ -90,6 +90,10 @@ internal sealed class OutboxBackgroundService(
         var (result, mayHaveMore, error) = drained;
         _totalProcessedMessages += result.Acknowledged;
         OutboxLogger.LogIterationCompleted(logger, ++_totalIterations, result.Acknowledged, _totalProcessedMessages);
+        // A drain that published, charged or deferred rows before its outage shows that the broker answers, so the pause
+        // starts again at one second instead of growing. Rows deferred for a missing destination end every drain this way,
+        // and a growing pause would hold back the rows behind a long run of them.
+        if (result.PublisherUnavailable && result.Acknowledged + result.Retried > 0) _consecutiveOutages = 0;
         TrackOutage(logger, ref _consecutiveOutages, result.PublisherUnavailable, clean: error is null);
         if (dispatchState is not null) TrackStateOutage(dispatchState, result, clean: error is null);
         if (error is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error);
