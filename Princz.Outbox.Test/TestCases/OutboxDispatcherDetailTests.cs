@@ -209,8 +209,74 @@ public sealed class OutboxDispatcherDetailTests
 
         await Dispatcher(store, new DelegatePublisher(_ => OutboxPublishResult.Rejected("poison")), logger).DispatchAsync();
 
-        var logged = Assert.Single(logger.Messages);
-        Assert.Equal($"Failed to publish outbox message {store.Messages[0].Id}: the publisher reported Rejected: poison", logged);
+        // The first line names the failure; the second says the message is dead-lettered.
+        Assert.Equal([
+            $"Failed to publish outbox message {store.Messages[0].Id}: the publisher reported Rejected: poison",
+            $"Outbox message {store.Messages[0].Id} of type 1 is dead-lettered after 1 attempts: poison",
+        ], logger.Messages);
+    }
+
+    [Fact]
+    public async Task RepeatedOutageWithTheSameText_LogsOneWarning_AndAgainAfterAPublish()
+    {
+        var store = new MemoryOutboxStore(2, typeId: 41);
+        var logger = new ListLogger();
+        var outcome = OutboxPublishResult.Outage("RabbitMQ blocks publishing on this connection: low on memory");
+        var dispatcher = Dispatcher(store, new DelegatePublisher(_ => outcome), logger);
+
+        for (var batch = 0; batch < 3; batch++) Assert.True((await dispatcher.DispatchAsync()).PublisherUnavailable);
+
+        var warning = Assert.Single(logger.Entries, entry => entry.Level == LogLevel.Warning).Text;
+        Assert.Contains("RabbitMQ blocks publishing on this connection: low on memory", warning, StringComparison.Ordinal);
+        Assert.Contains(store.Messages[0].Id.ToString(), warning, StringComparison.Ordinal);
+        Assert.Contains("type 41", warning, StringComparison.Ordinal);
+
+        outcome = OutboxPublishResult.Published;
+        await dispatcher.DispatchAsync();
+        outcome = OutboxPublishResult.Outage("RabbitMQ blocks publishing on this connection: low on memory");
+        await dispatcher.DispatchAsync();
+        Assert.Equal(2, logger.Entries.Count(entry => entry.Level == LogLevel.Warning));
+    }
+
+    /// <summary>
+    /// A fresh batch that meets a missing destination first and then an unavailable broker is a broker outage: the warning
+    /// names the broker's reason, and the due lane is spared.
+    /// </summary>
+    [Fact]
+    public async Task MissingDestinationBesideAnUnavailableBroker_LogsTheBrokersReason_AndSparesTheDueLane()
+    {
+        var store = new MemoryOutboxStore(2);
+        var logger = new ListLogger();
+        var first = store.Messages[0].Id;
+        var dispatcher = Dispatcher(store, new DelegatePublisher(m => m.Id == first
+            ? OutboxPublishResult.MissingDestination("no binding") : OutboxPublishResult.Unavailable("broker down")), logger);
+
+        Assert.True((await dispatcher.DispatchAsync()).PublisherUnavailable);
+
+        var warning = Assert.Single(logger.Entries, entry => entry.Level == LogLevel.Warning).Text;
+        Assert.Contains("broker down", warning, StringComparison.Ordinal);
+        Assert.Contains(store.Messages[1].Id.ToString(), warning, StringComparison.Ordinal);
+
+        // Both rows are now on their last attempt and find the broker down.
+        store.Messages[0] = store.Messages[0] with { Id = Guid.NewGuid(), RetryCount = 4 };
+        store.Messages[1] = store.Messages[1] with { RetryCount = 4 };
+        var due = await dispatcher.DispatchAsync(OutboxReadLane.Due);
+        Assert.True(due.PublisherUnavailable);
+        Assert.Equal(0, due.Retried);
+    }
+
+    [Fact]
+    public async Task DueRowOnItsLastAttempt_UnavailableAlone_LogsOneDeadLetterError()
+    {
+        var store = new MemoryOutboxStore(1, typeId: 42);
+        // The default RetryIntervals allow five attempts; four have failed.
+        store.Messages[0] = store.Messages[0] with { RetryCount = 4 };
+        var logger = new ListLogger();
+
+        await Dispatcher(store, new DelegatePublisher(_ => OutboxPublishResult.Unavailable("unroutable")), logger).DispatchAsync(OutboxReadLane.Due);
+
+        var error = Assert.Single(logger.Entries, entry => entry.Level == LogLevel.Error).Text;
+        Assert.Equal($"Outbox message {store.Messages[0].Id} of type 42 is dead-lettered after 5 attempts: unroutable", error);
     }
 
     [Fact]
@@ -459,14 +525,15 @@ public sealed class OutboxDispatcherDetailTests
 
     private sealed class ListLogger : ILogger<OutboxDispatcher>
     {
-        private readonly List<string> _messages = [];
-        internal IReadOnlyList<string> Messages { get { lock (_messages) return [.. _messages]; } }
+        private readonly List<(LogLevel Level, string Text)> _entries = [];
+        internal IReadOnlyList<(LogLevel Level, string Text)> Entries { get { lock (_entries) return [.. _entries]; } }
+        internal IReadOnlyList<string> Messages => [.. Entries.Select(entry => entry.Text)];
 
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
         public bool IsEnabled(LogLevel logLevel) => true;
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
         {
-            lock (_messages) _messages.Add(formatter(state, exception));
+            lock (_entries) _entries.Add((logLevel, formatter(state, exception)));
         }
     }
 
