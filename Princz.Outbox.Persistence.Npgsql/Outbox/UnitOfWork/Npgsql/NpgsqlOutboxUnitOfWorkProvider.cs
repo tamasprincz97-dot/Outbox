@@ -22,6 +22,10 @@ public sealed class NpgsqlOutboxUnitOfWorkProvider(
     TimeSpan? maxIdClockSkew = null,
     TimeSpan? maxIdAge = null) : IOutboxUnitOfWorkProvider
 {
+    // Where the units save, for the startup check.
+    internal NpgsqlDataSource DataSource => dataSource;
+    internal OutboxStorageLayout Layout { get; } = layout;
+
     // A static instance per layout; an undefined layout throws here, when the provider is built.
     private readonly OutboxLayoutSql _sql = OutboxLayoutSql.For(layout);
     // Checked once here rather than on every unit of work.

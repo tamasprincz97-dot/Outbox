@@ -32,7 +32,8 @@ public static class OutboxWriterServiceCollectionExtensions
     /// <summary>
     /// Registers a singleton <see cref="OutboxSaveChangesInterceptor"/> built from the registered <see cref="IOutboxSerializer"/>,
     /// <see cref="TimeProvider"/>, <see cref="OutboxOptions"/> id checks and, when one is registered, <see cref="IOutboxNotifier"/>.
-    /// Attach it to each context with <see cref="UseOutbox"/>; a context without it drops its pending messages silently.
+    /// Attach it to each context with <see cref="UseOutbox"/>. A context-bound add on a context without it throws; an ambient
+    /// message that only such contexts save is dropped silently.
     /// </summary>
     /// <exception cref="InvalidOperationException">The explicit serializer conflicts with a serializer already registered.</exception>
     public static IServiceCollection AddOutboxWriter(this IServiceCollection services, Action<OutboxWriterOptions>? configure = null)

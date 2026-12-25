@@ -58,7 +58,12 @@ public static class NpgsqlOutboxServiceCollectionExtensions
     /// Registers a transaction-bound Npgsql writer, <see cref="NpgsqlOutboxWriter"/> for transactions the application owns,
     /// and the row-locking dispatcher.
     /// </summary>
-    /// <remarks>The caller owns the data sources. Configure the serializer and MassTransit separately.</remarks>
+    /// <remarks>The caller owns the data sources. Configure the serializer and MassTransit separately. The first registration of
+    /// a store, by this method or <c>AddOutboxServices</c>, decides which outbox the host dispatches, and the first call of this
+    /// method decides where <see cref="IOutboxUnitOfWorkProvider"/> saves; a later call adds neither. A host that runs the
+    /// worker logs an Error at start when that writer, or an <c>AddOutboxServices</c> context, is on another database or layout
+    /// than the dispatched outbox, because nothing in that host sends its messages. A writer you register yourself is
+    /// compared when it is an <see cref="NpgsqlOutboxUnitOfWorkProvider"/> and an <see cref="IOutboxSerializer"/> is registered.</remarks>
     /// <param name="services">The service collection.</param>
     /// <param name="dataSource">Saves messages, and dispatches them too unless <paramref name="dispatchDataSource"/> is given.</param>
     /// <param name="writerMode">The producer (<see cref="OutboxWriterMode"/>); default <see cref="OutboxWriterMode.Array"/>.</param>
@@ -78,6 +83,13 @@ public static class NpgsqlOutboxServiceCollectionExtensions
         if (!Enum.IsDefined(writerMode)) ThrowHelper.ThrowArgumentOutOfRangeException(nameof(writerMode));
         if (dispatchDataSource is not null && services.Any(service => service.ServiceType == typeof(IOutboxStore)))
             ThrowHelper.ThrowInvalidOperationException($"{nameof(dispatchDataSource)} cannot apply because an {nameof(IOutboxStore)} is already registered. Register it once, on the first call.");
+        // The startup check compares the writer the container resolves, not this call's data source: another writer may have
+        // been registered first, or replace this one. Without a registered serializer this method's writer cannot be built, so
+        // nothing is compared; a writer the application built with a serializer of its own is then not checked either.
+        OutboxRegistration.Add(services, new(nameof(IOutboxUnitOfWorkProvider), typeof(IOutboxUnitOfWorkProvider), static sp =>
+            sp.GetService<IOutboxSerializer>() is not null && sp.GetService<IOutboxUnitOfWorkProvider>() is NpgsqlOutboxUnitOfWorkProvider writer
+                ? (writer.DataSource.CreateConnection(), writer.Layout)
+                : null));
         services.TryAddSingleton(TimeProvider.System);
 #pragma warning disable CS0618 // Keep existing Lanes configurations working during deprecation.
         services.TryAddSingleton<IOutboxStore>(sp => Configure(connections == OutboxDispatchConnections.Lanes
