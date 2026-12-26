@@ -256,7 +256,7 @@ unitOfWork.AddOutboxMessage(new OrderPlaced(Guid.CreateVersion7(), orderId));
 await unitOfWork.CommitAsync(ct); // both or neither
 ```
 
-When the transaction is opened elsewhere, for example by Dapper repositories or an inbox handler, the registered `NpgsqlOutboxWriter` inserts the events in it with `InsertAsync(connection, transaction, events, ct)`, and you commit; see [Events in your own transaction](docs/guide.md#events-in-your-own-transaction).
+When the transaction is opened elsewhere, for example by Dapper repositories or an inbox handler, the registered `NpgsqlOutboxWriter` inserts the events in it with `InsertAsync(connection, transaction, events, ct)`, and you commit; see [Events in your own transaction](docs/guide.md#events-in-your-own-transaction). `InsertAsync(batch, events, ct)` sends the statements of your `NpgsqlBatch` in the insert's round trip. A handler on the Npgsql inbox repository passes its session, `InsertAsync(session, events, ct)` or `InsertAsync(session, batch, events, ct)`, and the session wakes the dispatcher after its commit.
 
 With EF Core, derive your context from `OutboxDbContext` (or implement `IOutboxDbContext` and map the tables with `modelBuilder.AddOutboxEntities(layout)`). Register the writer and attach it to the context, then call `OutboxSaveChangesInterceptor.AddPendingMessage(db, message)` before `SaveChangesAsync`:
 
@@ -562,7 +562,7 @@ builder.Services.AddNpgsqlOutboxServices(dataSource, writerMode: OutboxWriterMod
 builder.Services.Configure<OutboxOptions>(o => o.CommitWithInsert = true);
 ```
 
-A producer with one business statement can instead pass it to `NpgsqlArrayOutboxUnitOfWork.CommitAsync(command, expectedRows, ct)`, which sends it with the insert, checks its row count and then sends `COMMIT` on its own. Counting the business statement, that is two round trips where the default takes three (`BEGIN` with the statement, the insert, `COMMIT`) and the option takes two, and it does not change what a lost connection means. The median commit was about 0.2 ms faster over loopback and 1.5 ms faster with 1 ms added per round trip, on a shared host ([results](docs/performance/npgsql-business-command-2026-12-25.md)). See [One business statement: send it with the insert](docs/guide.md#one-business-statement-send-it-with-the-insert).
+A producer with one business statement can instead pass it to `NpgsqlArrayOutboxUnitOfWork.CommitAsync(command, expectedRows, ct)`, which sends it with the insert, checks its row count and then sends `COMMIT` on its own. Counting the business statement, that is two round trips where the default takes three (`BEGIN` with the statement, the insert, `COMMIT`) and the option takes two, and it does not change what a lost connection means. The median commit was about 0.2 ms faster over loopback and 1.5 ms faster with 1 ms added per round trip, on a shared host ([results](docs/performance/npgsql-business-command-2026-12-25.md)). See [One business statement: send it with the insert](docs/guide.md#one-business-statement-send-it-with-the-insert). On a transaction opened elsewhere, `NpgsqlOutboxWriter.InsertAsync(batch, events, ct)` sends your statements with the insert in the same way, and you check the counts and commit ([Your statements in the insert's round trip](docs/guide.md#your-statements-in-the-inserts-round-trip)).
 
 #### EF Core: UseCommitWithInsert
 

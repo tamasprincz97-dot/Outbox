@@ -28,6 +28,8 @@ All types are internal. Applications reach them through `AddNpgsqlInboxServices`
   [NpgsqlInboxRepository.cs:ExecuteProcessingAsync]
 - The returned session exposes `Transaction`, `NewMessageIds`, `CommitAsync` and `DisposeAsync`. `NewMessageIds` is empty
   for a single claim. [NpgsqlInboxRepository.cs:ProcessingSession]
+- The session type is internal rather than private so that `NpgsqlOutboxWriter` can insert events in it and set
+  `Inserted`. [NpgsqlInboxRepository.cs:Inserted]
 - `NpgsqlInboxInsert.TryInsertAsync(connection, transaction, messageId, consumerId, [lockWaitMilliseconds], ct)` returns
   true when it inserted the marker and false when the marker already exists. [NpgsqlInboxInsert.cs:TryInsertAsync]
 - `NpgsqlInboxInsertMany.InsertAsync(connection, transaction, messageIds, consumerId, [lockWaitMilliseconds], ct)` returns
@@ -55,6 +57,9 @@ All types are internal. Applications reach them through `AddNpgsqlInboxServices`
   [NpgsqlInboxRepository.cs:DisposeAsync]
 - `CommitAsync` can be started once. A second call throws `InvalidOperationException`, even when the first commit failed;
   a call after disposal throws `ObjectDisposedException`. [NpgsqlInboxRepository.cs:_committed]
+- `CommitAsync` is not async: a session without events returns the transaction's commit task. A session in which the writer
+  inserted events commits and then calls `NotifyCommitted` of that writer, once; a failed commit throws before it.
+  [NpgsqlInboxRepository.cs:CommitAndWakeAsync]
 - A duplicate returns null before its rollback has finished, so the connection stays in use for a short time after the
   caller has its answer. [NpgsqlInboxRepository.cs:EndDuplicateAsync]
 - `EndDuplicateAsync` must never throw, because nothing awaits it. It swallows every exception without logging.
@@ -109,4 +114,4 @@ All types are internal. Applications reach them through `AddNpgsqlInboxServices`
 Both commands run from the repository root and need Docker (Testcontainers).
 
 - Run: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release`
-- Narrowed: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~InboxProcessingTests|FullyQualifiedName~InboxDuplicateRollbackTests|FullyQualifiedName~InboxCallerTransactionTests|FullyQualifiedName~InboxLockWaitTests"`
+- Narrowed: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~NpgsqlOutboxWriterInboxTests|FullyQualifiedName~InboxProcessingTests|FullyQualifiedName~InboxDuplicateRollbackTests|FullyQualifiedName~InboxCallerTransactionTests|FullyQualifiedName~InboxLockWaitTests"`
