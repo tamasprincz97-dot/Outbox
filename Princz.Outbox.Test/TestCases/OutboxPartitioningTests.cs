@@ -292,6 +292,17 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
         return parts;
     }
 
+    /// <summary>Inserts <paramref name="count"/> pending messages 1 ms apart from <paramref name="from"/> on, in one statement.</summary>
+    private static Task SeedAsync(Db db, DateTime from, int count) =>
+        ExecuteAsync(db.Source, $"""
+            WITH r AS (SELECT outbox.id_upper_bound($1::timestamptz + (g * interval '1 ms')) AS base, g FROM generate_series(1, {count}) g),
+                 ids AS (SELECT (left(base::text, 24) || lpad(to_hex(g), 12, '0'))::uuid AS id FROM r)
+            {(db.Layout == OutboxStorageLayout.Split
+                ? ", rec AS (INSERT INTO outbox.outbox_message_records (id, type_id, content_format, content_encoding, content) SELECT id, 1, 1, 0, '\\x7b7d' FROM ids) " +
+                  "INSERT INTO outbox.outbox_message_state (id) SELECT id FROM ids"
+                : "INSERT INTO outbox.outbox_messages (id, type_id, content_format, content_encoding, content) SELECT id, 1, 1, 0, '\\x7b7d' FROM ids")}
+            """, from);
+
     /// <summary>The completion modes; both layouts take each.</summary>
     internal static OutboxCompletion[] Completions(OutboxStorageLayout layout) =>
         [OutboxCompletion.MarkProcessed, OutboxCompletion.DeleteMessage, OutboxCompletion.DeleteInline];
@@ -567,29 +578,21 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
         var parts = await PartsAsync(db, db.Guard);
         Assert.True(parts.Count >= 16);
         var seeded = parts.Take(15).ToList();
-        foreach (var part in seeded)
-        {
-            await ExecuteAsync(db.Source, $"""
-                WITH r AS (SELECT outbox.id_upper_bound($1::timestamptz + (g * interval '1 ms')) AS base, g FROM generate_series(1, 400) g),
-                     ids AS (SELECT (left(base::text, 24) || lpad(to_hex(g), 12, '0'))::uuid AS id FROM r)
-                {(layout == OutboxStorageLayout.Split
-                    ? ", rec AS (INSERT INTO outbox.outbox_message_records (id, type_id, content_format, content_encoding, content) SELECT id, 1, 1, 0, '\\x7b7d' FROM ids) " +
-                      "INSERT INTO outbox.outbox_message_state (id) SELECT id FROM ids"
-                    : "INSERT INTO outbox.outbox_messages (id, type_id, content_format, content_encoding, content) SELECT id, 1, 1, 0, '\\x7b7d' FROM ids")}
-                """, part.LoTime);
-        }
+        foreach (var part in seeded) await SeedAsync(db, part.LoTime, 400);
 
         var state = db.Guard;
         await ExecuteAsync(db.Source, $"UPDATE outbox.{state} SET next_retry_at = now() - interval '1 minute' WHERE retry_count = 0 AND random() < 0.05");
         await ExecuteAsync(db.Source, $"ANALYZE outbox.{state}");
         if (db.Other is not null) await ExecuteAsync(db.Source, $"ANALYZE outbox.{db.Other}");
 
-        async Task<string> ExplainAsync(string sql, int limit)
+        // bound: the lower id bound ($2) of FreshReadFrom.
+        async Task<string> ExplainAsync(string sql, int limit, Guid? bound = null)
         {
             await using var connection = await db.Source.OpenConnectionAsync();
             await using var transaction = await connection.BeginTransactionAsync();
             await using var command = new NpgsqlCommand("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + sql, connection, transaction);
             command.Parameters.Add(new NpgsqlParameter<int> { TypedValue = limit });
+            if (bound is { } from) command.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = from });
             var lines = new List<string>();
             await using (var reader = await command.ExecuteReaderAsync())
                 while (await reader.ReadAsync()) lines.Add(reader.GetString(0));
@@ -604,6 +607,18 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
             Assert.DoesNotContain("Merge Append", fresh, StringComparison.Ordinal);
             Assert.Contains("LockRows", fresh, StringComparison.Ordinal);
         }
+        // With a lower id bound in the sixth seeded partition, the older partitions are pruned at run time (the bound is an
+        // initplan value, so they stay in the plan as never executed), and the claim starts in that partition, on its fresh
+        // index (not the primary key).
+        var bounded = await ExplainAsync(db.Sql.FreshReadFrom, 1000, FreshClaimBound.LowestId(new DateTimeOffset(seeded[5].LoTime).ToUnixTimeMilliseconds()));
+        var scans = bounded.Split('\n').Where(l => l.Contains($" on {db.Guard}_p", StringComparison.Ordinal)).ToList();
+        foreach (var part in seeded.Take(5))
+        {
+            var pruned = Assert.Single(scans, l => l.Contains($"_p{part.LoTime:yyyyMMddHHmmss} ", StringComparison.Ordinal));
+            Assert.Contains("never executed", pruned, StringComparison.Ordinal);
+        }
+        Assert.Contains(scans, l => l.Contains($"_p{seeded[5].LoTime:yyyyMMddHHmmss} ", StringComparison.Ordinal) && l.Contains("Index Scan", StringComparison.Ordinal)
+            && !l.Contains("pkey", StringComparison.Ordinal) && !l.Contains("never executed", StringComparison.Ordinal));
         // The due claim reads each seeded partition's due index (a Merge Append, or a Sort over an Append for a small due
         // backlog; the planner picks by cost). Only the empty partitions may be scanned sequentially. (A tiny records partition
         // may be probed by a sequential scan; at production sizes the probe uses the PK, and run-time pruning holds either way.)
@@ -650,6 +665,64 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
         }
         Assert.Equal(1, await LockedPartitionsAsync("force_custom_plan"));
         Assert.True(await LockedPartitionsAsync("force_generic_plan") >= parts.Count);
+    }
+
+    /// <summary>
+    /// The gate of the fresh claim bound (FreshClaimBound.MaxPendingShare) on partitions: a mostly pending partition of at
+    /// least 1,000 rows keeps the bound off until its own ANALYZE says otherwise. Neither the parent's statistics from a manual
+    /// ANALYZE (autovacuum never repeats it) nor a small partition that keeps only dead letters, as a purged one does, keep it
+    /// off. A role that may read the parent only sees no partition statistics, so they count as all pending for it.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public async Task FreshClaimBound_FollowsEachLargePartitionsOwnStatistics(OutboxStorageLayout layout)
+    {
+        var db = await CreateDatabaseAsync(layout, partitioned: true, Hour, ahead: 3);
+        var parts = await PartsAsync(db, db.Guard);
+        string Part(int i) => $"outbox.{db.Guard}_p{parts[i].LoTime:yyyyMMddHHmmss}";
+        // 1,100 completed rows, 1,500 pending rows, and three dead letters, each in its own partition: the parent's share
+        // is 0.58, the highest of the large partitions 1 and the lowest 0.
+        await SeedAsync(db, parts[0].LoTime, 1100);
+        await SeedAsync(db, parts[1].LoTime, 1500);
+        await SeedAsync(db, parts[2].LoTime, 3);
+        await ExecuteAsync(db.Source, $"UPDATE {Part(0)} SET processed_on_utc = now()");
+        await ExecuteAsync(db.Source, $"UPDATE {Part(2)} SET failed_permanently_on_utc = now(), retry_count = 5");
+        for (var i = 0; i < 3; i++) await ExecuteAsync(db.Source, $"ANALYZE {Part(i)}");
+        await ExecuteAsync(db.Source, $"ANALYZE outbox.{db.Guard}");
+
+        var clock = new ManualClock(DateTimeOffset.UtcNow);
+        using var store = Store(db, clock, new OutboxPartitioning { Interval = Hour, Ahead = 3 });
+        async Task<Guid?> QueryAsync()
+        {
+            clock.Advance(TimeSpan.FromSeconds(5));
+            await store.GetBacklogAsync();
+            return store.FreshBound;
+        }
+        await QueryAsync();
+        Assert.Null(await QueryAsync());
+
+        // Autovacuum may analyze the partition too; either way its statistics then say completed.
+        await ExecuteAsync(db.Source, $"UPDATE {Part(1)} SET processed_on_utc = now()");
+        await ExecuteAsync(db.Source, $"ANALYZE {Part(1)}");
+        Assert.NotNull(await QueryAsync());
+
+        var role = "parent_only_" + Guid.NewGuid().ToString("N")[..8];
+        await ExecuteAsync(db.Source, $"CREATE ROLE {role}; GRANT USAGE ON SCHEMA outbox TO {role}; GRANT SELECT ON outbox.{db.Guard} TO {role}");
+        try
+        {
+            await using var connection = await db.Source.OpenConnectionAsync();
+            await using var transaction = await connection.BeginTransactionAsync();
+            await using (var set = new NpgsqlCommand($"SET LOCAL ROLE {role}", connection, transaction))
+                await set.ExecuteNonQueryAsync();
+            await using var oldest = new NpgsqlCommand(db.Sql.OldestPending, connection, transaction);
+            await using var reader = await oldest.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(1f, reader.GetFloat(3));
+        }
+        finally
+        {
+            await ExecuteAsync(db.Source, $"DROP OWNED BY {role}; DROP ROLE {role}");
+        }
     }
 
     // ------------------------------------------------------------------ ensure

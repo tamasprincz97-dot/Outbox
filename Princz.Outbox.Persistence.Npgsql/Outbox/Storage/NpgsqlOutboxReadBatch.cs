@@ -109,7 +109,7 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlT
         var save = session.RentSave();
         try
         {
-            var command = save.Bind(connection, transaction, confirmed.Span, failures.Span, batchSize, messages, External);
+            var command = save.Bind(connection, transaction, confirmed.Span, failures.Span, batchSize, messages, External, store.FreshBound);
             await save.EnsurePreparedAsync(ct);
             await using var reader = await command.ExecuteReaderAsync(store.ReadBehavior, ct);
             // The reader starts on the first outcome statement's result; the marker is the next result after the last one.

@@ -13,17 +13,31 @@ namespace Princz.Outbox.Persistence.Npgsql;
 /// </summary>
 internal sealed class NpgsqlOutboxReadCommand : IPooledResettable
 {
-    // Indexed by OutboxReadLane.
-    private readonly NpgsqlCommand?[] _lanes = new NpgsqlCommand?[2];
+    // Indexed by OutboxReadLane, then the fresh claim with a lower id bound (FreshReadFrom).
+    private const int FreshFrom = 2;
+    private readonly NpgsqlCommand?[] _lanes = new NpgsqlCommand?[3];
     private NpgsqlCommand? _bound;
 
-    // sql is the owning store's layout: constant per instance, since a read command belongs to one store.
-    internal NpgsqlCommand Bind(NpgsqlConnection connection, NpgsqlTransaction transaction, OutboxLayoutSql sql, OutboxReadLane lane, int batchSize)
+    // sql is the owning store's layout: constant per instance, since a read command belongs to one store. freshBound is the
+    // fresh claim's lower id bound; null, and always for the due claim, sends the text without one.
+    internal NpgsqlCommand Bind(NpgsqlConnection connection, NpgsqlTransaction transaction, OutboxLayoutSql sql, OutboxReadLane lane, int batchSize,
+        Guid? freshBound = null)
     {
-        _bound = _lanes[(int)lane] ??= new NpgsqlCommand(sql.ReadSql(lane))
+        if (lane == OutboxReadLane.Fresh && freshBound is { } from)
         {
-            Parameters = { new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer } },
-        };
+            _bound = _lanes[FreshFrom] ??= new NpgsqlCommand(sql.FreshReadFrom)
+            {
+                Parameters = { new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer }, new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid } },
+            };
+            ((NpgsqlParameter<Guid>)_bound.Parameters[1]).TypedValue = from;
+        }
+        else
+        {
+            _bound = _lanes[(int)lane] ??= new NpgsqlCommand(sql.ReadSql(lane))
+            {
+                Parameters = { new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer } },
+            };
+        }
         ((NpgsqlParameter<int>)_bound.Parameters[0]).TypedValue = batchSize;
         return _bound.Bind(connection, transaction);
     }
@@ -66,8 +80,8 @@ internal sealed class NpgsqlOutboxSaveCommand : IPooledResettable
     // Partitioned tables only: partprune cannot prune id = ANY($1) in a generic plan, which would lock and probe every
     // partition; a custom plan prunes at plan time and locks only the partitions holding the batch's ids.
     private readonly bool _customPlans;
-    // The fresh claim that a chained save runs after its COMMIT; its limit is $1.
-    private readonly string _nextClaimSql;
+    // The fresh claims that a chained save runs after its COMMIT: without and with a lower id bound ($2); the limit is $1.
+    private readonly string _nextClaimSql, _nextClaimFromSql;
     private readonly List<Guid> _completed = [];
     private readonly List<Guid> _marked = [];
     private readonly List<Guid> _retryIds = [];
@@ -76,13 +90,14 @@ internal sealed class NpgsqlOutboxSaveCommand : IPooledResettable
     // Null dead-letters the row.
     private readonly List<TimeSpan?> _retryDelays = [];
     // One batch per shape, built on first use (most batches only complete); the chained shapes (SaveAndReadNextAsync) at
-    // Shapes + shape. A chained probe is never built: a save without outcomes is not followed by a read.
-    private readonly NpgsqlBatch?[] _batches = new NpgsqlBatch?[2 * Shapes];
+    // Shapes + shape, and those whose claim has a lower id bound at 2 * Shapes + shape, so a bound that comes and goes
+    // never re-prepares a batch. A chained probe is never built: a save without outcomes is not followed by a read.
+    private readonly NpgsqlBatch?[] _batches = new NpgsqlBatch?[3 * Shapes];
     // The connection each batch was last prepared on. Npgsql 10.0.3 keeps a prepared batch command's statement name, which
     // fails with 26000 on another connection, until its text is set again (NpgsqlBatchResetTests), so Bind resets a batch that
     // moved. ponytail: compares connection objects, and a pooled store opens a new one per batch, so its batches reset every
     // time: a prepared-statement lookup per command, no round trip. Only a lane retains the connection reference.
-    private readonly NpgsqlConnection?[] _preparedOn = new NpgsqlConnection?[2 * Shapes];
+    private readonly NpgsqlConnection?[] _preparedOn = new NpgsqlConnection?[3 * Shapes];
     private readonly bool _keepConnection;
     private int _bound = -1;
     private NpgsqlConnection? _boundTo;
@@ -97,24 +112,26 @@ internal sealed class NpgsqlOutboxSaveCommand : IPooledResettable
         _customPlans = customPlans;
         _keepConnection = keepConnection;
         _nextClaimSql = sql.FreshRead;
+        _nextClaimFromSql = sql.FreshReadFrom;
     }
 
     /// <summary>The batch of one shape (tests).</summary>
-    internal NpgsqlBatch BatchOf(bool complete, bool retry, bool chained = false, bool mark = false)
+    internal NpgsqlBatch BatchOf(bool complete, bool retry, bool chained = false, bool mark = false, bool from = false)
     {
         var shape = (complete ? Completes : 0) | (mark ? Marks : 0) | (retry ? Retries : 0);
-        return _batches[(chained ? Shapes : 0) + shape] ??= Create(shape, chained);
+        return _batches[(from ? 2 * Shapes : chained ? Shapes : 0) + shape] ??= Create(shape, chained || from, from);
     }
 
     /// <summary>The statements of one shape, joined (tests).</summary>
-    internal string TextOf(bool complete, bool retry, bool chained = false, bool mark = false)
+    internal string TextOf(bool complete, bool retry, bool chained = false, bool mark = false, bool from = false)
     {
-        var commands = BatchOf(complete, retry, chained, mark).BatchCommands;
+        var commands = BatchOf(complete, retry, chained, mark, from).BatchCommands;
         return string.Join(";\n", Enumerable.Range(0, commands.Count).Select(i => commands[i].CommandText));
     }
 
     // A parameter belongs to one batch command, so each command has its own; all of them share the value lists.
-    private NpgsqlBatch Create(int shape, bool chained)
+    // from: the chained claim has a lower id bound.
+    private NpgsqlBatch Create(int shape, bool chained, bool from = false)
     {
         var batch = new NpgsqlBatch();
         var commands = batch.BatchCommands;
@@ -148,8 +165,10 @@ internal sealed class NpgsqlOutboxSaveCommand : IPooledResettable
             // query to set its isolation level.
             commands.Add(new NpgsqlBatchCommand("BEGIN ISOLATION LEVEL READ COMMITTED"));
             commands.Add(new NpgsqlBatchCommand(ProbeSql));
-            // Last, so Bind finds its limit without a lookup.
-            commands.Add(new NpgsqlBatchCommand(_nextClaimSql) { Parameters = { new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer } } });
+            // Last, so Bind finds its limit and bound without a lookup.
+            var claim = new NpgsqlBatchCommand(from ? _nextClaimFromSql : _nextClaimSql) { Parameters = { new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer } } };
+            if (from) claim.Parameters.Add(new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid });
+            commands.Add(claim);
         }
         return batch;
     }
@@ -163,10 +182,12 @@ internal sealed class NpgsqlOutboxSaveCommand : IPooledResettable
     /// <param name="confirmed">The ids of the published messages.</param>
     /// <param name="failures">The failed publishes to record.</param>
     /// <param name="nextBatchSize">Above zero, the batch also claims that many fresh rows after its COMMIT.</param>
+    /// <param name="freshBound">The lower id bound of that claim; null reads everything.</param>
     /// <param name="messages">DeleteInline: the read batch whose messages <paramref name="confirmed"/> belong to.</param>
     /// <param name="external">DeleteInline: per message of <paramref name="messages"/>, whether its content is stored out of line.</param>
     internal NpgsqlBatch Bind(NpgsqlConnection connection, NpgsqlTransaction transaction, ReadOnlySpan<Guid> confirmed,
-        ReadOnlySpan<OutboxRetry> failures, int nextBatchSize = 0, OutboxMessageBatch? messages = null, ReadOnlySpan<bool> external = default)
+        ReadOnlySpan<OutboxRetry> failures, int nextBatchSize = 0, OutboxMessageBatch? messages = null, ReadOnlySpan<bool> external = default,
+        Guid? freshBound = null)
     {
         // DeleteInline marks the rows stored out of line and deletes the rest; a batch of one kind needs no lookup.
         if (_markSql is null || !external.Contains(true))
@@ -194,10 +215,16 @@ internal sealed class NpgsqlOutboxSaveCommand : IPooledResettable
             _retryDelays.Add(failure.RetryAfter);
         }
         var shape = (_completed.Count > 0 ? Completes : 0) | (_marked.Count > 0 ? Marks : 0) | (failures.IsEmpty ? 0 : Retries);
-        _bound = nextBatchSize > 0 ? Shapes + shape : shape;
-        var batch = _batches[_bound] ??= Create(shape, chained: nextBatchSize > 0);
+        var from = nextBatchSize > 0 && freshBound is not null;
+        _bound = (from ? 2 * Shapes : nextBatchSize > 0 ? Shapes : 0) + shape;
+        var batch = _batches[_bound] ??= Create(shape, chained: nextBatchSize > 0, from);
         var commands = batch.BatchCommands;
-        if (nextBatchSize > 0) ((NpgsqlParameter<int>)commands[commands.Count - 1].Parameters[0]).TypedValue = nextBatchSize;
+        if (nextBatchSize > 0)
+        {
+            var claim = commands[commands.Count - 1].Parameters;
+            ((NpgsqlParameter<int>)claim[0]).TypedValue = nextBatchSize;
+            if (from) ((NpgsqlParameter<Guid>)claim[1]).TypedValue = freshBound.GetValueOrDefault();
+        }
         if (!ReferenceEquals(_preparedOn[_bound], connection))
         {
             // Setting the text drops the statement prepared on the previous connection (a for loop: foreach would box).

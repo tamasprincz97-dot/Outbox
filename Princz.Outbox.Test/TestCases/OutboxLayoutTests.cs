@@ -43,7 +43,7 @@ public sealed partial class OutboxLayoutSqlTests
     public void Reads_ReturnTheTenColumnContract(OutboxStorageLayout layout)
     {
         var sql = OutboxLayoutSql.For(layout);
-        foreach (var read in new[] { sql.FreshRead, sql.DueRead })
+        foreach (var read in new[] { sql.FreshRead, sql.FreshReadFrom, sql.DueRead })
         {
             // The first SELECT whose list spans its own line: the outer one (Split claims lock in a CTE on one line and read
             // the record in a LATERAL after it). The read loop consumes these columns by ordinal.
@@ -93,6 +93,47 @@ public sealed partial class OutboxLayoutSqlTests
         Assert.Equal(string.Join(";\n", sql.DeleteMessage, sql.Complete, sql.Retry, "COMMIT"), command.TextOf(complete: true, retry: true, mark: true));
         Assert.Equal(string.Join(";\n", sql.Complete, "COMMIT", "BEGIN ISOLATION LEVEL READ COMMITTED", "SELECT 1", sql.FreshRead),
             command.TextOf(complete: false, retry: false, chained: true, mark: true));
+    }
+
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public void FreshReadFrom_IsFreshRead_WithTheLowerIdBoundInASubSelect(OutboxStorageLayout layout)
+    {
+        var sql = OutboxLayoutSql.For(layout);
+        Assert.DoesNotContain("$2", sql.FreshRead, StringComparison.Ordinal);
+        Assert.Equal(sql.FreshRead, sql.FreshReadFrom.Replace(" AND id >= (SELECT $2::uuid)", "", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public void ChainedClaim_SendsTheBoundedText_OnlyWhileThereIsABound_AndKeepsEachBatch(OutboxStorageLayout layout)
+    {
+        var sql = OutboxLayoutSql.For(layout);
+        using var command = new NpgsqlOutboxSaveCommand(sql);
+        using var connection = new NpgsqlConnection();
+        Guid[] confirmed = [OutboxMessageIds.New()];
+        var bound = OutboxMessageIds.New();
+
+        NpgsqlBatchCommand Claim(Guid? freshBound, out NpgsqlBatch batch)
+        {
+            batch = command.Bind(connection, null!, confirmed, [], nextBatchSize: 10, freshBound: freshBound);
+            var claim = batch.BatchCommands[batch.BatchCommands.Count - 1];
+            Assert.True(command.TryReset());
+            return claim;
+        }
+
+        var plain = Claim(null, out var plainBatch);
+        Assert.Equal(sql.FreshRead, plain.CommandText);
+        Assert.Equal(10, Assert.Single(plain.Parameters).Value);
+        var from = Claim(bound, out var fromBatch);
+        Assert.Equal(sql.FreshReadFrom, from.CommandText);
+        Assert.Equal(new object[] { 10, bound }, from.Parameters.Select(p => p.Value));
+        Assert.Same(command.BatchOf(complete: true, retry: false, from: true), fromBatch);
+        // The bound comes and goes: each text keeps its own batch, so neither is built or prepared again.
+        Claim(null, out var again);
+        Assert.Same(plainBatch, again);
+        Claim(bound, out again);
+        Assert.Same(fromBatch, again);
     }
 
     /// <summary>DeleteInline routes each confirmed id by its message's flag, in batch order or not, with the batch's ids in
@@ -485,7 +526,13 @@ public sealed class SplitOutboxLayoutContractTests(LayoutDatabases databases)
             FROM n WHERE s.id = n.id;
             ANALYZE {Records}; ANALYZE {Tables.State};
             """);
-        foreach (var (read, index) in new[] { (OutboxLayoutSql.Split.FreshRead, "IX_outbox_message_state_fresh"), (OutboxLayoutSql.Split.DueRead, "IX_outbox_message_state_due") })
+        // The fresh claim without a lower id bound and with one inside the fresh rows.
+        foreach (var (read, index) in new[]
+        {
+            (OutboxLayoutSql.Split.FreshRead, "IX_outbox_message_state_fresh"),
+            (OutboxLayoutSql.Split.FreshReadFrom.Replace("$2", $"'{ids[3800]}'", StringComparison.Ordinal), "IX_outbox_message_state_fresh"),
+            (OutboxLayoutSql.Split.DueRead, "IX_outbox_message_state_due"),
+        })
         {
             var plan = JsonDocument.Parse(await ScalarAsync<string>("EXPLAIN (FORMAT JSON) " + read.Replace("$1", "100", StringComparison.Ordinal)));
             var cte = Nodes(plan.RootElement[0].GetProperty("Plan")).Single(n => n.TryGetProperty("Subplan Name", out var name) && name.GetString() == "CTE c");

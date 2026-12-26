@@ -623,6 +623,12 @@ least 5x the pre-pin windows while `after-last` stays within 2x, and claim p99 d
 threshold. Keep a periodic unbounded pass in any version, because client-generated ids commit out of order. Otherwise
 document only (F0: naptime and `backend_xmin` alerts).
 
+**Status (2026-12-26).** A bound ships, but not this variant: `after-last` bounded the claim by the highest id claimed
+and could hide events whose transactions commit out of order, while the shipped bound comes from each backlog query (the
+oldest pending fresh row it saw, at most the query's start less 10 s), expires after 15 s, turns itself off for 10
+minutes when a query finds a row it hid, and is set only while the statistics say that at most half the rows are
+pending, because otherwise the planner runs the bounded claim on the primary key (release notes, "Unreleased").
+
 **Decides.** Whether the fresh claim gets a lower bound.
 
 ### A12. Row-lock dispatch at 128 KiB with `ConcurrentBatches` above 1 (added 2026-12-02)

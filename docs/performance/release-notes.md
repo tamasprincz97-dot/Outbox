@@ -2,6 +2,39 @@
 
 Changes after 0.2.0.
 
+- Changed: the fresh claim starts at a lower id bound, so it stays cheap when its index holds many dead entries. A vacuum
+  cleans the indexes only when the dead rows sit on at least 2% of the table's pages; with a large retained history it
+  skips them, and every claim walked the dead entries of all completed messages again. Each backlog query
+  (`GetBacklogAsync`, every 5 s in the background worker) that started at most 15 s after the previous one now sets the
+  bound at or below the oldest pending fresh message it saw and at least 10 s before it started. The bound is used for
+  15 s; a store without the background worker, a `PollInterval` above 15 s or a failing backlog query read everything as
+  before. When a query finds a pending message below the previous bound, claims read everything for 10 minutes.
+  `ReplayAsync` clears the bound. The bound cannot pass the oldest pending fresh message, so one that stays pending keeps
+  the claim as expensive as before. The worker wakes once more after a refresh that found a pending message older than
+  10 s, and a poll tick that comes up to half a second early now refreshes, so at the default `PollInterval` the backlog
+  query runs every 5 s, not every 5 or 10 s. In a probe on PostgreSQL 17.11 (autovacuum off, 5,000,000 completed messages
+  since the last index cleanup, 100 rows per claim), a claim read 19,163 index pages under SingleTable and 19,161 under
+  Split without the bound, and 121 and 119 with a bound 30,000 ids back; the plan stayed on the fresh index. On
+  partitioned tables the claim skips the partitions below the bound at run time. A query sets a bound only while the
+  statistics say that at most half the rows are pending (the highest `null_frac` of `processed_on_utc` in any outbox table
+  or partition of at least 1,000 rows, or none yet): statistics taken while nearly every row was pending (a backlog after
+  an outage, a seeded table, or the current partition) made the planner run the bounded claim on the primary key, and a
+  drain of 300,000 rows took 4 to 9 times as long. Until the next ANALYZE says otherwise the claim sends its old text, so it
+  behaves as before. A partitioned parent's statistics do not count, and a partition the role may not read counts as all
+  pending. With `DeleteMessage` nearly every live row is pending, so the bound stays off; the table stays small and the
+  vacuum cleans its index. `DeleteInline` does the same for messages up to 2,000 stored bytes and keeps larger ones as
+  `MarkProcessed` does. The backlog query reads `pg_stats` for this, about 7 ms with 200 partitions.
+  **Behaviour change:** a message whose transaction commits more than 10 s after its id was made (a long transaction, a
+  producer with a slow clock, or a replay in another process) is claimed after the next backlog query, up to about 5 s
+  later than before at the default settings (up to one `PollInterval` when it is between 5 and 15 s), and not at once.
+  `GetBacklogAsync` behaves as before.
+  Tests: `OutboxFreshClaimBoundTests`, `OutboxLayoutSqlTests.ChainedClaim_SendsTheBoundedText_OnlyWhileThereIsABound_AndKeepsEachBatch`,
+  `OutboxLayoutSqlTests.FreshReadFrom_IsFreshRead_WithTheLowerIdBoundInASubSelect`, `OutboxOldestPendingAgeTests.Refresh_WakesTheWorker_OnlyAfterFindingAMessageOlderThan10Seconds`,
+  `OutboxOldestPendingAgeTests.Refresh_RunsOnAPollTickThatComesSlightlyEarly`,
+  `SplitOutboxLayoutContractTests.Claims_LockRowsOverTheirLaneIndexScan_InsideTheCte`,
+  `OutboxPartitioningTests.FreshClaimBound_FollowsEachLargePartitionsOwnStatistics` and
+  `OutboxPartitioningTests.Plans_FreshIsAnOrderedAppend_DueIsAMergeAppend_SplitProbesOneRecordsPartition_AndCustomPlansLockOnlyTouchedPartitions`.
+
 - Added: the histogram `outbox.commit_duration` (seconds), one value per successful producer commit that saved at least
   one message. It shows the commit's part of a limit such as a p99 of 100 ms from request to commit: a p99 above the
   limit breaks it, a p99 below it does not prove the whole time is under it. A unit of work (every Npgsql writer mode,

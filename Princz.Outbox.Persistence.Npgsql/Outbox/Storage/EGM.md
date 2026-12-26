@@ -43,6 +43,9 @@ Stores:
   does nothing, and it rejects every outcome. [NpgsqlOutboxReadBatch.cs:EmptyOutboxReadBatch]
 - `NpgsqlOutboxReadCommand` and `NpgsqlOutboxSaveCommand` (internal) are the pooled commands of a batch. An
   `IOutboxDispatchSession` lends them and takes the connection back. [NpgsqlOutboxCommands.cs:NpgsqlOutboxSaveCommand]
+- `FreshClaimBound` (internal) is a store's lower id bound for fresh claims. `GetBacklogAsync` sets it, `ReplayAsync`
+  clears it, and while there is one the read and the chained claim send `FreshReadFrom` with the bound as `$2`, otherwise
+  `FreshRead`. [FreshClaimBound.cs:FreshClaimBound] [NpgsqlOutboxStore.cs:FreshBound]
 
 Configuration:
 
@@ -95,6 +98,26 @@ Claiming and saving:
   rows are locked, and the records are read without a lock. [OutboxStorageLayout.cs:FreshRead]
 - The Fresh lane is ordered by id and the Due lane by `next_retry_at`, id. The order relies on time-ordered ids (ULID or
   UUIDv7), which the writers check. [OutboxStorageLayout.cs:DueRead]
+- A fresh claim with a bound reads only ids at or above it; without one it sends the old text and reads everything. A
+  backlog query that started at most 15 s after the previous one sets the bound at or below the oldest pending fresh row it
+  saw (locked rows included) and at least 10 s before the query started, with the time taken before the query is sent, so
+  no row the query saw is hidden. The bound is used for 15 s after its query started. A query that finds a pending fresh
+  row below the previous bound turns the bound off for 10 minutes, and a replay turns it off until the next query. A query
+  after a longer pause, or the first one, sets no bound. A row that becomes visible later with an older id is therefore
+  claimed after the next query, not at once. The due lane has no bound.
+  [FreshClaimBound.cs:Observed] [NpgsqlOutboxStore.cs:GetBacklogAsync] [OutboxStorageLayout.cs:FreshReadFrom]
+- A query sets a bound only while the highest share of NULL `processed_on_utc` in the statistics of the outbox tables and
+  partitions with at least 1,000 rows is at most 0.5, or there are none. With more pending rows the planner would run the
+  bounded text on the primary key, past every completed row, so the query sets no bound and the claims run as before until
+  an ANALYZE (autovacuum's, after 1,000 changed rows) says otherwise. Smaller tables and the partitioned parents' statistics
+  do not count; a table whose statistics the role may not read counts as all pending. With `DeleteMessage` nearly every
+  live row is pending, so the bound stays off; the table stays small and the vacuum cleans its index. `DeleteInline` does
+  the same for rows up to 2,000 stored bytes and keeps larger ones as `MarkProcessed` does.
+  [FreshClaimBound.cs:MaxPendingShare] [OutboxStorageLayout.cs:PendingShareSql]
+- The bound is a single immutable object that is swapped whole, so concurrent claims never read half of one, and a claim
+  allocates nothing to read it. It sits in a sub-select, so its value does not move the plan to the primary key. Each text
+  has its own pooled command and chained batches, so a bound that comes and goes prepares nothing again.
+  [FreshClaimBound.cs:State] [OutboxStorageLayout.cs:SELECT $2::uuid] [NpgsqlOutboxCommands.cs:FreshFrom]
 - A batch accepts one save. A second save, or a save after a failed or rejected one, throws `InvalidOperationException`; a
   save after disposal throws `ObjectDisposedException`. [NpgsqlOutboxReadBatch.cs:BeginSave]
 - Each outcome must belong to the batch, and a message has at most one outcome. The check runs before any SQL is sent.
@@ -180,6 +203,10 @@ SQL text and schema:
 - `ReplayAsync` commits with `synchronous_commit = on` even when the data source turns it off, because a lost replay would
   leave the message dead-lettered without a trace. [NpgsqlOutboxStore.cs:synchronous_commit]
 - The dead-letter count in the backlog stops at 10,001. [OutboxStorageLayout.cs:DeadLetterCountCap]
+- `OldestPending` returns the fresh time, the due time, the dead-letter count and the statistics' share of pending rows as
+  four columns; the store reports the earlier time, and only the fresh time and the share move the bound. The share comes
+  from `pg_stats` and `pg_class` and costs about 7 ms with 200 partitions of at least 1,000 rows.
+  [OutboxStorageLayout.cs:OldestPending] [NpgsqlOutboxStore.cs:GetBacklogAsync]
 - The startup check throws, and so stops the host, for half-partitioned tables, a DEFAULT partition, an incomplete Split
   schema, or partitioning configured on plain tables. An unreachable database only logs a warning.
   [NpgsqlOutboxStore.cs:CheckSchemaAsync]
@@ -238,6 +265,8 @@ Partitioning:
   under Split. [NpgsqlOutboxStore.cs:ReadBatchAsync]
 - A save updates or deletes the batch's rows and commits, in one round trip plus preparation when needed. With partitioning
   it first sets `plan_cache_mode` for the transaction. [NpgsqlOutboxCommands.cs:CustomPlansSql]
+- `GetBacklogAsync` sets the store's fresh claim bound, and a `ReplayAsync` that reset a row clears it. Both read the
+  store's `TimeProvider`. [NpgsqlOutboxStore.cs:Observed] [NpgsqlOutboxStore.cs:Clear]
 - `PurgeAsync` deletes from the outbox tables and from `outbox.inbox_messages`, in batches and without a surrounding
   transaction. [NpgsqlOutboxStore.cs:InboxPurgeSql]
 - Partition maintenance creates, detaches and drops tables in schema `outbox`. Their names are the table name, `_p` and the
@@ -269,5 +298,5 @@ Partitioning:
 All commands run from the repository root and need Docker (Testcontainers).
 
 - Run: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release`
-- Narrowed, stores and batches: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~OutboxStoreContractTests|FullyQualifiedName~OutboxChainedReadTests|FullyQualifiedName~OutboxRowLockOwnershipTests|FullyQualifiedName~OutboxDispatchDataSourceTests|FullyQualifiedName~OutboxDispatchTargetCheckTests"`
+- Narrowed, stores and batches: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~OutboxStoreContractTests|FullyQualifiedName~OutboxChainedReadTests|FullyQualifiedName~OutboxRowLockOwnershipTests|FullyQualifiedName~OutboxDispatchDataSourceTests|FullyQualifiedName~OutboxDispatchTargetCheckTests|FullyQualifiedName~OutboxFreshClaimBoundTests"`
 - Narrowed, SQL, schema and retention: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~OutboxLayout|FullyQualifiedName~OutboxPhysicalSchemaTests|FullyQualifiedName~RetentionTests|FullyQualifiedName~OutboxPartitioningTests"`

@@ -34,7 +34,8 @@ public enum OutboxCompletion
 /// <summary>
 /// Every statement whose text depends on the layout. Contract every instance keeps:
 /// <list type="bullet">
-/// <item>FreshRead/DueRead: $1 = limit; columns (id uuid, type_id int, retry_count int, octet_length int, content bytea,
+/// <item>FreshRead/FreshReadFrom/DueRead: $1 = limit; FreshReadFrom also $2 = lower id bound uuid, inclusive (see
+/// <see cref="FreshClaimBound"/>); columns (id uuid, type_id int, retry_count int, octet_length int, content bytea,
 /// content_format smallint, content_encoding smallint, UTF-8 traceparent bytea NULL, correlation_id uuid NULL, pg_column_size int:
 /// the content's stored size, which DeleteInline reads), all but traceparent and correlation_id never NULL; only state rows
 /// are locked, FOR NO KEY UPDATE SKIP LOCKED.</item>
@@ -64,6 +65,13 @@ internal sealed class OutboxLayoutSql
 {
     internal required OutboxStorageLayout Layout { get; init; }
     internal required string FreshRead { get; init; }
+    /// <summary>
+    /// FreshRead that starts at the lower id bound $2, after the dead index entries that completed rows leave. The bound sits
+    /// in a sub-select so that the planner does not see its value: a small row estimate for a high bound would move the claim
+    /// from the fresh index to the primary key. Statistics taken while most rows were pending move it there anyway, so the
+    /// store sends this text only while they say otherwise (<see cref="FreshClaimBound.MaxPendingShare"/>).
+    /// </summary>
+    internal string FreshReadFrom => field ??= Once(FreshRead, "next_retry_at IS NULL", "next_retry_at IS NULL AND id >= (SELECT $2::uuid)");
     internal required string DueRead { get; init; }
     internal required string Complete { get; init; }
     internal required string DeleteMessage { get; init; }
@@ -91,7 +99,7 @@ internal sealed class OutboxLayoutSql
     {
         var at = text.IndexOf(old, StringComparison.Ordinal);
         if (at < 0 || text.IndexOf(old, at + 1, StringComparison.Ordinal) >= 0)
-            ThrowHelper.ThrowInvalidOperationException($"The insert SQL must contain '{old}' exactly once.");
+            ThrowHelper.ThrowInvalidOperationException($"The SQL must contain '{old}' exactly once.");
         return string.Concat(text.AsSpan(0, at), replacement, text.AsSpan(at + old.Length));
     }
     /// <summary>Executed in order inside the unit's transaction.</summary>
@@ -117,6 +125,24 @@ internal sealed class OutboxLayoutSql
     // transaction, so the COMMIT later in the same batch never runs.
     /// <summary>The dead-letter gauge counts at most this many rows, so its query stays bounded; the gauge saturates here.</summary>
     internal const int DeadLetterCountCap = 10001;
+
+    // The fourth column of OldestPending: the highest share of NULL processed_on_utc that the statistics of any outbox table
+    // or partition with at least 1,000 rows hold, NULL before the first ANALYZE. It gates FreshReadFrom
+    // (FreshClaimBound.MaxPendingShare). Smaller ones are skipped: a claim on their primary key filters few rows, and a
+    // purged partition that keeps only a dead letter would otherwise hold the gate shut until it expires. A partitioned parent
+    // is skipped too: autovacuum never analyzes it, so a share from a manual ANALYZE would stay, and each partition plans
+    // from its own statistics. pg_stats hides a table the role may not read (a role with rights on the parent only), so such
+    // a table counts as all pending (the second part). inbox_messages is always processed, so its share of 0 never matters.
+    // Two parts instead of one join: a join to the pg_stats view ran the view once per table.
+    private const string PendingShareSql = """
+        greatest(
+                (SELECT max(s.null_frac) FROM pg_catalog.pg_stats s
+                   JOIN pg_catalog.pg_class c ON c.relname = s.tablename AND c.relnamespace = 'outbox'::regnamespace
+                  WHERE s.schemaname = 'outbox' AND s.attname = 'processed_on_utc' AND NOT s.inherited AND c.reltuples >= 1000),
+                (SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attname = 'processed_on_utc'
+                  WHERE c.relnamespace = 'outbox'::regnamespace AND c.relkind = 'r' AND c.reltuples >= 1000 AND c.relname <> 'inbox_messages'
+                    AND NOT has_column_privilege(c.oid, a.attnum, 'SELECT') LIMIT 1))
+        """;
 
     internal static readonly OutboxLayoutSql Single = new()
     {
@@ -173,22 +199,25 @@ internal sealed class OutboxLayoutSql
                 failed_permanently_on_utc = NULL
             WHERE id = $1 AND failed_permanently_on_utc IS NOT NULL AND processed_on_utc IS NULL
             """,
-        // Two index probes. Fresh: the first entry of IX_outbox_messages_fresh. Due: the first entry of IX_outbox_messages_due,
-        // the retry due longest, in claim order. Retries still waiting are not dispatchable, so they do not count.
+        // Two index probes, one column each (the store takes the earlier; the fresh one also sets the fresh claim's bound).
+        // Fresh: the first entry of IX_outbox_messages_fresh. Due: the first entry of IX_outbox_messages_due, the retry due
+        // longest, in claim order. Retries still waiting are not dispatchable, so they do not count.
         // Ids are time-ordered, so the time of the lowest fresh id is the oldest fresh row.
-        // ponytail: the due half is the retry due longest, not the oldest due id; min() over the due range would scan the
-        // whole due backlog on every refresh. The second column is the dead-letter count (the outbox.dead_letters gauge), an
+        // ponytail: the due column is the retry due longest, not the oldest due id; min() over the due range would scan the
+        // whole due backlog on every refresh. The third column is the dead-letter count (the outbox.dead_letters gauge), an
         // index-only count over IX_outbox_messages_dead_letters, capped at DeadLetterCountCap rows so each refresh stays bounded.
+        // The fourth is PendingShareSql.
         OldestPending = $"""
-            SELECT LEAST(
+            SELECT
                 (SELECT {MessageTimeSql("id")} FROM outbox.outbox_messages
                  WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NULL
                  ORDER BY id LIMIT 1),
                 (SELECT {MessageTimeSql("id")} FROM outbox.outbox_messages
                  WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL
                    AND next_retry_at IS NOT NULL AND next_retry_at <= statement_timestamp()
-                 ORDER BY next_retry_at, id LIMIT 1)),
-                (SELECT count(*) FROM (SELECT 1 FROM outbox.outbox_messages WHERE failed_permanently_on_utc IS NOT NULL LIMIT {DeadLetterCountCap}) d)
+                 ORDER BY next_retry_at, id LIMIT 1),
+                (SELECT count(*) FROM (SELECT 1 FROM outbox.outbox_messages WHERE failed_permanently_on_utc IS NOT NULL LIMIT {DeadLetterCountCap}) d),
+                {PendingShareSql}
             """,
         Insert = "INSERT INTO outbox.outbox_messages " +
             "(id, type_id, content_format, content_encoding, correlation_id, traceparent, content) " +
@@ -287,18 +316,20 @@ internal sealed class OutboxLayoutSql
             UPDATE outbox.outbox_message_state SET retry_count = 0, error = NULL, next_retry_at = NULL, failed_permanently_on_utc = NULL
             WHERE id = $1 AND failed_permanently_on_utc IS NOT NULL AND processed_on_utc IS NULL
             """,
-        // The time of the first entry of each lane index: no join, no column (the same shape as SingleTable's).
-        // The second column counts dead letters over IX_outbox_message_state_dead_letters, capped like SingleTable's.
+        // The time of the first entry of each lane index, one column each: no join, no column read (the same shape as
+        // SingleTable's). The third column counts dead letters over IX_outbox_message_state_dead_letters, capped like
+        // SingleTable's; the fourth is PendingShareSql (records has no processed_on_utc).
         OldestPending = $"""
-            SELECT LEAST(
+            SELECT
                 (SELECT {MessageTimeSql("id")} FROM outbox.outbox_message_state
                  WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NULL
                  ORDER BY id LIMIT 1),
                 (SELECT {MessageTimeSql("id")} FROM outbox.outbox_message_state
                  WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL
                    AND next_retry_at IS NOT NULL AND next_retry_at <= statement_timestamp()
-                 ORDER BY next_retry_at, id LIMIT 1)),
-                (SELECT count(*) FROM (SELECT 1 FROM outbox.outbox_message_state WHERE failed_permanently_on_utc IS NOT NULL LIMIT {DeadLetterCountCap}) d)
+                 ORDER BY next_retry_at, id LIMIT 1),
+                (SELECT count(*) FROM (SELECT 1 FROM outbox.outbox_message_state WHERE failed_permanently_on_utc IS NOT NULL LIMIT {DeadLetterCountCap}) d),
+                {PendingShareSql}
             """,
         Insert = """
             WITH r AS (INSERT INTO outbox.outbox_message_records

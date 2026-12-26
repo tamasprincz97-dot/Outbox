@@ -77,6 +77,58 @@ public sealed class OutboxOldestPendingAgeTests
     }
 
     [Fact]
+    public async Task Refresh_RunsOnAPollTickThatComesSlightlyEarly()
+    {
+        // Otherwise a timer tick a millisecond early skips the refresh, and the backlog query runs every 10 s, not 5 s.
+        var clock = new ManualClock(new DateTimeOffset(2026, 12, 26, 12, 0, 0, TimeSpan.Zero));
+        var store = new OldestStore();
+        await using var services = new ServiceCollection().BuildServiceProvider();
+        var options = Microsoft.Extensions.Options.Options.Create(new OutboxOptions());
+        using var worker = new OutboxBackgroundService(options, NullLogger<OutboxBackgroundService>.Instance, new OutboxNotifier(),
+            new OutboxPipeline(services.GetRequiredService<IServiceScopeFactory>(), options), clock, store);
+
+        await worker.RefreshOldestPendingAgeAsync(default);
+        clock.Advance(TimeSpan.FromSeconds(5) - TimeSpan.FromMilliseconds(1));
+        await worker.RefreshOldestPendingAgeAsync(default);
+        Assert.Equal(2, store.Calls);
+    }
+
+    [Fact]
+    public async Task Refresh_WakesTheWorker_OnlyAfterFindingAMessageOlderThan10Seconds()
+    {
+        // Only such a message can have been hidden by the store's fresh claim bound, and the query that found it may have
+        // moved the bound below it. A younger one waits for the next wake, so a newer version keeps its time to take rows
+        // of a type this process does not know.
+        var clock = new ManualClock(new DateTimeOffset(2026, 12, 26, 12, 0, 0, TimeSpan.Zero));
+        var store = new OldestStore { Oldest = clock.Now.UtcDateTime.AddSeconds(-11) };
+        var notifier = new CountingNotifier();
+        await using var services = new ServiceCollection().BuildServiceProvider();
+        var options = Microsoft.Extensions.Options.Options.Create(new OutboxOptions());
+        using var worker = new OutboxBackgroundService(options, NullLogger<OutboxBackgroundService>.Instance, notifier,
+            new OutboxPipeline(services.GetRequiredService<IServiceScopeFactory>(), options), clock, store);
+
+        await worker.RefreshOldestPendingAgeAsync(default);
+        Assert.Equal(1, notifier.Wakes);
+
+        // A young message, nothing pending, a failed query, and a cached refresh do not wake it.
+        store.Oldest = clock.Now.UtcDateTime.AddSeconds(-5);
+        clock.Advance(TimeSpan.FromSeconds(5));
+        await worker.RefreshOldestPendingAgeAsync(default);
+        store.Oldest = null;
+        clock.Advance(TimeSpan.FromSeconds(5));
+        await worker.RefreshOldestPendingAgeAsync(default);
+        store.Oldest = clock.Now.UtcDateTime.AddMinutes(-1);
+        store.Fail = true;
+        clock.Advance(TimeSpan.FromSeconds(5));
+        await worker.RefreshOldestPendingAgeAsync(default);
+        store.Fail = false;
+        await worker.RefreshOldestPendingAgeAsync(default);
+        Assert.Equal(4, store.Calls);
+        Assert.Equal(1, notifier.Wakes);
+        Assert.Equal(0, notifier.Signals);
+    }
+
+    [Fact]
     public async Task Worker_WakesItself_WithoutSignalingAsAProducer()
     {
         // A producer's signal may leave the process (NOTIFY); the worker's startup and poll wake-ups must not.
