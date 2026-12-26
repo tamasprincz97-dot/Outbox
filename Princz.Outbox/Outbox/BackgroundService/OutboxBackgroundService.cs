@@ -171,16 +171,26 @@ internal sealed class OutboxBackgroundService(
     }
 
     private static readonly TimeSpan OldestPendingRefreshInterval = TimeSpan.FromSeconds(5);
+    // A poll tick may come a little early; it still refreshes, so at the default PollInterval every tick does.
+    private static readonly TimeSpan OldestPendingRefreshEarly = TimeSpan.FromMilliseconds(500);
+    // A row that the Npgsql store's fresh claim bound hid is more than its lag (10 s) old when a query finds it.
+    private static readonly TimeSpan HiddenMessageAge = TimeSpan.FromSeconds(10);
     private long? _oldestPendingRefreshTimestamp;
 
-    /// <summary>Feeds the outbox.oldest_pending_age and outbox.dead_letters gauges with one cheap query, at most every 5 seconds.</summary>
+    /// <summary>
+    /// Feeds the outbox.oldest_pending_age and outbox.dead_letters gauges with one cheap query, at most every 5 seconds (a
+    /// tick up to half a second early counts). When it finds a pending message older than 10 s it wakes the worker once
+    /// more: the query may have moved the store's fresh claim bound below a row the previous bound hid, and the wake before
+    /// it ran with the previous bound. A younger message cannot have been hidden; it waits for the next wake, so another
+    /// version keeps its time to take rows of a type this process does not know.
+    /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     internal async ValueTask RefreshOldestPendingAgeAsync(CancellationToken ct)
     {
         if (store is null) return;
         var now = _timeProvider.GetTimestamp();
         if (_oldestPendingRefreshTimestamp is { } last &&
-            _timeProvider.GetElapsedTime(last, now) < OldestPendingRefreshInterval)
+            _timeProvider.GetElapsedTime(last, now) < OldestPendingRefreshInterval - OldestPendingRefreshEarly)
         {
             return;
         }
@@ -194,6 +204,7 @@ internal sealed class OutboxBackgroundService(
             OutboxInstrumentation.RecordOldestPending(oldest, _timeProvider);
             dispatchState?.OldestPendingObserved(oldest);
             OutboxInstrumentation.RecordDeadLetterCount(deadLetters);
+            if (_timeProvider.GetUtcNow().UtcDateTime - oldest > HiddenMessageAge) notifier.Wake();
         }
         // Keep the last observed timestamp; the drain logs failures against the same database.
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)

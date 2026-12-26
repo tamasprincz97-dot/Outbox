@@ -211,6 +211,10 @@ Public types are `OutboxServiceCollectionExtensions`, `OutboxDispatcher`, `Outbo
   before the caller reads the store, so no signal is lost. [OutboxNotifier.cs:_pending]
 - The worker wakes once at startup and on every `PollInterval`, so a lost signal delays a message by at most one poll
   while the worker is idle. [OutboxBackgroundService.cs:PollAsync]
+- The poll's wake comes before the backlog refresh, so a hung database does not delay it. A refresh that found a pending
+  message older than 10 s wakes the worker once more, because the query may have moved the store's fresh claim bound below a row the
+  previous bound hid (see [Storage](../../../Princz.Outbox.Persistence.Npgsql/Outbox/Storage/EGM.md)). A younger
+  message cannot have been hidden, so it gets no extra wake. The refresh never throws. [OutboxBackgroundService.cs:RefreshOldestPendingAgeAsync]
 - A failure of the notifier's wait leaves `ExecuteAsync` as an exception and ends the fresh worker. It is not retried
   like a dispatch error. [OutboxBackgroundService.cs:WaitAsync] [OutboxWakeRelay.cs:_ended]
 - The retry lane runs one batch at a time, so it holds at most one dispatch connection in addition to the fresh lanes.
@@ -224,8 +228,9 @@ Public types are `OutboxServiceCollectionExtensions`, `OutboxDispatcher`, `Outbo
 - Two hosted services run for the life of the host. The fresh worker also runs a poll loop, and a wake relay loop when
   `ConcurrentBatches` is above 1. [OutboxServiceCollectionExtensions.cs:AddHostedService]
   [OutboxBackgroundService.cs:ExecuteAsync]
-- The fresh worker queries the backlog at most every 5 seconds, with a 5 second limit, for the gauges and for
-  `OutboxDispatchState`. A failed query is swallowed and marks the dead-letter count as unavailable.
+- The fresh worker queries the backlog at most every 5 seconds (a poll tick up to half a second early counts), with a 5
+  second limit, for the gauges, for `OutboxDispatchState` and, in the PostgreSQL store, for the fresh claim's lower id
+  bound. A failed query is swallowed and marks the dead-letter count as unavailable.
   [OutboxBackgroundService.cs:RefreshOldestPendingAgeAsync]
 - The dispatcher writes the dispatch counters and histograms that [../../Telemetry](../../Telemetry/EGM.md) defines. It
   counts published messages before the save, so a failed save counts them again when they are resent.

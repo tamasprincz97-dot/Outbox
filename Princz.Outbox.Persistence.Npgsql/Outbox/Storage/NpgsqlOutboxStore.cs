@@ -120,7 +120,8 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
     /// </summary>
     public OutboxPartitioning? Partitioning { get => _partitioning; init => _partitioning = value; }
 
-    /// <summary>The clock partition maintenance creates partitions by. Default <see cref="TimeProvider.System"/>.</summary>
+    /// <summary>The clock partition maintenance creates partitions by, and the fresh claim's lower id bound runs on. Default
+    /// <see cref="TimeProvider.System"/>.</summary>
     public TimeProvider TimeProvider { get => _timeProvider; init => _timeProvider = value; }
 
     /// <summary>Partition maintenance logs here. Default: nothing is logged.</summary>
@@ -156,6 +157,15 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
     // A static instance per layout, so this allocates nothing.
     private protected OutboxLayoutSql Sql => OutboxLayoutSql.For(Layout);
 
+    // Set by GetBacklogAsync, cleared by ReplayAsync, read by every fresh claim of every lane.
+    private readonly FreshClaimBound _freshBound = new();
+
+    /// <summary>The lower id bound of a fresh claim that starts now; null reads everything.</summary>
+    internal Guid? FreshBound => _freshBound.At(TimeProvider.GetUtcNow().ToUnixTimeMilliseconds());
+
+    /// <summary>Tests: the bound ignores the statistics' share of pending rows, which autovacuum may change at any moment.</summary>
+    internal bool IgnorePendingShare { get; init; }
+
     /// <summary>A save command in this store's layout and completion mode.</summary>
     private protected NpgsqlOutboxSaveCommand NewSave(bool keepConnection = false)
     {
@@ -182,7 +192,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
             var read = session.RentRead();
             try
             {
-                var command = read.Bind(connection, transaction, Sql, lane, batchSize);
+                var command = read.Bind(connection, transaction, Sql, lane, batchSize, lane == OutboxReadLane.Fresh ? FreshBound : null);
                 await command.EnsurePreparedAsync(ct);
                 await using var reader = await command.ExecuteReaderAsync(ReadBehavior, ct);
                 if (await reader.ReadAsync(ct))
@@ -299,21 +309,33 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
         command.Parameters.Add(new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = id });
         var replayed = await command.ExecuteNonQueryAsync(ct);
         await transaction.CommitAsync(ct);
+        // The replayed row's id may be below the fresh claim's bound.
+        if (replayed > 0) _freshBound.Clear(TimeProvider.GetUtcNow().ToUnixTimeMilliseconds());
         return replayed;
     }
 
-    /// <summary>The oldest dispatchable message and the dead-letter count, in one query over the lane and dead-letter indexes.</summary>
+    /// <summary>
+    /// The oldest dispatchable message and the dead-letter count, in one query over the lane and dead-letter indexes. The
+    /// oldest fresh row it sees also sets the fresh claim's lower id bound (<see cref="FreshClaimBound"/>), while the
+    /// statistics' share of pending rows allows one.
+    /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<OutboxBacklog> GetBacklogAsync(CancellationToken ct = default)
     {
         ThrowIfDisposed();
+        // Taken before the query is sent, so the bound's lag counts from no later than the query's snapshot.
+        var started = TimeProvider.GetUtcNow().ToUnixTimeMilliseconds();
         await using var connection = await OpenAsync(ct);
         await using var command = connection.CreateCommand();
-        // The fresh lane's oldest row, or the retry due longest; retries still waiting do not count.
+        // The fresh lane's oldest row and the retry due longest; retries still waiting do not count.
         command.CommandText = Sql.OldestPending;
         await using var reader = await command.ExecuteReaderAsync(ct);
         await reader.ReadAsync(ct);
-        return new OutboxBacklog(await reader.IsDBNullAsync(0, ct) ? null : reader.GetDateTime(0), reader.GetInt64(1));
+        DateTime? fresh = await reader.IsDBNullAsync(0, ct) ? null : reader.GetDateTime(0);
+        DateTime? due = await reader.IsDBNullAsync(1, ct) ? null : reader.GetDateTime(1);
+        float? pendingShare = IgnorePendingShare || await reader.IsDBNullAsync(3, ct) ? null : reader.GetFloat(3);
+        _freshBound.Observed(started, fresh is { } time ? (time - DateTime.UnixEpoch).Ticks / TimeSpan.TicksPerMillisecond : null, pendingShare);
+        return new OutboxBacklog(fresh is null || due < fresh ? due : fresh, reader.GetInt64(2));
     }
 
     /// <inheritdoc/>

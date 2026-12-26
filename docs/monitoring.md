@@ -137,7 +137,23 @@ ALTER TABLE outbox.outbox_messages SET (
 
 The shipped values are defaults, not measured recommendations (experiment E5 still needs a rerun). Autovacuum cannot help while a long transaction from section 1 pins the horizon.
 
-The thresholds only take effect when the autovacuum launcher looks at the database, once every `autovacuum_naptime` (60 s by default; with several databases the launcher divides that interval between them, so each one is still visited once per interval). At 3,000 messages/s that is up to 180,000 completions between two vacuums. In a count on a small table on PostgreSQL 17, a claim that found nothing read 785 buffers after 180,000 completions without a vacuum under `MarkProcessed`, 1,250 under `DeleteMessage`, and 1 after a manual vacuum. On a server with a high message rate, try 5 to 15 s:
+The thresholds only take effect when the autovacuum launcher looks at the database, once every `autovacuum_naptime` (60 s by default; with several databases the launcher divides that interval between them, so each one is still visited once per interval). At 3,000 messages/s that is up to 180,000 completions between two vacuums.
+
+A vacuum removes the dead entries that completed messages leave in the fresh lane's index only when the dead rows sit on at least 2% of the table's pages; below that it skips index cleanup (the vacuum log says "index scan bypassed"). With a retained history (`MarkProcessed` keeps published rows until retention) the table is large, so that is the usual case, and a shorter naptime does not make the claim cheaper.
+
+The fresh claim therefore starts at a lower id bound. Each backlog refresh of the background worker (every 5 s) sets it at or below the oldest pending fresh message it saw and at least 10 s before the refresh, and claims skip the dead entries below it. A message that commits more than 10 s after its id was made is claimed after the next refresh. In a probe on PostgreSQL 17.11 with autovacuum off and 5,000,000 completed messages since the last index cleanup, a claim of 100 rows read 19,163 index pages without the bound and 121 with it.
+
+The claim reads everything, as before, while:
+
+- the statistics say that more than half the rows are pending (the highest `null_frac` of `processed_on_utc` in any outbox table or partition of at least 1,000 rows, after an outage, on a seeded table or in the current partition), until the next ANALYZE; dead letters and waiting retries count as pending too, so a partition that holds mostly those keeps the bound off until retention drops it;
+- with `DeleteMessage`, nearly always, which is fine because the table stays small and the vacuum cleans its index; `DeleteInline` behaves the same for messages up to 2,000 stored bytes and like `MarkProcessed` for larger ones;
+- the role cannot read a partition (rights on the partitioned parent only): grant it SELECT on the partitions, for example with `ALTER DEFAULT PRIVILEGES`, or let it own the tables as [partitioning requires](storage-layouts.md);
+- the refreshes are more than 15 s apart (a `PollInterval` above 15 s), or fail;
+- 10 minutes have not passed since a refresh found a message below the previous bound, so a producer that keeps a transaction open for more than 10 s every few minutes gets little from the bound.
+
+The bound cannot pass the oldest pending fresh message either: a message that stays pending, such as one of an unknown type, keeps the claim as expensive as before. Watch `outbox.oldest_pending_age` and `outbox.unknown_type` for it.
+
+On a small table, where completions quickly exceed 2% of the pages, a vacuum does clean the index and a shorter naptime helps. In a count on a small table on PostgreSQL 17, a claim that found nothing read 785 buffers after 180,000 completions without a vacuum under `MarkProcessed`, 1,250 under `DeleteMessage`, and 1 after a manual vacuum. On such a server with a high message rate, try 5 to 15 s:
 
 ```sql
 ALTER SYSTEM SET autovacuum_naptime = '10s';
@@ -229,8 +245,10 @@ Limits:
   `outbox.messages_deferred` does not rise (it has no series until a row is deferred), and the query below, which shows only deferred rows, finds nothing.
 - Rows of an unknown type at the head of the fresh lane are usually deferred at their second full read. With
   `ConcurrentBatches` 1 (the default), when the first read published nothing else, the drain waits in between for the
-  next commit signal or `PollInterval` (five seconds by default), so a long run of such rows clears one batch per wait:
-  10,000 rows take about eight minutes in a process that commits no events itself. When it published something, it reads
+  next commit signal or `PollInterval` (five seconds by default), so a long run of such rows clears one batch per wait.
+  Rows more than 10 s old also get one wake right after the backlog refresh that follows each poll, so such a run clears
+  up to two batches per `PollInterval`: 10,000 rows take about four minutes in a process that commits no events itself.
+  Rows younger than that get no such wake. When it published something, it reads
   again at once, so another version has only a moment to take them. With more lanes, another lane can read the released
   rows again at once, so they can be deferred within the same drain, and another version then has only a moment to take
   them too.
