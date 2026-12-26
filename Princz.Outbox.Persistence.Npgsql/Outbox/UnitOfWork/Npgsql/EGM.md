@@ -13,7 +13,9 @@ serialized when they are added and written when the unit commits. `OutboxWriterL
 coordinates commit and dispose, and the EF Core writer shares it.
 
 `NpgsqlOutboxWriter` serves code whose transaction is opened elsewhere. It owns no connection or transaction: it inserts
-events in the caller's transaction with the Array statement and leaves the commit to the caller.
+events in the caller's transaction with the Array statement and leaves the commit to the caller. It can append the insert
+to the caller's `NpgsqlBatch`, and it takes the transaction of a session of the Npgsql inbox repository, which then wakes
+the dispatcher after its commit.
 
 ## Interface
 
@@ -44,6 +46,14 @@ events in the caller's transaction with the Array statement and leaves the commi
 - `InsertAsync(connection, transaction, messages, ct)` serializes the messages, of any types, and inserts them in the caller's
   transaction with one Array statement, whatever `OutboxWriterMode` is registered. An empty collection sends nothing.
   [NpgsqlOutboxWriter.cs:InsertAsync]
+- `InsertAsync(batch, messages, ct)` sends the batch's commands with the insert appended last in one round trip, prepared,
+  with `ExecuteNonQueryAsync`, in the batch's connection and transaction. It never commits; the caller reads each command's
+  `RecordsAffected`. Without events the commands still run; without commands and events nothing is sent.
+  [NpgsqlOutboxWriter.cs:BindBatchCommand]
+- `InsertAsync(session, messages, ct)` and `InsertAsync(session, batch, messages, ct)` take the connection and the
+  transaction of a session of the Npgsql inbox repository; the second sets them on the batch for the call and refuses a
+  batch with another connection or transaction, unchanged. Any other session throws `ArgumentException` that says what to
+  use instead. [NpgsqlOutboxWriter.cs:NpgsqlSession]
 - `NotifyCommitted()` signals the notifier for the caller, after its commit. [NpgsqlOutboxWriter.cs:NotifyCommitted]
 - `OutboxContentMetadata` (public struct) describes one buffered row: id, type id, payload position, encoding, format,
   traceparent and correlation id. [OutboxContentMetadata.cs:OutboxContentMetadata]
@@ -122,6 +132,37 @@ events in the caller's transaction with the Array statement and leaves the commi
   [NpgsqlOutboxWriter.cs:_buffers]
   [Princz.Outbox.Test/TestCases/NpgsqlOutboxWriterTests.cs:ManyTasksAtOnce_EachInItsOwnTransaction_StoreTheirOwnPayloads]
 - `NotifyCommitted` swallows an exception of the notifier, as `Committed` does. [NpgsqlOutboxWriter.cs:NotifyCommitted]
+- The batch overloads check every command and the connection's state before they change the batch: a null command throws
+  `ArgumentException`, and a connection that is running a command throws `InvalidOperationException`, because Npgsql reads
+  a batch's commands while it sends them. They reset each command's text before and after the call, so that a statement
+  prepared on another physical connection is dropped and no command leaves prepared, and remove the insert from the batch
+  in a `finally` block before the buffer goes back, so the batch holds only its own commands after every outcome and the
+  batch or one of its commands can be used again.
+  [NpgsqlOutboxWriter.cs:FullState] [NpgsqlOutboxWriter.cs:Unprepare] [NpgsqlOutboxWriter.cs:Remove]
+  [Princz.Outbox.Test/TestCases/NpgsqlOutboxWriterBatchTests.cs:EveryOutcome_LeavesTheBatchWithItsOwnCommands_AndTheBatchCanRunAgain]
+  [Princz.Outbox.Test/TestCases/NpgsqlOutboxWriterBatchTests.cs:ReusedBatch_OnAnotherConnection_RunsItsOwnStatement]
+  [Princz.Outbox.Test/TestCases/NpgsqlOutboxWriterBatchTests.cs:KeptCommand_InTheCallersOwnBatchOnAnotherConnection_RunsItsOwnStatement]
+  [Princz.Outbox.Test/TestCases/NpgsqlOutboxWriterBatchTests.cs:BatchThatAnotherCallIsRunning_IsRefused_AndTheFirstCallFinishes]
+- With two or more caller commands, each is prepared in a batch of its own before the whole batch: Npgsql registers a
+  command's statement before it checks the next command's parameters, and a statement registered but never sent fails
+  every later use of its text on that connection with 26000. [NpgsqlOutboxWriter.cs:one]
+  [Princz.Outbox.Test/TestCases/NpgsqlOutboxWriterBatchTests.cs:BadParameterInALaterCommand_OnANewConnection_LeavesTheConnectionUsable]
+- The batch runs with `ExecuteNonQueryAsync`, which throws the insert's timeout after a command that returns rows;
+  disposing a reader would not, and the caller would commit an aborted transaction. [NpgsqlOutboxWriter.cs:ExecuteNonQueryAsync]
+  [Princz.Outbox.Test/TestCases/NpgsqlOutboxWriterBatchTests.cs:InsertTimesOutAfterACommandWithRows_ThrowsAndStoresNothing]
+- The session overload with a batch sets the session's connection and transaction inside the call and unsets them in the
+  same `finally` block, so a refused call leaves the batch alone and a kept batch can be passed in the next delivery.
+  [NpgsqlOutboxWriter.cs:Connection]
+  [Princz.Outbox.Test/TestCases/NpgsqlOutboxWriterInboxTests.cs:KeptBatch_RunsInEveryDelivery]
+- The message count is taken from the buffer after serialization, before anything is sent, so a caller that changes its
+  collection while the insert runs changes neither the metric nor the wake. [NpgsqlOutboxWriter.cs:count]
+  [Princz.Outbox.Test/TestCases/NpgsqlOutboxWriterInboxTests.cs:ListClearedWhileTheInsertRuns_IsCounted_AndWakesOnce]
+- A session overload marks the session only after an insert of at least one event succeeded. The session wakes the
+  dispatcher once, after its commit has succeeded, through `NotifyCommitted`; a rollback or a failed commit wakes nothing.
+  [NpgsqlOutboxWriter.cs:Inserted]
+  [Princz.Outbox.Persistence.Npgsql/Inbox/Repository/Npgsql/NpgsqlInboxRepository.cs:CommitAndWakeAsync]
+  [Princz.Outbox.Test/TestCases/NpgsqlOutboxWriterInboxTests.cs:EventsCommitWithTheMarker_AndTheDispatcherIsWokenOnce_AfterTheCommit]
+  [Princz.Outbox.Test/TestCases/NpgsqlOutboxWriterInboxTests.cs:HandlerThrowsOrCommitFails_StoresNothing_AndWakesNothing]
 - If opening the connection, beginning the transaction or building the unit fails, the provider releases both and rethrows.
   [NpgsqlOutboxUnitOfWorkProvider.cs:CreateUnitOfWorkAsync]
 
@@ -137,6 +178,8 @@ events in the caller's transaction with the Array statement and leaves the commi
 - `NpgsqlOutboxWriter.InsertAsync` adds to the same counter at the insert, before the caller commits, so a rollback leaves
   its messages counted. The first call on a physical connection prepares the insert there, and the first call whose events
   differ in serializer format prepares its second form. [NpgsqlOutboxWriter.cs:MessagesEnqueued]
+- The batch overloads prepare the caller's commands too. Each distinct command text stays prepared on the physical
+  connection, and rows the commands return are discarded. [NpgsqlOutboxWriter.cs:PrepareAsync]
 - After a commit with messages it records `outbox.commit_duration`, from the start of `CommitAsync` (`BeginCommit`
   returns it) to the end of COMMIT, before the notifier. The business command overload includes its command. Failed and
   canceled commits record nothing, and the clock is read only while the histogram has a listener, so the commit path
@@ -155,4 +198,4 @@ events in the caller's transaction with the Array statement and leaves the commi
 Both commands run from the repository root and need Docker (Testcontainers).
 
 - Run: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release`
-- Narrowed: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~OutboxWriterPerformanceContractTests|FullyQualifiedName~NpgsqlBusinessCommandCommitTests|FullyQualifiedName~NpgsqlOutboxWriterTests|FullyQualifiedName~OutboxWriterLifetimeTests|FullyQualifiedName~MessageIdentityTests|FullyQualifiedName~OutboxContentColumnsTests"`
+- Narrowed: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~OutboxWriterPerformanceContractTests|FullyQualifiedName~NpgsqlBusinessCommandCommitTests|FullyQualifiedName~NpgsqlOutboxWriter|FullyQualifiedName~OutboxWriterLifetimeTests|FullyQualifiedName~MessageIdentityTests|FullyQualifiedName~OutboxContentColumnsTests"`

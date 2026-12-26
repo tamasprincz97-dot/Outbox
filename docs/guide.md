@@ -586,6 +586,9 @@ Limits:
 - `OutboxOptions.CommitWithInsert` does not apply: `COMMIT` is sent on its own, after the check. A connection lost during
   `COMMIT` still leaves the outcome unknown, as with `CommitAsync(ct)`.
 
+Code whose transaction is opened elsewhere sends its statements with the insert through `NpgsqlOutboxWriter` and an
+`NpgsqlBatch`, and checks the counts itself; see [Your statements in the insert's round trip](#your-statements-in-the-inserts-round-trip).
+
 The retry recipes below keep the business command separate because they read its result: the inserted row count before
 they add the event, or the transaction id from `RETURNING`.
 
@@ -778,6 +781,70 @@ Limits:
 - The collection is your allocation, and struct events are boxed in it. The payloads are serialized into a pooled buffer
   before the insert is sent.
 - It writes with the Array statement whatever `OutboxWriterMode` is registered.
+
+#### Your statements in the insert's round trip
+
+`InsertAsync(batch, events, ct)` sends the commands of your `NpgsqlBatch` and the insert in one round trip, in the batch's
+transaction, with the insert last. With one business statement that is two round trips with the `COMMIT` instead of
+three. The writer never commits: read each command's `RecordsAffected` after the call, then commit or roll back.
+
+```csharp
+// writer: the injected NpgsqlOutboxWriter
+await using var connection = await dataSource.OpenConnectionAsync(ct);
+await using var transaction = await connection.BeginTransactionAsync(ct);
+var ship = new NpgsqlBatchCommand("UPDATE orders SET status = 'shipped', version = version + 1 WHERE id = $1 AND version = $2")
+{
+    Parameters = { new NpgsqlParameter<Guid> { TypedValue = orderId }, new NpgsqlParameter<int> { TypedValue = version } },
+};
+await using var batch = new NpgsqlBatch(connection, transaction) { BatchCommands = { ship } };
+await writer.InsertAsync(batch, [new OrderShipped { OutboxMessageId = messageId, OrderId = orderId }], ct);
+if (ship.RecordsAffected != 1)
+{
+    await transaction.RollbackAsync(ct); // the version has moved on: neither the update nor the event
+    return;
+}
+await transaction.CommitAsync(ct);
+writer.NotifyCommitted();
+```
+
+- The batch needs the open connection and its active transaction; the checks are those of the call with connection and
+  transaction. Without events your commands still run; without commands and events nothing is sent.
+- The writer prepares the batch. Keep the command texts constant, with the values in parameters, because each distinct
+  text is prepared and stays on the connection; the first call on a physical connection, and the first there with a new
+  text, costs one more round trip; with two or more commands, each new text costs its own. Rows the commands return are
+  discarded.
+- All commands are prepared before the first one runs, so a command cannot use a table or a `search_path` that an
+  earlier command of the batch creates or sets. Send that command on the transaction before the call.
+- A failed statement, yours or the insert's, aborts the transaction, as above: roll it back.
+- After every outcome the batch holds only its own commands again, unprepared, so the batch or one of its commands can be
+  used again, also with another connection, for example in a retry loop.
+
+#### Inbox handlers on the Npgsql repository
+
+`InboxProcessor` commits after the handler has returned, so a handler cannot call `NotifyCommitted()` at the right
+moment. With `AddNpgsqlInboxServices`, pass the session instead: `InsertAsync(session, events, ct)`, or
+`InsertAsync(session, batch, events, ct)`, which sets the session's connection and transaction on the batch for the call
+and unsets them afterwards, so a handler can keep its batch for the next delivery. The session wakes the dispatcher
+once, after its commit has succeeded, for one delivery or for a group; a rollback or a failed commit wakes nothing. The
+claim, the batch and the commit take three round trips.
+
+```csharp
+// state: the injected NpgsqlOutboxWriter and the delivery
+await InboxProcessor.ProcessAsync(inbox, state.Delivery.MessageId, InboxConsumerId.Of(typeof(ShipOrderHandler)),
+    static async (state, session, ct) =>
+    {
+        var ship = new NpgsqlBatchCommand("UPDATE orders SET status = 'shipped' WHERE id = $1")
+            { Parameters = { new NpgsqlParameter<Guid> { TypedValue = state.Delivery.OrderId } } };
+        await using var batch = new NpgsqlBatch { BatchCommands = { ship } };
+        await state.Writer.InsertAsync(session, batch,
+            [new OrderShipped { OutboxMessageId = OutboxMessageIds.New(), OrderId = state.Delivery.OrderId }], ct);
+        // Throwing rolls back the marker, the update and the event.
+        if (ship.RecordsAffected != 1) throw new InvalidOperationException($"No order {state.Delivery.OrderId}.");
+    }, state, logger, ct);
+```
+
+The EF Core session refuses these calls: add the events to its context. A session of your own refuses them too: use the
+call with connection and transaction, and `NotifyCommitted()` after your commit.
 
 ### EF Core save rules
 
@@ -1024,7 +1091,9 @@ with `BeginTransaction` or enlisted with `UseTransaction` on the same connection
 transaction from a different connection. Both reject `Guid.Empty`. A handler on the Npgsql overload adds its events to
 the same transaction with [`NpgsqlOutboxWriter`](#events-in-your-own-transaction), so the marker, the business rows and
 the events commit or roll back together:
-`await writer.InsertAsync(connection, transaction, [new ShipmentStarted { OutboxMessageId = OutboxMessageIds.New(), OrderId = orderId }], ct);`.
+`await writer.InsertAsync(connection, transaction, [new ShipmentStarted { OutboxMessageId = OutboxMessageIds.New(), OrderId = orderId }], ct);`,
+and calls `writer.NotifyCommitted()` after its commit. A business statement can go in the insert's round trip with
+`InsertAsync(batch, events, ct)`.
 
 ```csharp
 await using var strategyContext = await factory.CreateDbContextAsync(ct);
@@ -1094,8 +1163,10 @@ broker redeliver the group or process its deliveries one at a time with `Process
 a RabbitMQ quorum queue a rejected group counts towards the delivery limit of its healthy messages too, so process them
 one at a time instead, as [RabbitMQ.Client in groups](#rabbitmqclient-in-groups) does.
 Write the group's business rows with one statement, as above, or with tracked entities, which the session saves when it
-commits. A handler that sends one statement per delivery needs 18 round trips
-for a group of 16 instead of 3. A handler that calls `SaveChangesAsync` itself adds a savepoint, which costs more round
+commits. A handler on the Npgsql repository that also writes events sends that statement and the events in one round
+trip with `NpgsqlOutboxWriter.InsertAsync(session, batch, events, ct)`, so the group still takes three; the session wakes
+the dispatcher after its commit ([Inbox handlers on the Npgsql repository](#inbox-handlers-on-the-npgsql-repository)).
+A handler that sends one statement per delivery needs 18 round trips for a group of 16 instead of 3. A handler that calls `SaveChangesAsync` itself adds a savepoint, which costs more round
 trips. The [Shipping sample](../samples/Shipping.Consumer/OrderPlacedConsumer.cs) has the EF form.
 Markers are claimed in id order, so overlapping groups wait for each other and do not deadlock. A group holds its
 markers until it commits: keep it small enough to commit quickly, up to 16 deliveries. A limit above 4 has shown no

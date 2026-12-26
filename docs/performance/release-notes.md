@@ -26,6 +26,21 @@ Changes after 0.2.0.
   of failures than it was given still counts its retries without the tag.
   Tests: `OutboxDispatcherDetailTests.FailureCounters_AreTaggedWithEachRowsTypeId_AndSumToTheUntaggedCounts`.
 
+- Added: `NpgsqlOutboxWriter.InsertAsync(session, events, ct)` for a handler on the Npgsql inbox repository. It inserts in
+  the session's transaction, and the session wakes the dispatcher once, after its commit has succeeded; before, the events
+  waited for the dispatcher's poll (5 s by default), because the handler returns before the commit and cannot call
+  `NotifyCommitted()` at the right moment. A rollback or a failed commit wakes nothing, and an exception of the notifier
+  is swallowed. The EF Core session and sessions of other repositories are refused with `ArgumentException`.
+  `InsertAsync(batch, events, ct)` sends the commands of the caller's `NpgsqlBatch` and the insert in one round trip, and
+  `InsertAsync(session, batch, events, ct)` does the same in an inbox session. The writer never commits; the caller reads
+  each command's `RecordsAffected`. Measured with Npgsql's command activities, one business statement with events takes
+  two round trips with the COMMIT instead of three on a transaction of the application, and three instead of four (claim,
+  statement, insert, COMMIT) in an inbox handler. The existing overload keeps its round trips and allocations. All
+  commands of a batch are prepared before the first one runs, so a command cannot use a table or a `search_path` that an
+  earlier one creates or sets. The writer leaves the batch with its own commands, unprepared, and without the session's
+  connection and transaction, so the batch or a command can be used again. Tests: `NpgsqlOutboxWriterInboxTests`,
+  `NpgsqlOutboxWriterBatchTests`. See docs/guide.md, "Events in your own transaction".
+
 - **Behaviour change (EF Core):** `OutboxSaveChangesInterceptor.AddPendingMessage(dbContext, ...)` throws
   `InvalidOperationException` when the context has no `OutboxSaveChangesInterceptor`. Before, the save committed the business
   row and the event was lost without an error. Attach the interceptor where the context is configured, with

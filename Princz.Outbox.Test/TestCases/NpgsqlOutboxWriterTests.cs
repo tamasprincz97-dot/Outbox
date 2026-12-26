@@ -23,7 +23,7 @@ public sealed class NpgsqlOutboxWriterTests(TestDbInDockerFixture fixture) : Tes
     private const int ConsumerId = 7_801;
     private static OutboxTestTables Tables => TestLayout.Tables;
 
-    private static readonly IOutboxSerializer Serializer = new OutboxSerializers(new SystemTextJsonOutboxSerializer(new()),
+    internal static readonly IOutboxSerializer Serializer = new OutboxSerializers(new SystemTextJsonOutboxSerializer(new()),
         s => s.For<OutboxWriterPerformanceContractTests.SelectorEvent>(MessagePackOutboxSerializer.CreateRabbitMqDefault(useLz4: false)));
 
     public async Task InitializeAsync()
@@ -419,7 +419,7 @@ public sealed class NpgsqlOutboxWriterTests(TestDbInDockerFixture fixture) : Tes
 
     private static WriterEvent Event() => new(OutboxMessageIds.New(), null, "event");
 
-    private static async Task InsertOrderAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid order)
+    internal static async Task InsertOrderAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid order)
     {
         await using var insert = new NpgsqlCommand("INSERT INTO writer_orders (id) VALUES ($1)", connection, transaction)
             { Parameters = { new NpgsqlParameter<Guid> { TypedValue = order } } };
@@ -460,7 +460,7 @@ public sealed class NpgsqlOutboxWriterTests(TestDbInDockerFixture fixture) : Tes
         return (T)(await command.ExecuteScalarAsync())!;
     }
 
-    private static async Task<int> CountCommandsAsync(Func<Task> action)
+    internal static async Task<int> CountCommandsAsync(Func<Task> action)
     {
         var commands = 0;
         using var root = new Activity(nameof(CountCommandsAsync)).SetIdFormat(ActivityIdFormat.W3C).Start();
@@ -477,7 +477,7 @@ public sealed class NpgsqlOutboxWriterTests(TestDbInDockerFixture fixture) : Tes
         return commands;
     }
 
-    private sealed class CountingNotifier : IOutboxNotifier
+    internal sealed class CountingNotifier : IOutboxNotifier
     {
         public bool Throw { get; init; }
         public int Calls { get; private set; }

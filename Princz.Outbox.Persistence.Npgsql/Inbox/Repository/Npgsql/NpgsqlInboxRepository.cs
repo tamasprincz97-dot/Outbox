@@ -99,22 +99,37 @@ internal sealed class NpgsqlInboxRepository(NpgsqlDataSource dataSource, int? lo
         }
     }
 
-    private sealed class ProcessingSession(NpgsqlConnection connection, NpgsqlTransaction transaction,
+    /// <summary>Internal so that <see cref="NpgsqlOutboxWriter"/> can insert in it and wake the dispatcher after its commit.</summary>
+    internal sealed class ProcessingSession(NpgsqlConnection connection, NpgsqlTransaction transaction,
         IReadOnlySet<Guid>? newMessageIds = null) : IInboxBatchProcessingSession
     {
         private bool _disposed;
         private bool _committed;
         public DbTransaction Transaction => transaction;
         public IReadOnlySet<Guid> NewMessageIds => newMessageIds ?? FrozenSet<Guid>.Empty;
+        internal NpgsqlConnection Connection => connection;
+        internal NpgsqlTransaction NpgsqlTransaction => transaction;
 
-        // Not async, so a commit costs no state machine of its own. A failed commit is not retried: a second call reports it.
+        /// <summary>The writer that inserted events in this session; it wakes the dispatcher once, after the commit.</summary>
+        internal NpgsqlOutboxWriter? Inserted { get; set; }
+
+        // Not async, so a commit without events costs no state machine of its own. A failed commit is not retried: a second
+        // call reports it.
         public ValueTask CommitAsync(CancellationToken ct = default)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (_committed)
                 ThrowHelper.ThrowInvalidOperationException("The inbox session's commit has already been started.");
             _committed = true;
-            return new ValueTask(transaction.CommitAsync(ct));
+            return Inserted is { } writer ? CommitAndWakeAsync(writer, ct) : new ValueTask(transaction.CommitAsync(ct));
+        }
+
+        // A failed commit throws before the wake, so the dispatcher is woken only for rows that other connections can see.
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        private async ValueTask CommitAndWakeAsync(NpgsqlOutboxWriter writer, CancellationToken ct)
+        {
+            await transaction.CommitAsync(ct);
+            writer.NotifyCommitted();
         }
 
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]

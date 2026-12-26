@@ -25,6 +25,9 @@ the transaction itself. Both run the same SQL, which is in the [Npgsql repositor
 - `AddNpgsqlInboxServices(services, dataSource)` and `AddNpgsqlInboxServices(services, dataSource, lockWaitTimeout)`
   (public) register the repository as a singleton `IInboxRepository`.
   [NpgsqlInboxServiceCollectionExtensions.cs:AddNpgsqlInboxServices]
+- A handler on the registered repository inserts events with `NpgsqlOutboxWriter.InsertAsync(session, ...)`; the session
+  wakes the dispatcher after its commit. A handler on `NpgsqlInbox` calls `NotifyCommitted` after its own commit.
+  [Princz.Outbox.Persistence.Npgsql/Outbox/UnitOfWork/Npgsql/NpgsqlOutboxWriter.cs:NpgsqlSession]
 - Subdirectory: [Repository](./Repository/EGM.md) holds the repository implementation and the marker inserts.
   [NpgsqlInboxServiceCollectionExtensions.cs:NpgsqlInboxRepository]
 
