@@ -96,7 +96,9 @@ public sealed class OrderCancelledConsumer(IInboxRepository inbox, ILogger<Inbox
 }
 
 /// <summary>
-/// Marks the shipment paid. This event comes from the billing service through MassTransitOutboxPublisher, in MassTransit's
+/// Marks the shipment paid and publishes <see cref="ShipmentReleased"/>. The shipment, the new event and the inbox marker commit
+/// together, so a crash before the commit loses none of them, and a redelivery after it does not publish a second event.
+/// <see cref="PaymentCaptured"/> comes from the billing service through MassTransitOutboxPublisher, in MassTransit's
 /// normal envelope, so its endpoint uses the default deserializer, not raw JSON. The inbox works the same: the key is
 /// <see cref="IOutboxEvent.OutboxMessageId"/>, which MassTransit also sends as its MessageId.
 /// </summary>
@@ -106,9 +108,18 @@ public sealed class PaymentCapturedConsumer(IInboxRepository inbox, ILogger<Inbo
     protected override async Task ConsumeMessage(PaymentCaptured message, IInboxProcessingSession session, CancellationToken ct)
     {
         var db = (ShippingDbContext)session.DbContext!;
+        // One statement, not a read and a save: a cancellation runs on its own endpoint, maybe at the same moment. The update
+        // waits for it and returns the status that then holds, and a later cancellation waits for this transaction.
+        var paidAt = new DateTimeOffset(message.CapturedAtUtc, TimeSpan.Zero);
+        var statuses = await db.Database.SqlQuery<string>($"""
+            UPDATE shipments SET paid_at = {paidAt} WHERE order_id = {message.OrderId} RETURNING status
+            """).ToListAsync(ct);
         // Throwing rolls back the marker too, so MassTransit's redelivery tries again once the shipment exists.
-        var shipment = await db.Shipments.FirstOrDefaultAsync(s => s.OrderId == message.OrderId, ct)
-            ?? ThrowHelper.ThrowInvalidOperationException<Shipment>($"No shipment for order {message.OrderId} yet");
-        shipment.PaidAt = new DateTimeOffset(message.CapturedAtUtc, TimeSpan.Zero);
+        if (statuses.Count == 0) ThrowHelper.ThrowInvalidOperationException($"No shipment for order {message.OrderId} yet");
+        // A cancelled shipment is a normal result, not an error: nothing leaves, and the message counts as handled. A cancellation
+        // that comes after the release does not take the event back.
+        if (statuses[0] == ShipmentStatus.Cancelled) return;
+        // Bound to the session's context, which the base class saves and commits. Do not save or commit here.
+        OutboxSaveChangesInterceptor.AddPendingMessage(db, new ShipmentReleased { OrderId = message.OrderId });
     }
 }
