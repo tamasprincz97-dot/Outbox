@@ -43,5 +43,6 @@ public static class SampleEvents
         (OrderPlaced.TypeId, typeof(OrderPlaced)),
         (OrderCancelled.TypeId, typeof(OrderCancelled)),
         (PaymentCaptured.TypeId, typeof(PaymentCaptured)),
+        (ShipmentReleased.TypeId, typeof(ShipmentReleased)),
     ];
 }

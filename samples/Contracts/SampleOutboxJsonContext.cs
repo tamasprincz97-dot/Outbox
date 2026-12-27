@@ -7,4 +7,5 @@ namespace Samples.Contracts;
 [JsonSerializable(typeof(OrderPlaced))]
 [JsonSerializable(typeof(OrderCancelled))]
 [JsonSerializable(typeof(PaymentCaptured))]
+[JsonSerializable(typeof(ShipmentReleased))]
 public partial class SampleOutboxJsonContext : JsonSerializerContext;

@@ -64,6 +64,7 @@ public sealed class NpgsqlOutboxWriterInboxTests(TestDbInDockerFixture fixture) 
     public static TheoryData<bool, string> Failures => new()
     {
         { false, "handler throws" }, { true, "handler throws" }, { false, "commit fails" }, { true, "commit fails" },
+        { false, "handler swallows an SQL error" }, { true, "handler swallows an SQL error" },
     };
 
     [Theory]
@@ -84,9 +85,11 @@ public sealed class NpgsqlOutboxWriterInboxTests(TestDbInDockerFixture fixture) 
                 (NpgsqlConnection)session.Transaction.Connection!, (NpgsqlTransaction)session.Transaction)
                 { Parameters = { new NpgsqlParameter<Guid> { TypedValue = Guid.CreateVersion7() } } };
             await line.ExecuteNonQueryAsync(ct);
+            // The same key again: the statement fails, and the handler goes on as if nothing had happened.
+            if (failure == "handler swallows an SQL error") await Assert.ThrowsAsync<PostgresException>(() => line.ExecuteNonQueryAsync(ct));
         });
 
-        if (failure == "handler throws") await Assert.ThrowsAsync<InvalidOperationException>(process);
+        if (failure != "commit fails") await Assert.ThrowsAsync<InvalidOperationException>(process);
         else Assert.Equal(PostgresErrorCodes.ForeignKeyViolation, (await Assert.ThrowsAsync<PostgresException>(process)).SqlState);
         Assert.Equal(0, notifier.Calls);
         Assert.Equal(0L, await CountEventsAsync(message.OutboxMessageId));
@@ -285,8 +288,9 @@ public sealed class NpgsqlOutboxWriterInboxTests(TestDbInDockerFixture fixture) 
         Assert.Null(commands.Connection);
     }
 
-    // Npgsql starts one activity per command or batch it executes; COMMIT is not a command and is not counted, it is one more
-    // round trip in both cases. The first delivery prepares the statements on the only physical connection.
+    // Npgsql starts one activity per command or batch it executes. The session sends its COMMIT as a command, behind a check of
+    // the transaction (NpgsqlCheckedCommit), so each count includes it and equals the round trips after BEGIN, which Npgsql sends
+    // with the claim. The first delivery prepares the statements on the only physical connection.
     [Fact]
     public async Task HandlerWithOneBusinessStatementAndEvents_TakesTheClaimAndOneBatch()
     {
@@ -311,8 +315,8 @@ public sealed class NpgsqlOutboxWriterInboxTests(TestDbInDockerFixture fixture) 
 
         await Separate();
         await Batched();
-        Assert.Equal(3, await NpgsqlOutboxWriterTests.CountCommandsAsync(Separate));
-        Assert.Equal(2, await NpgsqlOutboxWriterTests.CountCommandsAsync(Batched));
+        Assert.Equal(4, await NpgsqlOutboxWriterTests.CountCommandsAsync(Separate));
+        Assert.Equal(3, await NpgsqlOutboxWriterTests.CountCommandsAsync(Batched));
     }
 
     private static Task ProcessAsync(IInboxRepository repository, bool group, Guid[] ids,

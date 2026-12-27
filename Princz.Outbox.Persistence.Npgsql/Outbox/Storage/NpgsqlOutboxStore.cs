@@ -401,11 +401,11 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
     }
 
     /// <summary>
-    /// The startup check (<see cref="OutboxSchemaCheck"/>): throws on a half-partitioned Split schema, a DEFAULT partition,
+    /// The startup check (<see cref="OutboxSchemaCheck"/>): throws on a missing table, a half-partitioned Split schema, a DEFAULT partition,
     /// a Split schema without its fresh index or with EF's linking foreign key, or partitioning configured on plain tables; logs Critical when partitioned tables are maintained by nobody, or when the
-    /// newest partition is less than one Interval ahead.
+    /// newest partition is less than one Interval ahead. False when the database could not be reached, so nothing was checked.
     /// </summary>
-    internal async Task CheckSchemaAsync(bool maintainedOrDeclared, ILogger logger, CancellationToken ct)
+    internal async Task<bool> CheckSchemaAsync(bool maintainedOrDeclared, ILogger logger, CancellationToken ct, bool logUnreachable = true)
     {
         NpgsqlConnection connection;
         OutboxPartitioning.Detection found;
@@ -415,11 +415,12 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
         }
         catch (Exception e) when (e is NpgsqlException or TimeoutException or System.Net.Sockets.SocketException)
         {
-            OutboxLogger.LogSchemaCheckSkipped(logger, e);
-            return;
+            if (logUnreachable) OutboxLogger.LogSchemaCheckSkipped(logger, e);
+            return false;
         }
         await using (connection)
         {
+            await CheckTablesAsync(connection, ct);
             found = await OutboxPartitioning.DetectAsync(connection, Sql, ct);
             if (found.Half)
                 ThrowHelper.ThrowInvalidOperationException($"Only some of the outbox tables ({string.Join(", ", Sql.Tables)}) are partitioned.");
@@ -434,14 +435,47 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
                         "AddOutboxPartitioning is configured but the outbox tables are not partitioned; run OutboxPartitioning.EnableSql on a new database.");
                 }
 
-                return;
+                return true;
             }
             var newest = await OutboxPartitioning.NewestBoundAsync(connection, Sql, ct);
             if (!maintainedOrDeclared) OutboxLogger.LogPartitionsNotMaintained(logger, newest);
             var interval = (Partitioning ?? OutboxPartitioning.Default).Interval;
             var headroom = (newest ?? DateTime.MinValue) - TimeProvider.GetUtcNow().UtcDateTime;
             if (newest is null || headroom < interval) OutboxLogger.LogPartitionHeadroomCritical(logger, newest is null ? TimeSpan.Zero : headroom, interval, newest);
+            return true;
         }
+    }
+
+    /// <summary>
+    /// Fails the start when a table of the layout is missing, instead of failing every read later, and names what creates it. The
+    /// other layout's tables on the same database usually mean that the layout was not configured, so the error says so.
+    /// </summary>
+    private async ValueTask CheckTablesAsync(NpgsqlConnection connection, CancellationToken ct)
+    {
+        var split = Layout == OutboxStorageLayout.Split;
+        var otherLayout = split ? OutboxStorageLayout.SingleTable : OutboxStorageLayout.Split;
+        await using var command = new NpgsqlCommand("""
+            SELECT (SELECT string_agg('outbox.' || t, ', ' ORDER BY n) FROM unnest($1::text[]) WITH ORDINALITY AS own(t, n)
+                    WHERE to_regclass('outbox.' || t) IS NULL),
+                   (SELECT bool_and(to_regclass('outbox.' || t) IS NOT NULL) FROM unnest($2::text[]) AS other(t))
+            """, connection)
+        {
+            Parameters =
+            {
+                new NpgsqlParameter<string[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text, TypedValue = Sql.Tables },
+                new NpgsqlParameter<string[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text, TypedValue = OutboxLayoutSql.For(otherLayout).Tables },
+            },
+        };
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        await reader.ReadAsync(ct);
+        if (await reader.IsDBNullAsync(0, ct)) return;
+        ThrowHelper.ThrowInvalidOperationException(
+            $"The outbox is configured for the {Layout} layout, but its database has tables missing: {reader.GetString(0)}. " +
+            (reader.GetBoolean(1)
+                ? $"It has the tables of the {otherLayout} layout: if that is the one you use, register it with AddOutboxStorageLayout(OutboxStorageLayout.{otherLayout}). Otherwise create"
+                : "Create") +
+            $" the schema before the host starts: run {(split ? "outbox-split.sql" : "outbox.sql")} (in the folder sql of the package " +
+            "Princz.Outbox.Persistence.Npgsql) or the EF Core migrations.");
     }
 
     /// <summary>

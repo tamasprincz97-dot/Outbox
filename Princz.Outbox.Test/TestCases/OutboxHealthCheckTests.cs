@@ -93,7 +93,7 @@ public class OutboxHealthCheckTests
         Assert.Equal(HealthStatus.Healthy, (await CheckAsync("outbox-worker")).Status);
     }
 
-    /// <summary>The default limit is 155 seconds at the default options: 30 read + 30 publish + 30 save + 30 pause + 5 poll + 30 margin.</summary>
+    /// <summary>The default limit is 155 seconds at the default options: 30 read + 30 publish + 30 save + 5 pause + 5 poll + 55 margin.</summary>
     [Fact]
     public async Task Worker_LastBatchPastTheDefaultLimit_IsUnhealthy()
     {

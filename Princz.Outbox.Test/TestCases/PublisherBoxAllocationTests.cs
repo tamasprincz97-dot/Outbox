@@ -139,11 +139,18 @@ public sealed class PublisherBoxAllocationTests(ITestOutputHelper output)
     public class PendingProxy : DispatchProxy
     {
         internal Completer? Completer;
+        private readonly Envelope _sent = new() { RoutingInformation = OutboxEnvelopeMapper.Reached.Unused };
 
-        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) =>
-            targetMethod!.ReturnType == typeof(ValueTask) ? new ValueTask(Completer!.Next())
-            : targetMethod.ReturnType == typeof(Task) ? Completer!.Next()
-            : throw new NotSupportedException(targetMethod.Name);
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            // As in a Wolverine host, whose envelope the library's mapper has marked. One envelope serves every send here, so
+            // that the measurement leaves Wolverine's own out.
+            foreach (var arg in args!)
+                if (arg is Action<Envelope> configure) configure(_sent);
+            return targetMethod!.ReturnType == typeof(ValueTask) ? new ValueTask(Completer!.Next())
+                : targetMethod.ReturnType == typeof(Task) ? Completer!.Next()
+                : throw new NotSupportedException(targetMethod.Name);
+        }
     }
 
     private sealed class FixedSerializer : IOutboxSerializer

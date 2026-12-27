@@ -51,10 +51,10 @@ Internal types:
   and of an outage that was already recorded goes on growing, so both checks can still get worse. Only an attempt that hangs
   past the stall limit makes `outbox-worker` unhealthy. Add a separate database check when that matters.
   [Princz.Outbox/Outbox/BackgroundService/OutboxPipeline.cs:StartFreshBatch]
-- Without `StallAfter`, the stall limit is `BatchReadTimeout` + `PublishBatchTimeout` + 30 seconds for the save + 30 seconds
-  for the longest pause (after a worker error; an outage pauses at most 5 seconds) + `PollInterval` + 30 seconds of margin. That is 155 seconds with the default options.
+- Without `StallAfter`, the stall limit is `BatchReadTimeout` + `PublishBatchTimeout` + 30 seconds for the save + 5 seconds
+  for the longest pause (after a worker error or an outage) + `PollInterval` + 55 seconds of margin. That is 155 seconds with the default options.
   [OutboxHealthCheckOptions.cs:StallLimit]
-- The 30-second save limit and the 30-second longest pause are private copies of limits in the core package. Nothing links
+- The 30-second save limit and the 5-second longest pause are private copies of limits in the core package. Nothing links
   them at compile time, so a change in the core must be repeated here. [OutboxHealthCheckOptions.cs:SaveLimit]
   - The save limit is `SaveTimeout`. [Princz.Outbox/Outbox/BackgroundService/OutboxDispatcher.cs:SaveTimeout]
   - The longest pause is `MaxDelaySeconds`, the cap of the pause after a worker error.

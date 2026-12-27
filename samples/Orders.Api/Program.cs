@@ -27,15 +27,14 @@ builder.Services.AddOutboxListenNotify(notifyDataSource);
 builder.Services.AddOutboxWriter(o => o.Serializer = SystemTextJsonOutboxSerializer.CreateSourceGenerated(
     new JsonSerializerOptions(JsonSerializerDefaults.Web), SampleOutboxJsonContext.Default));
 // Samples:PooledDbContextFactory picks the context factory: false (the default) AddDbContextFactory, which also registers
-// OrdersDbContext as a scoped service for the endpoints; true AddPooledDbContextFactory, which reuses context instances and
-// registers no scoped context, so the endpoints get one leased from the pool. The interceptor keys its pending messages
+// OrdersDbContext as a scoped service for the endpoints; true AddPooledDbContextFactory, which reuses context instances: the
+// scoped context is then leased from the pool. The interceptor keys its pending messages
 // on the context's lease, so a pooled instance does not carry a failed request's messages into the next one.
 if (builder.Configuration.GetValue("Samples:PooledDbContextFactory", false))
 {
     builder.Services.AddPooledDbContextFactory<OrdersDbContext>((sp, options) => options
         .UseNpgsql(connectionString)
         .UseOutbox(sp));
-    builder.Services.AddScoped(sp => sp.GetRequiredService<IDbContextFactory<OrdersDbContext>>().CreateDbContext());
 }
 else
 {

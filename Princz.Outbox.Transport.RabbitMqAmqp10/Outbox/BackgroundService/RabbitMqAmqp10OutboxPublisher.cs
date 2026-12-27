@@ -18,8 +18,8 @@ namespace Princz.Outbox.Transport.RabbitMqAmqp10;
 /// </summary>
 /// <remarks>
 /// Each routing key has a sender link of its own, so a target that grants no credit does not hold back the others.
-/// ponytail: a working link is never closed while the publisher lives, and the client's one session has 1024 link handles,
-/// which the host's consumers on the connection share; switch to one anonymous link with a per-message <c>to</c> address
+/// ponytail: a working link is never closed while its connection is open, and the client's one session has 1024 link
+/// handles; switch to one anonymous link with a per-message <c>to</c> address
 /// for a host with hundreds of routing keys. That link would also get a missing exchange as a typed outcome per message,
 /// where an open that fails gives only text; it gives up the separate credit of each target.
 /// <para>

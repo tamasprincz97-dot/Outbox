@@ -66,6 +66,8 @@ public sealed class OutboxDispatcher(
     // Type ids already logged as unknown, each with its boxed id for the counter's tag and the error text a deferral stores
     // (UnknownTypeOf), so a warm batch of them allocates nothing.
     private static readonly ConcurrentDictionary<int, (object Tag, string Error)> s_unknownTypes = new();
+    // Encodings already logged as unknown, each with the error text a deferral stores (UnknownEncodingOf).
+    private static readonly ConcurrentDictionary<short, string> s_unknownEncodings = new();
     // Boxed type ids for the outbox.type_id tag of the failure counters and outbox.unknown_type, boxed once per type id.
     private static readonly ConcurrentDictionary<int, object> s_typeTags = new();
     private const long ShortestDeferralMilliseconds = 60_000, LongestDeferralMilliseconds = 15 * 60_000;
@@ -161,7 +163,8 @@ public sealed class OutboxDispatcher(
                 for (var index = 0; index < count; index++)
                     await PublishAtAsync(index, batch, outcomes, alone: false, publishToken, ct);
             }
-            else if (_batchPublisher is not null)
+            // A row in an unknown encoding must not reach the publisher, so its batch takes the single calls, which leave it out.
+            else if (_batchPublisher is not null && KnowsEveryEncoding(batch))
             {
                 await PublishBatchAsync(_batchPublisher, batch, outcomes, publishToken, ct);
             }
@@ -520,7 +523,7 @@ public sealed class OutboxDispatcher(
         {
             while (batch[at].Id != failure.Id) at++;
             if (failure.RetryAfter is null)
-                OutboxLogger.LogDeadLettered(logger, failure.Id, batch[at].TypeId, failure.RetryCount + 1, failure.Error);
+                OutboxLogger.LogDeadLettered(logger, failure.Id, batch[at].TypeId, failure.NextRetryCount, failure.Error);
         }
     }
 
@@ -902,7 +905,7 @@ public sealed class OutboxDispatcher(
         OutboxPublishResult result;
         try
         {
-            result = alone ? await publisher.PublishAloneAsync(batch[index], publishToken) : await publisher.PublishAsync(batch[index], publishToken);
+            result = alone ? await publisher.PublishAloneAsync(batch[index], publishToken) : await StartPublish(batch[index], publishToken);
         }
         catch (Exception ex)
         {
@@ -912,9 +915,24 @@ public sealed class OutboxDispatcher(
         results[index] = Classify(result, batch, index, alone, abandonToken);
     }
 
-    /// <summary>The window's start of one publish; the publisher is reachable from here only.</summary>
+    /// <summary>
+    /// The start of one publish. A row in an encoding this version does not know is not handed over: the publisher would send
+    /// its body without naming the encoding, and the consumer could not tell.
+    /// </summary>
     private ValueTask<OutboxPublishResult> StartPublish(in OutboxStoredMessage message, CancellationToken publishToken) =>
-        publisher.PublishAsync(message, publishToken);
+        Knows(message.Encoding) ? publisher.PublishAsync(message, publishToken) : new(OutboxPublishResult.UnknownType);
+
+    internal static bool Knows(OutboxContentEncoding encoding) =>
+        encoding is OutboxContentEncoding.None or OutboxContentEncoding.MessagePackLz4BlockArray or OutboxContentEncoding.ZstdDictionary;
+
+    private static bool KnowsEveryEncoding(IReadOnlyList<OutboxStoredMessage> batch)
+    {
+        for (var i = 0; i < batch.Count; i++)
+        {
+            if (!Knows(batch[i].Encoding)) return false;
+        }
+        return true;
+    }
 
     /// <summary>What a publish that threw stands for; null for a host stop, which discards the result.</summary>
     private PublishResult? Threw(Exception ex, Guid id, CancellationToken publishToken, CancellationToken abandonToken)
@@ -941,7 +959,9 @@ public sealed class OutboxDispatcher(
                 return new PublishResult(PublishState.Published, null);
             case OutboxPublishStatus.UnknownType:
             {
-                var (tag, error) = UnknownTypeOf(batch[index].TypeId);
+                var message = batch[index];
+                var (tag, error) = Knows(message.Encoding) ? UnknownTypeOf(message.TypeId)
+                    : (TypeTag(message.TypeId), UnknownEncodingOf(message.Encoding));
                 OutboxInstrumentation.UnknownTypes.Add(1, new KeyValuePair<string, object?>("outbox.type_id", tag));
                 return new PublishResult(PublishState.UnknownType, error);
             }
@@ -1029,6 +1049,16 @@ public sealed class OutboxDispatcher(
         if (s_unknownTypes.TryGetValue(typeId, out var known)) return known;
         known = (TypeTag(typeId), string.Create(CultureInfo.InvariantCulture, $"Type id {typeId} has no registered type or route in this process."));
         if (s_unknownTypes.TryAdd(typeId, known)) OutboxLogger.LogUnknownMessageType(logger, typeId);
+        return known;
+    }
+
+    /// <summary>The text a deferral stores for an unknown encoding, made and logged once per encoding like <see cref="UnknownTypeOf"/>.</summary>
+    private string UnknownEncodingOf(OutboxContentEncoding encoding)
+    {
+        var value = (short)encoding;
+        if (s_unknownEncodings.TryGetValue(value, out var known)) return known;
+        known = string.Create(CultureInfo.InvariantCulture, $"This version does not know payload encoding {value}.");
+        if (s_unknownEncodings.TryAdd(value, known)) OutboxLogger.LogUnknownEncoding(logger, value);
         return known;
     }
 }

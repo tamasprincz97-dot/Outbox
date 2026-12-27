@@ -1,6 +1,7 @@
 using CommunityToolkit.Diagnostics;
 using System.Collections.Frozen;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Wolverine;
 using Wolverine.Configuration;
 using Wolverine.RabbitMQ;
@@ -12,7 +13,11 @@ namespace Princz.Outbox.Transport.Wolverine;
 
 internal sealed class WolverineOutboxGuard(IWolverineRuntime runtime, WolverineOutboxPublisherOptions options) : IHostedLifecycleService
 {
-    internal sealed record Route(Uri Uri, IDestinationEndpoint Endpoint);
+    /// <summary>One checked endpoint of the outbox.</summary>
+    /// <param name="Uri">The endpoint's address.</param>
+    /// <param name="Endpoint">Where the outbox sends.</param>
+    /// <param name="FailureRules">The sending failure rules that apply to the endpoint, for an error text; null without one.</param>
+    internal sealed record Route(Uri Uri, IDestinationEndpoint Endpoint, string? FailureRules = null);
     internal sealed record Routes(FrozenDictionary<Type, Route> ByType, Route? Default);
 
     private readonly MessageBus _bus = new(runtime) { CorrelationId = null };
@@ -68,8 +73,23 @@ internal sealed class WolverineOutboxGuard(IWolverineRuntime runtime, WolverineO
                     ThrowHelper.ThrowInvalidOperationException($"Wolverine outbox endpoint '{address}' requires publisher confirmations and tracking in ConfigureChannelCreation().");
             }
 
+            // The policy of StartingAsync sets the mapper while Wolverine builds the endpoint, so one built before that lacks it.
+            if (((RabbitMqEndpoint)endpoint).EnvelopeMapper is not OutboxEnvelopeMapper)
+                ThrowHelper.ThrowInvalidOperationException($"Wolverine outbox endpoint '{address}' was built before the host started, or its " +
+                    "envelope mapper was replaced afterwards, so the outbox cannot make its messages persistent. Do not look up the " +
+                    "endpoint before the host starts, and set its mapper with UseInterop() in UseWolverine().");
+
+            var rules = (endpoint.SendingFailure?.Failures ?? []).Concat(runtime.Options.SendingFailure.Failures).Select(static rule => rule.ToString()).ToArray();
+            var failureRules = rules.Length == 0 ? null : string.Join(" | ", rules);
+            // Two addresses, such as a name and a URI, can lead to one endpoint. One warning is enough.
+            if (failureRules is not null && routes.Values.All(known => known.Uri != endpoint.Uri))
+                runtime.Logger.LogWarning("The Wolverine outbox endpoint {Endpoint} has sending failure rules: {Rules}. A rule that takes a "
+                    + "failed send hides it from the outbox, which therefore counts every send with a failure as failed, even when a later "
+                    + "try of Wolverine delivered it. The event then goes out more than once and can end as a dead letter although it "
+                    + "arrived. Remove the rules for this endpoint; the outbox retries by itself.", endpoint.Uri, failureRules);
+
             // EndpointFor(Uri) can build an endpoint on demand, so only call it for an already configured URI.
-            route = new Route(endpoint.Uri, _bus.EndpointFor(endpoint.Uri));
+            route = new Route(endpoint.Uri, _bus.EndpointFor(endpoint.Uri), failureRules);
             // Wolverine's stub mode creates a NullSender even for a configured RabbitMQ endpoint.
             if (ConnectionState(endpoint.Uri) == TransportConnectionState.Unknown)
                 ThrowHelper.ThrowInvalidOperationException($"Wolverine outbox endpoint '{address}' has no RabbitMQ sending health. Enable the real transport instead of stubbing it.");
@@ -89,6 +109,11 @@ internal sealed class WolverineOutboxGuard(IWolverineRuntime runtime, WolverineO
         return Task.CompletedTask;
     }
 
+    /// <summary>
+    /// Whether Wolverine is shutting down. Its retry block then returns at once without sending, as if the send had succeeded.
+    /// </summary>
+    internal bool IsStopping => runtime.Cancellation.IsCancellationRequested;
+
     internal bool IsDisconnected(Uri uri) =>
         ConnectionState(uri) is TransportConnectionState.Disconnected or TransportConnectionState.Reconnecting;
 
@@ -100,6 +125,9 @@ internal sealed class WolverineOutboxGuard(IWolverineRuntime runtime, WolverineO
     {
         // Register before hosted services start. The rule only changes envelopes from the outbox's bus instance.
         runtime.Options.MetadataRules.Add(new RestoreStoredParent(_bus));
+        var addresses = options.EndpointForType.Values.ToHashSet(StringComparer.Ordinal);
+        if (options.DefaultEndpoint is { } address) addresses.Add(address);
+        runtime.Options.Policies.Add(new OutboxEnvelopeMapper.Policy(addresses));
         return Task.CompletedTask;
     }
     public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;

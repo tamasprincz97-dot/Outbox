@@ -11,7 +11,7 @@ namespace Princz.Outbox;
 /// <summary>
 /// Overlaps up to <see cref="OutboxOptions.ConcurrentBatches"/> read/publish/save cycles, each with its own transaction.
 /// A singleton dispatcher serves every cycle. Each cycle limits only its own publications, so up to ConcurrentBatches × PublishParallelism
-/// can be in flight per pipeline; every instance adds its own.
+/// can be in flight per pipeline. The retry lane adds one batch of its own, and every instance adds its own.
 /// </summary>
 public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<OutboxOptions> options, TimeProvider? timeProvider = null,
     OutboxDispatchState? dispatchState = null) : IDisposable

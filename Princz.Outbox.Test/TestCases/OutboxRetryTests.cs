@@ -14,6 +14,14 @@ public sealed class OutboxRetryTests
         Assert.Equal(40, Unsafe.SizeOf<OutboxRetry>());
     }
 
+    /// <summary>The count a store saves: one more than the row's for a failure, unchanged for a deferral.</summary>
+    [Theory]
+    [InlineData(0, 1)]
+    [InlineData(4, 5)]
+    [InlineData(-1, 0)]
+    public void NextRetryCount_IsTheCountToStore(int retryCount, int stored) =>
+        Assert.Equal(stored, new OutboxRetry(Guid.CreateVersion7(), retryCount, "broker said no", null).NextRetryCount);
+
     [Fact]
     public void RetryAfter_RoundTripsNullAndAValue_ThroughEqualityWithAndDeconstruct()
     {

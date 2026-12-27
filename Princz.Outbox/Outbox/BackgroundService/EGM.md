@@ -170,10 +170,13 @@ Public types are `OutboxServiceCollectionExtensions`, `OutboxDispatcher`, `Outbo
   messages. [OutboxDispatcher.cs:publisherUnavailable]
 - The worker's outage pause grows only over drains that made no progress: a drain that acknowledged, charged or
   deferred a row before its outage starts the pause again at one second. [OutboxBackgroundService.cs:Record]
+- A row whose `OutboxContentEncoding` has no name is never handed to a publisher. Its result is `UnknownType`, so it spends no
+  retry. A batch that holds one is published row by row, also with `BatchPublish`. [OutboxDispatcher.cs:KnowsEveryEncoding]
+  [Princz.Outbox.Test/TestCases/OutboxDispatcherDetailTests.cs:UnknownEncoding_IsNeverHandedToAPublisher_AndSpendsNoRetry]
 - An `Interrupted` message is republished alone in the same batch. If it is interrupted again, the failure is charged to
   it. When a lone republish finds the broker unavailable or the publish limit passes, the remaining interrupted messages
   are not republished and are released without a charge. [OutboxDispatcher.cs:PublishAloneAsync]
-- The outage pause is 1, 2, 4 and then 5 seconds, and the pause after worker errors grows by 2 seconds up to 30.
+- The outage pause is 1, 2, 4 and then 5 seconds, and the pause after worker errors is 2, 4 and then 5 seconds.
   Both lanes use the same delays. Only a batch without an error ends an outage count.
   [OutboxBackgroundService.cs:GetPublisherOutageDelay] [OutboxBackgroundService.cs:GetErrorDelay]
 - `OutboxDispatchState.OutageSince` ends with a drain that acknowledges a message, or with a drain that reads nothing

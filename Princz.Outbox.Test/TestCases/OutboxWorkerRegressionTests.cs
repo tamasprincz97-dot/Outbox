@@ -237,9 +237,10 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
     }
 
     [Fact]
-    public void Backoff_ErrorsCapAt30Seconds_OutagesAt5Seconds()
+    public void Backoff_ErrorsAndOutagesCapAt5Seconds()
     {
-        Assert.Equal(TimeSpan.FromSeconds(30), OutboxBackgroundService.GetErrorDelay(100));
+        Assert.Equal([2, 4, 5, 5], Enumerable.Range(1, 4).Select(n => OutboxBackgroundService.GetErrorDelay(n).TotalSeconds));
+        Assert.Equal(TimeSpan.FromSeconds(5), OutboxBackgroundService.GetErrorDelay(100));
         Assert.Equal([1, 2, 4, 5, 5], Enumerable.Range(1, 5).Select(n => OutboxBackgroundService.GetPublisherOutageDelay(n).TotalSeconds));
         Assert.Equal(TimeSpan.FromSeconds(5), OutboxBackgroundService.GetPublisherOutageDelay(100));
     }

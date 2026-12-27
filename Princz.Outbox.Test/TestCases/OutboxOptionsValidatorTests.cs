@@ -290,6 +290,17 @@ public class OutboxOptionsValidatorTests
             result.FailureMessage);
     }
 
+    /// <summary>The inbox row is written before the message can be dead-lettered, so equal defaults would leave no margin.</summary>
+    [Fact]
+    public void DefaultInboxRetention_IsTwoDaysLongerThanTheReplayWindow()
+    {
+        var options = new OutboxOptions();
+
+        Assert.Equal(TimeSpan.FromDays(32), options.InboxRetentionDuration);
+        Assert.Equal(TimeSpan.FromDays(2), options.InboxRetentionDuration - options.FailedRetentionDuration);
+        Assert.True(Validator.Validate(null, options).Succeeded);
+    }
+
     [Fact]
     public void InboxRetentionShorterThanReplayWindow_IsRejected()
     {

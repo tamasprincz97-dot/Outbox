@@ -25,6 +25,8 @@ that restores the stored trace parent on outgoing messages. All types are in the
   [WolverineOutboxPublisher.cs:PublishAsync]
 - `SendRaw` is an internal static method that sends one stored message to a route. Tests also call it.
   [WolverineOutboxPublisher.cs:SendRaw]
+- `OutboxEnvelopeMapper` is an internal sealed class that wraps the envelope mapper of every outbox endpoint.
+  [OutboxEnvelopeMapper.cs:OutboxEnvelopeMapper]
 - `WolverineOutboxGuard` is an internal sealed class that implements `IHostedLifecycleService`. `ValidatedRoutes` holds
   the routes, or null when the check has not passed. [WolverineOutboxGuard.cs:ValidatedRoutes]
 
@@ -44,6 +46,8 @@ Startup check. Each failed rule makes `StartedAsync` throw `InvalidOperationExce
   [WolverineOutboxServiceCollectionExtensions.cs:ServerlessWithOutbox]
 - Every configured endpoint must report a sending connection state other than `Unknown`. This rejects Wolverine's stub
   mode, which replaces the real transport. [WolverineOutboxGuard.cs:Unknown]
+- Every configured endpoint must have the library's mapper. One that was built before the host started, or whose mapper was
+  replaced afterwards, is refused. [WolverineOutboxGuard.cs:EnvelopeMapper]
 - Without a `DefaultEndpoint`, every registered message type needs an entry in `EndpointForType`.
   [WolverineOutboxGuard.cs:RegisteredTypes]
 
@@ -56,13 +60,30 @@ Publishing:
   so RabbitMQ can confirm and drop an unroutable message and the dispatcher will complete the row. Provision the
   topology first. If returns must be reported, use the direct RabbitMQ publisher with a Wolverine wire format.
   [Princz.Outbox.Test/TestCases/WolverineOutboxPublisherTests.cs:OutsideServerlessWithOutbox_AMissingQueueCanBeConfirmedAndDropped]
+- Every message on an outbox endpoint is persistent, also one that the application sends there itself. Wolverine sets that only
+  for durable endpoints. [OutboxEnvelopeMapper.cs:Persistent]
+- A send that returns normally but has `SendAttempts` above 0 was taken by a sending failure rule. It is `Failed`, or
+  `Unavailable` when the endpoint is disconnected, never `Published`. Every failed attempt counts, also one that a rule for
+  another error did not match. [WolverineOutboxPublisher.cs:SendAttempts]
+  [Princz.Outbox.Test/TestCases/WolverineSendLossTests.cs]
+- A send that returns normally is `Published` only when the message reached Wolverine's RabbitMQ sender, where the wrapping mapper
+  marks it. A stopping Wolverine returns without sending: such a message is `NotSent`, and an error during the stop is an
+  `Outage`. An unmarked message of a running host is `Failed`. [OutboxEnvelopeMapper.cs:Reached]
+  [Princz.Outbox.Test/TestCases/WolverineSendLossTests.cs:TheHostedWorker_StoppedDuringASend_LosesNoRow]
+- The mark is in `Envelope.RoutingInformation`, which a host may use too. Wolverine applies metadata rules after the publisher's
+  callback, so the mapper sets the mark last, around the host's value, and removes it before it maps the envelope again.
+  [Princz.Outbox.Test/TestCases/WolverineSendLossTests.cs:ARuleThatSetsTheRoutingInformation_KeepsItForTheMapper_AndTheSendIsPublished]
+- A message that an outgoing rule has scheduled for later is refused before Wolverine routes it, and is always `Failed`, whatever
+  the state of the connection. Wolverine would keep it in a local queue and return. [WolverineOutboxPublisher.cs:Configure]
+- The wrapper turns a `NotSupportedException` of the inner mapper into `InvalidOperationException`, because Wolverine ignores
+  exactly that type on an endpoint with telemetry. [OutboxEnvelopeMapper.cs:NotSupportedException]
 - A type id that is not registered, or a type without a route, returns `UnknownType`. A type's own route takes
   precedence over the default. [WolverineOutboxPublisher.cs:UnknownType]
 - Only plain JSON is sent. A row with another format, or with any content encoding, is `Rejected`.
   [WolverineOutboxPublisher.cs:Rejected]
 - The envelope id is always the stored message id, which is the consumer's deduplication key. The envelope's correlation
   id is the stored one, or null. [WolverineOutboxPublisher.cs:SendRaw]
-- A send that throws is `Unavailable` when the endpoint is disconnected or reconnecting, and `Failed` otherwise. Only
+- Any other send that throws while Wolverine runs is `Unavailable` when the endpoint is disconnected or reconnecting, and `Failed` otherwise. Only
   `OperationCanceledException` for a canceled token leaves `PublishAsync`. [WolverineOutboxPublisher.cs:IsDisconnected]
 - Cancellation ends only the wait. Wolverine receives no token and may still finish the send, so a canceled publish can
   still be delivered. [WolverineOutboxPublisher.cs:WaitAsync]
@@ -81,7 +102,8 @@ Registration and startup order:
 
 - If an `IOutboxPublisher` is already registered, `AddWolverineOutboxPublisher` does nothing and does not call
   `configure`. [WolverineOutboxServiceCollectionExtensions.cs:IOutboxPublisher]
-- The trace rule must be added in `StartingAsync`, before hosted services start. [WolverineOutboxGuard.cs:StartingAsync]
+- The trace rule and the mapper policy must be added in `StartingAsync`, before hosted services start.
+  [WolverineOutboxGuard.cs:StartingAsync]
 - The routes are written once as a whole, after every check has passed, and are read with `Volatile.Read`.
   [WolverineOutboxGuard.cs:_routes]
 - `EndpointFor(Uri)` on the message bus may be called only with the URI of an endpoint that is already configured,
@@ -93,6 +115,9 @@ Registration and startup order:
   [WolverineOutboxGuard.cs:MetadataRules]
 - Startup runs the host's RabbitMQ `ChannelCreationOptions` callback once per distinct endpoint address, on a temporary
   options object. [WolverineOutboxGuard.cs:ChannelCreationOptions]
+- Startup adds one endpoint policy, which sets the wrapping mapper as the last setting of each outbox endpoint.
+  [OutboxEnvelopeMapper.cs:Policy]
+- Startup logs one warning for each outbox endpoint that has sending failure rules. [WolverineOutboxGuard.cs:LogWarning]
 - The guard is a hosted service without a background loop. A failed check is an exception from host startup.
   [WolverineOutboxServiceCollectionExtensions.cs:AddHostedService]
 - The guard creates one Wolverine `MessageBus` for the outbox. [WolverineOutboxGuard.cs:MessageBus]
@@ -104,4 +129,4 @@ Registration and startup order:
 - Run: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release` from the repository root. It needs Docker
   (Testcontainers).
 - Narrowed run:
-  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~WolverineOutboxPublisherTests|FullyQualifiedName~WolverineSendMetadataTests|FullyQualifiedName~WolverineGuardFactsTests"`
+  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~WolverineOutboxPublisherTests|FullyQualifiedName~WolverineSendMetadataTests|FullyQualifiedName~WolverineSendLossTests|FullyQualifiedName~WolverineGuardFactsTests"`

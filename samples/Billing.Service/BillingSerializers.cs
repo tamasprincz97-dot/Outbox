@@ -34,7 +34,7 @@ public static class BillingSerializers
             case "messagepack-native": // .NET-only layout for Guid, decimal and DateTime: smaller, not portable
                 services.AddMessagePackOutboxSerializer(resolver: MessagePackOutboxResolver.Native, legacySerializer: LegacyJson());
                 break;
-            case "memorypack": // needs [MemoryPackable] contracts; members are append-only
+            case "memorypack": // needs [MemoryPackable] contracts; an older version cannot read a row with an added member (docs/guide.md)
                 services.AddMemoryPackSerializer();
                 break;
             case "zstd-memorypack": // MemoryPack, then zstd level 3 with the trained dictionary every reader must also have

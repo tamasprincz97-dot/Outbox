@@ -92,8 +92,9 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture, ITestOutputHelp
     /// <summary>
     /// A warm delivery through the direct Npgsql repository (begin, commit, dispose): 1,984 B before the insert became a
     /// pooled ValueTask on the reader and the session's commit lost its state machine; 1,288 B on 2026-12-02 (shared Linux
-    /// VM, Npgsql 10.0.3, .NET 10), the same as a tier-1 measurement in the test host after a 2 s warm-up. What remains is
-    /// mostly Npgsql's: the connection object, its open, execute and commit boxes, the transaction, and the session. In some
+    /// VM, Npgsql 10.0.3, .NET 10), the same as a tier-1 measurement in the test host after a 2 s warm-up; 1,528 B on
+    /// 2026-12-26, against 1,304 B just before, since the session sends a check in front of its COMMIT and reads both results.
+    /// What remains is mostly Npgsql's: the connection object, its open and execute boxes, the transaction, and the session. In some
     /// child processes on the same VM nearly every delivery took 416 B instead (3 of 13 runs); the bound is an upper bound.
     /// </summary>
     // Measured in a child process with tiered compilation off, so every method is fully optimized from its first call. In

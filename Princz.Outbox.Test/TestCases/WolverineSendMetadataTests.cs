@@ -24,8 +24,8 @@ public sealed class WolverineSendMetadataTests
         var route = new WolverineOutboxGuard.Route(new Uri("rabbitmq://exchange/orders"), endpoint);
         var first = Row();
         var second = Row();
-        _ = WolverineOutboxPublisher.SendRaw(route, typeof(WolverineBusOrder), first);
-        _ = WolverineOutboxPublisher.SendRaw(route, typeof(WolverineBusOrder), second);
+        _ = WolverineOutboxPublisher.SendRaw(route, typeof(WolverineBusOrder), first, out _);
+        _ = WolverineOutboxPublisher.SendRaw(route, typeof(WolverineBusOrder), second, out _);
 
         var envelopes = endpoint.Configure.Select(configure => { var e = new Envelope(); configure(e); return e; }).ToArray();
         Assert.Equal(first.Id, envelopes[0].Id);

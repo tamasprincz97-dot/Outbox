@@ -50,8 +50,8 @@ and the inbox deduplication key. Give each event a new id when you create it, fo
 with `Guid.CreateVersion7()`, which also keeps the primary-key index in time order. Writers
 and the inbox (`InboxProcessor`, and so `InboxConsumer`) reject `Guid.Empty`, because an unset id would make every later message
 look like a duplicate of the first. Adding the same event twice fails the transaction on the
-primary key. `IOutboxMessageIdGenerator` and the ULID generators were removed, along with the
-writer constructors that took one.
+primary key. `OutboxMessageIds.New()` makes a ULID, which is time-ordered too and works equally well. Only the
+injectable `IOutboxMessageIdGenerator`, its generator classes and the writer constructors that took one were removed.
 
 ## Register message types
 
@@ -72,7 +72,11 @@ of it may still exist. EF writers can register them with `AddOutboxWriter(o => o
 
 - **At-least-once, never exactly-once.** A message is published, then its outcome is saved; a crash or a lost reply in between publishes it again. Deduplicate in the consumer with the inbox (the message id is the key).
 - **Failover to an asynchronous standby** can lose the last commits. A lost producer transaction takes the outbox row and its business writes with it, even if the message already reached the broker. A lost consumer transaction takes the inbox marker and the handler's database writes with it, even if the broker already acknowledged the delivery. To protect confirmed commits, use synchronous replication with `synchronous_commit=on` or `remote_apply` for the business transactions and promote a standby that has flushed those commits. If consumer writes were lost, reconcile the affected messages and resend them with their original IDs. `ReplayAsync` handles dead letters. With `MarkProcessed`, an operator can send retained published rows again with the statements in [Sending published events again](#sending-published-events-again). Messages other consumers already processed are delivered again. Lost producer rows require reconciliation with the source of the business data. [PostgreSQL synchronous replication](https://www.postgresql.org/docs/17/warm-standby.html#SYNCHRONOUS-REPLICATION).
-- **No per-entity ordering.** Batches publish concurrently and retries go to a separate lane, so two events of one aggregate can arrive in either order. Put an aggregate version in the event and let the consumer discard stale ones.
+- **No per-entity ordering.** Batches publish concurrently and retries go to a separate lane, so two events of one
+  aggregate can arrive in either order. Put an aggregate version in the event. The consumer may discard a stale one only
+  when each event carries the full state. An event that says what changed, such as a stock decrement, must be applied
+  exactly once. Decrements may arrive in any order. Changes whose order matters, such as "set" and "add", need more, for
+  example a sequence number and a wait for the missing one.
 - **Producer clocks.** The id carries the enqueue time, so a producer whose clock runs ahead has its messages claimed later under a backlog, shifts the oldest-pending gauge and the age histogram, and (with partitioning) lands in a later range. Writers reject an id that is ahead of their own clock by more than `MaxIdClockSkew` (default 1 minute), which bounds the effects of ids that come from another machine; a machine whose own clock is wrong writes ids by that clock and passes the check, so only time synchronisation bounds its effects. A writer reads the clock once per unit of work and accepts later ids up to that reading plus the skew, so a clock stepped backwards during a unit still admits ids by the size of the step; with `MaxIdAge` set, every id reads the clock.
 - **Run the dispatcher as its own deployment** when API replicas scale independently: call `AddOutboxProcessorBackgroundService()` only in the dispatcher's host, so scaling the API does not multiply claim queries and broker channels. A commit then cannot wake the dispatcher in-process, so it waits for its poll (`PollInterval`, default 5 s, sub-second allowed) unless you opt in to LISTEN/NOTIFY: call `AddOutboxListenNotify(listenDataSource)` in the dispatcher (one held LISTEN connection, reconnected with backoff while the poll carries on) and in the producers. After each commit the producers' writers signal the notifier, which sends `NOTIFY` on a pooled connection of `listenDataSource`, outside the producer's transaction: one NOTIFY covers every commit since the previous one. The EF writers, built by hand, take the notifier themselves: the `notifier` argument of `EFCoreOutboxUnitOfWorkProvider` and `OutboxSaveChangesInterceptor`. The interceptor signals right after a save that EF commits itself, or when a transaction started through the context commits. An enlisted `DbTransaction` committed outside EF gives no signal, so its messages wait for the poll; under a `TransactionScope` EF sees no transaction, so the signal comes at save, before the scope commits, and a worker woken then finds nothing yet (experiment E7: p50 2.5 s with the 5 s poll, 4.5 ms with NOTIFY).
 - **LISTEN/NOTIFY has costs.** The NOTIFY is sent after the commit and not inside it, because PostgreSQL takes one cluster-wide lock at the commit of each notifying transaction, so producers that notify in their own transaction commit one at a time (experiment E13: 100 producers committing as fast as they can fell from 13,820 to 1,119 commits/s with NOTIFY in their transaction, and their median commit time rose from 6.5 ms to 79 ms; with the notifier's NOTIFY after the commit their rate could not be told apart from the rate with no wake-up path). What it costs instead: the dispatcher wakes about 0.7 ms after the commit returns, the notifier runs one short transaction per burst of commits (about one NOTIFY per 20 commits at 13,000 commits/s) on a pooled connection of `listenDataSource`, and a process that stops between its commit and its NOTIFY leaves those messages to the poll. A listening session that stays in a long transaction lets the notification queue grow until NOTIFY fails (logged; the poll delivers), and LISTEN does not work through PgBouncer in transaction mode (the poll still delivers). Skip it when `PollInterval` is fast enough.
@@ -136,8 +140,12 @@ Each run changes at most 1,000 rows, the lowest ids first, and commits on its ow
 `UPDATE 0`: ending the statement with `\watch 1` instead of `;` runs it every second until you stop it with Ctrl+C.
 Then run the dry run once more; it must return 0. It takes no locks, so it also counts a row that a run passed over
 because cleanup or another session held it. While it is above 0, run the statement again. When the dry run returns 0,
-every row is queued, not yet sent: `retries_due` and `retries_waiting` in the [monitoring](monitoring.md) queries count
-the rows that still wait, together with other retries, and `dead_letters` those that failed for good.
+no row is left to put back. Some rows may be sent already and others still wait: `retries_due` and `retries_waiting` in the
+[monitoring](monitoring.md) queries count those that wait, together with other retries, and `dead_letters` those that
+failed for good. Zero does not show that every row was put back, because a row that cleanup deleted before a run reached it
+is not counted. So write down the number of the dry run before the first run and compare it with the sum of the `UPDATE`
+counts. If the sum is lower, rebuild the missing messages from the business data. Stop the cleanup service first when the
+window is almost as old as `ProcessedRetentionDuration`.
 Every run starts again at `from` and passes over the rows already sent again, so runs get slower as the resend
 advances; for a large resend, use several short windows one after another with the same `started`. The row lock
 skips rows that cleanup holds at the same moment instead of waiting for it. A run sets `processed_on_utc`, `error`
@@ -236,9 +244,14 @@ and publisher, and call `AddOutboxProcessorBackgroundService()`. Alternatively,
 `AddNpgsqlOutboxServices(dataSource)` registers the direct Npgsql writer and store.
 The caller owns a supplied data source. Apply the EF migrations before processing;
 `Princz.Outbox.Persistence.Npgsql/outbox.sql` (SingleTable) and `Princz.Outbox.Persistence.Npgsql/outbox-split.sql` (Split) are the
-idempotent deployment scripts; a test compares them with the migrations. PostgreSQL 14 or later
-is required, and the tests run against 17. Bring-your-own contexts call `modelBuilder.AddOutboxEntities(layout)`
-(the entity no longer carries `[EntityTypeConfiguration]`), need the corresponding model migration in
+idempotent deployment scripts; a test compares them with the migrations. The package `Princz.Outbox.Persistence.Npgsql`
+has both in its folder `sql`: after a restore, look in `~/.nuget/packages/princz.outbox.persistence.npgsql/<version>/sql`.
+A host that runs the worker refuses to start while a table of its layout is missing, and names the table and the script.
+When the database cannot be reached at the start, the host starts with a warning. The check then runs every 5 s until the
+database answers, and a missing table is logged as a critical error; the host goes on, and its worker recovers once the
+table exists.
+PostgreSQL 14 or later is required, and the tests run against 17. Bring-your-own contexts call
+`modelBuilder.AddOutboxEntities(layout)` (the entity no longer carries `[EntityTypeConfiguration]`), need the corresponding model migration in
 their own migration assembly, and run `OutboxSchema.PostCreateSql(layout)` once after it.
 
 One host dispatches one outbox: the first of these registrations decides which database and layout the worker reads. A
@@ -339,8 +352,7 @@ against 1.222 ms for Wolverine and 1.823 ms for `MarkProcessed`, and in experime
 38% to 47% less WAL than marking below 64 KiB. Its cost is history: published messages leave no
 row to audit or query, so read published counts from the `outbox.messages_*` counters.
 
-To keep published rows, with `processed_on_utc` set, until the cleanup service deletes them
-after `ProcessedRetentionDuration` (the default before 0.1.0):
+`MarkProcessed` needs no call, because it is the default. This call only states it in the code:
 
 ```csharp
 services.AddOutboxCompletion(OutboxCompletion.MarkProcessed);
@@ -368,7 +380,7 @@ once.
 
 The read transaction stays open while the batch publishes, so it holds back PostgreSQL's xmin
 horizon: vacuum cannot remove dead rows newer than the oldest open batch, in any table. With a
-stalled broker, up to `ConcurrentBatches` transactions per instance stay open for up to
+stalled broker, up to `ConcurrentBatches` + 1 transactions per instance (one for the retry lane) stay open for up to
 `PublishBatchTimeout` plus the save each, and every instance adds its own. Alert on the
 `outbox.transaction_duration` histogram (from connection open to return) when it nears that
 limit, since a longer value means a batch is stuck past its deadlines.
@@ -386,7 +398,13 @@ shared channel, so the dispatcher republishes this one through `PublishAloneAsyn
 fresh messages a broker outage does not spend retries: when no message in a batch succeeds and the
 failures are `PublishBatchTimeout` expiries or `Unavailable`, the rows return to the queue and the
 worker retries with a growing pause of 1, 2, 4 and then 5 seconds, then resumes on its own. If a
-batch had a success, `Unavailable` counts against its message too, while `Outage` never does.
+batch had a success, `Unavailable` counts against its message too, while `Outage` never does. After a database error the
+worker pauses for 2, 4 and then 5 seconds.
+
+A row whose payload encoding this version does not know is never handed to a publisher. It is treated like a row of an
+`UnknownType`: released or deferred, never charged, and counted in `outbox.unknown_type`. A newer version that knows the
+encoding sends it. The encoding numbers belong to the library, so a serializer of your own must not store a number that
+`OutboxContentEncoding` does not name.
 
 On the retry lane a batch has no fresh message to prove the broker reachable, so its `Unavailable`
 messages, publish timeouts included, are charged unless a fresh batch of this process met an outage
@@ -438,7 +456,8 @@ error line with its id, type id, attempts and error, once its batch is saved.
 
 A publisher with more than one destination (a topic, queue or subject per type, or wire formats) reports a destination
 that does not exist or is closed to the client with `OutboxPublishResult.MissingDestination(error)`: `Unavailable` with
-`DestinationMissing` set. On the fresh lane it is charged by the same rules as `Unavailable`; on the retry lane, like a
+`DestinationMissing` set. A missing destination that a wire format itself names is different: it is `Failed`, so it is
+charged and never deferred ([MassTransit and Wolverine consumers](#masstransit-and-wolverine-consumers)). On the fresh lane a row with `DestinationMissing` is charged by the same rules as `Unavailable`; on the retry lane, like a
 plain `Unavailable`, only when the row was charged before, but also while the fresh lane is in an outage. When it is not charged the dispatcher treats the row like one
 of an `UnknownType`: a row this process cannot send now. Such rows are deferred, that is put off for one to fifteen
 minutes without spending a retry, when they fill at least half of a full fresh read (for unknown types usually when this
@@ -447,7 +466,8 @@ back the rows behind them. Fewer of them in a fresh read are released unchanged.
 that is not charged still pauses the worker as `Unavailable` does, because it can also mean the broker is not ready. A publisher with one destination should
 not set `DestinationMissing`: without its destination nothing can be sent, so that is an outage. A deferral is stored as
 a failure whose `OutboxRetry.RetryCount` is the row's count minus one (-1 for a row never charged), so the stored count
-does not change; a custom `IOutboxStore` must accept -1. See
+does not change; a custom `IOutboxStore` must accept -1. `OutboxRetry.NextRetryCount` is the value to store: `RetryCount` + 1, never
+negative. See
 [Rows that cannot be sent](monitoring.md#rows-that-cannot-be-sent).
 
 `IOutboxStore` separates persistence from `IOutboxPublisher`. Register a custom store
@@ -461,7 +481,8 @@ replay preserves identity/content while resetting retry state.
 
 Npgsql producer units of work signal the worker after successful commit. Periodic
 polling recovers missed notifications and externally written rows. The EF interceptor signals after a save that EF
-commits itself, or when the context commits its explicit transaction through EF.
+commits itself, or when the context commits its explicit transaction through EF. A save that repeats a rolled-back one
+signals in the same way. When the answer to a commit is lost, no signal is sent, and polling finds the rows.
 
 ### Retrying with EF Core
 
@@ -597,9 +618,14 @@ they add the event, or the transaction id from `RETURNING`.
 With `INpgsqlOutboxUnitOfWork` the retry loop is yours. Fix the business ids and the event's id before the first attempt,
 run the business SQL on `unit.Connection` and `unit.Transaction`, and after a lost connection find out how the attempt
 ended, on a new connection, before you repeat it. Wait between attempts, since a restart or a failover takes a while.
-An exception from either recipe below means the outcome is unknown: call it again with the same ids, never with new
-ones. With `OutboxOptions.CommitWithInsert` the insert and `COMMIT` travel together, so the server can still be waiting
-for a lock when the caller has lost the connection, and commit afterwards. A check made in that moment finds no row yet,
+After an exception from a recipe below the outcome can be unknown. Call the first one (the business key) again with the
+same ids, never with new ones: it finds an order that was saved. Do not call the second one (the transaction status)
+again after a `TimeoutException`, an unknown outcome or a cancellation. The transaction id is lost with the call, so a new
+call cannot check the earlier attempt. The event's id stops a second decrement (23505) only while the event's row exists.
+Under `DeleteMessage` and `DeleteInline` the row can be gone as soon as it is published, and the stock is then taken twice.
+Find out first whether the earlier call was saved, or insert a row with a unique key for each adjustment in the same
+transaction and use the first check. With `OutboxOptions.CommitWithInsert` the insert and `COMMIT` travel together, so the
+server can still be waiting for a lock when the caller has lost the connection, and commit afterwards. A check made in that moment finds no row yet,
 or `in progress` from `pg_xact_status`. Neither means "not saved".
 
 **Which check.**
@@ -758,7 +784,8 @@ anything of yours. An empty collection sends nothing. A null argument or element
 out-of-range id, an ended transaction, a transaction that is not the active one of the connection, and a token that is
 already canceled when the call starts throw before anything is sent, so the transaction stays usable. Pass the connection
 too, and never a transaction after its disposal: Npgsql hands the same transaction object to the next caller that
-begins a transaction on that physical connection, and the check of the pair is what refuses it. `NotifyCommitted()`
+begins a transaction on that physical connection. The check of the pair refuses it there. It cannot refuse it when the same
+connection object has begun a new transaction, so keep neither longer than the operation. `NotifyCommitted()`
 wakes the dispatcher; call it after your commit. Without it, polling finds the rows, and a call before the commit does
 no harm. An exception of the notifier is swallowed.
 
@@ -863,6 +890,9 @@ after that, for example by a later interceptor, waits for the next save, while E
 4. **Do not call `SaveChanges` or `SaveChangesAsync` recursively** from outbox serialization or change-tracking callbacks.
 5. **Propagate nested save failures.** Do not catch a failure and let the enclosing save continue. Roll back any
    transaction you own before retrying the operation.
+6. **Do not clear the change tracker and go on with the same context after a failed save.** `ChangeTracker.Clear()` drops the
+   rows, but not the events added with `AddPendingMessage(dbContext, message)`, so the next save on that context stores them.
+   Repeat the same save, or use a new context. Only an inbox session that ends without a commit drops them for you.
 
 These are application responsibilities. Violations need not throw, but the interceptor refuses a save that would
 leave an event without its outbox row. When a save fails inside the interceptor or inside EF (a row that cannot be
@@ -901,9 +931,10 @@ interceptor, subject to the `acceptAllChangesOnSuccess: false` limits below.
   context writes the kept events once does not hold for an error raised after an insert-only batch ran (a lost
   connection, a row a trigger dropped, a command interceptor that throws): the rows can already be committed, so that
   save fails with a unique violation or writes the rows twice. Check what was stored before saving again.
-- Add ambient messages (`AddPendingMessage(message)`) from application code, not from inside an `async` interceptor or
-  event handler: an `async` method restores the caller's `AsyncLocal` value when it returns, so the message is dropped.
-  The same holds for any `async` method that adds an ambient message and saves, when that save fails and its caller
+- The two overloads without a context (`AddPendingMessage(message)` and the one with a `Type`) are obsolete (warning
+  `OUTBOX001`), because they can lose an event without an error. Use `AddPendingMessage(dbContext, message)`. Until you
+  have changed a call, make it from application code, not from inside an `async` interceptor or event handler: an `async`
+  method restores the caller's `AsyncLocal` value when it returns, so the message is dropped. The same holds for any `async` method that adds an ambient message and saves, when that save fails and its caller
   saves again: the caller's save does not see the message and writes the entity without it. Use the context-bound
   overload there.
 - A nested save that fails before it reaches the outbox interceptor, in an earlier interceptor's `SavingChanges`, is not
@@ -923,25 +954,40 @@ direct Npgsql. Deduplication lives entirely in the database transaction; there i
 Redis layer. With MassTransit, derive consumers from the `InboxConsumer<T>(IInboxRepository, ILogger)`
 constructor; with another client, call `InboxProcessor.ProcessAsync` (below). The durable marker
 stays uncommitted during processing.
-Failure, disposal or connection loss rolls it back so redelivery can retry.
+Failure, disposal or connection loss rolls it back so redelivery can retry. A connection lost during `COMMIT` can leave it
+committed; the redelivery then finds the marker and skips the handler.
 
 Inbox rows are the deduplication record, so `InboxRetentionDuration` must cover every way a
 message can arrive again. `ReplayAsync` can resend any dead letter the producer still stores,
 which is `FailedRetentionDuration` (default 30 days). If the consumer's inbox row was already
-deleted, the replayed message is processed a second time. Validation rejects an
-`InboxRetentionDuration` below `FailedRetentionDuration`, and both now default to 30 days. When
-producer and consumer are different services, set the consumer's inbox retention to at least the
-producer's failed retention yourself; validation only sees one service's options.
+deleted, the replayed message is processed a second time. `InboxRetentionDuration` therefore defaults to 32 days, which
+leaves 2 days of margin. Validation rejects a value below `FailedRetentionDuration`. When
+producer and consumer are different services, set the consumer's inbox retention yourself; validation only sees one
+service's options. Equal values are the minimum that validation accepts, not a safe margin: the marker is written before
+the message is dead-lettered, so cleanup deletes it first. Make the inbox retention longer than the producer's failed
+retention by the longest outage, retry and queue time you expect. The default is no guarantee either: a message that waits
+longer than the margin, or a published row that you send again after 32 days, is processed a second time.
+
+Registering the inbox does not delete old markers. Run `AddOutboxCleanupService()` in at least one host for each database.
+Several replicas may run it at the same time: they skip each other's rows, and partition maintenance takes a lock. More
+than one only repeats some queries. Give all of them the same retention settings, because each host computes its own
+limits and the shortest one wins. It needs an `IOutboxRetention`, which `AddNpgsqlOutboxServices` and
+`AddOutboxServices<TContext>` register. A service that only consumes registers one itself; without it the host does not
+start: `services.AddSingleton<IOutboxRetention>(new NpgsqlPooledOutboxStore(dataSource));`. Set
+`Layout = OutboxStorageLayout.Split` on that store if the database was created with `outbox-split.sql`. The cleanup also
+reads the outbox tables, so create the whole schema, not only `outbox.inbox_messages`.
 
 Override `ConsumeMessage(T message, IInboxProcessingSession session, CancellationToken ct)`
 for atomic business writes. EF handlers use `session.DbContext` (an extension property in the namespace
 `Princz.Outbox.Persistence.EFCore`; null for a session that is not an EF one); direct Npgsql handlers
 enlist commands in `session.Transaction` on its connection. The consumer saves and
 commits the marker and enlisted business writes together. Handlers must not commit or
-dispose that transaction/context themselves. Unrelated connections and external effects
+dispose that transaction/context themselves, and must not
+[swallow an SQL error](#an-sql-error-in-an-inbox-handler). Unrelated connections and external effects
 require their own idempotency. `AddInboxServices()` (no type argument) shares the scope's
 `OutboxDbContext` with the handler, and a failed attempt clears its change tracker; use
-`AddInboxServices<TContext>()` for a dedicated context. That context comes from `IDbContextFactory<TContext>`;
+`AddInboxServices<TContext>()` for a dedicated context. An injected `TContext` is then another instance: what it saves commits
+apart from the marker and can be written twice, so write only through `session.DbContext`. The dedicated context comes from `IDbContextFactory<TContext>`;
 registering it with `AddPooledDbContextFactory<TContext>` is an opt-in that reuses context instances. It allocated 42 to 45 KB
 less per message in every measured pair. [Pooled EF inbox context](performance/options.md#pooled-ef-inbox-context)
 has the measurement, the conditions, and which handlers join the dedicated context's transaction.
@@ -956,10 +1002,112 @@ id, or the value of its override.
 
 With a retrying EF execution strategy such as `EnableRetryOnFailure()`, `InboxProcessor` (and so
 `InboxConsumer`) runs the claim, handler and commit as one retriable unit. A transient failure can therefore
-run the handler again within one delivery, with its database writes rolled back first, so
+run the handler again within one delivery, with its database writes and its context-bound events rolled back first, so
 external effects need the same idempotency that redelivery already requires. Use
 `InboxProcessor` rather than `BeginProcessingAsync`; code that calls `BeginProcessingAsync`
 directly must do so inside `ExecuteProcessingAsync`.
+
+### Change data and publish an event in an EF Core handler
+
+A consumer often answers with an event of its own. In this example the stock service reserves stock for an order and
+answers with `StockReserved` or `StockRejected`. The inbox marker, the stock change and the answer commit in one
+transaction. A crash loses none of them, and a redelivery neither reserves nor answers twice.
+
+```csharp
+// using Princz.Outbox; using Princz.Outbox.Persistence.EFCore; using Princz.Outbox.Transport.MassTransit;
+services.AddOutboxWriter(o => o.Serializer = new SystemTextJsonOutboxSerializer(new(JsonSerializerDefaults.Web)));
+services.AddDbContextFactory<StockDbContext>((sp, options) => options.UseNpgsql(connectionString).UseOutbox(sp));
+services.AddInboxServices<StockDbContext>();
+// One host for each database also sends the answers: AddOutboxServices<StockDbContext>(), a publisher,
+// AddOutboxProcessorBackgroundService() and AddOutboxCleanupService().
+
+public sealed class OrderPlacedConsumer(IInboxRepository inbox, ILogger<InboxConsumer<OrderPlaced>> logger)
+    : InboxConsumer<OrderPlaced>(inbox, logger)
+{
+    protected override async Task ConsumeMessage(OrderPlaced message, IInboxProcessingSession session, CancellationToken ct)
+    {
+        var db = (StockDbContext)session.DbContext!;
+        // The statement decides. Two orders for the last piece wait for each other, and the second one changes no row.
+        var changed = await db.Stock
+            .Where(s => s.ProductId == message.ProductId && s.Quantity >= message.Quantity)
+            .ExecuteUpdateAsync(set => set.SetProperty(s => s.Quantity, s => s.Quantity - message.Quantity), ct);
+
+        if (changed == 1)
+            OutboxSaveChangesInterceptor.AddPendingMessage(db, new StockReserved { OrderId = message.OrderId });
+        else
+            OutboxSaveChangesInterceptor.AddPendingMessage(db, new StockRejected { OrderId = message.OrderId });
+    } // the consumer saves and commits; do not commit here
+}
+```
+
+- **Let one statement read and decide.** Another handler may change the same row at the same moment, on another endpoint. The
+  inbox does not help there, because the two messages have different ids. A row that is read first and saved later can be
+  decided on an old state. Use a condition in the statement, `UPDATE ... RETURNING`, or `SELECT ... FOR UPDATE`.
+- **A refusal is a result, not an error.** Too little stock publishes `StockRejected` and returns. An exception would
+  bring the message back again and again, and the order service would get no answer.
+- **Use `session.DbContext` for the rows and for the event.** An event on an injected context is not stored with this
+  transaction.
+- **An order with several lines** needs a savepoint before the first line, and a rollback to it before the refusal is
+  added. Otherwise the lines that were already reserved commit together with the refusal. See the next section. Or lock and check
+  all rows first, always in the same order.
+- **The order service handles the answer with an inbox of its own.** It changes the order only while the order still
+  waits. When it has already given the order up, it answers a late `StockReserved` with an event that releases the stock.
+  It also needs its own check for orders that never get an answer, because the library has no timeouts.
+
+`PaymentCapturedConsumer` in the [Shipping sample](../samples/Shipping.Consumer/OrderPlacedConsumer.cs) is a complete
+example with its registration and dispatcher. For the Npgsql repository, see
+[Inbox handlers on the Npgsql repository](#inbox-handlers-on-the-npgsql-repository).
+
+### An SQL error in an inbox handler
+
+PostgreSQL aborts the whole transaction when a statement fails. It then refuses every further statement (SQLSTATE 25P02)
+and answers `COMMIT` with a rollback, not with an error. So a handler that catches the error and returns has lost its
+work, marker included. The delivery therefore fails with an `InvalidOperationException`, or with EF Core's `DbUpdateException`
+when an EF session still had rows or events to save. The inner exception is the `PostgresException` 25P02 in both cases. The
+message is not acknowledged: the broker delivers it again, or MassTransit moves it to the `_error` queue when the endpoint has
+no retries left. In a group (`ProcessBatchAsync`, `InboxBatchConsumer<T>`) the whole group fails.
+
+- **Let the error leave the handler** when the work cannot continue. A redelivery then runs it again.
+- **Avoid the error** when it is expected. `ON CONFLICT DO NOTHING` inserts a row that may exist already. A condition in the
+  statement (`UPDATE ... WHERE quantity >= $1`) decides a refusal by the number of changed rows.
+- **Set a savepoint** when the statement may fail and the handler goes on: `await session.Transaction.SaveAsync("step", ct)`
+  before it, and `await session.Transaction.RollbackAsync("step", ct)` after the error. Do the same when the handler has
+  already changed rows and then decides to refuse the message, because those changes would commit with the refusal. In an EF
+  session the savepoint undoes only what was sent to the database. Tracked entities and events added with
+  `AddPendingMessage(dbContext, message)` are still saved, so add them after the decision.
+- **A failed `SaveChangesAsync`** that the handler called itself leaves the transaction usable when EF Core could roll back to
+  the savepoint it sets before such a save. With `AutoSavepointsEnabled = false` it sets none, and the transaction stays
+  aborted. It also stays aborted when the save is canceled while its statement runs, because EF Core uses the same token for
+  its rollback to the savepoint. In all these cases the events of the failed save stay with the context. Do not clear the
+  change tracker and go on: the rows are then gone, but the session's save still stores their events. Let the error leave the
+  handler.
+
+**A save that leaves work behind.** An EF Core interceptor can answer a save itself
+(`InterceptionResult<int>.SuppressWithResult`), and EF Core then writes nothing. When the session's own save leaves rows
+or events unsaved in this way, or an interceptor adds rows after it, the delivery fails with an
+`InvalidOperationException` that begins with "The save before the commit left changes or events unsaved", and nothing is stored. An EF Core unit of work
+(`IOutboxUnitOfWork`) checks the same. One case is not seen: an interceptor that answers the save and also clears the
+change tracker or accepts the changes. From outside it looks like an interceptor that wrote the rows itself. Do not use such an
+interceptor on the context of an inbox session.
+
+**A unit of work without an event** has the same check for an aborted transaction. After an ignored SQL error its
+`CommitAsync` throws `InvalidOperationException` instead of reporting success for a rollback. With an event the insert itself fails.
+
+When an EF session ends without a commit, the context loses its tracked entities and the events added with
+`AddPendingMessage(dbContext, message)`, also those that were there before the claim. The next attempt or message on the
+context starts empty. This covers sessions only. A claim in your own transaction
+([below](#claiming-on-your-own-transaction)) has none: use a new context for each attempt there, and do not commit after a
+swallowed error.
+
+**Cost.** The Npgsql session sends a check in front of the `COMMIT`, in the same round trip. The first delivery on each
+physical connection needs one more, to prepare it. Npgsql's traces and command metrics count one more command per delivery.
+The EF session and the EF unit of work set a savepoint before every commit. Nothing rolls back to it: an aborted transaction
+refuses it, and that is the check. It costs no round trip, because Npgsql sends it together with EF Core's `COMMIT`, and it is
+not counted as a command. When it fails, Npgsql closes that connection. It also finds an SQL error that a `SaveChanges` override
+or an interceptor swallowed after the rows were written. One case is left: a transaction interceptor that runs SQL of its own
+while EF Core is already committing (`TransactionCommitting`) and ignores its error. Let such an error leave the interceptor. The connection string of an inbox must not set `Multiplexing=true`, because Npgsql cannot prepare
+statements with it. Behind PgBouncer in transaction mode, `max_prepared_statements` must not be 0, the default before
+PgBouncer 1.24.
 
 ### A database restart on a MassTransit endpoint
 
@@ -1095,6 +1243,11 @@ the events commit or roll back together:
 and calls `writer.NotifyCommitted()` after its commit. A business statement can go in the insert's round trip with
 `InsertAsync(batch, events, ct)`.
 
+You send the `COMMIT` here, so the library cannot check it. After an SQL error that you caught without rolling back to a
+savepoint, do not commit: PostgreSQL rolls everything back, marker included, and neither Npgsql nor EF Core reports it.
+After any failed attempt use a new context, because the old one keeps its events
+([An SQL error in an inbox handler](#an-sql-error-in-an-inbox-handler)).
+
 ```csharp
 await using var strategyContext = await factory.CreateDbContextAsync(ct);
 var strategy = strategyContext.Database.CreateExecutionStrategy();
@@ -1154,7 +1307,7 @@ await InboxProcessor.ProcessBatchAsync(inbox, ids, InboxConsumerId.Of(typeof(Shi
         };
         await insert.ExecuteNonQueryAsync(ct);
     }, deliveries, ct);
-// Acknowledge every delivery of the group here (ack each, or store the last offset), after the commit.
+// Acknowledge every delivery of the group here, after the commit (ack each, or store the last offset of each partition).
 ```
 
 `session.NewMessageIds` holds the ids the group claimed. The handler does not run when none is new. The group is atomic:
@@ -1235,7 +1388,8 @@ flow of `InboxConsumer<T>` for any client (RabbitMQ.Client, Confluent.Kafka, NAT
 
 - **The id comes from the transport.** The publishers send the row id as `message-id` (AMQP 0.9.1),
   `KafkaOutboxHeaders.MessageId` or `NatsOutboxHeaders.MessageId`, in "D" text. With the AMQP 1.0
-  publisher's `IdFormat = Uuid`, an AMQP 0.9.1 reader sees `urn:uuid:` before the id; strip it.
+  publisher's `IdFormat = Uuid`, an AMQP 0.9.1 reader sees `urn:uuid:` before the id. Strip it
+  before you parse the id: the handlers below do not, and would reject every such message.
   A missing or empty id is poison, and so is a body that does not decode: reject either without
   requeueing. `ProcessAsync` throws `ArgumentException` for `Guid.Empty` before any database work.
 - **One scope per delivery.** The EF repository is scoped and the Npgsql one shared, so resolve
@@ -1245,10 +1399,12 @@ flow of `InboxConsumer<T>` for any client (RabbitMQ.Client, Confluent.Kafka, NAT
   handler writes through `session.Transaction` (or `session.DbContext` for EF) and never commits.
 - **Acknowledge after the task completes**, a duplicate included (the handler did not run and the
   task completes). On an exception, let the broker redeliver it: on RabbitMQ reject or nack it (the
-  last two bullets say which), on NATS nak it. On Kafka
-  an offset covers the whole partition: seek back to the failed message
-  (`consumer.Seek(result.TopicPartitionOffset)`) before storing any later offset, because storing a
-  later one skips it.
+  last two bullets say which), on NATS nak it. On Kafka set `EnableAutoOffsetStore = false` and call
+  `consumer.StoreOffset(result)` after the task completes. With the default (`true`) the client marks a message as
+  done when it hands it to you and commits that in the background every 5 s, so a crash can lose a message whose
+  database transaction never committed. An offset covers everything before it in its partition: seek back to the failed
+  message (`consumer.Seek(result.TopicPartitionOffset)`) before storing any later offset, because storing a later one
+  skips it. If messages of one partition run in parallel, store only up to the first one that is not finished.
 - **Concurrency.** RabbitMQ.Client runs one callback at a time per channel (`ConsumerDispatchConcurrency` defaults to
   1). In the [table above](#processing-deliveries-in-groups) (one Windows workstation, draining a burst) one consumer
   reached 531 messages/s, eight concurrent ones 2,671/s and sixteen 3,970/s (workers behind one callback, not this
@@ -1366,7 +1522,9 @@ public sealed class OrderPlacedHandler(IChannel channel, IServiceScopeFactory sc
 
     internal static OrderPlaced? Decode(ReadOnlySpan<byte> body)
     {
-        try { return System.Text.Json.JsonSerializer.Deserialize<OrderPlaced>(body); }
+        // Read with the options the producer stores with. The default options do not match the camelCase names of the Web
+        // options and would return an order with id 0, without an error.
+        try { return System.Text.Json.JsonSerializer.Deserialize<OrderPlaced>(body, System.Text.Json.JsonSerializerOptions.Web); }
         catch (System.Text.Json.JsonException) { return null; }
     }
 }
@@ -1554,7 +1712,7 @@ Limits:
 Kept rows cost disk, and purging them costs WAL. Size both before a service runs at a high rate for days.
 
 **Disk.** A table holds `rate × 86,400 × days × bytes per row`: the outbox for `ProcessedRetentionDuration` (default 7
-days), the inbox for `InboxRetentionDuration` (default 30 days), once per consumer. Bytes per row, TOAST and indexes
+days), the inbox for `InboxRetentionDuration` (default 32 days), once per consumer. Bytes per row, TOAST and indexes
 included, from [E22](../benchmarks/Experiments/e22-row-life/run.sh) (exact sizes, PostgreSQL 17, SingleTable):
 
 | Row | Bytes |
@@ -1564,7 +1722,7 @@ included, from [E22](../benchmarks/Experiments/e22-row-life/run.sh) (exact sizes
 | Inbox marker | 135 |
 
 For example, 3,000 JSON messages per second are 259 million rows a day: 1.1 TB a day, and 7.8 TB after the default 7
-days. The inbox of one consumer adds 35 GB a day, about 1 TB after 30 days.
+days. The inbox of one consumer adds 35 GB a day, about 1.1 TB after 32 days.
 
 **WAL.** In E22, the purge after a checkpoint logged full-page images of old data pages, which included their payload
 bytes. The experiment counted 7,495 B (JSON) and 18,725 B (random text) per message with mark and purge, and 3,870 B
@@ -1581,9 +1739,9 @@ and payload settings.
 
 **The inbox must outlive replays.** `ReplayAsync` can resend a dead letter as long as the producer keeps it, which is
 `FailedRetentionDuration` (default 30 days). If the consumer's marker is gone by then, the message is processed twice.
-So keep the consumer's `InboxRetentionDuration` at least as long as the producer's `FailedRetentionDuration`
-([inbox transactions](#inbox-transactions)). To shrink the inbox, shorten the producer's setting first, then the
-consumer's, to no less. With partitions, a dead letter also stays until its partition passes
+So keep the consumer's `InboxRetentionDuration` longer than the producer's `FailedRetentionDuration`, by the longest
+outage, retry and queue time ([inbox transactions](#inbox-transactions)). To shrink the inbox, shorten the producer's
+setting first, then the consumer's, and keep that difference. With partitions, a dead letter also stays until its partition passes
 `ProcessedRetentionDuration`. So keep `InboxRetentionDuration` also at least as long as `ProcessedRetentionDuration`
 plus one `Interval` and one cleanup period.
 
@@ -1598,6 +1756,7 @@ dispatch.ConnectionStringBuilder.Options = "-c synchronous_commit=off";
 await using var dispatchDataSource = dispatch.Build();
 
 services.AddNpgsqlOutboxServices(dataSource, dispatchDataSource: dispatchDataSource);
+services.Configure<OutboxOptions>(o => o.ConcurrentBatches = 4); // the same number as above; default 1
 ```
 
 `UseOutboxDispatchSettings(concurrentBatches, connections)`, with `Pooled`, keeps one warm connection per lane
@@ -1660,9 +1819,9 @@ app.MapHealthChecks("/health/ready", new() { Predicate = r => r.Name == "outbox-
 - The worker check is for liveness: a restart is the fix for a dispatcher that stopped starting batches. Empty batches
   count, so an idle worker starts one every `PollInterval`. The default `StallAfter` is the sum of:
   - `BatchReadTimeout`, `PublishBatchTimeout` and 30 s (the save limit): the limits of one batch;
-  - 30 s: the longest pause after a worker error (an outage pauses at most 5 s), after which the next batch starts at once;
+  - 5 s: the longest pause after a worker error or a broker outage, after which the next batch starts at once;
   - `PollInterval`: the wait for the next poll after a drain that ended idle;
-  - 30 s of margin for what has no limit of its own: a batch's rollback and connection return, the database driver's
+  - 55 s of margin for what has no limit of its own: a batch's rollback and connection return, the database driver's
     cancellation grace, and building the publisher for the first batch.
 
   Set `StallAfter` when you change those options a lot. With `ConcurrentBatches` above 1, a slow batch holds only its
@@ -1673,7 +1832,7 @@ app.MapHealthChecks("/health/ready", new() { Predicate = r => r.Name == "outbox-
   slow failing publish while this one reads nothing. A read error never ends it. While it lasts, a drain that read rows
   and acknowledged none counts as the broker still being down, because a batch charged under `ChargeUnavailableAfter`
   reports no outage of its own. A retry lane that fails while the broker works is not an outage.
-- In a process that runs no worker (dispatcher only), all three checks report `Healthy`: only the worker records the
+- In a process that runs no worker, for example one that only produces, all three checks report `Healthy`: only the worker records the
   outage, the oldest pending message and its own start.
 - The defaults are chosen, not measured.
 
@@ -1704,12 +1863,24 @@ and messages the other wrote. Every event contract must stay readable in both di
 - **No `required` members.** A payload written before the member existed does not carry it.
   System.Text.Json rejects such a payload, so the row fails to deserialize and spends its
   retries. Give a new member a default value instead.
-- **MemoryPack members are append-only.** MemoryPack writes members by position, not by
-  name. Add new members only at the end, and never remove, reorder or change the type of an
-  existing one: an older reader then simply ignores the new trailing members, and a newer
-  reader gets defaults for members an older writer did not send. If a member has to go, switch
-  the contract to `[MemoryPackable(GenerateType.VersionTolerant)]` with explicit
-  `[MemoryPackOrder]` numbers first, in a deploy of its own.
+- **JSON and MessagePack read added members both ways.** An older reader skips a member it does not know, and a newer one
+  gets a default for a member that is missing. For a record parameter with a default value, System.Text.Json uses that value,
+  but MessagePack gives 0 or null. A renamed member loses its value without an error, because both find it by
+  name. With `[Key(n)]` numbers MessagePack finds it by number: give a new member a new number and never reuse one.
+- **MemoryPack: use `[MemoryPackable(GenerateType.VersionTolerant)]` from the first row on,** with a `[MemoryPackOrder]`
+  number on every member. Then members can be added and removed, and old and new versions read each other's rows. Never
+  reuse a number or change the type of a member.
+- **A default MemoryPack contract (`[MemoryPackable]`) is not readable both ways.** It writes members by position. A newer
+  reader gets 0 or null for members missing at the end (also in `VersionTolerant` mode, and also when the member has an
+  initializer), but an older reader throws on a row that has more members than it
+  knows. So deploy the new contract to every dispatcher and consumer that decodes the event before any producer writes it.
+  If one process does both, use a new event type instead. Never remove, reorder or change the type of a member: two
+  members of the same type that change places are read into each other without an error. A struct without reference
+  members cannot get a new member at all.
+- **Never change the MemoryPack mode of an existing contract.** The default mode and `VersionTolerant` are two encodings, and
+  the row does not say which one it holds. Reading one as the other throws or returns wrong values without an error: 123
+  and 456, written in the default mode, were read as 29884416 and 0. Add a new event type with a new type id, deploy its
+  readers first, and keep the old type until no row, queued message or dead letter of it is left.
 
 A row whose type id this version does not know (the newer version registered it) cannot be
 published by `MassTransitOutboxPublisher`. It is released or deferred without spending a retry, because
@@ -1875,8 +2046,8 @@ first. The publisher still returns at the publish deadline. If the client is sti
 
 ### Publishing through a Wolverine bus
 
-Install `Princz.Outbox.Transport.Wolverine` and register `AddWolverineOutboxPublisher` alongside the Wolverine host. The
-publisher uses the stored JSON, message ID, correlation ID and trace parent. Configure `EndpointForType[typeof(T)]`
+The package works with WolverineFx 6.59.1 up to, not including, 7.0. Install `Princz.Outbox.Transport.Wolverine` and
+register `AddWolverineOutboxPublisher` alongside the Wolverine host. The publisher uses the stored JSON, message ID, correlation ID and trace parent. Configure `EndpointForType[typeof(T)]`
 with the name or URI of a configured RabbitMQ publishing endpoint, or set `DefaultEndpoint` for types without a mapping.
 
 The host checks every route after Wolverine starts. Endpoints must run on the real RabbitMQ transport and send inline
@@ -1891,12 +2062,42 @@ RabbitMQ can confirm an unroutable message when Wolverine sends without `mandato
 for queue endpoints in `ServerlessWithOutbox`. Use the direct RabbitMQ publisher with a Wolverine wire format when you
 need unroutable publishes reported as failures.
 
+**The publisher makes every message on its endpoints persistent.** Wolverine 6.59.1 does that only for durable endpoints,
+and the outbox needs inline ones. A classic queue drops a non-persistent message when the broker restarts, although RabbitMQ
+confirmed it. The library therefore wraps the envelope mapper of each endpoint named in the options, also one that you set
+with `UseInterop(...)` or `UseMassTransitInterop()`. This also covers messages that the application itself sends to such
+an endpoint. A classic queue writes a persistent message to disk before it confirms, so those sends take longer. Set
+mappers in `UseWolverine()`. The start fails with an error that names the endpoint when its mapper was replaced later, or when the
+endpoint was looked up before the host started.
+
+**Do not schedule these messages.** An outgoing rule that delays a message (`ScheduleDelayed`, `ScheduleAt`) makes Wolverine keep
+it in a local queue and return, without a confirmation of RabbitMQ. The publisher refuses such a send before anything is handed over and
+reports it as failed, so the row is tried again and ends as a dead letter if the rule stays. Remove the rule, then replay the row.
+
+**A host that stops.** Once Wolverine shuts down it no longer sends, and its call returns as if it had. The publisher reports only a
+message that reached Wolverine's RabbitMQ sender as published. The other rows stay pending without a spent retry, and the next host sends them.
+
+**Leave out sending failure rules (`opts.SendingFailure`, or `ConfigureSending` for one endpoint) that can match a send of
+the outbox.** With such a rule Wolverine treats a failed send as handled and reports no error. The publisher looks at the
+number of failed attempts instead, and reports the send as failed. So no event is lost, but two effects remain:
+
+- When a later try of Wolverine delivers the message, the outbox still counts the send as failed and sends the event
+  again. If that happens on every attempt, the row ends as a dead letter although the event arrived. The stored error says so. Check
+  the consumer before you replay such a row.
+- A rule for another error has the same effect, because every failed attempt of Wolverine counts.
+
+At the start the host logs one warning for each endpoint with such rules, and names them. The outbox retries by itself, so
+remove them.
+
+An envelope mapper of your own may throw any exception; the send is then reported as failed. Without the library's wrapper
+Wolverine ignores a `NotSupportedException` on an endpoint with telemetry, and sends nothing.
+
 Neither this publisher nor `MassTransitOutboxPublisher` reports a missing destination
-(`OutboxPublishResult.DestinationMissing`): the bus gives them no signal that tells a missing route of one type from a
-broker that is not reachable. A registered type without an endpoint and without a default route is `UnknownType` on this
-publisher, so its rows are released or deferred like those of a type no version knows. A destination missing at the
-broker is not detected at all: with no binding or subscriber, MassTransit's publish succeeds, and Wolverine without
-`mandatory` gets a confirm, so the row is completed and the message is gone.
+(`OutboxPublishResult.DestinationMissing`). Wolverine reports a missing exchange as an error, which this publisher returns as
+`Unavailable`. It gives no sign of a missing queue or binding. A registered type without an endpoint and without a default route is
+`UnknownType` on this publisher, so its rows are released or deferred like those of a type no version knows. When no queue is
+bound, MassTransit's publish succeeds, and Wolverine without `mandatory` gets a confirm, so the row is completed and the
+message is gone.
 
 ### MassTransit and Wolverine consumers
 
@@ -2088,10 +2289,8 @@ publisher sent a message. A message with a delivery delay also carries the heade
   publisher hands a link no further send once 128 of its sends are like that; publishes there are then an outage until the
   broker answers. The sends already with the client at that moment stay there, so a broker alarm holds up to 127 messages plus
   the sends in flight when the limit is reached, per link, and can deliver as many duplicates when it ends.
-- After a connection recovery the client gives up on a sender whose target was missing at that moment. The publisher replaces
-  such a sender after 30 seconds.
-- Two things the client's public surface does not let the publisher repair: a link open that the broker never answered leaves a
-  publisher object registered in the connection, and the session of a connection is shared with the host's consumers on it.
+- A link open that the broker never answered leaves a publisher object registered in the connection until the publisher
+  replaces that connection. The client's public surface offers no way to remove it.
 
 ## Direct Kafka and NATS JetStream publishing
 
@@ -2200,12 +2399,17 @@ known, and a higher number is not free:
   plus everything else that uses the data source.
 - Savers that update the same row wait for each other, so more of them do not help there.
 
+More savers are not always enough. In 20 runs of 2026-12-25 at the same rate, all with 16 savers, only 2 kept the p99 from
+request to commit under 100 ms without dropped requests. Those runs had other consumer settings, server GC and slower disk
+syncs, and no arm with fewer savers. Their data is not published yet.
+
 More savers do not replace events per transaction: with one event each, 16 savers missed the target in 5 of 5 runs. These
 runs used workstation GC and a version before 0.2.0 ([results](performance/quiet-session-wsl-2026-12-07.md#5-producer-five-rounds-at-3000)).
 
 ## Payload formats
 
-Five stored payload formats are supported. Sizes are means of 2,000 messages per set relative to System.Text.Json
+Payloads can be stored as JSON, MessagePack or MemoryPack. MessagePack can also use LZ4, and any of them Zstd with a trained
+dictionary. The table compares five of these with JSON. Sizes are means of 2,000 messages per set relative to System.Text.Json
 (Mix: 60% small, 30% medium, 10% large events), from `benchmarks/Outbox.PayloadCodecs/results/sizes.md`; encode and
 decode times were not measured:
 

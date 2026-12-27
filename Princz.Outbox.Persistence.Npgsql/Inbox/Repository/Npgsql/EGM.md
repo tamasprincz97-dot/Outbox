@@ -38,6 +38,9 @@ All types are internal. Applications reach them through `AddNpgsqlInboxServices`
   batch and returns its reader, which stands on the result of the limit statement. The insert's result comes next. The
   caller reads to the last result, calls `AnswerRead()` so that the pool may keep the batch, and disposes the reader.
   [NpgsqlLockLimitedInsert.cs:ExecuteAsync]
+- `NpgsqlCheckedCommit.CommitAsync(transaction, ct)` checks and commits in one round trip. The Npgsql units of work use it
+  too when they commit without an event. `Aborted(exception)` makes the error text, which the EF Core session and unit of work
+  share. [NpgsqlCheckedCommit.cs:Aborted]
 - `NpgsqlInboxInsert.ValidateLockWaitTimeout(timeout)` converts an optional timeout to whole milliseconds. The Npgsql and
   EF Core registrations both use it. [NpgsqlInboxInsert.cs:ValidateLockWaitTimeout]
 
@@ -57,7 +60,19 @@ All types are internal. Applications reach them through `AddNpgsqlInboxServices`
   [NpgsqlInboxRepository.cs:DisposeAsync]
 - `CommitAsync` can be started once. A second call throws `InvalidOperationException`, even when the first commit failed;
   a call after disposal throws `ObjectDisposedException`. [NpgsqlInboxRepository.cs:_committed]
-- `CommitAsync` is not async: a session without events returns the transaction's commit task. A session in which the writer
+- Every commit goes through `NpgsqlCheckedCommit`, which sends a check in front of `COMMIT` in one round trip. PostgreSQL answers
+  the `COMMIT` of an aborted transaction with a rollback, which Npgsql reports as success; the check fails there instead, and
+  the caller gets `InvalidOperationException` with the `PostgresException` (25P02) inside. Do not replace it with
+  `NpgsqlTransaction.CommitAsync`. [NpgsqlCheckedCommit.cs:RunAsync]
+  [Princz.Outbox.Test/TestCases/InboxFailedAttemptTests.cs:HandlerSwallowsAnSqlError_TheDeliveryFails_AndTheRedeliveryStoresItsWork]
+- `NpgsqlCheckedCommit` sends a batch of two commands, not one text with a semicolon: Npgsql splits a text only while its SQL
+  rewriting is on. The batch is pooled and prepared, so its texts are set again on every use; a prepared batch command otherwise
+  keeps the statement name of its last connection. [NpgsqlCheckedCommit.cs:RunAsync]
+  [Princz.Outbox.Test/TestCases/InboxFailedAttemptTests.cs:DeliveriesOnTwoConnectionsInTurn_AllCommit]
+- `NpgsqlCheckedCommit` reads `IsolationLevel` first, which throws when the handler has ended the transaction. Outside a
+  transaction both statements would succeed and hide the missing marker. [NpgsqlCheckedCommit.cs:IsolationLevel]
+  [Princz.Outbox.Test/TestCases/InboxFailedAttemptTests.cs:HandlerEndsTheTransactionItself_TheDeliveryFails]
+- `CommitAsync` is not async: a session without events returns the commit's task. A session in which the writer
   inserted events commits and then calls `NotifyCommitted` of that writer, once; a failed commit throws before it.
   [NpgsqlInboxRepository.cs:CommitAndWakeAsync]
 - A duplicate returns null before its rollback has finished, so the connection stays in use for a short time after the
@@ -106,7 +121,8 @@ All types are internal. Applications reach them through `AddNpgsqlInboxServices`
   [NpgsqlInboxRepository.cs:OpenConnectionAsync]
 - Each duplicate message, and each group without a new id, starts one background rollback that nothing tracks.
   [NpgsqlInboxRepository.cs:EndDuplicateAsync]
-- Four process-wide static pools, two per insert class (with and without a limit), serve every data source. The commands
+- Five process-wide static pools, two per insert class (with and without a limit) and one for the checked commit, serve
+  every data source. The commands
   without a limit are prepared on whichever connection they are bound to. [NpgsqlInboxInsert.cs:Pool]
 
 ## Verification
@@ -114,4 +130,4 @@ All types are internal. Applications reach them through `AddNpgsqlInboxServices`
 Both commands run from the repository root and need Docker (Testcontainers).
 
 - Run: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release`
-- Narrowed: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~NpgsqlOutboxWriterInboxTests|FullyQualifiedName~InboxProcessingTests|FullyQualifiedName~InboxDuplicateRollbackTests|FullyQualifiedName~InboxCallerTransactionTests|FullyQualifiedName~InboxLockWaitTests"`
+- Narrowed: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~NpgsqlOutboxWriterInboxTests|FullyQualifiedName~InboxProcessingTests|FullyQualifiedName~InboxDuplicateRollbackTests|FullyQualifiedName~InboxCallerTransactionTests|FullyQualifiedName~InboxLockWaitTests|FullyQualifiedName~InboxFailedAttempt"`

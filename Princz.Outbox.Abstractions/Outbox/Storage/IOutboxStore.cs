@@ -98,8 +98,8 @@ public readonly record struct OutboxSavedOutcomes(int Completed, int Retried, in
 /// <summary>What <see cref="IOutboxReadBatch.SaveAndReadNextAsync"/> returns: the durable counts, and the batch claimed with the
 /// save (null when none was claimed).</summary>
 public readonly record struct OutboxSavedAndNext(OutboxSavedOutcomes Saved, IOutboxReadBatch? Next);
-/// <summary>A failed publish or a deferral to record. The store sets retry_count to <paramref name="RetryCount"/> + 1, exactly
-/// that sum. For a failure <paramref name="RetryCount"/> is the row's count as read. For a deferral (a row put off without
+/// <summary>A failed publish or a deferral to record. The store sets retry_count to <see cref="NextRetryCount"/>, which is
+/// <paramref name="RetryCount"/> + 1, exactly that sum. For a failure <paramref name="RetryCount"/> is the row's count as read. For a deferral (a row put off without
 /// spending a retry, because this process cannot send it) it is one less, so the stored count stays as it was: -1 for a row
 /// never charged. A store must accept -1, and must not increment its stored column instead, which would charge every
 /// deferral. The store stores <paramref name="Error"/>, from which the dispatcher has removed NUL characters,
@@ -112,6 +112,9 @@ public readonly record struct OutboxRetry(Guid Id, int RetryCount, string Error,
     // Ticks and a flag instead of TimeSpan?: 40 bytes instead of 48. A null delay always stores zero ticks, so equality holds.
     private readonly long _retryAfterTicks = RetryAfter.GetValueOrDefault().Ticks;
     private readonly bool _hasRetryAfter = RetryAfter.HasValue;
+
+    /// <summary>The retry_count to store: <see cref="RetryCount"/> + 1. Never negative: 0 for the deferral of a row never charged.</summary>
+    public int NextRetryCount => RetryCount + 1;
 
     /// <summary>How long after the save the row is due again; null dead-letters it.</summary>
     public TimeSpan? RetryAfter

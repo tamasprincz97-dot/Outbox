@@ -45,7 +45,9 @@ public static class InboxProcessor
     /// <para>
     /// The processor owns the session. The handler writes through <see cref="IInboxProcessingSession.Transaction"/> or the EF
     /// context of an EF session, must not commit, roll back or dispose either, and must not use the session after its own
-    /// task completes.
+    /// task completes. A failed SQL statement aborts the transaction, so a handler that catches the error and returns fails the
+    /// delivery, unless it rolled back to a savepoint set before the statement: with <see cref="InvalidOperationException"/>, or
+    /// with EF Core's <c>DbUpdateException</c> when the EF session still had rows or events to save.
     /// </para>
     /// <para>
     /// Each attempt runs in the logging scope <c>OutboxMessageId</c> on <paramref name="logger"/>. A duplicate is counted in

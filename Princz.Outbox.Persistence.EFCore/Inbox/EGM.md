@@ -52,7 +52,7 @@ commits and rolls back for each delivery.
   throws `InvalidOperationException`. The two `AddInboxServices` forms therefore cannot be combined.
   [EFCoreInboxServiceCollectionExtensions.cs:InboxRepositoryRegistration]
 - The non-generic `AddInboxServices` shares the scope's `OutboxDbContext`, so a failed attempt clears everything
-  tracked in it. Use the generic form for a dedicated context. [EFCoreInboxServiceCollectionExtensions.cs:ownsContext]
+  tracked in it and drops the events added to it. Use the generic form for a dedicated context. [EFCoreInboxServiceCollectionExtensions.cs:ownsContext]
 - Use `AddDbContextFactory` or `AddPooledDbContextFactory` for the generic form. `AddDbContextPool` alone supplies no
   factory. When pooling, set tenant and other application state on every lease and close connections the handler
   opened. EF does not reset those fields or interceptor state. [EFCoreInboxServiceCollectionExtensions.cs:AddPooledDbContextFactory]

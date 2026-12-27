@@ -5,7 +5,9 @@
 #   2. a bulk request (interceptor, bound overload) ships every order in it;
 #   3. a cancellation (explicit EF unit of work, routed by type id) cancels its shipment, with the order's version;
 #   4. a payment capture (Npgsql unit of work, Split layout, zstd MemoryPack, MassTransit publisher) marks the shipment paid,
-#      and the billing outbox keeps no row (DeleteMessage);
+#      the shipping handler publishes ShipmentReleased in the same transaction, and the billing outbox keeps no row
+#      (DeleteMessage). Then a payment and a cancellation of one order meet at the shipment's row, in both orders: a shipment
+#      that was cancelled first is not released;
 #   5. a "flaky" order fails its first two publishes, is retried and ships;
 #   6. a "poison" order is rejected into the dead letters, does not ship, and ships once replayed;
 #   7. one message is published a second time (its outbox row is marked unprocessed again, as after a crash between
@@ -30,7 +32,7 @@ mkdir -p "$logs"
 logs=$(cd "$logs" && pwd)
 cleanup() {
   local status=$?
-  for pid in "${pids[@]}"; do kill "$pid" 2> /dev/null || true; done
+  for pid in "${pids[@]}" ${lock_pid:-}; do kill "$pid" 2> /dev/null || true; done
   wait 2> /dev/null || true
   if [ "$status" -ne 0 ]; then
     for log in "$logs"/*.log; do [ -f "$log" ] && { echo "--- tail of $log" >&2; tail -n 40 "$log" >&2; }; done
@@ -117,6 +119,21 @@ place() { # place <customer> <total>: prints the new order's id
 quoted() { local list; list=$(printf "'%s'," "$@"); echo "${list%,}"; }
 count() { sql "$1" "$2"; }
 equals() { [ "$(sql "$1" "$2")" = "$3" ]; }
+# No sample app reads this queue, so its depth only grows. Compare it with an earlier depth: a reused broker has old messages.
+released_depth() { docker exec outbox-sample-rabbitmq rabbitmqctl -q list_queues name messages | awk '$1 == "sample.notifications.shipment-released" { n = $2 } END { print n + 0 }'; }
+released_since() { [ "$(($(released_depth) - $1))" = "$2" ]; }
+# Holds the row lock of one shipment in a psql session, so that the handlers queue behind it in the order they arrive.
+lock_shipment() {
+  local answer
+  coproc LOCK { docker exec -i outbox-sample-postgres psql -U postgres -d shipping -qtA; }
+  lock_pid=$LOCK_PID
+  echo "BEGIN; SELECT 'locked' FROM shipments WHERE order_id = '$1' FOR UPDATE;" >&"${LOCK[1]}"
+  read -r -t 10 answer <&"${LOCK[0]}" && [ "$answer" = locked ] || fail "could not lock the shipment of $1"
+}
+unlock_shipment() { echo "COMMIT; \\q" >&"${LOCK[1]}"; wait "$lock_pid" || true; lock_pid=; }
+waiting() { equals shipping "SELECT count(*) FROM pg_stat_activity WHERE datname = 'shipping' AND wait_event_type = 'Lock'" "$1"; }
+cancel() { http -X POST "$api/orders/$1/cancel" -H 'Content-Type: application/json' -d '{"reason":"changed my mind"}' > /dev/null; }
+capture() { http -X POST "$billing/payments/$1/capture" > /dev/null; }
 
 # 1. Orders through the interceptor.
 step "1. placing $orders orders"
@@ -146,16 +163,43 @@ wait_until "the bulk orders' shipments" equals shipping "SELECT count(*) FROM sh
 # 3. Cancellation through an explicit EF unit of work; RoutingKeyForType sends it to order.cancelled.
 cancelled=${ids[1]}
 step "3. cancelling order $cancelled"
-http -X POST "$api/orders/$cancelled/cancel" -H 'Content-Type: application/json' -d '{"reason":"changed my mind"}' > /dev/null
+cancel "$cancelled"
 wait_until "the shipment of $cancelled to be cancelled" \
   equals shipping "SELECT status || '/' || order_version FROM shipments WHERE order_id = '$cancelled'" "cancelled/2"
 
 # 4. Payment capture on the Npgsql path; MassTransitOutboxPublisher delivers PaymentCaptured in MassTransit's envelope.
 paid=${ids[2]}
 step "4. capturing the payment of order $paid"
-http -X POST "$billing/payments/$paid/capture" > /dev/null
+released_before=$(released_depth)
+capture "$paid"
 wait_until "the shipment of $paid to be paid" equals shipping "SELECT paid_at IS NOT NULL FROM shipments WHERE order_id = '$paid'" t
 [ "$(count billing "SELECT status FROM payments WHERE order_id = '$paid'")" = captured ] || fail "payment of $paid not captured"
+wait_until "the event of the shipping handler to be published" \
+  equals shipping "SELECT count(*) FROM outbox.outbox_messages WHERE correlation_id = '$paid' AND processed_on_utc IS NOT NULL" 1
+wait_until "ShipmentReleased to reach its queue" released_since "$released_before" 1
+
+# The same two messages for one shipment, on two endpoints at the same time. Each order is forced through the row lock.
+race() { # race <first> <second> <releases expected>
+  local order markers
+  order=$(place "race-$1" 7)
+  wait_until "the shipment of $order" equals shipping "SELECT count(*) FROM shipments WHERE order_id = '$order'" 1
+  wait_until "the pending payment of $order" equals billing "SELECT count(*) FROM payments WHERE order_id = '$order' AND status = 'pending'" 1
+  markers=$(count shipping "SELECT count(*) FROM outbox.inbox_messages")
+  lock_shipment "$order"
+  "$1" "$order"; wait_until "$1 to wait for the shipment" waiting 1
+  "$2" "$order"; wait_until "$2 to wait for the shipment" waiting 2
+  unlock_shipment
+  wait_until "both messages of $order" equals shipping "SELECT count(*) FROM outbox.inbox_messages" "$((markers + 2))"
+  equals shipping "SELECT status || '/' || order_version || '/' || (paid_at IS NOT NULL) FROM shipments WHERE order_id = '$order'" cancelled/2/true \
+    || fail "$1 before $2: the shipment should be cancelled and paid"
+  equals shipping "SELECT count(*) FROM outbox.outbox_messages WHERE correlation_id = '$order'" "$3" \
+    || fail "$1 before $2: expected $3 ShipmentReleased for $order"
+}
+step "   a cancellation, then the payment: nothing is released"
+race cancel capture 0
+step "   the payment, then a cancellation: released once"
+race capture cancel 1
+wait_until "exactly the two released shipments in the queue" released_since "$released_before" 2
 wait_until "the billing outbox to delete its published rows" \
   equals billing "SELECT count(*) FROM outbox.outbox_message_records" 0
 [ "$(count billing "SELECT count(*) FROM pg_inherits WHERE inhparent = 'outbox.outbox_message_records'::regclass")" -gt 0 ] \

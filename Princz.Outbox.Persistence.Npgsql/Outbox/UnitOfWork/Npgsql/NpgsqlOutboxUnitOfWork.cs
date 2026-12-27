@@ -115,7 +115,9 @@ public sealed class NpgsqlOutboxUnitOfWork(
                     else Buffers.Return(buffer);
                 }
             }
-            if (!CommitWithInsert || _count == 0) await transaction.CommitAsync(ct);
+            // An insert fails by itself in a transaction that PostgreSQL has aborted; without one the commit needs the check.
+            if (_count == 0) await NpgsqlCheckedCommit.CommitAsync(transaction, ct);
+            else if (!CommitWithInsert) await transaction.CommitAsync(ct);
             _lifetime.Committed(notifier, _count, started);
         }
         catch

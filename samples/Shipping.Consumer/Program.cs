@@ -1,22 +1,36 @@
+using System.Text.Json;
 using MassTransit;
 using Microsoft.EntityFrameworkCore;
+using Princz.Outbox;
 using Princz.Outbox.Persistence.EFCore;
+using Princz.Outbox.Transport.MassTransit;
 using Samples.Contracts;
 using Samples.Shared;
 using Samples.Shipping.Consumer;
 
 var builder = Host.CreateApplicationBuilder(args);
+SampleTelemetryExtensions.RegisterSampleEvents(); // before the first write: PaymentCapturedConsumer publishes an event
 builder.Services.AddSampleTelemetry(); // the inbox's duplicate counter and handler duration
+
+// The writer: UseOutbox attaches its interceptor to the context, so the session's save stores the events a handler added.
+builder.Services.AddOutboxWriter(o => o.Serializer = SystemTextJsonOutboxSerializer.CreateSourceGenerated(
+    new JsonSerializerOptions(JsonSerializerDefaults.Web), SampleOutboxJsonContext.Default));
 
 // The inbox: a dedicated context per transaction holds the marker and the business writes.
 // Samples:PooledDbContextFactory (default false) uses AddPooledDbContextFactory instead, so each transaction leases a reused
 // context instance. The inbox needs only the factory either way.
 var shippingConnection = builder.Configuration.GetConnectionString("Shipping");
 if (builder.Configuration.GetValue("Samples:PooledDbContextFactory", false))
-    builder.Services.AddPooledDbContextFactory<ShippingDbContext>(options => options.UseNpgsql(shippingConnection));
+    builder.Services.AddPooledDbContextFactory<ShippingDbContext>((sp, options) => options.UseNpgsql(shippingConnection).UseOutbox(sp));
 else
-    builder.Services.AddDbContextFactory<ShippingDbContext>(options => options.UseNpgsql(shippingConnection));
+    builder.Services.AddDbContextFactory<ShippingDbContext>((sp, options) => options.UseNpgsql(shippingConnection).UseOutbox(sp));
 builder.Services.AddInboxServices<ShippingDbContext>();
+
+// This service dispatches its own outbox, on the MassTransit bus below. The cleanup deletes old rows and inbox markers.
+builder.Services.AddOutboxServices<ShippingDbContext>();
+builder.Services.AddMassTransitOutboxPublisher();
+builder.Services.AddOutboxProcessorBackgroundService();
+builder.Services.AddOutboxCleanupService();
 
 var rabbit = builder.Configuration.GetSection("RabbitMq");
 var orderPlacedInboxBatch = builder.Configuration.GetValue("Samples:OrderPlacedInboxBatch", 1);
@@ -48,6 +62,14 @@ builder.Services.AddMassTransit(bus =>
             host.Username(rabbit["Username"]!);
             host.Password(rabbit["Password"]!);
         });
+
+        // Billing explains these settings: no exchanges for the marker interfaces, and the receiving queue exists before the
+        // first publish.
+        cfg.Publish<IOutboxEvent>(p => p.Exclude = true);
+        cfg.Publish<IOutboxCorrelated>(p => p.Exclude = true);
+        cfg.Publish<OutboxEvent>(p => p.Exclude = true);
+        var releasedExchange = cfg.MessageTopology.GetMessageTopology<ShipmentReleased>().EntityName;
+        cfg.Publish<ShipmentReleased>(p => p.BindQueue(releasedExchange, ShipmentTopology.NotificationsShipmentReleasedQueue));
 
         // RabbitMqOutboxPublisher sends the stored payload as it is (here System.Text.Json, content type application/json),
         // not in MassTransit's envelope, so these endpoints read raw JSON. The id the inbox keys on is OutboxMessageId in

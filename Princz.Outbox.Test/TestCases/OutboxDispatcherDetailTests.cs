@@ -162,6 +162,81 @@ public sealed class OutboxDispatcherDetailTests
     }
 
     /// <summary>
+    /// A row in an encoding this version does not know was written by a newer one. No publisher sees it, since a consumer would
+    /// get the body without a word about its encoding. It spends no retry, and its neighbours are published.
+    /// </summary>
+    [Theory]
+    [InlineData(1, false, 101)]
+    [InlineData(4, false, 102)]
+    [InlineData(4, true, 103)]
+    public async Task UnknownEncoding_IsNeverHandedToAPublisher_AndSpendsNoRetry(int parallelism, bool batchPublish, short encoding)
+    {
+        var typeId = UniqueTypeId();
+        var store = new MemoryOutboxStore(4, typeId, i => i switch
+        {
+            1 => (OutboxContentEncoding)encoding,
+            2 => (OutboxContentEncoding)(-1),
+            3 => OutboxContentEncoding.ZstdDictionary,
+            _ => OutboxContentEncoding.None,
+        });
+        var publisher = new SeenBatchPublisher();
+        var logger = new ListLogger();
+        using var unknown = new ScopedCounter("outbox.unknown_type", Scope, "outbox.type_id");
+        var dispatcher = Dispatcher(store, publisher, logger, batchPublish: batchPublish, parallelism: parallelism);
+
+        var fresh = await InScope(() => dispatcher.DispatchAsync());
+
+        Assert.Equal([(byte)0, (byte)3], publisher.Seen.Order());
+        Assert.Equal(2, fresh.Acknowledged);
+        Assert.Equal(0, fresh.Retried);
+        Assert.False(fresh.PublisherUnavailable);
+        Assert.Equal(2, unknown.Total);
+
+        await InScope(() => dispatcher.DispatchAsync(OutboxReadLane.Due));
+
+        // Deferred like an unknown type, with a text that names the real reason.
+        var failures = store.Batches[1].Failures!;
+        Assert.Equal(2, failures.Length);
+        Assert.All(failures, static failure => Assert.Equal(-1, failure.RetryCount));
+        Assert.Contains(failures, failure => failure.Error == $"This version does not know payload encoding {encoding}.");
+        Assert.Contains(failures, static failure => failure.Error == "This version does not know payload encoding -1.");
+        // Both dispatches met the encoding. It is logged once in a process, so each case has its own, and never as a missing type.
+        Assert.Single(logger.Messages, m => m.Contains($"payload encoding {encoding} ", StringComparison.Ordinal));
+        Assert.DoesNotContain(logger.Messages, m => m.Contains($"type id {typeId} ", StringComparison.Ordinal));
+    }
+
+    /// <summary>A new encoding must be added to the dispatcher too, or its rows would wait forever.</summary>
+    [Fact]
+    public void EveryNamedEncoding_IsKnown_AndItsNeighboursAreNot()
+    {
+        Assert.All(Enum.GetValues<OutboxContentEncoding>(), static encoding => Assert.True(OutboxDispatcher.Knows(encoding), $"{encoding}"));
+        Assert.All(Enumerable.Range(short.MinValue, ushort.MaxValue + 1).Select(static value => (OutboxContentEncoding)value).Where(static value => !Enum.IsDefined(value)),
+            static encoding => Assert.False(OutboxDispatcher.Knows(encoding), $"{encoding}"));
+    }
+
+    private sealed class SeenBatchPublisher : IOutboxBatchPublisher
+    {
+        public System.Collections.Concurrent.ConcurrentBag<byte> Seen { get; } = [];
+
+        public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
+        {
+            Seen.Add(message.Content.Span[0]);
+            return new(OutboxPublishResult.Published);
+        }
+
+        public ValueTask PublishBatchAsync(IReadOnlyList<OutboxStoredMessage> messages, Memory<OutboxPublishResult> results,
+            int maxInFlight, CancellationToken ct = default)
+        {
+            for (var i = 0; i < messages.Count; i++)
+            {
+                Seen.Add(messages[i].Content.Span[0]);
+                results.Span[i] = OutboxPublishResult.Published;
+            }
+            return default;
+        }
+    }
+
+    /// <summary>
     /// A deferred row is counted in <c>outbox.messages_deferred</c>, not in <c>outbox.messages_retried</c>, and is saved with
     /// its count minus one, so the store's + 1 leaves the stored count as it was. The due lane always defers an unknown type.
     /// </summary>

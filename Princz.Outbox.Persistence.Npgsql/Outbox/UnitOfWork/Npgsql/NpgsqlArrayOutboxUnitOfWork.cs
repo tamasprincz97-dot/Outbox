@@ -75,7 +75,9 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
                 // The insert and any combined COMMIT return no rows, so Npgsql reads both before returning the reader.
                 await using (await command.ExecuteReaderAsync(ct)) { }
             }
-            if (!CommitWithInsert || _buffer.Count == 0) await _transaction.CommitAsync(ct);
+            // An insert fails by itself in a transaction that PostgreSQL has aborted; without one the commit needs the check.
+            if (_buffer.Count == 0) await NpgsqlCheckedCommit.CommitAsync(_transaction, ct);
+            else if (!CommitWithInsert) await _transaction.CommitAsync(ct);
             _lifetime.Committed(_notifier, _buffer.Count, started);
         }
         catch { _lifetime.CommitFailed(); throw; }

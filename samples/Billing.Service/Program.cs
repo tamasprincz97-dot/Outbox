@@ -57,7 +57,7 @@ builder.Services.Configure<OutboxOptions>(options =>
     // The writers of this process wake the dispatcher in-process after each commit; the poll covers rows written elsewhere.
     options.PollInterval = TimeSpan.FromSeconds(2);
     // InboxRetentionDuration must cover every way a message can come again, FailedRetentionDuration of the producer included
-    // (Orders.Worker keeps dead letters 30 days, the default, so this stays at its 30-day default too).
+    // (Orders.Worker keeps dead letters 30 days, the default, so the default of 32 days covers them with 2 days to spare).
 });
 
 // The WAL watcher: wakes this dispatcher from PostgreSQL's logical replication stream on every commit that inserted outbox

@@ -1540,6 +1540,75 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
         Assert.Equal(new[] { "next" }, await ReadNamesAsync());
     }
 
+    // The first save throws after the attempt subscribed its handlers. A drop that forgot the one for failures would count the
+    // later nested failure twice, and that blocks the rows the save around it still writes.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DroppedAttempt_LeavesNoFailureHandlerOnTheContext(bool sync)
+    {
+        await ResetAsync();
+        var nested = new SaveInSavingChanges();
+        // The throw comes before the nested interceptor, so that one runs its callback in the second save.
+        using var context = CreateContext(new ThrowOnceInSavingChanges(), nested, new FailFirstCommands(1));
+        nested.Run = _ => Assert.ThrowsAsync<DbUpdateException>(() => SaveAsync(context, sync));
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("dropped"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => SaveAsync(context, sync));
+
+        OutboxSaveChangesInterceptor.DropPendingMessages(context);
+        context.ChangeTracker.Clear();
+
+        var expected = AddProductAndMessages(context, withAmbient: false);
+        await SaveAsync(context, sync);
+        await AssertWrittenOnceAsync(context, expected, sync);
+    }
+
+    // A drop beside adds on other threads: each event is dropped or stored once, and the context stays usable.
+    [Fact]
+    public async Task Drop_WhileOtherThreadsAdd_KeepsTheContextUsable()
+    {
+        await ResetAsync();
+        using var context = CreateContext();
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("first use"));
+        var adds = Enumerable.Range(0, 4).Select(thread => Task.Run(() =>
+        {
+            for (var i = 0; i < 200; i++)
+                OutboxSaveChangesInterceptor.AddPendingMessage(context, Message($"{thread}-{i}"));
+        })).ToArray();
+        while (!Task.WhenAll(adds).IsCompleted)
+            OutboxSaveChangesInterceptor.DropPendingMessages(context);
+        await Task.WhenAll(adds);
+
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("last"));
+        await context.SaveChangesAsync();
+
+        var stored = await ReadNamesAsync();
+        Assert.Contains("last", stored);
+        Assert.Equal(stored.Distinct(StringComparer.Ordinal).Count(), stored.Length);
+    }
+
+    // Every failed EF inbox attempt runs the drop, also on contexts that never publish.
+#if DEBUG
+    [Fact(Skip = "Allocation bound is measured on Release builds only.")]
+#else
+    [Fact]
+#endif
+    public void Drop_OnAContextWithoutEvents_AllocatesNothing()
+    {
+        using var plain = new DbContext(new DbContextOptionsBuilder().Options); // no provider, no IOutboxDbContext
+        using var context = TestDbContextFactory.CreateDbContext(); // no outbox interceptor
+        OutboxSaveChangesInterceptor.DropPendingMessages(plain);
+        OutboxSaveChangesInterceptor.DropPendingMessages(context);
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < 1000; i++)
+        {
+            OutboxSaveChangesInterceptor.DropPendingMessages(plain);
+            OutboxSaveChangesInterceptor.DropPendingMessages(context);
+        }
+        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+    }
+
     // A save on a blocked context that fails for another reason keeps EF's own exception: an error that is not PostgreSQL's,
     // another SQLSTATE, and a NOT NULL violation on a column that is not the outbox content.
     [Theory]

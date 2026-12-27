@@ -207,10 +207,17 @@ SQL text and schema:
   four columns; the store reports the earlier time, and only the fresh time and the share move the bound. The share comes
   from `pg_stats` and `pg_class` and costs about 7 ms with 200 partitions of at least 1,000 rows.
   [OutboxStorageLayout.cs:OldestPending] [NpgsqlOutboxStore.cs:GetBacklogAsync]
-- The startup check throws, and so stops the host, for half-partitioned tables, a DEFAULT partition, an incomplete Split
-  schema, or partitioning configured on plain tables. An unreachable database only logs a warning.
-  [NpgsqlOutboxStore.cs:CheckSchemaAsync]
-- In a host that runs the worker, the startup check then compares every recorded registration with the store: the same
+- The startup check throws, and so stops the host, for a missing outbox table of the configured layout, half-partitioned
+  tables, a DEFAULT partition, an incomplete Split schema, or partitioning configured on plain tables. An unreachable database
+  only logs a warning. The check then runs every 5 s until the database answers, and logs Critical what would have failed the
+  start; it does not stop the running host. [NpgsqlOutboxStore.cs:CheckSchemaAsync] [OutboxSchemaCheck.cs:ExecuteAsync]
+  [Princz.Outbox.Test/TestCases/OutboxPartitioningTests.cs:SchemaCheck_OnAnUnreachableDatabase_RunsAgainWhenItAnswers]
+- The missing-table check runs first. Its error names every missing table and the script that creates it, and names the other
+  layout when the database has that layout's tables. It does not look for the inbox and the types table.
+  [NpgsqlOutboxStore.cs:CheckTablesAsync]
+  [Princz.Outbox.Test/TestCases/OutboxPartitioningTests.cs:SchemaCheck_NamesEachMissingTable_AndItsScript]
+- In a host that runs the worker, a startup check that passed then compares every recorded registration with the store. When
+  the database was unreachable at the start, this waits too, until the later check has passed. The same
   layout, host, port and database is silent and opens nothing. A different layout logs Error. Different addresses ask
   both servers for the postmaster start time and the database oid, and an identity that differs logs Error. A
   registration that cannot be checked within 5 s in all, counted from the first question to a server, or whose function

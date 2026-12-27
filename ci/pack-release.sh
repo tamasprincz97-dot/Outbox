@@ -12,6 +12,17 @@ if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?
 fi
 echo "version=$version"
 
+# Most packages show README.md on nuget.org, and there it must describe the packages, not the main branch.
+if grep -q 'This page describes the `main` branch' README.md; then
+  echo "README.md still says that it describes the main branch. Remove that notice before packing a release." >&2
+  exit 1
+fi
+
+if ! grep -q "^| Status |.*\`$version\`" README.md || grep -q 'from the version after' README.md; then
+  echo "README.md does not describe version $version: update its Status row, and every 'from the version after ...'." >&2
+  exit 1
+fi
+
 mkdir -p -- "$out"
 existing=("$out"/*.nupkg)
 if (( ${#existing[@]} != 0 )); then
@@ -57,4 +68,14 @@ if (( bad != 0 )); then
   exit 1
 fi
 echo "Every Princz.Outbox.* dependency is exactly [$version]."
+
+# The schema scripts must be in the package: the error for a missing table points there.
+npgsql="$out/Princz.Outbox.Persistence.Npgsql.$version.nupkg"
+for script in outbox.sql outbox-split.sql; do
+  if ! unzip -p "$npgsql" "sql/$script" | cmp -s - "Princz.Outbox.Persistence.Npgsql/$script"; then
+    echo "$(basename -- "$npgsql") lacks sql/$script, or holds another version of it." >&2
+    exit 1
+  fi
+done
+echo "The schema scripts are in $(basename -- "$npgsql")."
 echo "Packed ${#packages[@]} packages into $out."
