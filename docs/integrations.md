@@ -110,7 +110,7 @@ builder.Services.AddSingleton<IOutboxPublisher>(_ => publisher);
 
 For a Wolverine queue, use `.Wolverine<OrderPlaced>(w => w.SendToQueue("order-placed"))` with the matching listener. The RabbitMQ publishers (AMQP 0.9.1 and 1.0) and both Kafka publishers support both families of wire format. The NATS publisher supports the Wolverine formats. See [Wire formats on Kafka and NATS](guide.md#wire-formats-on-kafka-and-nats).
 
-The MassTransit adapter supports MassTransit 8.3.6 up to, not including, 9.0. The Wolverine adapter uses WolverineFx 6.59.1 and publishes through Wolverine RabbitMQ endpoints. The direct path needs only the broker client and a receiver configured for the format.
+The MassTransit adapter supports MassTransit 8.3.6 up to, not including, 9.0. The Wolverine adapter supports WolverineFx 6.59.1 up to, not including, 7.0, and publishes through Wolverine RabbitMQ endpoints. The direct path needs only the broker client and a receiver configured for the format.
 
 For topology and compatibility rules, see [MassTransit and Wolverine consumers](guide.md#masstransit-and-wolverine-consumers), [Choosing how to publish to MassTransit consumers](guide.md#choosing-how-to-publish-to-masstransit-consumers) and [Publishing through a Wolverine bus](guide.md#publishing-through-a-wolverine-bus).
 
@@ -123,4 +123,4 @@ For topology and compatibility rules, see [MassTransit and Wolverine consumers](
 - **Concurrency on RabbitMQ.Client.** `ConsumerDispatchConcurrency` defaults to 1, so one delivery runs at a time per channel. See the concurrency point in [Consumers on other transports](guide.md#consumers-on-other-transports).
 - **An existing transaction.** Call `TryClaimInboxAsync` on an EF Core context or `NpgsqlInbox.TryClaimAsync` on an Npgsql transaction. Commit the marker with the handler's database writes.
 
-Keep consumer IDs stable across deployments, so existing markers keep protecting the same handler. Keep the consumer's `InboxRetentionDuration` at least as long as the producer's `FailedRetentionDuration`, or a replayed dead letter is processed twice. See [Inbox transactions](guide.md#inbox-transactions) and [Consuming with the inbox](../README.md#consuming-with-the-inbox).
+Keep consumer IDs stable across deployments, so existing markers keep protecting the same handler. Keep the consumer's `InboxRetentionDuration` longer than the producer's `FailedRetentionDuration`, by the longest outage, retry and queue time you expect, or a replayed dead letter can be processed twice. See [Inbox transactions](guide.md#inbox-transactions) and [Consuming with the inbox](../README.md#consuming-with-the-inbox).

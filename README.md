@@ -5,6 +5,7 @@ A transactional outbox and inbox for .NET 10 on PostgreSQL. Messages are written
 - **Delivery:** at least once. A crash between publish and commit sends a message again, so consumers deduplicate with the inbox.
 - **Storage:** PostgreSQL 14 or later, through EF Core or plain Npgsql.
 - **Dispatch:** row locks (`FOR NO KEY UPDATE SKIP LOCKED`), no leases, any number of workers.
+- **Speed:** the defaults target messages of about 4-8 KB. The options, with their measurements and limits, are in [Performance tuning](#performance-tuning).
 
 ## Requirements and status
 
@@ -15,7 +16,7 @@ A transactional outbox and inbox for .NET 10 on PostgreSQL. Messages are written
 | Database | PostgreSQL 14 or later. The tests run on PostgreSQL 17. |
 | RabbitMQ | RabbitMQ.Client 7.3.1 or later. The AMQP 1.0 publisher needs RabbitMQ 4.0 or later (4.4 for delayed delivery). |
 | MassTransit | 8.3.6 up to, not including, 9.0 |
-| Wolverine | WolverineFx 6.59.1 |
+| Wolverine | WolverineFx 6.59.1 up to, not including, 7.0 |
 | Kafka | Confluent.Kafka 2.16.0, or Dekaf 1.29.0 (tested on Kafka 4.0 to 4.4) |
 | NATS | NATS.Client.JetStream 3.3.2 |
 
@@ -33,7 +34,7 @@ A transactional outbox and inbox for .NET 10 on PostgreSQL. Messages are written
 | [Documentation index](docs/README.md) | Every page, including the tutorial and integration recipes |
 | [User guide](docs/guide.md) | Every option, guarantee and transport limit |
 | [Options and measurements](docs/performance/options.md) | The performance options and the measurements behind them |
-| [Release notes](docs/performance/release-notes.md) | Changes and breaking changes; from 0.1.x, read [Upgrading from 0.1.1](docs/performance/release-notes.md#upgrading-from-011) first |
+| [Release notes](docs/performance/release-notes.md) | Changes and breaking changes; before an upgrade, read [Upgrading from 0.2.0](docs/performance/release-notes.md#upgrading-from-020), and from 0.1.x also [Upgrading from 0.1.1](docs/performance/release-notes.md#upgrading-from-011) |
 | [Storage layouts](docs/storage-layouts.md) | `SingleTable` vs `Split`, partitioning |
 | [Monitoring](docs/monitoring.md) | Metrics, long transactions, bloat |
 | [Samples](samples/README.md) | Four runnable apps with a compose file |
@@ -47,10 +48,10 @@ A transactional outbox and inbox for .NET 10 on PostgreSQL. Messages are written
 - [Quick start](#quick-start)
 - [Guarantees at a glance](#guarantees-at-a-glance)
 - [Production checklist](#production-checklist)
-- [Performance tuning](#performance-tuning): [4-8 KB messages](#what-a-4-8-kb-message-looks-like-to-the-outbox), [completion mode](#completion-mode), [compression](#compression), [waking the dispatcher](#waking-the-dispatcher), [dispatch data source](#dispatch-data-source-no-reset-on-close), [async commits](#async-dispatch-commits), [CommitWithInsert](#commitwithinsert), [ClaimWithSave](#claimwithsave), [parallelism](#publishparallelism-and-concurrentbatches)
 - [Choosing a transport](#choosing-a-transport): [publishers compared](#publishers-compared)
 - [Hooking up MassTransit and Wolverine](#hooking-up-masstransit-and-wolverine): [wire formats](#route-1-a-direct-publisher-with-wire-formats), [MassTransit bus](#route-2-publish-through-a-masstransit-bus), [Wolverine bus](#route-3-publish-through-a-wolverine-bus)
 - [Consuming with the inbox](#consuming-with-the-inbox)
+- [Performance tuning](#performance-tuning): [4-8 KB messages](#what-a-4-8-kb-message-looks-like-to-the-outbox), [completion mode](#completion-mode), [compression](#compression), [waking the dispatcher](#waking-the-dispatcher), [dispatch data source](#dispatch-data-source-no-reset-on-close), [async commits](#async-dispatch-commits), [CommitWithInsert](#commitwithinsert), [ClaimWithSave](#claimwithsave), [parallelism](#publishparallelism-and-concurrentbatches)
 - [Payload formats](#payload-formats)
 - [Build and test](#build-and-test)
 
@@ -115,9 +116,10 @@ The transaction stays open while the batch publishes, so each phase has a timeou
 stateDiagram-v2
     [*] --> Pending: committed with business data
     Pending --> Published: broker confirmed
-    Pending --> WaitingRetry: Failed, attempts left
+    Pending --> WaitingRetry: failed, attempts left (attempt spent), or deferred (none spent)
+    WaitingRetry --> WaitingRetry: failed or deferred again
     WaitingRetry --> Published: retry confirmed
-    WaitingRetry --> DeadLetter: last attempt failed
+    WaitingRetry --> DeadLetter: last attempt failed, or Rejected
     Pending --> DeadLetter: Rejected
     DeadLetter --> Pending: ReplayAsync
     Published --> [*]: deleted after retention (MarkProcessed, the default), or at once with DeleteMessage
@@ -133,7 +135,7 @@ stateDiagram-v2
     class DeadLetter dead
 ```
 
-`RetryIntervals` holds N delays and allows N attempts. The default `[5 s, 30 s, 2 min, 10 min, 30 min]` gives 5 attempts. A broker outage reported as `Outage`, or a fresh batch where nothing was published, spends no attempt: the rows go back and the dispatcher backs off. Any batch with a success charges an attempt for each `Unavailable` result (a publish timeout included). The retry lane does too, unless a fresh batch of this process met an outage within the last `PublishBatchTimeout` + 30 s, no batch that started to publish after that fresh batch has published, and no fresh batch has been charged through `ChargeUnavailableAfter` since. An instance whose fresh lane reads nothing (also because another instance holds the fresh rows) cannot tell, so there a stall longer than a retried message's remaining delays can still dead-letter it. A retry-lane batch around the start or the end of an outage can be charged too, which dead-letters a message on its last attempt. With several instances and few fresh rows, a publisher that reports an outage only through timeouts (MassTransit, Kafka) is therefore protected only in part. Outside an outage, a due row that was only ever deferred (see [Rows that cannot be sent](docs/monitoring.md#rows-that-cannot-be-sent)) is deferred again instead of charged. Retries run in their own lane, so a retry backlog does not slow fresh messages.
+`RetryIntervals` holds N delays and allows N attempts. The last delay is never waited: the default `[5 s, 30 s, 2 min, 10 min, 30 min]` gives 5 attempts with waits of 5 s, 30 s, 2 min and 10 min, 12 min 35 s in all plus the publish time, and then the message is a dead letter. To wait longer, add an entry. A broker outage normally spends no attempt. There are exceptions on the retry lane and with several instances ([durable processing](docs/guide.md#durable-processing)). Rows that this process cannot send can be deferred for 1 to 15 minutes without spending an attempt ([rows that cannot be sent](docs/monitoring.md#rows-that-cannot-be-sent)). Retries run in their own lane, so a retry backlog does not slow fresh messages.
 
 ## Packages
 
@@ -165,7 +167,7 @@ An arrow means "references". Purple is the core, blue storage, amber transports,
 |---|---|---|
 | Core | `Princz.Outbox.Abstractions` | Event contracts. An assembly that only declares events needs nothing else. |
 | | `Princz.Outbox` | Dispatcher, hosted services, options, telemetry, JSON serializer, `InboxProcessor` |
-| Storage | `Princz.Outbox.Persistence.Npgsql` | Npgsql writers and stores, LISTEN/NOTIFY, WAL watcher, SQL scripts |
+| Storage | `Princz.Outbox.Persistence.Npgsql` | Npgsql writers and stores, LISTEN/NOTIFY, WAL watcher. The schema scripts are in its folder `sql` |
 | | `Princz.Outbox.Persistence.EFCore` | `OutboxDbContext`, migrations, the `SaveChanges` interceptor |
 | Transport | `Princz.Outbox.Transport.RabbitMq` | RabbitMQ over AMQP 0.9.1 (start here for RabbitMQ) |
 | | `Princz.Outbox.Transport.RabbitMqAmqp10` | RabbitMQ over AMQP 1.0: broker refusal reasons, delayed delivery |
@@ -184,7 +186,8 @@ The namespace is the package name, except that `Abstractions` and the core share
 The packages are on [nuget.org](https://www.nuget.org/packages?q=Princz.Outbox). Add the ones you need:
 
 ```bash
-dotnet add package Princz.Outbox.Persistence.EFCore
+dotnet add package Princz.Outbox.Persistence.Npgsql   # or Princz.Outbox.Persistence.EFCore, which brings it
+dotnet add package Princz.Outbox.Transport.RabbitMq
 ```
 
 With Central Package Management, put the version on the `PackageVersion` entry in `Directory.Packages.props` and
@@ -193,9 +196,13 @@ versions are disabled by default. Preview versions need `--prerelease` (or an ex
 
 ## Quick start
 
-PostgreSQL with the Npgsql writer and the RabbitMQ publisher.
+PostgreSQL with the Npgsql writer and the RabbitMQ publisher. The code goes into the `Program.cs` of a host (`builder` is its application builder) and needs `using Npgsql;`, `using RabbitMQ.Client;`, `using System.Text.Json;` and the `Princz.Outbox` namespaces of the packages you installed.
 
-**1. Create the schema.** Run `Princz.Outbox.Persistence.Npgsql/outbox.sql` from this repository (or apply the EF migrations).
+This page describes the `main` branch. Three calls on it are newer than the 0.2.0 packages: `AddRabbitMqOutboxPublisher`, `NpgsqlOutboxWriter` (every `InsertAsync` below) and `CommitAsync(command, expectedRows, ct)`. To use them, reference the projects. With the 0.2.0 packages, follow the [quick start of 0.2.0](https://github.com/tamasprincz97-dot/Outbox/blob/v0.2.0/README.md#quick-start), which creates the publisher with `RabbitMqOutboxPublisher.CreateAsync`.
+
+**1. Create the schema.** Run `outbox.sql` (or apply the EF migrations). It is in the folder `Princz.Outbox.Persistence.Npgsql` of this repository, and from the version after 0.2.0 also in the package, in the folder `sql`. The dispatching host does not start while its tables are missing. When it cannot reach the database at the start, it starts anyway, checks as soon as the database answers, and logs a critical error if a table is missing.
+
+The script creates only the tables of the outbox. The example in step 4 also needs a table of yours: `CREATE TABLE orders (id bigint PRIMARY KEY);`
 
 **2. Declare an event and register its type id.**
 
@@ -210,7 +217,7 @@ Give every event a new `OutboxMessageId` (`Guid.CreateVersion7()`). That id is t
 **3. Register the outbox.**
 
 ```csharp
-await using var dataSource = NpgsqlDataSource.Create(connectionString);
+await using var dataSource = NpgsqlDataSource.Create(connectionString); // must outlive the host: keep it in the scope that runs the host
 // Made here, so a missing or malformed address fails at startup instead of repeating as an outage.
 var rabbitFactory = new ConnectionFactory { Uri = new Uri(rabbitUri) };
 // No default publisher. This one connects on its first publish, so the host also starts while RabbitMQ is down.
@@ -221,6 +228,9 @@ builder.Services.AddRabbitMqOutboxPublisher(async (_, ct) =>
     {
         await using var channel = await connection.CreateChannelAsync(cancellationToken: ct);
         await channel.ExchangeDeclareAsync("orders", ExchangeType.Topic, durable: true, cancellationToken: ct); // your topology
+        // Normally the consumer declares its queue. Without any queue the broker returns every message and the row stays pending.
+        await channel.QueueDeclareAsync("orders", durable: true, exclusive: false, autoDelete: false, cancellationToken: ct);
+        await channel.QueueBindAsync("orders", "orders", "order.placed", cancellationToken: ct);
         return connection; // the publisher owns and disposes it
     }
     catch
@@ -236,7 +246,7 @@ builder.Services.AddRabbitMqOutboxPublisher(async (_, ct) =>
 builder.Services.AddSystemTextJsonSerializer(new(JsonSerializerDefaults.Web)); // how payloads are stored; no default
 builder.Services.AddNpgsqlOutboxServices(dataSource);
 builder.Services.AddOutboxProcessorBackgroundService();     // only in the dispatching host
-builder.Services.AddOutboxCleanupService();                 // in one host: deletes processed rows, dead letters and inbox rows past retention
+builder.Services.AddOutboxCleanupService();                 // in at least one host per database; several replicas are safe: deletes processed rows, dead letters and inbox rows past retention
 ```
 
 Retention is opt-in. Without `AddOutboxCleanupService()` in some host, published rows (kept with `processed_on_utc` under the default completion, `MarkProcessed`) and dead letters are never deleted and the table grows. `AddOutboxPartitioning` registers it for you.
@@ -246,7 +256,7 @@ A published message is marked processed in the same commit that records its publ
 **4. Write messages with your business data.**
 
 ```csharp
-// outbox: an injected IOutboxUnitOfWorkProvider
+// outbox: an injected IOutboxUnitOfWorkProvider; orderId: the long id of the new order
 await using var unitOfWork = (INpgsqlOutboxUnitOfWork)await outbox.CreateUnitOfWorkAsync(ct);
 await using var insert = new NpgsqlCommand("INSERT INTO orders (id) VALUES ($1)", unitOfWork.Connection, unitOfWork.Transaction)
     { Parameters = { new() { Value = orderId } } };
@@ -266,7 +276,7 @@ builder.Services.AddDbContextFactory<OrdersDbContext>((sp, options) => options.U
 builder.Services.AddOutboxServices<OrdersDbContext>(); // the store, for the dispatcher and the admin calls
 ```
 
-If your context takes only its options and keeps no state between uses, register it with `AddPooledDbContextFactory` instead: it reuses contexts, which saves about 42 KB of garbage per save ([conditions](docs/performance/options.md#pooled-ef-producer-context)). It registers no scoped context, so code that injects `OrdersDbContext` needs one from the factory, as in the [Orders sample](samples/Orders.Api/Program.cs).
+If your context takes only its options and keeps no state between uses, register it with `AddPooledDbContextFactory` instead: it reuses contexts, which saves about 42 KB of garbage per save ([conditions](docs/performance/options.md#pooled-ef-producer-context)). Like `AddDbContextFactory`, it also registers `OrdersDbContext` as a scoped service, here leased from the pool ([Orders sample](samples/Orders.Api/Program.cs)). In an inbox handler use `session.DbContext`, not an injected context: only the session's context saves together with the marker.
 
 If an interceptor generates domain events, register it before `UseOutbox`. See the [EF Core save rules](docs/guide.md#ef-core-save-rules). With a retrying execution strategy such as `EnableRetryOnFailure()`, follow [Retrying with EF Core](docs/guide.md#retrying-with-ef-core).
 The [samples](samples/README.md) show both paths end to end.
@@ -276,29 +286,286 @@ The [samples](samples/README.md) show both paths end to end.
 | Topic | Behaviour | Your part |
 |---|---|---|
 | Delivery | At least once. A crash between publish and commit republishes. | Deduplicate with the inbox. |
-| Ordering | None per entity. Batches run concurrently, retries use a separate lane. | Put a version in the event; drop stale ones. |
+| Ordering | None per entity. Batches run concurrently, retries use a separate lane. | Put a version in the event. Drop a stale one only when each event carries the full state; an event that says what changed must be applied exactly once. Changes whose order matters need more, such as a sequence number and a wait for the missing one. |
 | Tracing | The W3C `traceparent` is stored and forwarded. | Listen to the `Princz.Outbox` activity source. |
-| Rolling deploys | Old and new versions read each other's rows. | No `required` members; MemoryPack members are append-only. |
-| Unknown types | No retry spent, never dead-lettered while no running version knows the type. When they fill half of a full read that this process makes a second time, deferred for 1 to 15 minutes so the rows behind them are published; fewer are released and come back with each batch. | Alert on `outbox.unknown_type` and `outbox.messages_deferred` if they keep rising ([rows that cannot be sent](docs/monitoring.md#rows-that-cannot-be-sent)). |
+| Rolling deploys | Old and new versions read each other's rows if the event contract allows it. With a default MemoryPack contract an older reader fails on a row that has an added member. | No `required` members. Change a MemoryPack contract only as described in [Event contracts and rolling deploys](docs/guide.md#event-contracts-and-rolling-deploys). |
+| Unknown types and payload encodings | No retry spent, never dead-lettered while no running version knows the type. When they fill half of a full read that this process makes a second time, deferred for 1 to 15 minutes so the rows behind them are published; fewer are released and come back with each batch. | Alert on `outbox.unknown_type` and `outbox.messages_deferred` if they keep rising ([rows that cannot be sent](docs/monitoring.md#rows-that-cannot-be-sent)). |
 | Missing destinations | Charged beside a published message, and on the retry lane once charged, so dead-lettered at the retry limit; otherwise deferred for 1 to 15 minutes when they fill half of a full read, and the batch counts as an outage. | Alert on `outbox.dead_letters` and `outbox.messages_deferred` ([rows that cannot be sent](docs/monitoring.md#rows-that-cannot-be-sent)). |
 
 Details: [Guarantees, ordering, tracing and correlation](docs/guide.md#guarantees-ordering-tracing-and-correlation) and [Event contracts and rolling deploys](docs/guide.md#event-contracts-and-rolling-deploys).
 
 ## Production checklist
 
-- **Concurrent saves.** Where your code decides how many business transactions run at the same time (an importer, a worker), allow several times the number that the rate needs: events per second ÷ events per transaction × seconds per transaction. At 3,000 events/s, 5 events and 4.9 ms that is 3. In five one-minute runs on one disk, 4 and 8 concurrent savers kept the p99 from request to commit under 100 ms once each, and 16 did four times ([how many saves at once](docs/guide.md#how-many-saves-at-once)).
+- **Concurrent saves.** Where your code decides how many business transactions run at the same time (an importer, a worker), allow several times the number that the rate needs: events per second ÷ events per transaction × seconds per transaction. At 3,000 events/s, 5 events and 4.9 ms that is 3. Then measure on your own disk. On one WSL2 disk, 4 and 8 concurrent savers kept the p99 from request to commit under 100 ms in 1 of 5 one-minute runs each, and 16 in 4 of 5 (2026-12-07). With other consumer settings and slower syncs, 16 did it in only 2 of 20 (2026-12-25), so more savers help but are not always enough ([how many saves at once](docs/guide.md#how-many-saves-at-once)).
 - **Connections.** Size the dispatch pool for `ConcurrentBatches` + 1 connections (the extra one is the retry lane's), ideally on a separate `dispatchDataSource`.
 - **Timeouts.** Keep PostgreSQL's `idle_in_transaction_session_timeout` above `PublishBatchTimeout` (30 s) plus the 30 s save. Otherwise the server ends the batch's transaction and its messages are published again.
 - **Hosts that vanish.** When a host or its network disappears without closing its connections, PostgreSQL keeps that session's transaction and row locks until TCP keepalive notices, after more than two hours with the usual Linux defaults. Set `tcp_keepalives_idle = 15`, `tcp_keepalives_interval = 5` and `tcp_keepalives_count = 3` on the server, or with `ALTER ROLE <role> SET ...` for the dispatch, producer and inbox roles: the rows are free again after about 30 s. Behind PgBouncer, set its own `tcp_keepidle`, `tcp_keepintvl` and `tcp_keepcnt` as well.
 - **Vacuum.** A batch keeps its transaction open while it publishes, which holds back vacuum in every table. Alert on the `outbox.transaction_duration` histogram when it nears that limit.
 - **Autovacuum interval.** The table's vacuum thresholds act only once per `autovacuum_naptime` (60 s by default), which is 180,000 completions at 3,000 messages/s. On a small table (short retention or `DeleteMessage`) with a high rate, try 5 to 15 s; the effect is not measured. With a large retained history it does not make the claim cheaper; the fresh claim's lower id bound skips the dead index entries instead, while the statistics say that at most half the rows are pending ([monitoring](docs/monitoring.md#2-dead-tuples-and-autovacuum)).
-- **Retention.** Register `AddOutboxCleanupService()` in one host (see the quick start). At a high rate, size the disk first: [Retention at a high rate](docs/guide.md#retention-at-a-high-rate).
+- **Retention.** Register `AddOutboxCleanupService()` in at least one host for each database. Several replicas may run it at the same time: they skip each other's rows, and more than one only repeats some queries. Give all of them the same retention settings, because the shortest one wins. This also holds for a database that has only an inbox: old inbox markers are not deleted without it ([inbox transactions](docs/guide.md#inbox-transactions)). At a high rate, size the disk first: [Retention at a high rate](docs/guide.md#retention-at-a-high-rate).
 - **WAL size.** Measure the database's WAL rate, including cleanup. For an initial `max_wal_size`, multiply the WAL generated during one `checkpoint_timeout` (5 minutes by default) by about 1.9 at the default `checkpoint_completion_target` of 0.9. This allows for WAL generated while a checkpoint runs. Monitor requested checkpoints and set `min_wal_size` high enough to keep segments available for reuse. E22's counts at 8 KB and 3,000 messages/s imply about 13 GB for JSON or 32 GB for random text with `MarkProcessed` (decimal GB), and about half with `DeleteMessage`. Larger checkpoints can increase WAL replay time after a crash. [PostgreSQL WAL configuration](https://www.postgresql.org/docs/17/wal-configuration.html).
-- **PgBouncer in transaction mode.** LISTEN/NOTIFY does not work through it (the poll still delivers), and the WAL watcher needs a direct connection. Connection-string `Options` such as `synchronous_commit=off` may be dropped: set them with `ALTER ROLE <dispatch role> SET ...` instead.
-- **Type ids.** Register every type id in the dispatching host before a producer writes it, and alert on `outbox.unknown_type` if it keeps rising. Rows of a type id the host does not know stay pending, not lost: they are released, or deferred when they fill half of a full read. Once the type is registered they are published within 15 minutes, or at once after the `UPDATE` in [rows that cannot be sent](docs/monitoring.md#rows-that-cannot-be-sent).
+- **PgBouncer in transaction mode.** LISTEN/NOTIFY does not work through it (the poll still delivers), and the WAL watcher needs a direct connection. The library prepares its statements, so `max_prepared_statements` must not be 0, the default before PgBouncer 1.24. Connection-string `Options` such as `synchronous_commit=off` may be dropped: set them with `ALTER ROLE <dispatch role> SET ...` instead.
+- **Type ids.** Register every type id in the dispatching host before a producer writes it, and alert on `outbox.unknown_type` if it keeps rising. Rows of a type id the host does not know stay pending, not lost: they are released, or deferred when they fill half of a full read. Once the type is registered they are due again within 15 minutes, and a backlog or an outage can add to that. They are due at once after the `UPDATE` in [rows that cannot be sent](docs/monitoring.md#rows-that-cannot-be-sent).
 - **Probes.** `AddHealthChecks().AddOutboxChecks()` gives a liveness check for a stalled worker, a broker-outage check to alert on and a backlog check ([health checks](docs/guide.md#health-checks)).
 
 Details: [Durable processing](docs/guide.md#durable-processing), [Faster dispatch commits](docs/guide.md#faster-dispatch-commits) and [Monitoring](docs/monitoring.md).
+
+## Choosing a transport
+
+```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
+flowchart LR
+    Q{Which broker?}
+    Q -->|RabbitMQ| RQ{What do you need?}
+    RQ -->|Plain consumers| R[RabbitMq publisher]
+    RQ -->|MassTransit or<br/>Wolverine consumers| WF[RabbitMq publisher<br/>with WireFormats]
+    RQ -->|To publish through<br/>the bus itself| MT[MassTransit or<br/>Wolverine publisher]
+    RQ -->|Refusal reasons or<br/>delayed delivery| R10[RabbitMqAmqp10 publisher]
+    Q -->|Kafka| KQ{Native library OK?}
+    KQ -->|Yes| K[Kafka publisher, Confluent]
+    KQ -->|No| KD[KafkaDekaf publisher]
+    Q -->|NATS| N[Nats publisher, JetStream]
+
+    classDef ask fill:#f1f5f9,stroke:#64748b,color:#0f172a
+    classDef start fill:#dcfce7,stroke:#16a34a,color:#052e16
+    classDef pick fill:#fef3c7,stroke:#d97706,color:#451a03
+    class Q,RQ,KQ ask
+    class R,WF,K,N start
+    class MT,R10,KD pick
+```
+
+Green is the usual choice, amber a choice for a specific need.
+
+### Publishers compared
+
+| Publisher | Consumers it reaches | Measured | Pick it when | Know before you pick it |
+|---|---|---|---|---|
+| `RabbitMq` (AMQP 0.9.1) | Any RabbitMQ client; MassTransit and Wolverine with `WireFormats` | 7,408 msg/s, 3.5 KB per message | You use RabbitMQ. Start here. | You declare exchanges, queues and bindings. Has a batch path (`BatchPublish`). |
+| `RabbitMqAmqp10` | Same as above; a 0.9.1 reader sees the same message | About 3.3 KB per message at 512 B for the publisher alone (2026-12-02), against about 0.35 KB for AMQP 0.9.1; throughput not separable | You need the broker's refusal reason (full queue), delayed delivery or stream filtering | RabbitMQ 4.0 or later (4.4 for delays). Opens its own connection. No batch path. |
+| `MassTransit` | MassTransit consumers | 2,811 msg/s, 27.5 KB per message | The dispatcher already hosts a MassTransit bus and you want its topology and conventions | Deserializes and reserializes each row. One failure on the bus's shared channel is charged to every message in flight. |
+| `Wolverine` | Wolverine handlers | Not measured | The dispatcher already hosts Wolverine and you want its endpoint routing | Endpoints must `SendInline()`, with confirms and `UseSyncRetryBlock`. Without `mandatory`, an unroutable message is confirmed. |
+| `Kafka` (Confluent) | Any Kafka client; MassTransit riders and Wolverine with `WireFormats` | See [the comparisons](docs/performance/options.md#kafka-and-nats-jetstream-publishers) | You use Kafka. Start here. | Needs librdkafka (native). `acks=all` and idempotence on. No order across partitions. |
+| `KafkaDekaf` | Same records as Confluent | Allocation only, 13% to 14% less at 512 B | A native library is not allowed | Opt-in and new. Tested on Kafka 4.0 to 4.4. Messages up to 1 MiB. |
+| `Nats` | JetStream consumers; Wolverine with `WireFormats` | See [the comparisons](docs/performance/options.md#kafka-and-nats-jetstream-publishers) | You use NATS JetStream | Waits for each PubAck. `Nats-Msg-Id` deduplicates inside the stream's window. A wildcard stream acknowledges a mistyped subject. |
+
+Throughput is from the publisher comparison ([results](benchmarks/Outbox.Comparisons/results/publishers-final)): 512 B messages, batch 100, consumer included, one workstation. Every publisher reports one outcome per message, so the retry and dead-letter rules are the same for all of them.
+
+See [Direct RabbitMQ publishing](docs/guide.md#direct-rabbitmq-publishing), [Publishing over AMQP 1.0](docs/guide.md#publishing-over-amqp-10) and [Direct Kafka and NATS JetStream publishing](docs/guide.md#direct-kafka-and-nats-jetstream-publishing).
+
+## Hooking up MassTransit and Wolverine
+
+There are three routes. They differ in who builds the message the consumer reads.
+
+```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
+flowchart LR
+    Rows[(Outbox rows,<br/>stored JSON)]
+    %% Declared in reverse: the layout stacks the last subgraph on top.
+    subgraph Route3["Route 3: Wolverine bus"]
+        P3[WolverineOutboxPublisher] -->|Wolverine endpoint| C3[Wolverine handler]
+    end
+    subgraph Route2["Route 2: MassTransit bus"]
+        P2[MassTransitOutboxPublisher] -->|IBus.Publish| C2[MassTransit consumer]
+    end
+    subgraph Route1["Route 1: wire formats"]
+        P1[RabbitMq publisher<br/>with WireFormats] -->|stored bytes,<br/>reshaped per type| C1[MassTransit consumer<br/>or Wolverine handler]
+    end
+    Rows --> P1
+    Rows --> P2
+    Rows --> P3
+
+    classDef db fill:#dbeafe,stroke:#2563eb,color:#0b1f44
+    classDef fast fill:#dcfce7,stroke:#16a34a,color:#052e16
+    classDef bus fill:#fef3c7,stroke:#d97706,color:#451a03
+    classDef consumer fill:#ede9fe,stroke:#7c3aed,color:#2e1065
+    class Rows db
+    class P1 fast
+    class P2,P3 bus
+    class C1,C2,C3 consumer
+    style Route1 fill:none,stroke:#16a34a,stroke-dasharray:4 3,color:#16a34a
+    style Route2 fill:none,stroke:#d97706,stroke-dasharray:4 3,color:#d97706
+    style Route3 fill:none,stroke:#d97706,stroke-dasharray:4 3,color:#d97706
+```
+
+| | Route 1: wire formats | Route 2: MassTransit bus | Route 3: Wolverine bus |
+|---|---|---|---|
+| Dispatcher needs | RabbitMQ.Client only | A MassTransit bus | A Wolverine host |
+| Per message | Sends the stored bytes | Deserialize, reserialize | Sends the stored JSON |
+| Who routes | You name the queue or exchange per type | MassTransit's publish topology | Wolverine's endpoint routing |
+| Unroutable message | `Failed`, retried, then dead-lettered | `Published`: a publish with no subscriber succeeds silently | Confirmed unless the endpoint sets `mandatory` |
+| One dispatcher, both frameworks | Yes | No | No |
+
+Route 1 is the default. Take route 2 or 3 when the dispatcher already runs that bus and you want its routing.
+
+[Choosing how to publish to MassTransit consumers](docs/guide.md#choosing-how-to-publish-to-masstransit-consumers) compares routes 1 and 2 with the allocation measured on 2026-11-27 and says when each fits.
+
+Every route needs a registered serializer, for example `AddSystemTextJsonSerializer(new(JsonSerializerDefaults.Web))` as in the quick start; the examples below leave it out. For routes 1 and 3 store the consumed types as plain JSON without a string enum converter, because the consumer reads the stored JSON as it is. Route 2 reads each row with that serializer and MassTransit writes it again, so any stored format works. The examples use these events:
+
+```csharp
+public sealed record OrderPlaced(Guid OutboxMessageId, long OrderId) : IOutboxEvent;
+public sealed record ShipmentRequested(Guid OutboxMessageId, long OrderId) : IOutboxEvent;
+```
+
+### Route 1: a direct publisher with wire formats
+
+**Dispatcher.** One `OutboxWireFormats` instance, registered and passed to the publisher:
+
+```csharp
+var formats = new OutboxWireFormats()
+    .MassTransit<OrderPlaced>(m => m.SendToQueue("order-placed"))      // MassTransit envelope, to the consumer's queue
+    .Wolverine<ShipmentRequested>(w => w.SendToQueue("shipments"));    // stored JSON, Wolverine's type name
+builder.Services.AddOutboxWireFormats(formats); // checks each type's serializer at start-up
+
+// CreateAsync needs an open IConnection that you own, so the broker must be up when the host starts. To start without the
+// broker, use AddRabbitMqOutboxPublisher as in the quick start and set o.WireFormats = formats.
+var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new RabbitMqOutboxPublisherOptions
+{
+    Exchange = "events",
+    RoutingKey = "events",
+    WireFormats = formats, // the same instance, or the start-up check fails
+});
+builder.Services.AddSingleton<IOutboxPublisher>(_ => publisher);
+builder.Services.AddNpgsqlOutboxServices(dataSource);
+builder.Services.AddOutboxProcessorBackgroundService();
+```
+
+Types without a format go to `Exchange` as before. Once `WireFormats` is set, register every type id in the dispatcher, including the types without a format. `m.Publish()` sends to MassTransit's type exchange instead of a queue, and `w.MassTransitInterop()` or `w.RawJson()` match a Wolverine listener in those modes.
+
+**MassTransit consumer**, deduplicated by the inbox:
+
+```csharp
+using System.Net.Sockets;
+using Npgsql;
+
+builder.Services.AddNpgsqlInboxServices(dataSource);
+builder.Services.AddMassTransit(x =>
+{
+    x.AddConsumer<OrderPlacedConsumer>();
+    x.UsingRabbitMq((context, cfg) =>
+        cfg.ReceiveEndpoint("order-placed", e =>
+        {
+            // Allow up to 30 retries during a database restart, with two seconds between attempts.
+            e.UseMessageRetry(r =>
+            {
+                r.Interval(30, TimeSpan.FromSeconds(2));
+                r.Handle<Exception>(DatabaseAway);
+            });
+            e.ConfigureConsumer<OrderPlacedConsumer>(context);
+        }));
+});
+
+// The database is away: a socket or IO failure of its connection, or the server shutting down or starting (57P01 to
+// 57P03). The walk down InnerException finds it inside EF Core's RetryLimitExceededException and DbUpdateException.
+static bool DatabaseAway(Exception? exception) =>
+    exception is NpgsqlException { InnerException: SocketException or IOException }
+        or PostgresException { SqlState: "57P01" or "57P02" or "57P03" }
+    || exception?.InnerException is { } inner && DatabaseAway(inner);
+
+public sealed class OrderPlacedConsumer(IInboxRepository inbox, ILogger<InboxConsumer<OrderPlaced>> logger)
+    : InboxConsumer<OrderPlaced>(inbox, logger)
+{
+    protected override int ConsumerId => 0x42_494C4C; // fixed, so a rename keeps the dedup key
+
+    protected override async Task ConsumeMessage(OrderPlaced message, IInboxProcessingSession session, CancellationToken ct)
+    {
+        var transaction = (NpgsqlTransaction)session.Transaction; // write here; the inbox commits
+        await using var insert = new NpgsqlCommand("INSERT INTO invoices (order_id) VALUES ($1)", transaction.Connection, transaction)
+            { Parameters = { new() { Value = message.OrderId } } };
+        await insert.ExecuteNonQueryAsync(ct);
+    }
+}
+```
+
+Use the policy on MassTransit endpoints that depend on PostgreSQL. With the default error pipeline, an unhandled database failure sends the delivery to the `_error` queue. [A database restart on a MassTransit endpoint](docs/guide.md#a-database-restart-on-a-masstransit-endpoint).
+
+**Wolverine listener** for the `shipments` queue:
+
+```csharp
+builder.Host.UseWolverine(opts =>
+{
+    opts.UseRabbitMq(new Uri(rabbitUri));
+    opts.ListenToRabbitQueue("shipments");
+});
+```
+
+A Wolverine handler deduplicates with `InboxProcessor.ProcessAsync(inbox, message.OutboxMessageId, consumerId, handler, state, logger, ct)`; see [Consumers on other transports](docs/guide.md#consumers-on-other-transports).
+
+The same formats work on the AMQP 1.0 and Kafka publishers, and the Wolverine ones on NATS ([wire formats on Kafka and NATS](docs/guide.md#wire-formats-on-kafka-and-nats)).
+
+### Route 2: publish through a MassTransit bus
+
+```csharp
+builder.Services.AddMassTransit(x => x.UsingRabbitMq((context, cfg) =>
+{
+    cfg.Host(rabbitUri);
+    cfg.Publish<IOutboxEvent>(p => p.Exclude = true);
+    cfg.Publish<IOutboxCorrelated>(p => p.Exclude = true);
+}));
+builder.Services.AddMassTransitOutboxPublisher(); // each row: deserialize, then IBus.Publish with the row id as MessageId
+builder.Services.AddNpgsqlOutboxServices(dataSource);
+builder.Services.AddOutboxProcessorBackgroundService();
+```
+
+Exclude the Outbox marker interfaces to keep MassTransit from declaring shared exchanges for them and binding every event type to those exchanges.
+
+`Princz.Outbox.Transport.MassTransit` supports MassTransit 8 only, because version 9 needs a paid licence. Route 1 references no MassTransit package and writes the envelope itself, so it should also reach version 9 consumers. That is not tested.
+
+Consumers are ordinary MassTransit consumers; derive from `InboxConsumer<T>` as above to deduplicate. A consumer must be bound before the first publish, or MassTransit drops the message and the outbox still records `Published`.
+
+### Route 3: publish through a Wolverine bus
+
+```csharp
+builder.Services.AddWolverineOutboxPublisher(o =>
+{
+    o.EndpointForType[typeof(ShipmentRequested)] = "shipments"; // endpoint name or URI
+    o.DefaultEndpoint = "events";                              // types without a mapping
+});
+builder.Host.UseWolverine(opts =>
+{
+    opts.Durability.UseSyncRetryBlock = true;                  // required
+    var rabbit = opts.UseRabbitMq(new Uri(rabbitUri));
+    rabbit.ConfigureChannelCreation(channel =>                 // confirms are required
+    {
+        channel.PublisherConfirmationsEnabled = true;
+        channel.PublisherConfirmationTrackingEnabled = true;
+    });
+    opts.PublishMessage<ShipmentRequested>().ToRabbitQueue("shipments").SendInline(); // inline is required
+    opts.PublishMessage<OrderPlaced>().ToRabbitQueue("events").SendInline();
+});
+```
+
+The publisher makes every message on these endpoints persistent, also those that your application sends there itself, so a classic queue keeps them when the broker restarts.
+
+**Add no sending failure rule that can match a send of the outbox** (`opts.SendingFailure` or `ConfigureSending`). The outbox counts every send with a failed attempt as failed, also when Wolverine delivered it on a later try, and then sends the event again. The host warns at the start ([details](docs/guide.md#publishing-through-a-wolverine-bus)).
+
+The host checks every route after Wolverine starts and holds sends until the checks pass. Do not use `ServerlessWithOutbox`: it forces durable endpoints, which fail the inline check. See [Publishing through a Wolverine bus](docs/guide.md#publishing-through-a-wolverine-bus).
+
+The full rules for the consuming side (interface consumers, raw JSON, enum encoding, deploy order) are in [MassTransit and Wolverine consumers](docs/guide.md#masstransit-and-wolverine-consumers).
+
+## Consuming with the inbox
+
+```mermaid
+sequenceDiagram
+    participant MQ as Broker
+    participant H as Your consumer
+    participant IP as InboxProcessor
+    participant PG as PostgreSQL
+    MQ->>H: delivery with message id
+    H->>IP: ProcessAsync
+    IP->>PG: BEGIN, INSERT marker<br/>ON CONFLICT DO NOTHING
+    alt new message
+        rect rgba(22, 163, 74, 0.15)
+            IP->>H: run handler
+            H->>PG: writes on session.Transaction
+            IP->>PG: COMMIT marker and writes
+        end
+    else duplicate
+        IP-->>H: handler skipped
+    end
+    H->>MQ: ack
+```
+
+With MassTransit, derive from `InboxConsumer<T>`. With any other client, call `InboxProcessor.ProcessAsync`. A handler can also publish events of its own, which commit with the marker and its changes ([example](docs/guide.md#change-data-and-publish-an-event-in-an-ef-core-handler)). It must not catch an SQL error and carry on: the delivery then fails ([why, and what to do instead](docs/guide.md#an-sql-error-in-an-inbox-handler)). Keep `InboxRetentionDuration` (32 days by default) longer than the producer's `FailedRetentionDuration` (30 days), by at least the longest outage, retry and queue time: the marker is written before the message is dead-lettered, so with equal values a dead letter replayed on its last day can be processed twice. Full example: [Consumers on other transports](docs/guide.md#consumers-on-other-transports).
 
 ## Performance tuning
 
@@ -412,7 +679,7 @@ In E22, the purge after a checkpoint recorded full-page images that included the
 E4 (Windows) saw almost none of this, 4% less WAL with delete at 8 KiB, because it purged seconds after the insert. Weigh it against the faster completion of marking. Disk and WAL at a high rate: [Retention at a high rate](docs/guide.md#retention-at-a-high-rate).
 
 ```csharp
-// Default: no call needed. Run cleanup in one host, or published rows are never deleted.
+// Default: no call needed. Run cleanup in at least one host, or published rows are never deleted.
 builder.Services.AddOutboxCleanupService();
 builder.Services.Configure<OutboxOptions>(o => o.ProcessedRetentionDuration = TimeSpan.FromDays(1)); // default 7 days
 
@@ -460,7 +727,7 @@ ALTER TABLE outbox.outbox_messages ALTER COLUMN content SET STORAGE EXTERNAL;
 
 ### Waking the dispatcher
 
-A dispatcher in the same process as the producers is signalled at commit. A dispatcher in its own process learns of new rows in one of three ways, and the poll always runs as the safety net.
+A dispatcher in the same process as the producers is signalled at commit. When your code sends the commit of an `NpgsqlOutboxWriter` insert, call `NotifyCommitted()` after it, or the message waits for the poll. A dispatcher in its own process learns of new rows in one of three ways, and the poll always runs as the safety net.
 
 | Mode | Wake-up after a commit | Producer cost | Needs |
 |---|---|---|---|
@@ -608,7 +875,7 @@ builder.Services.Configure<OutboxOptions>(o => o.ClaimWithSave = true);
 
 ### PublishParallelism and ConcurrentBatches
 
-`PublishParallelism` (default 16) is how many messages of one batch wait for a broker confirm at once. `ConcurrentBatches` (default 1, at most 16) is how many batches run at once, each with its own transaction and connection. Up to `ConcurrentBatches × PublishParallelism` publishes are in flight per dispatcher.
+`PublishParallelism` (default 16) is how many messages of one batch wait for a broker confirm at once. `ConcurrentBatches` (default 1, at most 16) is how many batches run at once, each with its own transaction and connection. Up to `(ConcurrentBatches + 1) × min(BatchSize, PublishParallelism)` publishes are in flight per dispatcher, because the retry lane runs one batch of its own: 32 at the defaults.
 
 | RabbitMQ, end to end | 512 B | 8 KB |
 |---|---|---|
@@ -617,7 +884,7 @@ builder.Services.Configure<OutboxOptions>(o => o.ClaimWithSave = true);
 | 16 against 64 (quiet Linux KVM) | 7,808 against 11,529 msg/s | 6,080 against 7,501 msg/s, ranges overlap |
 | `ConcurrentBatches` 1 against 4 (E10, Windows, localhost) | 12,103 against 40,196 msg/s | not measured |
 
-The risk grows with both. **Duplicates after a broker stall grow with `PublishParallelism`**: every message in flight when a stall ends the batch is published again, up to p messages, or 2p when the batch had already confirmed one and retries are charged. E3 measured 8 at p4, 16 at p16, 32 at p32 and 64 at p64. Consumers must deduplicate, for example with the [inbox](#consuming-with-the-inbox). The confirm tail grows too, as the table shows. Messages of a batch are published concurrently, so there is no per-key order (put a version in the event). Each concurrent batch holds a transaction, its row locks and a connection until its publishes end, which during a stall lasts up to `PublishBatchTimeout` plus 30 s and holds back vacuum in the whole database. Nothing caps the total across instances: `instances × ConcurrentBatches × PublishParallelism`.
+The risk grows with both. **Duplicates after a broker stall grow with `PublishParallelism`**: every message in flight when a stall ends the batch is published again, up to p messages, or 2p when the batch had already confirmed one and retries are charged. E3 measured 8 at p4, 16 at p16, 32 at p32 and 64 at p64. Consumers must deduplicate, for example with the [inbox](#consuming-with-the-inbox). The confirm tail grows too, as the table shows. Messages of a batch are published concurrently, so there is no per-key order (put a version in the event). Each concurrent batch holds a transaction, its row locks and a connection until its publishes end, which during a stall lasts up to `PublishBatchTimeout` plus 30 s and holds back vacuum in the whole database. Nothing caps the total across instances: `instances × (ConcurrentBatches + 1) × PublishParallelism`.
 
 16 is the default because it doubles 4 with a small tail, while 32 and 64 add 1.2x and 1.4x for a ten times longer p99.9 and twice and four times the duplicates. `ConcurrentBatches` stays at 1 because each step multiplies open transactions and connections, and its gain is not confirmed on a disk-backed Linux database: the table's `ConcurrentBatches` figures come from Windows against a local database, and the comparison below ran in memory.
 
@@ -632,259 +899,6 @@ builder.Services.Configure<OutboxOptions>(o =>
 ```
 
 Keep `idle_in_transaction_session_timeout` above `PublishBatchTimeout` plus 30 s, and pass the same `concurrentBatches` to `UseOutboxDispatchSettings`.
-
-## Choosing a transport
-
-```mermaid
-%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
-flowchart LR
-    Q{Which broker?}
-    Q -->|RabbitMQ| RQ{What do you need?}
-    RQ -->|Plain consumers| R[RabbitMq publisher]
-    RQ -->|MassTransit or<br/>Wolverine consumers| WF[RabbitMq publisher<br/>with WireFormats]
-    RQ -->|To publish through<br/>the bus itself| MT[MassTransit or<br/>Wolverine publisher]
-    RQ -->|Refusal reasons or<br/>delayed delivery| R10[RabbitMqAmqp10 publisher]
-    Q -->|Kafka| KQ{Native library OK?}
-    KQ -->|Yes| K[Kafka publisher, Confluent]
-    KQ -->|No| KD[KafkaDekaf publisher]
-    Q -->|NATS| N[Nats publisher, JetStream]
-
-    classDef ask fill:#f1f5f9,stroke:#64748b,color:#0f172a
-    classDef start fill:#dcfce7,stroke:#16a34a,color:#052e16
-    classDef pick fill:#fef3c7,stroke:#d97706,color:#451a03
-    class Q,RQ,KQ ask
-    class R,WF,K,N start
-    class MT,R10,KD pick
-```
-
-Green is the usual choice, amber a choice for a specific need.
-
-### Publishers compared
-
-| Publisher | Consumers it reaches | Measured | Pick it when | Know before you pick it |
-|---|---|---|---|---|
-| `RabbitMq` (AMQP 0.9.1) | Any RabbitMQ client; MassTransit and Wolverine with `WireFormats` | 7,408 msg/s, 3.5 KB per message | You use RabbitMQ. Start here. | You declare exchanges, queues and bindings. Has a batch path (`BatchPublish`). |
-| `RabbitMqAmqp10` | Same as above; a 0.9.1 reader sees the same message | About 3.3 KB per message at 512 B for the publisher alone (2026-12-02), against about 0.35 KB for AMQP 0.9.1; throughput not separable | You need the broker's refusal reason (full queue), delayed delivery or stream filtering | RabbitMQ 4.0 or later (4.4 for delays). Opens its own connection. No batch path. |
-| `MassTransit` | MassTransit consumers | 2,811 msg/s, 27.5 KB per message | The dispatcher already hosts a MassTransit bus and you want its topology and conventions | Deserializes and reserializes each row. One failure on the bus's shared channel is charged to every message in flight. |
-| `Wolverine` | Wolverine handlers | Not measured | The dispatcher already hosts Wolverine and you want its endpoint routing | Endpoints must `SendInline()`, with confirms and `UseSyncRetryBlock`. Without `mandatory`, an unroutable message is confirmed. |
-| `Kafka` (Confluent) | Any Kafka client; MassTransit riders and Wolverine with `WireFormats` | See [the comparisons](docs/performance/options.md#kafka-and-nats-jetstream-publishers) | You use Kafka. Start here. | Needs librdkafka (native). `acks=all` and idempotence on. No order across partitions. |
-| `KafkaDekaf` | Same records as Confluent | Allocation only, 13% to 14% less at 512 B | A native library is not allowed | Opt-in and new. Tested on Kafka 4.0 to 4.4. Messages up to 1 MiB. |
-| `Nats` | JetStream consumers; Wolverine with `WireFormats` | See [the comparisons](docs/performance/options.md#kafka-and-nats-jetstream-publishers) | You use NATS JetStream | Waits for each PubAck. `Nats-Msg-Id` deduplicates inside the stream's window. A wildcard stream acknowledges a mistyped subject. |
-
-Throughput is from the publisher comparison ([results](benchmarks/Outbox.Comparisons/results/publishers-final)): 512 B messages, batch 100, consumer included, one workstation. Every publisher reports one outcome per message, so the retry and dead-letter rules are the same for all of them.
-
-See [Direct RabbitMQ publishing](docs/guide.md#direct-rabbitmq-publishing), [Publishing over AMQP 1.0](docs/guide.md#publishing-over-amqp-10) and [Direct Kafka and NATS JetStream publishing](docs/guide.md#direct-kafka-and-nats-jetstream-publishing).
-
-## Hooking up MassTransit and Wolverine
-
-There are three routes. They differ in who builds the message the consumer reads.
-
-```mermaid
-%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
-flowchart LR
-    Rows[(Outbox rows,<br/>stored JSON)]
-    %% Declared in reverse: the layout stacks the last subgraph on top.
-    subgraph Route3["Route 3: Wolverine bus"]
-        P3[WolverineOutboxPublisher] -->|Wolverine endpoint| C3[Wolverine handler]
-    end
-    subgraph Route2["Route 2: MassTransit bus"]
-        P2[MassTransitOutboxPublisher] -->|IBus.Publish| C2[MassTransit consumer]
-    end
-    subgraph Route1["Route 1: wire formats"]
-        P1[RabbitMq publisher<br/>with WireFormats] -->|stored bytes,<br/>reshaped per type| C1[MassTransit consumer<br/>or Wolverine handler]
-    end
-    Rows --> P1
-    Rows --> P2
-    Rows --> P3
-
-    classDef db fill:#dbeafe,stroke:#2563eb,color:#0b1f44
-    classDef fast fill:#dcfce7,stroke:#16a34a,color:#052e16
-    classDef bus fill:#fef3c7,stroke:#d97706,color:#451a03
-    classDef consumer fill:#ede9fe,stroke:#7c3aed,color:#2e1065
-    class Rows db
-    class P1 fast
-    class P2,P3 bus
-    class C1,C2,C3 consumer
-    style Route1 fill:none,stroke:#16a34a,stroke-dasharray:4 3,color:#16a34a
-    style Route2 fill:none,stroke:#d97706,stroke-dasharray:4 3,color:#d97706
-    style Route3 fill:none,stroke:#d97706,stroke-dasharray:4 3,color:#d97706
-```
-
-| | Route 1: wire formats | Route 2: MassTransit bus | Route 3: Wolverine bus |
-|---|---|---|---|
-| Dispatcher needs | RabbitMQ.Client only | A MassTransit bus | A Wolverine host |
-| Per message | Sends the stored bytes | Deserialize, reserialize | Sends the stored JSON |
-| Who routes | You name the queue or exchange per type | MassTransit's publish topology | Wolverine's endpoint routing |
-| Unroutable message | `Failed`, retried, then dead-lettered | `Published`: a publish with no subscriber succeeds silently | Confirmed unless the endpoint sets `mandatory` |
-| One dispatcher, both frameworks | Yes | No | No |
-
-Route 1 is the default. Take route 2 or 3 when the dispatcher already runs that bus and you want its routing.
-
-[Choosing how to publish to MassTransit consumers](docs/guide.md#choosing-how-to-publish-to-masstransit-consumers) compares routes 1 and 2 with the allocation measured on 2026-11-27 and says when each fits.
-
-For every route, keep the consumed types as plain JSON: the outbox's default serializer, no string enum converter. The consumer reads the stored bytes as they are. The examples use these events:
-
-```csharp
-public sealed record OrderPlaced(Guid OutboxMessageId, long OrderId) : IOutboxEvent;
-public sealed record ShipmentRequested(Guid OutboxMessageId, long OrderId) : IOutboxEvent;
-```
-
-### Route 1: a direct publisher with wire formats
-
-**Dispatcher.** One `OutboxWireFormats` instance, registered and passed to the publisher:
-
-```csharp
-var formats = new OutboxWireFormats()
-    .MassTransit<OrderPlaced>(m => m.SendToQueue("order-placed"))      // MassTransit envelope, to the consumer's queue
-    .Wolverine<ShipmentRequested>(w => w.SendToQueue("shipments"));    // stored JSON, Wolverine's type name
-builder.Services.AddOutboxWireFormats(formats); // checks each type's serializer at start-up
-
-// connection: an open RabbitMQ.Client IConnection that you own. AddRabbitMqOutboxPublisher with o.WireFormats = formats
-// works too, as in the quick start.
-var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new RabbitMqOutboxPublisherOptions
-{
-    Exchange = "events",
-    RoutingKey = "events",
-    WireFormats = formats, // the same instance, or the start-up check fails
-});
-builder.Services.AddSingleton<IOutboxPublisher>(_ => publisher);
-builder.Services.AddNpgsqlOutboxServices(dataSource);
-builder.Services.AddOutboxProcessorBackgroundService();
-```
-
-Types without a format go to `Exchange` as before. Once `WireFormats` is set, register every type id in the dispatcher, including the types without a format. `m.Publish()` sends to MassTransit's type exchange instead of a queue, and `w.MassTransitInterop()` or `w.RawJson()` match a Wolverine listener in those modes.
-
-**MassTransit consumer**, deduplicated by the inbox:
-
-```csharp
-using System.Net.Sockets;
-using Npgsql;
-
-builder.Services.AddNpgsqlInboxServices(dataSource);
-builder.Services.AddMassTransit(x =>
-{
-    x.AddConsumer<OrderPlacedConsumer>();
-    x.UsingRabbitMq((context, cfg) =>
-        cfg.ReceiveEndpoint("order-placed", e =>
-        {
-            // Allow up to 30 retries during a database restart, with two seconds between attempts.
-            e.UseMessageRetry(r =>
-            {
-                r.Interval(30, TimeSpan.FromSeconds(2));
-                r.Handle<Exception>(DatabaseAway);
-            });
-            e.ConfigureConsumer<OrderPlacedConsumer>(context);
-        }));
-});
-
-// The database is away: a socket or IO failure of its connection, or the server shutting down or starting (57P01 to
-// 57P03). The walk down InnerException finds it inside EF Core's RetryLimitExceededException and DbUpdateException.
-static bool DatabaseAway(Exception? exception) =>
-    exception is NpgsqlException { InnerException: SocketException or IOException }
-        or PostgresException { SqlState: "57P01" or "57P02" or "57P03" }
-    || exception?.InnerException is { } inner && DatabaseAway(inner);
-
-public sealed class OrderPlacedConsumer(IInboxRepository inbox, ILogger<InboxConsumer<OrderPlaced>> logger)
-    : InboxConsumer<OrderPlaced>(inbox, logger)
-{
-    protected override int ConsumerId => 0x42_494C4C; // fixed, so a rename keeps the dedup key
-
-    protected override async Task ConsumeMessage(OrderPlaced message, IInboxProcessingSession session, CancellationToken ct)
-    {
-        var transaction = (NpgsqlTransaction)session.Transaction; // write here; the inbox commits
-        await using var insert = new NpgsqlCommand("INSERT INTO invoices (order_id) VALUES ($1)", transaction.Connection, transaction)
-            { Parameters = { new() { Value = message.OrderId } } };
-        await insert.ExecuteNonQueryAsync(ct);
-    }
-}
-```
-
-Use the policy on MassTransit endpoints that depend on PostgreSQL. With the default error pipeline, an unhandled database failure sends the delivery to the `_error` queue. [A database restart on a MassTransit endpoint](docs/guide.md#a-database-restart-on-a-masstransit-endpoint).
-
-**Wolverine listener** for the `shipments` queue:
-
-```csharp
-builder.Host.UseWolverine(opts =>
-{
-    opts.UseRabbitMq(new Uri(rabbitUri));
-    opts.ListenToRabbitQueue("shipments");
-});
-```
-
-A Wolverine handler deduplicates with `InboxProcessor.ProcessAsync(inbox, message.OutboxMessageId, consumerId, handler, state, logger, ct)`; see [Consumers on other transports](docs/guide.md#consumers-on-other-transports).
-
-The same formats work on the AMQP 1.0 and Kafka publishers, and the Wolverine ones on NATS ([wire formats on Kafka and NATS](docs/guide.md#wire-formats-on-kafka-and-nats)).
-
-### Route 2: publish through a MassTransit bus
-
-```csharp
-builder.Services.AddMassTransit(x => x.UsingRabbitMq((context, cfg) =>
-{
-    cfg.Host(rabbitUri);
-    cfg.Publish<IOutboxEvent>(p => p.Exclude = true);
-    cfg.Publish<IOutboxCorrelated>(p => p.Exclude = true);
-}));
-builder.Services.AddMassTransitOutboxPublisher(); // each row: deserialize, then IBus.Publish with the row id as MessageId
-builder.Services.AddNpgsqlOutboxServices(dataSource);
-builder.Services.AddOutboxProcessorBackgroundService();
-```
-
-Exclude the Outbox marker interfaces to keep MassTransit from declaring shared exchanges for them and binding every event type to those exchanges.
-
-`Princz.Outbox.Transport.MassTransit` supports MassTransit 8 only, because version 9 needs a paid licence. Route 1 references no MassTransit package, so it also reaches version 9 consumers.
-
-Consumers are ordinary MassTransit consumers; derive from `InboxConsumer<T>` as above to deduplicate. A consumer must be bound before the first publish, or MassTransit drops the message and the outbox still records `Published`.
-
-### Route 3: publish through a Wolverine bus
-
-```csharp
-builder.Services.AddWolverineOutboxPublisher(o =>
-{
-    o.EndpointForType[typeof(ShipmentRequested)] = "shipments"; // endpoint name or URI
-    o.DefaultEndpoint = "events";                              // types without a mapping
-});
-builder.Host.UseWolverine(opts =>
-{
-    opts.Durability.UseSyncRetryBlock = true;                  // required
-    var rabbit = opts.UseRabbitMq(new Uri(rabbitUri));
-    rabbit.ConfigureChannelCreation(channel =>                 // confirms are required
-    {
-        channel.PublisherConfirmationsEnabled = true;
-        channel.PublisherConfirmationTrackingEnabled = true;
-    });
-    opts.PublishMessage<ShipmentRequested>().ToRabbitQueue("shipments").SendInline(); // inline is required
-    opts.PublishMessage<OrderPlaced>().ToRabbitQueue("events").SendInline();
-});
-```
-
-The host checks every route after Wolverine starts and holds sends until the checks pass. Do not use `ServerlessWithOutbox`: it forces durable endpoints, which fail the inline check. See [Publishing through a Wolverine bus](docs/guide.md#publishing-through-a-wolverine-bus).
-
-The full rules for the consuming side (interface consumers, raw JSON, enum encoding, deploy order) are in [MassTransit and Wolverine consumers](docs/guide.md#masstransit-and-wolverine-consumers).
-
-## Consuming with the inbox
-
-```mermaid
-sequenceDiagram
-    participant MQ as Broker
-    participant H as Your consumer
-    participant IP as InboxProcessor
-    participant PG as PostgreSQL
-    MQ->>H: delivery with message id
-    H->>IP: ProcessAsync
-    IP->>PG: BEGIN, INSERT marker<br/>ON CONFLICT DO NOTHING
-    alt new message
-        rect rgba(22, 163, 74, 0.15)
-            IP->>H: run handler
-            H->>PG: writes on session.Transaction
-            IP->>PG: COMMIT marker and writes
-        end
-    else duplicate
-        IP-->>H: handler skipped
-    end
-    H->>MQ: ack
-```
-
-With MassTransit, derive from `InboxConsumer<T>`. With any other client, call `InboxProcessor.ProcessAsync`. Keep `InboxRetentionDuration` at least as long as the producer's `FailedRetentionDuration`, or a replayed dead letter is processed twice. Full example: [Consumers on other transports](docs/guide.md#consumers-on-other-transports).
 
 ## Payload formats
 

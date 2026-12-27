@@ -83,7 +83,7 @@ Every message id is a ULID or UUIDv7, so its first 48 bits are its enqueue time 
 2. Run `OutboxPartitioning.EnableSql(layout, interval, ahead)` once:
    - shipped contexts: `await db.Database.MigrateAsync(); await db.Database.ExecuteSqlRawAsync(OutboxPartitioning.EnableSql(layout, interval, ahead));`
    - your own EF migrations: paste the generated text into `migrationBuilder.Sql(...)` at the end of the migration that creates the outbox tables (pasting keeps it frozen); its `Down` drops the parents, which drops their partitions, plus `DROP FUNCTION IF EXISTS` for the `outbox.*` functions below;
-   - Npgsql only: run `outbox.sql` / `outbox-split.sql`, then the `EnableSql` text in one `NpgsqlCommand`.
+   - Npgsql only: run `outbox.sql` / `outbox-split.sql` (in the folder `sql` of the package `Princz.Outbox.Persistence.Npgsql`), then the `EnableSql` text in one `NpgsqlCommand`.
 
    It raises 55000 if any outbox row exists, and is a no-op on tables that are already partitioned. The text contains no braces, so it is safe for `ExecuteSqlRaw`.
 3. Call `services.AddOutboxPartitioning(interval, ahead)` in every process. A producer-only process whose database is maintained by a dispatcher deployment passes `runCleanupService: false`. A store built by hand takes `Partitioning = new OutboxPartitioning { Interval = ..., Ahead = ... }`.
