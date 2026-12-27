@@ -11,8 +11,9 @@ public static class EFCoreInboxServiceCollectionExtensions
     /// Registers durable inbox processing with a scoped <see cref="OutboxDbContext"/>.
     /// A context that implements <see cref="IOutboxDbContext"/> without deriving from
     /// <see cref="OutboxDbContext"/> must use <see cref="AddInboxServices{TDbContext}(IServiceCollection)"/>.
-    /// The repository shares the scope's context, so a failed attempt clears that context's change tracker, including
-    /// entities the caller tracked; use <see cref="AddInboxServices{TDbContext}(IServiceCollection)"/> for a dedicated context.
+    /// The repository shares the scope's context, so a failed attempt clears that context's change tracker and drops the
+    /// events added to it, including entities the caller tracked and events the caller added before; use
+    /// <see cref="AddInboxServices{TDbContext}(IServiceCollection)"/> for a dedicated context.
     /// </summary>
     public static IServiceCollection AddInboxServices(this IServiceCollection services) => AddInboxServices(services, null);
 

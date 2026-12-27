@@ -155,8 +155,8 @@ public class PackageBoundaryTests
         Assert.Equal(["Dekaf", "Dekaf.Abstractions", RuntimeName, AbstractionsName], SpecificReferences(TransportKafkaDekaf));
 
     [Fact]
-    public void TransportWolverine_ReferencesOnlyWolverineAndTheCore() =>
-        AssertOnly(TransportWolverine, "Wolverine", "Wolverine.RabbitMQ", RuntimeName, AbstractionsName);
+    public void TransportWolverine_ReferencesOnlyWolverineItsClientAndTheCore() =>
+        AssertOnly(TransportWolverine, "Wolverine", "Wolverine.RabbitMQ", "RabbitMQ.Client", RuntimeName, AbstractionsName);
 
     [Fact]
     public void TransportMassTransit_ReferencesOnlyMassTransit()

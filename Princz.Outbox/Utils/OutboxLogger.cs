@@ -47,6 +47,9 @@ internal static partial class OutboxLogger
     [LoggerMessage(Level = LogLevel.Warning, Message = "Outbox rows with type id {TypeId} have no registered type or route in this process; they are released, or deferred for up to 15 minutes, without spending a retry (logged once per type id, counted in outbox.unknown_type)")]
     internal static partial void LogUnknownMessageType(ILogger logger, int typeId);
 
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Outbox rows with payload encoding {Encoding} were written by a newer version of the library than this process runs; they are released, or deferred for up to 15 minutes, without spending a retry (logged once per encoding, counted in outbox.unknown_type)")]
+    internal static partial void LogUnknownEncoding(ILogger logger, short encoding);
+
     [LoggerMessage(Level = LogLevel.Error, Message = "Outbox cleanup iteration failed")]
     internal static partial void LogCleanupFailed(ILogger logger, Exception exception);
 
@@ -71,8 +74,11 @@ internal static partial class OutboxLogger
     [LoggerMessage(Level = LogLevel.Critical, Message = "Outbox partition headroom is {Headroom}, below one Interval ({Interval}); inserts fail with 23514 from {FailingAt:O}")]
     internal static partial void LogPartitionHeadroomCritical(ILogger logger, TimeSpan headroom, TimeSpan interval, DateTime? failingAt);
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "Outbox schema check could not reach the database; skipped")]
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Outbox schema check could not reach the database; it runs again when the database answers")]
     internal static partial void LogSchemaCheckSkipped(ILogger logger, Exception exception);
+
+    [LoggerMessage(Level = LogLevel.Critical, Message = "This host started while its database was away, and the outbox schema check now fails: {Reason}")]
+    internal static partial void LogLateSchemaCheckFailed(ILogger logger, string reason, Exception exception);
 
     [LoggerMessage(Level = LogLevel.Error, Message = "{Registration} is registered for the outbox at {Registered}, but this host dispatches the outbox at {Dispatched}. A host dispatches one outbox: messages saved in the other are never sent unless another host dispatches them")]
     internal static partial void LogOutboxNotDispatched(ILogger logger, string registration, string registered, string dispatched);

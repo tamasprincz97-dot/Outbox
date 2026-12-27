@@ -115,7 +115,7 @@ internal sealed class OutboxBackgroundService(
             if (result.PublisherUnavailable) state.OutageStarted(now);
         }
         // An empty read says little while another instance may hold the rows in a slow failing publish.
-        else if (clean && (result.Acknowledged > 0 || now - _lastUnavailableAt >= _options.PublishBatchTimeout + TimeSpan.FromSeconds(MaxDelaySeconds)))
+        else if (clean && (result.Acknowledged > 0 || now - _lastUnavailableAt >= _options.PublishBatchTimeout + TimeSpan.FromSeconds(OutageEndMarginSeconds)))
         {
             state.OutageEnded();
         }
@@ -143,12 +143,17 @@ internal sealed class OutboxBackgroundService(
         return false;
     }
 
-    /// <summary>Linear backoff after a worker error: 2, 4 ... 30 seconds.</summary>
+    /// <summary>
+    /// 2, 4, then 5 seconds after a worker error. One read then shows whether the database is back, which costs little, so a
+    /// longer pause would only delay the first batch after it.
+    /// </summary>
     internal static TimeSpan GetErrorDelay(int consecutiveErrors) =>
-        TimeSpan.FromSeconds(Math.Min(ErrorDelayStepSeconds * consecutiveErrors, MaxDelaySeconds));
+        TimeSpan.FromSeconds(Math.Min((long)ErrorDelayStepSeconds * consecutiveErrors, MaxErrorDelaySeconds));
 
     private const int ErrorDelayStepSeconds = 2;
-    private const int MaxDelaySeconds = 30;
+    private const int MaxErrorDelaySeconds = 5;
+    // How long after PublishBatchTimeout an empty read ends an outage (TrackStateOutage).
+    private const int OutageEndMarginSeconds = 30;
     // 1 << 2 is the last doubled delay (4 s).
     private const int DoubledOutageDelays = 3;
     private const int MaxOutageDelaySeconds = 5;

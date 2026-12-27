@@ -29,11 +29,20 @@ messages the context claimed and which rows it added. Nested saves can replace a
 - `AddPendingMessage(dbContext, message)` is public and static and buffers an event for one context. Prefer it: it
   throws on a context without the interceptor, and it cannot reach another context of the flow.
   [OutboxSaveChangesInterceptor.cs:AddPendingMessage]
-- `AddPendingMessage(message)` is public and static and buffers an ambient event. Both forms also have an overload
+- `AddPendingMessage(message)` is public and static and buffers an ambient event. It is obsolete (`OUTBOX001`), because an event
+  is lost without an error when no context of the flow has the interceptor. Both forms also have an overload
   that takes the message type as a `Type`. [OutboxSaveChangesInterceptor.cs:AddPendingMessage]
+- `EFCoreCheckedSave.SaveAndCommitAsync(context, transaction, ct)` is internal. The inbox session and the unit of work commit with
+  it. It saves, throws when rows or events are left unsaved, sets a savepoint that an aborted transaction refuses, and lets EF
+  commit. Nothing rolls back to that savepoint; Npgsql sends it together with the `COMMIT`. [EFCoreCheckedSave.cs:SaveAndCommitAsync]
 - The public callback methods for saving, saved, canceled and committed events are called by EF Core, not by
   applications.
   [OutboxSaveChangesInterceptor.cs:TransactionCommittedAsync]
+
+- `DropPendingMessages(dbContext)` is internal and static. The inbox session calls it when it ends without a commit: it drops
+  the context's messages, removes the open attempt's event handlers and releases the ambient messages that attempt claimed.
+  It does not use `FinishSave`, which keeps the messages for a retry. [OutboxSaveChangesInterceptor.cs:DropPendingMessages]
+  [Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs:DroppedAttempt_LeavesNoFailureHandlerOnTheContext]
 
 ## Invariants
 
@@ -111,8 +120,9 @@ changes now. [OutboxSaveChangesInterceptor.cs:AddPendingMessages] [OutboxSaveCha
   [Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs:SaveCanceledWhileItsLastRoundIsBuilt_IsBlocked_AnotherContextWritesTheAmbientEvent]
 - A bad id timestamp, unregistered type or serialization error leaves the offending message pending. Until the cause
   is fixed it can fail every save on that context, or every outbox-enabled save in the flow for an ambient message.
-  There is no remove operation. If the error is permanent, discard the context or end the affected flow.
-  [OutboxSaveChangesInterceptor.cs:Block]
+  Applications have no remove operation. If the error is permanent, discard the context or end the affected flow. Only an EF
+  Core inbox session that ends without a commit drops the messages of its context.
+  [OutboxSaveChangesInterceptor.cs:Block] [OutboxSaveChangesInterceptor.cs:DropPendingMessages]
 - Failure handling uses the context's `SaveChangesFailed` event, not the interceptor override. The override misses
   concurrency exceptions. Handling both can count one failure twice and detach rows an enclosing save still needs.
   [OutboxSaveChangesInterceptor.cs:OnSaveChangesFailed] [OutboxSaveChangesInterceptor.cs:EnclosingSaves]
@@ -180,7 +190,8 @@ changes now. [OutboxSaveChangesInterceptor.cs:AddPendingMessages] [OutboxSaveCha
   [Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs:NestedSavesFailAtEveryLevelAndAreSwallowed_TheOuterSaveStillWritesEachMessageOnce]
 - Pooled context cleanup is lazy. The first bound add or intercepted save with a new `ContextId` discards old bound
   messages and releases outstanding ambient claims. Until then, even on a read-only lease, those claims remain held.
-  A new entry point must call `ResetForLease` before using state from a possibly different lease.
+  A new entry point must call `ResetForLease` before using state from a possibly different lease. `DropPendingMessages` does
+  not need it, because it abandons the state of any lease.
   [OutboxSaveChangesInterceptor.cs:ResetForLease]
 
 ### Save-time callbacks and nested save limits
@@ -208,10 +219,23 @@ changes now. [OutboxSaveChangesInterceptor.cs:AddPendingMessages] [OutboxSaveCha
 ### Notification and registration
 - The notifier is signalled right after a save when EF sees no transaction. Inside a transaction that EF sees, it is
   signalled only when the context that saved commits that transaction through EF.
-  [OutboxSaveChangesInterceptor.cs:SignalOrDefer]
-- Two cases have no timely signal, and their messages wait for the worker's poll. A shared `DbTransaction` that is
-  committed outside EF or through another context sends none. A `TransactionScope` sends it at the save, before the
-  scope commits. [OutboxSaveChangesInterceptor.cs:TransactionScope]
+  [OutboxSaveChangesInterceptor.cs:SignalOrDefer] [OutboxSaveChangesInterceptor.cs:SignalIfSavedIn]
+- A save that repeats a rolled-back one without a new message has no attempt. It is recognised when a save
+  begins outside the transaction that holds the saved messages, that transaction ended without a commit that EF saw, and the
+  context tracks an outbox row that is `Added`. The save then signals like a first save. Only such a save walks the tracked
+  entities. Signalling at any next commit of the context instead is not enough: another commit between the
+  rollback and the repeat would use the signal up. [OutboxSaveChangesInterceptor.cs:RepeatsSavedRow]
+  [Princz.Outbox.Test/TestCases/EFCoreRetryTests.cs:Interceptor_SaveRepeatedAfterARollback_WakesOnceWhenTheEventIsStored]
+- A save that counted as done but left its rows `Added` signals, and the next save still looks for the rows. EF's callbacks do
+  not tell a save that keeps the rows on purpose (`acceptAllChangesOnSuccess: false`) from one that an interceptor registered
+  later answered with a number above 0. So a wake may be needless there, but none is missed.
+  [OutboxSaveChangesInterceptor.cs:RowsStillAdded]
+  [Princz.Outbox.Test/TestCases/EFCoreRetryTests.cs:Interceptor_RepeatThatAnotherInterceptorAnswered_TheSaveThatWritesTheEventWakes]
+- The interceptor must not keep a saved row or its entry, because that would keep the payload alive for as long as the context
+  lives. [Princz.Outbox.Test/TestCases/EFCoreRetryTests.cs:Interceptor_SavedRowThatIsNoLongerTracked_IsNotKeptByTheNextSave]
+- Three cases have no timely signal, and their messages wait for the worker's poll. A shared `DbTransaction` that is
+  committed outside EF or through another context sends none, and neither does a commit whose answer was lost. A
+  `TransactionScope` sends it at the save, before the scope commits. [OutboxSaveChangesInterceptor.cs:TransactionScope]
 - An explicit `Serializer` must be the only non-keyed `IOutboxSerializer`. A different one makes `AddOutboxWriter`, or
   the later resolve of the interceptor, throw `InvalidOperationException`.
   [OutboxWriterServiceCollectionExtensions.cs:configuredSerializer]

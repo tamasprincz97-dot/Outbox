@@ -49,7 +49,10 @@ registration for the provider, so the application constructs or registers it its
 - `CommitAsync` turns off the context's automatic savepoints for its own save and then restores the setting. A failed
   save ends the unit, so a savepoint would only add two round trips. Saves that the caller makes keep the context's
   setting. A save that an interceptor starts inside the unit's save has no savepoint, so its database error fails the
-  unit even when it is swallowed. [EFCoreOutboxUnitOfWork.cs:AutoSavepointsEnabled]
+  unit even when it is swallowed. [Princz.Outbox.Persistence.EFCore/EFCore/EFCoreCheckedSave.cs:AutoSavepointsEnabled]
+- `CommitAsync` throws `InvalidOperationException` when PostgreSQL has aborted the transaction, also without a message, and when
+  its save leaves rows or messages unsaved. The check for an aborted transaction is a savepoint that travels with the `COMMIT`.
+  [Princz.Outbox.Persistence.EFCore/EFCore/EFCoreCheckedSave.cs:SaveAndCommitAsync]
 - The unit's messages are tracked rows. A `SaveChanges` that the caller makes during the unit writes them, and a rollback to
   a savepoint set before that save undoes them with the business rows, so add the message again after such a rollback.
   [Princz.Outbox.Test/TestCases/OutboxWriterPerformanceContractTests.cs:EFUnitOfWork_RollbackToSavepoint_AlsoUndoesTheMessageSavedAfterIt]

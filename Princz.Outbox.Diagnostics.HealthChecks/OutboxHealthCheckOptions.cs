@@ -19,10 +19,9 @@ public sealed class OutboxHealthCheckOptions
     /// <list type="bullet">
     /// <item><see cref="OutboxOptions.BatchReadTimeout"/>, <see cref="OutboxOptions.PublishBatchTimeout"/> and 30 seconds (the
     /// save limit): the time limits of one batch.</item>
-    /// <item>30 seconds: the longest pause after a worker error; an outage pauses at most 5 seconds. The next batch starts right
-    /// after it.</item>
+    /// <item>5 seconds: the longest pause after a worker error or an outage. The next batch starts right after it.</item>
     /// <item><see cref="OutboxOptions.PollInterval"/>: the wait for the next poll after a drain that ended idle.</item>
-    /// <item>30 seconds of margin for what has no limit of its own: a batch's rollback and connection return, the database
+    /// <item>55 seconds of margin for what has no limit of its own: a batch's rollback and connection return, the database
     /// driver's cancellation grace, and building the publisher for the first batch.</item>
     /// </list>
     /// 155 seconds at the defaults. With <see cref="OutboxOptions.ConcurrentBatches"/> above 1, a slow batch holds only its
@@ -31,8 +30,8 @@ public sealed class OutboxHealthCheckOptions
     public TimeSpan? StallAfter { get; set; }
 
     private static readonly TimeSpan SaveLimit = TimeSpan.FromSeconds(30);
-    private static readonly TimeSpan LongestPause = TimeSpan.FromSeconds(30);
-    private static readonly TimeSpan Margin = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan LongestPause = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan Margin = TimeSpan.FromSeconds(55);
 
     internal TimeSpan StallLimit(OutboxOptions outbox) =>
         StallAfter ?? outbox.BatchReadTimeout + outbox.PublishBatchTimeout + SaveLimit + LongestPause + outbox.PollInterval + Margin;

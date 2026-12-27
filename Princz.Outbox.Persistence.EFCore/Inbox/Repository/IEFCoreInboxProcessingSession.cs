@@ -3,8 +3,10 @@ using Microsoft.EntityFrameworkCore;
 namespace Princz.Outbox.Persistence.EFCore;
 
 /// <summary>
-/// An inbox session of the EF Core repository. Business changes tracked by <see cref="DbContext"/> are saved by
-/// <see cref="IInboxProcessingSession.CommitAsync"/> and commit atomically with the dedup marker.
+/// An inbox session of the EF Core repository. Business changes tracked by <see cref="DbContext"/>, and events added to it with
+/// <c>OutboxSaveChangesInterceptor.AddPendingMessage(context, message)</c>, are saved by
+/// <see cref="IInboxProcessingSession.CommitAsync"/> and commit atomically with the dedup marker. Disposal without a commit
+/// rolls back, clears the tracker and drops those events.
 /// </summary>
 public interface IEFCoreInboxProcessingSession : IInboxProcessingSession
 {

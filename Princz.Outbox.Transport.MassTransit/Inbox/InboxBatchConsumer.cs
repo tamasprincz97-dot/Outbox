@@ -12,7 +12,9 @@ namespace Princz.Outbox.Transport.MassTransit;
 /// <remarks>
 /// The batch is atomic: when <see cref="ConsumeMessages"/> throws, every marker and write of the batch rolls back and
 /// MassTransit redelivers the batch. A message that always fails then fails its whole batch each time, so handle such a
-/// message inside <see cref="ConsumeMessages"/> or let the endpoint's retry and error queue take the batch.
+/// message inside <see cref="ConsumeMessages"/> or let the endpoint's retry and error queue take the batch. Catching an SQL
+/// error there is not enough, because PostgreSQL has aborted the batch's transaction: set a savepoint before the statement and
+/// roll back to it, or the batch fails.
 /// </remarks>
 public abstract class InboxBatchConsumer<T>(IInboxRepository inboxRepository) : IConsumer<Batch<T>> where T : class, IOutboxEvent
 {

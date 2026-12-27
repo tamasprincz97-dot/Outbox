@@ -90,7 +90,10 @@ the dispatcher after its commit.
   `InvalidOperationException` when the provider is built, because COPY has no batch to carry the `COMMIT`.
   [NpgsqlOutboxUnitOfWorkProvider.cs:SelectMode]
 - With `CommitWithInsert` and at least one message, `CommitAsync(ct)` does not call `transaction.CommitAsync`. A unit
-  without messages always commits through the transaction. [NpgsqlArrayOutboxUnitOfWork.cs:CommitWithInsert]
+  without messages always commits through `NpgsqlCheckedCommit`, in every writer mode: it sends a check in front of the
+  `COMMIT`, in the same round trip, and throws when PostgreSQL has aborted the transaction.
+  [NpgsqlArrayOutboxUnitOfWork.cs:CommitWithInsert]
+  [Princz.Outbox.Persistence.Npgsql/Inbox/Repository/Npgsql/NpgsqlCheckedCommit.cs:CommitAsync]
 - `CommitAsync(business, expectedRows, ct)` assigns the business command's `CommandText` to itself before it prepares the
   batch, because a caller may pass the same object to units on other connections, where its old statement name can name
   another statement. [NpgsqlArrayOutboxUnitOfWork.cs:business.CommandText]

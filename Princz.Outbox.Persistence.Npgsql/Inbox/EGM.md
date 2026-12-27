@@ -37,7 +37,7 @@ the transaction itself. Both run the same SQL, which is in the [Npgsql repositor
   the business writes, and a rollback removes it so that a redelivery can claim the message again. This is documented and
   not enforced. [NpgsqlInbox.cs:transaction]
 - Keep markers for every possible redelivery, including dead-letter replay. After cleanup deletes a marker, the same
-  message can be processed again. `OutboxOptions.InboxRetentionDuration` defaults to 30 days.
+  message can be processed again. `OutboxOptions.InboxRetentionDuration` defaults to 32 days.
   [Princz.Outbox/Outbox/Options/OutboxOptions.cs:InboxRetentionDuration]
 - `AddNpgsqlInboxServices` registers neither retention nor cleanup. Even a consumer-only database needs a process
   with an outbox store providing `IOutboxRetention` and `AddOutboxCleanupService` for automatic deletion. The

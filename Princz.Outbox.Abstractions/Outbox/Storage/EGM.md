@@ -78,7 +78,7 @@ unless they say that the code enforces them.
   builder. [IOutboxStore.cs:PoolingAsyncValueTaskMethodBuilder]
 - The store holds no retry policy. A null `OutboxRetry.RetryAfter` dead-letters the row; otherwise the row is due that
   long after the save. [IOutboxStore.cs:RetryAfter]
-- `OutboxRetry.RetryCount` is the count as it was read, before this failure. The store writes that value plus 1.
+- `OutboxRetry.RetryCount` is the count as it was read, before this failure. The store writes `NextRetryCount`, which is that value plus 1.
   [IOutboxStore.cs:RetryCount]
 - A deferral (a row put off without spending a retry) gives the count minus one, so the stored count does not change. A row
   never charged gives -1, which a store must accept, and the store writes the given value plus 1 rather than incrementing

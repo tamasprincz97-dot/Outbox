@@ -70,6 +70,7 @@ are in packages of their own.
 - `TryGetEncoding` returns true with `None` for a missing or empty value, and false with `None` for an unknown one.
   Check the return value, not only the output. [OutboxContentFormat.cs:TryGetEncoding]
 - `ContentEncoding` returns null for `None` and also for an undeclared value, so it does not reveal an unknown encoding.
+  The dispatcher refuses such a row before it reaches a publisher. The numbers have no range for encodings of an application.
   [OutboxContentFormat.cs:ContentEncoding]
 - `MessagePackNative` can be read only by .NET on little-endian machines. `MessagePack` is written without the library's
   native formatters, with the resolver of the serializer's options: `StandardResolver` by default, and

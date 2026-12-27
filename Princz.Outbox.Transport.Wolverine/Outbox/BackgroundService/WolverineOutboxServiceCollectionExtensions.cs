@@ -10,7 +10,8 @@ public static class WolverineOutboxServiceCollectionExtensions
     /// <summary>
     /// Publishes through the configured Wolverine RabbitMQ endpoints. Configure them to send inline, enable
     /// <c>UseSyncRetryBlock</c>, and enable both publisher confirmation flags. Wolverine 6.59.1 makes RabbitMQ endpoints durable in
-    /// <c>ServerlessWithOutbox</c>, which fails the inline check.
+    /// <c>ServerlessWithOutbox</c>, which fails the inline check. Every message sent through these endpoints is persistent, also
+    /// one that the application sends itself. A sending failure rule on them gives a warning at the start.
     /// </summary>
     public static IServiceCollection AddWolverineOutboxPublisher(this IServiceCollection services,
         Action<WolverineOutboxPublisherOptions> configure)

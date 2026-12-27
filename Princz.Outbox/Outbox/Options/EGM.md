@@ -22,8 +22,8 @@ in the dispatcher, the writers or the stores.
   number. [OutboxOptions.cs:RetryIntervals] [OutboxOptions.cs:MaxAttempts]
 - `ChargeUnavailableAfter` (null) limits how long the fresh lane treats unavailable results as an outage without
   spending retries. [OutboxOptions.cs:ChargeUnavailableAfter]
-- `ProcessedRetentionDuration` (7 days), `FailedRetentionDuration` (30 days) and `InboxRetentionDuration` (30 days) say
-  how long finished rows are kept. [OutboxOptions.cs:ProcessedRetentionDuration]
+- `ProcessedRetentionDuration` (7 days), `FailedRetentionDuration` (30 days) and `InboxRetentionDuration` (32 days) say
+  how long finished rows are kept. The inbox value is 2 days above the failed one, so a marker outlives the last replay. [OutboxOptions.cs:ProcessedRetentionDuration]
   [OutboxOptions.cs:FailedRetentionDuration] [OutboxOptions.cs:InboxRetentionDuration]
 - `MaxIdClockSkew` (1 minute) and `MaxIdAge` (null) bound the time in an event id at enqueue. An id time before
   2020-01-01 UTC is always rejected, also when `MaxIdAge` is null. [OutboxOptions.cs:MaxIdClockSkew]

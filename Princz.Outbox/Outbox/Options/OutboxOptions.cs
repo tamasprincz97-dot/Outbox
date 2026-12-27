@@ -64,8 +64,8 @@ public sealed class OutboxOptions
     /// Number of overlapping dispatch batches. Default: 1. Allowed: 1 to <see cref="MaxConcurrentBatches"/>.
     /// Each holds one database connection while it publishes, so the dispatch connection pool needs at
     /// least this many connections. Each batch applies PublishParallelism on its own, so one pipeline can have up to
-    /// ConcurrentBatches × PublishParallelism publishes in flight. That bound is per pipeline: across a deployment it is
-    /// instances × ConcurrentBatches × PublishParallelism, and nothing caps that total.
+    /// ConcurrentBatches × PublishParallelism publishes in flight. The retry lane runs one more batch beside it. Across a
+    /// deployment that is instances × (ConcurrentBatches + 1) × PublishParallelism, and nothing caps that total.
     /// A broker stall is classified per batch: a fresh batch with nothing confirmed spends no retries, and a batch that had a
     /// confirmed publish charges a retry to its own messages still in flight. A batch of the retry lane charges its
     /// <c>Unavailable</c> messages either way, unless this process's fresh lane is in an outage or the row was only ever
@@ -176,10 +176,13 @@ public sealed class OutboxOptions
     public TimeSpan FailedRetentionDuration { get; set; } = TimeSpan.FromDays(30);
 
     /// <summary>
-    /// How long processed inbox rows are kept for deduplication. Default: 30 days.
+    /// How long processed inbox rows are kept for deduplication. Default: 32 days, the 30 days of
+    /// <see cref="FailedRetentionDuration"/> and 2 days of margin.
     /// Must be at least <see cref="FailedRetentionDuration"/>: a replayed message whose inbox row was already deleted is processed twice.
+    /// Equal values leave no margin, because the inbox row is written before the message is dead-lettered. The margin is no
+    /// guarantee: a message that waits longer than this in a broker queue, or is resent later, finds no inbox row either.
     /// </summary>
-    public TimeSpan InboxRetentionDuration { get; set; } = TimeSpan.FromDays(30);
+    public TimeSpan InboxRetentionDuration { get; set; } = TimeSpan.FromDays(32);
 
     /// <summary>Upper bound for the three retention durations (100 years): cleanup computes now minus each, which must stay a valid date.</summary>
     public static readonly TimeSpan MaxRetentionDuration = TimeSpan.FromDays(36500);

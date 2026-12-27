@@ -37,6 +37,8 @@ Install scripts:
   schema `outbox`. [outbox-split.sql:outbox_message_records]
 - Both scripts create the SQL functions `outbox.message_time(id)`, which reads the time from a time-ordered id, and
   `outbox.id_upper_bound(t)`, which returns the smallest id for a time. [outbox.sql:id_upper_bound]
+- Both scripts are packed in the folder `sql`, which the startup error for a missing table names. `ci/pack-release.sh` checks
+  that they are there. [Princz.Outbox.Persistence.Npgsql.csproj:PackagePath]
 
 Subdirectories:
 

@@ -34,7 +34,7 @@ public sealed class WolverineOutboxPublisher : IOutboxPublisher
         Task? pending = null;
         try
         {
-            var send = SendRaw(route, type, message);
+            var send = SendRaw(route, type, message, out var raw);
             // Wolverine's send is Task-backed, so AsTask allocates nothing and WaitAsync adds one promise (N23: 104 B,
             // against 312 B for a ValueTaskSupplement WhenAny). A completed send or an uncancelable token needs neither.
             if (!ct.CanBeCanceled || send.IsCompleted)
@@ -46,7 +46,13 @@ public sealed class WolverineOutboxPublisher : IOutboxPublisher
                 pending = send.AsTask();
                 await pending.WaitAsync(ct);
             }
-            return OutboxPublishResult.Published;
+            // Wolverine counts a failed try when the endpoint has a sending failure rule. A rule that takes the failure makes the send
+            // return normally, so the count is the only sign of it.
+            if (raw.Envelope is { SendAttempts: > 0 }) return Hidden(route);
+            // The other way to return normally without a send is to never reach the sender: a stopping Wolverine does that.
+            if (raw.ReachedTheSender) return OutboxPublishResult.Published;
+            return _guard.IsStopping ? OutboxPublishResult.NotSent : OutboxPublishResult.Failed(
+                $"Wolverine reported a send to {route.Uri} as done, but its RabbitMQ sender never got the message. An outgoing rule or another extension of this host took it.");
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -58,25 +64,56 @@ public sealed class WolverineOutboxPublisher : IOutboxPublisher
         catch (Exception ex)
         {
             var error = OutboxErrorText.Describe(ex);
-            return _guard.IsDisconnected(route.Uri) ? OutboxPublishResult.Unavailable(error) : OutboxPublishResult.Failed(error);
+            return ex is ScheduledSendException ? OutboxPublishResult.Failed(error) : Failure(route, error);
         }
     }
 
-    internal static ValueTask SendRaw(WolverineOutboxGuard.Route route, Type type, in OutboxStoredMessage message)
+    /// <summary>A failed send is the message's own failure only while Wolverine runs and has its connection.</summary>
+    private OutboxPublishResult Failure(WolverineOutboxGuard.Route route, string error) =>
+        _guard.IsStopping ? OutboxPublishResult.Outage(error)
+        : _guard.IsDisconnected(route.Uri) ? OutboxPublishResult.Unavailable(error)
+        : OutboxPublishResult.Failed(error);
+
+    private OutboxPublishResult Hidden(WolverineOutboxGuard.Route route) => Failure(route,
+        $"A send to the Wolverine endpoint {route.Uri} failed at least once, and a sending failure rule of this host can hide "
+        + $"how it ended ({route.FailureRules ?? "added after the start"}). The event may have arrived, so check before sending it again.");
+
+    /// <summary>A rule of the host is at fault, whatever the state of the connection, which may not even be open yet.</summary>
+    internal sealed class ScheduledSendException(string message) : InvalidOperationException(message);
+
+    /// <summary>What one send writes on its envelope, and the envelope itself once Wolverine has called back.</summary>
+    internal sealed class RawSend(Guid id, string? correlationId)
+    {
+        public Envelope? Envelope { get; private set; }
+
+        /// <summary>Whether <see cref="OutboxEnvelopeMapper"/> has marked the envelope.</summary>
+        public bool ReachedTheSender => Envelope?.RoutingInformation is OutboxEnvelopeMapper.Reached;
+
+        /// <exception cref="ScheduledSendException">An outgoing rule has scheduled the message for later.</exception>
+        public void Configure(Envelope envelope)
+        {
+            // Wolverine calls this after the outgoing rules and before it routes the envelope. RabbitMQ has no scheduled send, so
+            // Wolverine would keep the message in a local queue and return: the row would count as published with nothing sent.
+            if (envelope.IsScheduledForLater(DateTimeOffset.UtcNow))
+                throw new ScheduledSendException("An outgoing rule of this Wolverine host schedules the message for later (ScheduleDelayed, "
+                    + "ScheduleAt or ScheduledTime). The outbox needs the broker's confirmation now, so nothing was sent. Remove the rule for this message type.");
+            envelope.Id = id;
+            envelope.CorrelationId = correlationId;
+            Envelope = envelope;
+        }
+    }
+
+    internal static ValueTask SendRaw(WolverineOutboxGuard.Route route, Type type, in OutboxStoredMessage message, out RawSend raw)
     {
         var id = message.Id;
-        var correlationId = message.CorrelationId?.ToString("D");
+        raw = new RawSend(id, message.CorrelationId?.ToString("D"));
         var previousParent = t_storedParent;
         try
         {
             t_storedParent = (id, message.TraceParent.IsEmpty ? null : Encoding.ASCII.GetString(message.TraceParent.Span));
             // Wolverine owns the payload even if the caller cancels its wait. The callback owns its values, so the
             // envelope gets this message's id whenever Wolverine calls it; the id is the consumer's dedup key.
-            return route.Endpoint.SendRawMessageAsync(message.Content.ToArray(), type, envelope =>
-            {
-                envelope.Id = id;
-                envelope.CorrelationId = correlationId;
-            });
+            return route.Endpoint.SendRawMessageAsync(message.Content.ToArray(), type, raw.Configure);
         }
         finally
         {

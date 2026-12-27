@@ -1,6 +1,7 @@
 using System.Data.Common;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Storage;
 using Npgsql;
 using Princz.Outbox.Persistence.EFCore;
@@ -13,7 +14,8 @@ using Xunit;
 namespace Princz.Outbox.Test.TestCases;
 
 // The recipes of "Retrying with EF Core" in docs/guide.md, run under EnableRetryOnFailure with a fault in the first
-// attempt. Each case must end with exactly one business row and one event row, and no exception.
+// attempt. Each SavesOnce case must end with exactly one business row and one event row, and no exception. The Wakes cases
+// check the signal to the dispatcher after a rolled-back save, also without a strategy.
 public sealed class EFCoreRetryTests(TestDbInDockerFixture fixture) : IClassFixture<TestDbInDockerFixture>
 {
     public enum Fault { ConnectionLostBeforeCommit, CommitAnswerLost, CommitAnswerLostAndEventDeleted }
@@ -72,6 +74,310 @@ public sealed class EFCoreRetryTests(TestDbInDockerFixture fixture) : IClassFixt
 
         Assert.Equal(0, await db.SaveChangesAsync());
         await AssertSavedOnceAsync(fault, attempts, name, messageId);
+    }
+
+    // The save of the second attempt has no pending event left: EF inserts the row of the first one again. The commit that
+    // stores it must still wake the dispatcher, and only that one.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task Interceptor_AttemptsLostBeforeTheirCommit_WakesOnceWhenTheEventIsStored(int lost)
+    {
+        var (messageId, attempts) = (OutboxMessageIds.New(), 0);
+        var notifier = new StoredNotifier(fixture.TestDbInDocker.TestDbContextFactory.ConnectionString, messageId);
+        await using var db = Retrying(Interceptor(notifier), new KillBeforeCommit(KillAsync, lost));
+        db.Products.Add(new Product { Name = $"wake-{Guid.NewGuid()}" });
+        OutboxSaveChangesInterceptor.AddPendingMessage(db, Event(messageId));
+
+        await db.Database.CreateExecutionStrategy().ExecuteInTransactionAsync(db,
+            (context, ct) =>
+            {
+                attempts++;
+                return context.SaveChangesAsync(acceptAllChangesOnSuccess: false, ct);
+            },
+            (context, ct) => context.OutboxMessages.AsNoTracking().AnyAsync(m => m.Id == messageId, ct));
+        db.ChangeTracker.AcceptAllChanges();
+
+        Assert.Equal(lost + 1, attempts);
+        Assert.Equal([1L], notifier.StoredAtSignal);
+    }
+
+    public enum Repeat
+    {
+        OwnTransaction, EFTransaction, OnlyTheEvent, CommitWithInsert, AcceptingTheChanges, AfterAnotherCommit, RowsMadeAddedAgain,
+        AfterASecondSave, AfterAnAnsweredSave, WithANewEvent,
+    }
+
+    public static TheoryData<Repeat, bool> Repeats()
+    {
+        var data = new TheoryData<Repeat, bool>();
+        foreach (var repeat in Enum.GetValues<Repeat>()) { data.Add(repeat, false); data.Add(repeat, true); }
+        return data;
+    }
+
+    // The same without a strategy: the caller rolls back and repeats the save, in one of the ways that EF allows. EF begins no
+    // transaction of its own for one single insert, nor for inserts under UseCommitWithInsert.
+    [Theory]
+    [MemberData(nameof(Repeats))]
+    public async Task Interceptor_SaveRepeatedAfterARollback_WakesOnceWhenTheEventIsStored(Repeat repeat, bool sync)
+    {
+        var messageId = OutboxMessageIds.New();
+        var notifier = new StoredNotifier(fixture.TestDbInDocker.TestDbContextFactory.ConnectionString, messageId);
+        var answering = new AnsweringInterceptor();
+        await using var db = fixture.TestDbInDocker.TestDbContextFactory.CreateDbContext(o =>
+        {
+            o.UseNpgsql(fixture.TestDbInDocker.TestDbContextFactory.ConnectionString).AddInterceptors(Interceptor(notifier), answering);
+            if (repeat == Repeat.CommitWithInsert) o.UseCommitWithInsert();
+        });
+        if (repeat != Repeat.OnlyTheEvent) db.Products.Add(new Product { Name = $"wake-{Guid.NewGuid()}" });
+        OutboxSaveChangesInterceptor.AddPendingMessage(db, Event(messageId));
+
+        var accepted = repeat is Repeat.RowsMadeAddedAgain or Repeat.AfterASecondSave;
+        await using (var first = await db.Database.BeginTransactionAsync())
+        {
+            await SaveAsync(accepted);
+            if (repeat == Repeat.AfterASecondSave)
+            {
+                db.Products.Add(new Product { Name = $"second-{Guid.NewGuid()}" });
+                await SaveAsync(accepted);
+            }
+            await first.RollbackAsync();
+        }
+        if (accepted)
+        {
+            foreach (var entry in db.ChangeTracker.Entries().ToList()) entry.State = EntityState.Added;
+        }
+        if (repeat == Repeat.AfterAnotherCommit)
+        {
+            await using var other = await db.Database.BeginTransactionAsync();
+            await db.Database.ExecuteSqlRawAsync("SELECT 1");
+            await other.CommitAsync();
+        }
+        if (repeat == Repeat.AfterAnAnsweredSave)
+        {
+            // Another interceptor answers this save, so it writes nothing.
+            answering.Answers = true;
+            Assert.Equal(0, await SaveAsync(accept: false));
+            answering.Answers = false;
+        }
+        if (repeat == Repeat.WithANewEvent) OutboxSaveChangesInterceptor.AddPendingMessage(db, Event(OutboxMessageIds.New()));
+        Assert.Empty(notifier.StoredAtSignal);
+
+        var own = repeat is not (Repeat.EFTransaction or Repeat.OnlyTheEvent or Repeat.CommitWithInsert or Repeat.WithANewEvent);
+        await using (var second = own ? await db.Database.BeginTransactionAsync() : null)
+        {
+            await SaveAsync(accept: repeat == Repeat.AcceptingTheChanges);
+            if (second is not null)
+            {
+                Assert.Empty(notifier.StoredAtSignal);
+                if (sync) second.Commit(); else await second.CommitAsync();
+            }
+        }
+        Assert.Equal([1L], notifier.StoredAtSignal);
+
+        // Accepted or not, the row is not inserted by a later save, so that one wakes nobody.
+        db.ChangeTracker.AcceptAllChanges();
+        db.Products.Add(new Product { Name = $"later-{Guid.NewGuid()}" });
+        await db.SaveChangesAsync();
+        Assert.Equal([1L], notifier.StoredAtSignal);
+
+        Task<int> SaveAsync(bool accept) => sync ? Task.FromResult(db.SaveChanges(accept)) : db.SaveChangesAsync(accept);
+    }
+
+    // An interceptor registered after the library's one can answer the repeat with any number. After a save that keeps the rows
+    // Added on purpose EF gives no sign of who produced the number, so a number above 0 may wake the dispatcher for nothing. The
+    // save that then writes the event must wake it in any case.
+    [Theory]
+    [CombinatorialAnswers]
+    public async Task Interceptor_RepeatThatAnotherInterceptorAnswered_TheSaveThatWritesTheEventWakes(int answer, bool accept, bool inTransaction, bool firstSave)
+    {
+        var messageId = OutboxMessageIds.New();
+        var notifier = new StoredNotifier(fixture.TestDbInDocker.TestDbContextFactory.ConnectionString, messageId);
+        var answering = new AnsweringInterceptor { Answer = answer };
+        await using var db = fixture.TestDbInDocker.TestDbContextFactory.CreateDbContext(o => o
+            .UseNpgsql(fixture.TestDbInDocker.TestDbContextFactory.ConnectionString).AddInterceptors(Interceptor(notifier), answering));
+        OutboxSaveChangesInterceptor.AddPendingMessage(db, Event(messageId));
+        if (!firstSave)
+        {
+            await using var first = await db.Database.BeginTransactionAsync();
+            await db.SaveChangesAsync(acceptAllChangesOnSuccess: false);
+            await first.RollbackAsync();
+        }
+
+        answering.Answers = true;
+        await using (var second = inTransaction ? await db.Database.BeginTransactionAsync() : null)
+        {
+            Assert.Equal(answer, await db.SaveChangesAsync(accept));
+            if (second is not null) await second.CommitAsync();
+        }
+        answering.Answers = false;
+        if (answer == 0) Assert.Empty(notifier.StoredAtSignal);
+        notifier.StoredAtSignal.Clear();
+
+        await db.SaveChangesAsync();
+        Assert.Equal([1L], notifier.StoredAtSignal);
+
+        db.Products.Add(new Product { Name = $"later-{Guid.NewGuid()}" });
+        await db.SaveChangesAsync();
+        Assert.Equal([1L], notifier.StoredAtSignal);
+    }
+
+    private sealed class CombinatorialAnswersAttribute : Xunit.Sdk.DataAttribute
+    {
+        public override IEnumerable<object[]> GetData(System.Reflection.MethodInfo testMethod) =>
+            from answer in new[] { 0, 1 }
+            from accept in new[] { true, false }
+            from inTransaction in new[] { true, false }
+            from firstSave in new[] { true, false }
+            select new object[] { answer, accept, inTransaction, firstSave };
+    }
+
+    // A rolled-back save that the caller gives up is no reason to wake the dispatcher, whatever the context commits later, also
+    // when a repeat of it failed first.
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, true)]
+    public async Task Interceptor_RolledBackSaveGivenUp_WakesNobody(bool accept, bool afterAFailedRepeat, bool byAccepting)
+    {
+        var messageId = OutboxMessageIds.New();
+        var notifier = new StoredNotifier(fixture.TestDbInDocker.TestDbContextFactory.ConnectionString, messageId);
+        await using var db = fixture.TestDbInDocker.TestDbContextFactory.CreateDbContext(o => o
+            .UseNpgsql(fixture.TestDbInDocker.TestDbContextFactory.ConnectionString).AddInterceptors(Interceptor(notifier)));
+        OutboxSaveChangesInterceptor.AddPendingMessage(db, Event(messageId));
+        await using (var first = await db.Database.BeginTransactionAsync())
+        {
+            await db.SaveChangesAsync(accept);
+            await first.RollbackAsync();
+        }
+        if (afterAFailedRepeat)
+        {
+            await using var second = await db.Database.BeginTransactionAsync();
+            await Assert.ThrowsAsync<PostgresException>(() => db.Database.ExecuteSqlRawAsync("SELECT 1/0"));
+            await Assert.ThrowsAnyAsync<Exception>(() => db.SaveChangesAsync(accept));
+        }
+        if (byAccepting) db.ChangeTracker.AcceptAllChanges(); else db.ChangeTracker.Clear();
+
+        for (var i = 0; i < 2; i++)
+        {
+            await using var later = await db.Database.BeginTransactionAsync();
+            db.Products.Add(new Product { Name = $"later-{Guid.NewGuid()}" });
+            await db.SaveChangesAsync();
+            await later.CommitAsync();
+        }
+
+        Assert.Empty(notifier.StoredAtSignal);
+    }
+
+    // The caller may repeat a part of a rolled-back save, whichever events it leaves out.
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task Interceptor_RepeatWithoutOneOfTheEvents_WakesForTheOthers(int leftOut)
+    {
+        Guid[] ids = [OutboxMessageIds.New(), OutboxMessageIds.New(), OutboxMessageIds.New()];
+        var notifier = new StoredNotifier(fixture.TestDbInDocker.TestDbContextFactory.ConnectionString, ids[(leftOut + 1) % 3]);
+        await using var db = fixture.TestDbInDocker.TestDbContextFactory.CreateDbContext(o => o
+            .UseNpgsql(fixture.TestDbInDocker.TestDbContextFactory.ConnectionString).AddInterceptors(Interceptor(notifier)));
+        foreach (var id in ids) OutboxSaveChangesInterceptor.AddPendingMessage(db, Event(id));
+        await using (var first = await db.Database.BeginTransactionAsync())
+        {
+            await db.SaveChangesAsync(acceptAllChangesOnSuccess: false);
+            await first.RollbackAsync();
+        }
+
+        db.ChangeTracker.Entries<OutboxMessageEntity>().Single(entry => entry.Entity.Id == ids[leftOut]).State = EntityState.Detached;
+        await db.SaveChangesAsync();
+
+        await using var read = fixture.TestDbInDocker.TestDbContextFactory.CreateDbContext();
+        Assert.Equal(2, await read.OutboxMessages.CountAsync(x => ids.Contains(x.Id)));
+        Assert.Equal([1L], notifier.StoredAtSignal);
+    }
+
+    // EF does not end an ambient transaction, so nothing tells the interceptor that it was rolled back.
+    [Fact]
+    public async Task Interceptor_SaveRepeatedAfterAnAmbientRollback_WakesWhenTheEventIsStored()
+    {
+        var messageId = OutboxMessageIds.New();
+        var notifier = new StoredNotifier(fixture.TestDbInDocker.TestDbContextFactory.ConnectionString, messageId);
+        await using var db = fixture.TestDbInDocker.TestDbContextFactory.CreateDbContext(o => o
+            .UseNpgsql(fixture.TestDbInDocker.TestDbContextFactory.ConnectionString).AddInterceptors(Interceptor(notifier)));
+        OutboxSaveChangesInterceptor.AddPendingMessage(db, Event(messageId));
+        using (new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled))
+            await db.SaveChangesAsync(acceptAllChangesOnSuccess: false);
+        notifier.StoredAtSignal.Clear(); // the documented early signal, before the scope ends
+
+        await db.SaveChangesAsync();
+
+        Assert.Equal([1L], notifier.StoredAtSignal);
+    }
+
+    // A long-lived context must not hold the content of rows that the application no longer tracks, committed or rolled back.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void Interceptor_SavedRowThatIsNoLongerTracked_IsNotKeptByTheNextSave(bool clear, bool rolledBack)
+    {
+        using var db = fixture.TestDbInDocker.TestDbContextFactory.CreateDbContext(o => o
+            .UseNpgsql(fixture.TestDbInDocker.TestDbContextFactory.ConnectionString)
+            .AddInterceptors(Interceptor(new StoredNotifier(fixture.TestDbInDocker.TestDbContextFactory.ConnectionString, Guid.Empty))));
+        var row = SaveAnEventAndForgetItsRow(db, clear, rolledBack);
+        db.Products.Add(new Product { Name = $"later-{Guid.NewGuid()}" });
+        db.SaveChanges();
+        for (var i = 0; i < 3 && row.IsAlive; i++)
+        {
+            GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+            GC.WaitForPendingFinalizers();
+        }
+        GC.KeepAlive(db);
+        Assert.False(row.IsAlive, "The next save keeps the outbox row alive.");
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static WeakReference SaveAnEventAndForgetItsRow(FirstMicroserviceDbContext db, bool clear, bool rolledBack)
+    {
+        OutboxSaveChangesInterceptor.AddPendingMessage(db, Event(OutboxMessageIds.New()));
+        using (var transaction = rolledBack ? db.Database.BeginTransaction() : null)
+        {
+            db.SaveChanges();
+            transaction?.Rollback();
+        }
+        var entry = Assert.Single(db.ChangeTracker.Entries<OutboxMessageEntity>());
+        if (clear) db.ChangeTracker.Clear(); else entry.State = EntityState.Detached;
+        return new WeakReference(entry.Entity);
+    }
+
+    // A pooled context forgets it with its lease, also when the next lease commits without a save.
+    [Fact]
+    public async Task Interceptor_RolledBackSave_DoesNotWakeForTheNextLease()
+    {
+        var notifier = new StoredNotifier(fixture.TestDbInDocker.TestDbContextFactory.ConnectionString, OutboxMessageIds.New());
+        var pool = new PooledDbContextFactory<FirstMicroserviceDbContext>(new DbContextOptionsBuilder<FirstMicroserviceDbContext>()
+            .UseNpgsql(fixture.TestDbInDocker.TestDbContextFactory.ConnectionString).AddInterceptors(Interceptor(notifier)).Options, poolSize: 1);
+        var first = pool.CreateDbContext();
+        await using (var transaction = await first.Database.BeginTransactionAsync())
+        {
+            OutboxSaveChangesInterceptor.AddPendingMessage(first, Event(OutboxMessageIds.New()));
+            await first.SaveChangesAsync();
+            await transaction.RollbackAsync();
+        }
+        await first.DisposeAsync();
+
+        await using var second = pool.CreateDbContext();
+        Assert.Same(first, second);
+        await using (var transaction = await second.Database.BeginTransactionAsync())
+        {
+            await second.Database.ExecuteSqlRawAsync("SELECT 1");
+            await transaction.CommitAsync();
+        }
+
+        Assert.Empty(notifier.StoredAtSignal);
     }
 
     [Theory]
@@ -201,7 +507,8 @@ public sealed class EFCoreRetryTests(TestDbInDockerFixture fixture) : IClassFixt
                 n => n.EnableRetryOnFailure(3, TimeSpan.FromMilliseconds(50), null))
             .AddInterceptors(interceptors));
 
-    private static OutboxSaveChangesInterceptor Interceptor() => new(TestDataFactory.JsonOutboxSerializer, TimeProvider.System);
+    private static OutboxSaveChangesInterceptor Interceptor(IOutboxNotifier? notifier = null) =>
+        new(TestDataFactory.JsonOutboxSerializer, TimeProvider.System, notifier: notifier);
 
     private static ProductAddedEvent Event(Guid id) =>
         new() { Id = 1, Name = "retry", CreationDate = DateTime.UtcNow, OutboxMessageId = id };
@@ -227,16 +534,45 @@ public sealed class EFCoreRetryTests(TestDbInDockerFixture fixture) : IClassFixt
         await kill.ExecuteNonQueryAsync(ct);
     }
 
-    // Ends the first attempt's connection just before its COMMIT, so the transaction is rolled back.
-    private sealed class KillBeforeCommit(Func<NpgsqlConnection, CancellationToken, Task> kill) : DbTransactionInterceptor
+    // Reads at each signal, from another connection, how many rows of the event are stored.
+    private sealed class AnsweringInterceptor : SaveChangesInterceptor
     {
-        private bool _done;
+        public bool Answers { get; set; }
+        public int Answer { get; init; }
+
+        public override InterceptionResult<int> SavingChanges(DbContextEventData eventData, InterceptionResult<int> result) =>
+            Answers ? InterceptionResult<int>.SuppressWithResult(Answer) : result;
+
+        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(
+            DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult(SavingChanges(eventData, result));
+    }
+
+    private sealed class StoredNotifier(string connectionString, Guid id) : IOutboxNotifier
+    {
+        public List<long> StoredAtSignal { get; } = [];
+
+        public void SignalNewMessages()
+        {
+            using var connection = new NpgsqlConnection(connectionString);
+            connection.Open();
+            using var command = new NpgsqlCommand($"SELECT count(*) FROM {TestLayout.Tables.FirstInsert} WHERE id = $1", connection);
+            command.Parameters.Add(new() { Value = id });
+            StoredAtSignal.Add((long)command.ExecuteScalar()!);
+        }
+
+        public ValueTask WaitAsync(CancellationToken ct) => ValueTask.CompletedTask;
+    }
+
+    // Ends the connection of the first attempts just before their COMMIT, so the transaction is rolled back.
+    private sealed class KillBeforeCommit(Func<NpgsqlConnection, CancellationToken, Task> kill, int times = 1) : DbTransactionInterceptor
+    {
+        private int _done;
 
         public override async ValueTask<InterceptionResult> TransactionCommittingAsync(DbTransaction transaction,
             TransactionEventData eventData, InterceptionResult result, CancellationToken ct = default)
         {
-            if (_done) return result;
-            _done = true;
+            if (_done++ >= times) return result;
             await kill((NpgsqlConnection)transaction.Connection!, ct);
             return result;
         }

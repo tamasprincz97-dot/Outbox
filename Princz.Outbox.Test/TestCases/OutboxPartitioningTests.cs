@@ -1100,6 +1100,41 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
             await store.CheckSchemaAsync(true, logger, default);
     }
 
+    /// <summary>
+    /// A database without the schema, or with only a part of it, used to let the host start: the worker then failed on every
+    /// read. The start now fails and names each missing table and the script that creates it.
+    /// </summary>
+    [Theory]
+    [InlineData(OutboxStorageLayout.SingleTable, "DROP TABLE outbox.outbox_messages", "outbox.outbox_messages", "outbox.sql")]
+    [InlineData(OutboxStorageLayout.SingleTable, "DROP SCHEMA outbox CASCADE", "outbox.outbox_messages", "outbox.sql")]
+    [InlineData(OutboxStorageLayout.Split, "DROP TABLE outbox.outbox_message_state", "outbox.outbox_message_state", "outbox-split.sql")]
+    [InlineData(OutboxStorageLayout.Split, "DROP SCHEMA outbox CASCADE", "outbox.outbox_message_records, outbox.outbox_message_state", "outbox-split.sql")]
+    public async Task SchemaCheck_NamesEachMissingTable_AndItsScript(OutboxStorageLayout layout, string damage, string missing, string script)
+    {
+        var db = await CreateDatabaseAsync(layout, partitioned: false);
+        await ExecuteAsync(db.Source, damage);
+        using var store = Store(db, new ManualClock(DateTimeOffset.UtcNow));
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => store.CheckSchemaAsync(true, new ListLogger(), default));
+
+        Assert.Contains($"missing: {missing}.", error.Message, StringComparison.Ordinal);
+        Assert.Contains($"{script} ", error.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>The likeliest cause of a missing table on a database that has the schema: the other layout.</summary>
+    [Theory]
+    [InlineData(OutboxStorageLayout.SingleTable, OutboxStorageLayout.Split)]
+    [InlineData(OutboxStorageLayout.Split, OutboxStorageLayout.SingleTable)]
+    public async Task SchemaCheck_OnTheOtherLayoutsDatabase_NamesTheLayoutToConfigure(OutboxStorageLayout database, OutboxStorageLayout configured)
+    {
+        var db = await CreateDatabaseAsync(database, partitioned: false);
+        using var store = new NpgsqlPooledOutboxStore(db.Source) { Layout = configured };
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => store.CheckSchemaAsync(true, new ListLogger(), default));
+
+        Assert.Contains($"AddOutboxStorageLayout(OutboxStorageLayout.{database})", error.Message, StringComparison.Ordinal);
+    }
+
     // Constraint names are unique per table only, so an application's own constraint may carry the linking key's name.
     [Theory]
     [InlineData(false)]
@@ -1138,7 +1173,82 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
         await Assert.ThrowsAsync<InvalidOperationException>(() => check.StartAsync(default));
     }
 
+    /// <summary>
+    /// A host may start while its database is away. The check then runs once the database answers: it cannot fail the start any
+    /// more, so it logs the text that the start would have failed with, once, and the host goes on.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SchemaCheck_OnAnUnreachableDatabase_RunsAgainWhenItAnswers(bool withSchema)
+    {
+        var db = await CreateDatabaseAsync(OutboxStorageLayout.SingleTable, partitioned: false);
+        if (!withSchema) await ExecuteAsync(db.Source, "DROP SCHEMA outbox CASCADE");
+        var name = new NpgsqlConnectionStringBuilder(db.Source.ConnectionString).Database!;
+        await using var admin = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        db.Source.Clear();
+        await ExecuteAsync(admin, $"ALTER DATABASE \"{name}\" WITH ALLOW_CONNECTIONS false");
+        await ExecuteAsync(admin, $"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{name}'");
+        var logger = new ListLogger();
+        var clock = new ShortTimers();
+        var services = new ServiceCollection();
+        services.AddSingleton<ILoggerFactory>(new OneLoggerFactory(logger));
+        services.AddSingleton(typeof(ILogger<>), typeof(Logger<>));
+        services.AddSingleton<TimeProvider>(clock);
+        services.AddSingleton(Serializer);
+        services.AddNpgsqlOutboxServices(db.Source);
+        // A dispatching host also compares where its contexts save. That needs the database as well, so it waits too.
+        services.AddSingleton(new OutboxWorkerMarker());
+        services.AddSingleton(new OutboxRegistration("A context of another database", typeof(string),
+            _ => (new NpgsqlConnection(TestDbContextFactory.ConnectionString), OutboxStorageLayout.SingleTable)));
+        await using var provider = services.BuildServiceProvider();
+        var check = provider.GetServices<IHostedService>().OfType<OutboxSchemaCheck>().Single();
+
+        await check.StartAsync(default);
+        await clock.WaitForTimersAsync(3);
+        Assert.Equal(LogLevel.Warning, Assert.Single(logger.Entries).Level);
+        await ExecuteAsync(admin, $"ALTER DATABASE \"{name}\" WITH ALLOW_CONNECTIONS true");
+        await check.ExecuteTask!.WaitAsync(TimeSpan.FromSeconds(30));
+        await check.StopAsync(default);
+
+        if (withSchema)
+        {
+            var late = Assert.Single(logger.Entries.Skip(1));
+            Assert.Equal(LogLevel.Error, late.Level);
+            Assert.Contains("A context of another database", late.Message, StringComparison.Ordinal);
+            return;
+        }
+        var (level, message) = Assert.Single(logger.Entries.Skip(1));
+        Assert.Equal(LogLevel.Critical, level);
+        Assert.Contains("missing: outbox.outbox_messages.", message, StringComparison.Ordinal);
+        Assert.Contains("outbox.sql ", message, StringComparison.Ordinal);
+    }
+
     // ------------------------------------------------------------------ helpers
+
+    /// <summary>Real timers that fire after 20 ms, and a count of them.</summary>
+    private sealed class ShortTimers : TimeProvider
+    {
+        private int _timers;
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            Interlocked.Increment(ref _timers);
+            return base.CreateTimer(callback, state, TimeSpan.FromMilliseconds(20), period);
+        }
+
+        public async Task WaitForTimersAsync(int count)
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            while (Volatile.Read(ref _timers) < count) await Task.Delay(20, deadline.Token);
+        }
+    }
+
+    private sealed class OneLoggerFactory(ILogger logger) : ILoggerFactory
+    {
+        public ILogger CreateLogger(string categoryName) => logger;
+        public void AddProvider(ILoggerProvider provider) { }
+        public void Dispose() { }
+    }
 
     private sealed class ManualClock(DateTimeOffset now) : TimeProvider
     {

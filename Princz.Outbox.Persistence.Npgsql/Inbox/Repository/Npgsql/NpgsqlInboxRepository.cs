@@ -121,14 +121,14 @@ internal sealed class NpgsqlInboxRepository(NpgsqlDataSource dataSource, int? lo
             if (_committed)
                 ThrowHelper.ThrowInvalidOperationException("The inbox session's commit has already been started.");
             _committed = true;
-            return Inserted is { } writer ? CommitAndWakeAsync(writer, ct) : new ValueTask(transaction.CommitAsync(ct));
+            return Inserted is { } writer ? CommitAndWakeAsync(writer, ct) : NpgsqlCheckedCommit.CommitAsync(transaction, ct);
         }
 
         // A failed commit throws before the wake, so the dispatcher is woken only for rows that other connections can see.
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
         private async ValueTask CommitAndWakeAsync(NpgsqlOutboxWriter writer, CancellationToken ct)
         {
-            await transaction.CommitAsync(ct);
+            await NpgsqlCheckedCommit.CommitAsync(transaction, ct);
             writer.NotifyCommitted();
         }
 

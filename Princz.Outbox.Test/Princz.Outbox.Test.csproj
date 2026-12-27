@@ -7,6 +7,8 @@
     <AnalysisMode>Default</AnalysisMode>
     <!-- No XML documentation here, which two analyzers report once per project. -->
     <NoWarn>$(NoWarn);Ex0000;SA0001</NoWarn>
+    <!-- The context-free AddPendingMessage overloads are obsolete but still supported, so their tests stay. -->
+    <NoWarn>$(NoWarn);OUTBOX001</NoWarn>
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
     <!-- TestUtils/Program.cs: tests start this assembly as a child process to measure under fixed JIT settings. -->

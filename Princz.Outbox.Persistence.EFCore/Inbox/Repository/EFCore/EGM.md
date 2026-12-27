@@ -32,6 +32,16 @@ back and the message can be claimed again on redelivery.
   [EFCoreInboxRepository.cs:EnsureOwnTransaction]
 - `CommitAsync` saves the tracked changes first and commits second, in the transaction that holds the marker.
   [EFCoreInboxRepository.cs:CommitAsync]
+- `CommitAsync` must not report success for a transaction that PostgreSQL has aborted, because PostgreSQL answers its
+  `COMMIT` with a rollback and no error. It sets a savepoint before every commit, which an aborted transaction refuses, and throws
+  `InvalidOperationException`. EF still sends the commit: its interceptors wake the dispatcher. Not seen: an SQL error that a
+  transaction interceptor ignores while EF is already committing.
+  [Princz.Outbox.Persistence.EFCore/EFCore/EFCoreCheckedSave.cs:SaveAndCommitAsync]
+  [Princz.Outbox.Test/TestCases/InboxFailedAttemptTests.cs:ATransactionInterceptorIgnoresAnSqlErrorDuringTheCommit_IsNotDetected]
+  [Princz.Outbox.Test/TestCases/InboxFailedAttemptTests.cs:EfHandlerSavesAndThenSwallowsAnSqlError_TheDeliveryFails]
+- `CommitAsync` throws `InvalidOperationException` when its save leaves rows or events unsaved, for example because an
+  interceptor answered the save. An interceptor that also clears the tracker is not seen.
+  [Princz.Outbox.Persistence.EFCore/EFCore/EFCoreCheckedSave.cs:HasChanges]
 - Null means a duplicate and nothing else. Any exception during the claim, cancellation included, disposes the
   transaction and is rethrown. [EFCoreInboxRepository.cs:BeginProcessingAsync]
 - `CommitAsync` succeeds at most once per session. A second call after a successful commit throws
@@ -40,15 +50,12 @@ back and the message can be claimed again on redelivery.
 - Disposing an uncommitted session disposes the transaction to roll it back. The `finally` block clears the context's
   entire change tracker, even on a disposal error. This discards tracked business changes, including unrelated changes
   on a shared context. [EFCoreInboxRepository.cs:ChangeTracker]
-- Clearing the tracker does **not** remove events buffered by `AddPendingMessage(context, ...)`. They stay pending
-  until a successful save consumes them or the interceptor resets the context for a new pooled lease.
-  [Princz.Outbox.Persistence.EFCore/EFCore/OutboxSaveChangesInterceptor.cs:ResetForLease]
-- If an attempt fails before that save, `ExecuteProcessingAsync` can replay the handler on the same context and
-  lease. Enqueuing the event again with a fresh id writes two rows; reusing the id makes EF throw
-  `InvalidOperationException` when it tracks the second row. The inbox marker deduplicates incoming deliveries,
-  not outgoing events. See the [interceptor contract](../../../EFCore/EGM.md).
-  [EFCoreInboxRepository.cs:ExecuteProcessingAsync]
-  [Princz.Outbox.Persistence.EFCore/EFCore/OutboxSaveChangesInterceptor.cs:FinishSave]
+- The same `finally` block first drops the events added with `AddPendingMessage(context, ...)`, also those added before the
+  session, because clearing the tracker does **not** remove them. A replay on the same context then adds its own events and
+  stores only those. A handler that clears the tracker itself and returns keeps its events: the session commits them.
+  See the [interceptor contract](../../../EFCore/EGM.md). [EFCoreInboxRepository.cs:DropPendingMessages]
+  [Princz.Outbox.Test/TestCases/InboxFailedAttemptEventTests.cs:RetryingStrategy_StoresOnlyTheEventOfTheAttemptThatCommitted]
+  [Princz.Outbox.Test/TestCases/InboxFailedAttemptEventTests.cs:HandlerSwallowsAFailedSaveAndClearsTheTracker_TheEventIsStillStored]
 - When the context uses a retrying execution strategy, begin, handler and commit must all run inside
   `ExecuteProcessingAsync`, because such a strategy rejects a save inside a transaction that was opened outside it.
   The begin methods do not check this. [EFCoreInboxRepository.cs:ExecuteProcessingAsync]
@@ -56,7 +63,8 @@ back and the message can be claimed again on redelivery.
   a commit succeeded but its acknowledgement was lost, the retried insert finds the marker and reports a duplicate.
   [EFCoreInboxRepository.cs:RetriesOnFailure]
 - Automatic savepoints are switched off only for the save inside `CommitAsync` and are then restored. Saves that the
-  handler makes keep the context's own policy. [EFCoreInboxRepository.cs:AutoSavepointsEnabled]
+  handler makes keep the context's own policy.
+  [Princz.Outbox.Persistence.EFCore/EFCore/EFCoreCheckedSave.cs:AutoSavepointsEnabled]
 - The repository disposes the context only when `ownsContext` is true. A session never disposes it.
   [EFCoreInboxRepository.cs:ownsContext]
 - The context must use Npgsql. The connection and transaction are cast directly, so another provider fails with
@@ -89,6 +97,6 @@ back and the message can be claimed again on redelivery.
 
 ## Verification
 - Run:
-  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~InboxProcessingTests"`
+  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~InboxProcessingTests|FullyQualifiedName~InboxFailedAttempt"`
 - Full suite: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release`
 - Run both from the repository root. They need Docker (Testcontainers).

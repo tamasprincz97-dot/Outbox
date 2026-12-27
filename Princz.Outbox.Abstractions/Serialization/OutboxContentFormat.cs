@@ -19,6 +19,9 @@ public enum OutboxContentFormat : short
 }
 
 /// <summary>Transformation applied on top of the format. Values are stored; never renumber.</summary>
+/// <remarks>The dispatcher hands no publisher a row whose encoding has no name here, because a consumer would get the body
+/// without a word about its encoding. A newer version wrote such a row, so it waits for one, without spending a retry, like a
+/// row of an unknown type. Unlike <see cref="OutboxContentFormat"/>, there is no range for encodings of your own.</remarks>
 public enum OutboxContentEncoding : short
 {
     None = 0,

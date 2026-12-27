@@ -47,8 +47,10 @@
          lifts the core to it. The floor uses RabbitMQ.Client 7, as does the direct RabbitMQ transport in the test host. -->
     <PackageVersion Include="MassTransit" Version="[$(MassTransitFloor),9.0)" />
     <PackageVersion Include="MassTransit.RabbitMQ" Version="[$(MassTransitTestVersion),9.0)" />
-    <PackageVersion Include="WolverineFx" Version="6.59.1" />
-    <PackageVersion Include="WolverineFx.RabbitMQ" Version="6.59.1" />
+    <!-- The Wolverine publisher relies on how Wolverine 6 builds its sending agents, counts send attempts and maps envelopes.
+         Raise the limit only after the Wolverine tests pass on version 7. -->
+    <PackageVersion Include="WolverineFx" Version="[6.59.1,7.0)" />
+    <PackageVersion Include="WolverineFx.RabbitMQ" Version="[6.59.1,7.0)" />
     <PackageVersion Include="WolverineFx.RuntimeCompilation" Version="6.59.1" />
     <PackageVersion Include="MassTransit.Kafka" Version="[$(MassTransitTestVersion),9.0)" />
     <PackageVersion Include="WolverineFx.Kafka" Version="6.59.1" />

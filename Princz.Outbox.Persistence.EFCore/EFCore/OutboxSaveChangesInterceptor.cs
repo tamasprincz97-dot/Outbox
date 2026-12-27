@@ -19,9 +19,10 @@ namespace Princz.Outbox.Persistence.EFCore;
 /// <param name="maxIdAge">See <see cref="OutboxOptions.MaxIdAge"/>; null keeps only the 2020-01-01 floor.</param>
 /// <param name="notifier">
 /// Signalled once a save that added messages is committed: right after a save that EF commits itself, or when a
-/// transaction started through the context commits. An enlisted <c>DbTransaction</c> committed outside EF gives no signal;
-/// under a <c>TransactionScope</c> EF sees no transaction, so the signal comes at save, before the scope commits. Either
-/// way those messages wait for the worker's poll.
+/// transaction started through the context commits. A save that repeats a rolled-back one counts too. An enlisted
+/// <c>DbTransaction</c> committed outside EF gives no signal, nor does a commit whose answer was lost; under a
+/// <c>TransactionScope</c> EF sees no transaction, so the signal comes at save, before the scope commits. In all these
+/// cases the messages wait for the worker's poll.
 /// </param>
 public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, TimeProvider timeProvider, TimeSpan? maxIdClockSkew = null,
     TimeSpan? maxIdAge = null, IOutboxNotifier? notifier = null) : SaveChangesInterceptor, IDbTransactionInterceptor
@@ -62,6 +63,7 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
     /// This overload does not know the context, so it cannot check that one has the interceptor: a flow whose contexts all
     /// lack it loses the message without an error. Prefer the context-bound overload, which checks.
     /// </summary>
+    [Obsolete("This overload does not know the context, so an event is lost without an error when no context of the flow has the interceptor. Call AddPendingMessage(dbContext, ...) instead.", DiagnosticId = "OUTBOX001")]
     public static void AddPendingMessage<T>(T message) where T : IOutboxEvent =>
         AddPendingMessage(typeof(T), message);
 
@@ -69,6 +71,7 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
     /// Buffers a message by runtime type for the next save in this async flow. Like the generic ambient overload it cannot
     /// check for the interceptor; prefer the context-bound overload.
     /// </summary>
+    [Obsolete("This overload does not know the context, so an event is lost without an error when no context of the flow has the interceptor. Call AddPendingMessage(dbContext, ...) instead.", DiagnosticId = "OUTBOX001")]
     public static void AddPendingMessage(Type messageType, object message)
     {
         var id = ValidateMessage(messageType, message);
@@ -77,7 +80,8 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
 
     /// <summary>
     /// Buffers a message exclusively for <paramref name="dbContext"/>. Failed or canceled saves
-    /// retain it for a retry on that same context; disposing the context abandons its pending work.
+    /// retain it for a retry on that same context; an EF Core inbox session on the context that ends without a commit drops it
+    /// with the tracked rows; disposing the context abandons its pending work.
     /// <typeparamref name="T"/> must match the runtime type. The first add on a context is a use of it: it runs
     /// OnConfiguring and fixes the options, so set the tenant or connection before it, and do not run it at the same time as
     /// another first use of the context.
@@ -114,6 +118,34 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
                 state.Intercepted = true;
             }
             state.Pending.Add(new PendingEntry(messageType, message, id, OutboxEventId.CurrentTraceParent()));
+        }
+    }
+
+    /// <summary>
+    /// Drops the messages bound to <paramref name="dbContext"/> that no save has written, and ends the save attempt that a failed
+    /// save left open. An inbox session that ends without a commit calls it beside clearing the change tracker, so an event goes
+    /// with the rows of its attempt. Ambient messages belong to the flow: those the attempt claimed are released, not dropped.
+    /// </summary>
+    internal static void DropPendingMessages(DbContext dbContext)
+    {
+        if (!Contexts.TryGetValue(dbContext, out var state)) return;
+        // Cleared in place, not removed from the table: another thread may hold the state already and add to it after this.
+        lock (state)
+        {
+            // EF clears these handlers only with a new lease or on disposal, and this lease goes on.
+            if (state.Attempt is { } attempt) Unsubscribe(dbContext, attempt);
+            state.Abandon();
+        }
+    }
+
+    /// <summary>Whether events added to this lease of the context still wait beside the change tracker for a save.</summary>
+    internal static bool HasPendingMessages(DbContext dbContext)
+    {
+        if (!Contexts.TryGetValue(dbContext, out var state)) return false;
+        lock (state)
+        {
+            state.ResetForLease(dbContext.ContextId);
+            return state.Pending.Count > 0;
         }
     }
 
@@ -171,14 +203,14 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
 
     public override int SavedChanges(SaveChangesCompletedEventData eventData, int result)
     {
-        SignalOrDefer(eventData.Context, FinishIfWritten(eventData.Context));
+        SignalOrDefer(eventData.Context, FinishIfWritten(eventData.Context, eventData.EntitiesSavedCount));
         return result;
     }
 
     public override ValueTask<int> SavedChangesAsync(
         SaveChangesCompletedEventData eventData, int result, CancellationToken cancellationToken = default)
     {
-        SignalOrDefer(eventData.Context, FinishIfWritten(eventData.Context));
+        SignalOrDefer(eventData.Context, FinishIfWritten(eventData.Context, eventData.EntitiesSavedCount));
         return ValueTask.FromResult(result);
     }
 
@@ -197,10 +229,20 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
     {
         if (saved == 0 || _notifier is null) return;
         // ! EF passes the context to SavedChanges whenever it saved rows.
-        if (context!.Database.CurrentTransaction is not { } transaction) Signal();
-        else if (Contexts.TryGetValue(context, out var state))
-            lock (state) state.SavedIn = transaction.TransactionId;
+        var transaction = context!.Database.CurrentTransaction;
+        if (Contexts.TryGetValue(context, out var state))
+            lock (state) state.SavedIn = transaction?.TransactionId ?? (state.RowsStillAdded || !IsCommitted(context) ? Guid.Empty : null);
+        if (transaction is null) Signal();
     }
+
+    /// <summary>
+    /// Whether what the context saves is durable at once: no transaction of EF, no ambient one and none it was enlisted in. The
+    /// enlistment is read without the extension method, which throws for a provider without enlistment.
+    /// </summary>
+    private static bool IsCommitted(DbContext context) =>
+        context.Database.CurrentTransaction is null && System.Transactions.Transaction.Current is null
+        && context.GetService<Microsoft.EntityFrameworkCore.Storage.IDbContextTransactionManager>()
+            is not Microsoft.EntityFrameworkCore.Storage.ITransactionEnlistmentManager { EnlistedTransaction: not null };
 
     private void SignalIfSavedIn(TransactionEndEventData eventData)
     {
@@ -208,7 +250,7 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         lock (state)
         {
             if (state.SavedIn != eventData.TransactionId) return;
-            state.SavedIn = null;
+            state.SavedIn = state.RowsStillAdded ? Guid.Empty : null;
         }
         Signal();
     }
@@ -313,6 +355,14 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         lock (state)
         {
             state.ResetForLease(dbContext.ContextId);
+            // Asked again for every save, because the caller may have given up a repeat that failed.
+            state.RepeatsSavedRow = false;
+            if (state.SavedIn is { } savedIn && savedIn != dbContext.Database.CurrentTransaction?.TransactionId)
+            {
+                state.RepeatsSavedRow = TracksAddedRow(dbContext);
+                state.RowsStillAdded = false;
+                if (!state.RepeatsSavedRow) state.SavedIn = null;
+            }
             if (state.Pending.Count == 0 && ambientHead is null)
                 return false;
             // Sized for every candidate, so neither list grows while the save runs unless building a row enqueues more.
@@ -389,6 +439,19 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
             var entry = outboxContext.OutboxMessages.Add(entity);
             state.AttemptEntry ??= entry;
         }
+    }
+
+    /// <summary>
+    /// Whether the save inserts outbox rows that are tracked already, before it builds its own. Walks the tracked entities, so it
+    /// is asked only after a transaction that ended without a commit that EF saw.
+    /// </summary>
+    private static bool TracksAddedRow(DbContext dbContext)
+    {
+        var tracker = dbContext.ChangeTracker;
+        var detect = tracker.AutoDetectChangesEnabled;
+        tracker.AutoDetectChangesEnabled = false;
+        try { return tracker.Entries<OutboxMessageEntity>().Any(static entry => entry.State == EntityState.Added); }
+        finally { tracker.AutoDetectChangesEnabled = detect; }
     }
 
     /// <summary>
@@ -577,11 +640,25 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         }
     }
 
-    /// <summary>Ends the attempt as saved when EF has written its rows; otherwise leaves it for the save's terminal callback.</summary>
-    private static int FinishIfWritten(DbContext? dbContext)
+    /// <summary>
+    /// Ends the attempt as saved when EF has written its rows; otherwise leaves it for the save's terminal callback. Not 0 also
+    /// when this save repeated an earlier, rolled-back save and has no attempt of its own.
+    /// </summary>
+    private static int FinishIfWritten(DbContext? dbContext, int savedCount)
     {
         if (dbContext is null || !Contexts.TryGetValue(dbContext, out var state)) return 0;
-        lock (state) return state.Attempt is { } attempt && IsWritten(state) ? FinishSave(dbContext, succeeded: true) : 0;
+        lock (state)
+        {
+            // 0 is a save that wrote nothing, such as one that an interceptor answered: the repeat may still come.
+            var repeated = state.RepeatsSavedRow && savedCount > 0;
+            if (repeated)
+            {
+                state.RepeatsSavedRow = false;
+                state.RowsStillAdded = TracksAddedRow(dbContext);
+            }
+            if (state.Attempt is null) return repeated ? 1 : 0;
+            return IsWritten(state) ? FinishSave(dbContext, succeeded: true) : 0;
+        }
     }
 
     /// <summary>
@@ -648,15 +725,12 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
                     dbContext.Entry(message).State = EntityState.Detached;
             }
             saved = succeeded ? attempt.Messages.Count : 0;
+            var rowsAccepted = IsWritten(state);
             state.Attempt = null;
             var started = state.SaveStarted;
             state.SaveStarted = 0;
             state.AttemptEntry = null;
-            if (attempt.Owner is { } owner)
-            {
-                dbContext.SaveChangesFailed -= owner._onSaveChangesFailed;
-                dbContext.SavedChanges -= owner._onSavedChanges;
-            }
+            Unsubscribe(dbContext, attempt);
             foreach (var node in attempt.Ambient)
             {
                 if (succeeded)
@@ -666,22 +740,24 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
             }
             if (succeeded)
             {
+                state.RowsStillAdded = !rowsAccepted;
                 // Saved, not necessarily committed: an enclosing transaction may still roll back.
                 OutboxInstrumentation.MessagesEnqueued.Add(attempt.Messages.Count);
-                // A commit time only for a save that EF committed itself: inside a transaction (EF's, an ambient one or one the
-                // context was enlisted in) the rows are not durable yet. The enlistment is read without the extension method,
-                // which throws for a provider without enlistment.
-                if (started != 0 && dbContext.Database.CurrentTransaction is null && System.Transactions.Transaction.Current is null
-                    && dbContext.GetService<Microsoft.EntityFrameworkCore.Storage.IDbContextTransactionManager>()
-                        is not Microsoft.EntityFrameworkCore.Storage.ITransactionEnlistmentManager { EnlistedTransaction: not null })
-                {
-                    OutboxInstrumentation.RecordCommit(started);
-                }
+                // A commit time only for a save that EF committed itself: inside a transaction the rows are not durable yet.
+                if (started != 0 && IsCommitted(dbContext)) OutboxInstrumentation.RecordCommit(started);
                 state.Pending.RemoveRange(0, attempt.BoundCount);
             }
         }
         Pending.Value = TrimConsumedHead();
         return saved;
+    }
+
+    /// <summary>Removes the handlers that <paramref name="attempt"/> added to the context's events.</summary>
+    private static void Unsubscribe(DbContext dbContext, SaveAttempt attempt)
+    {
+        if (attempt.Owner is not { } owner) return;
+        dbContext.SaveChangesFailed -= owner._onSaveChangesFailed;
+        dbContext.SavedChanges -= owner._onSavedChanges;
     }
 
     private static PendingMessage? TrimConsumedHead()
@@ -708,8 +784,25 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         /// attempt, so the attempt keeps its size; the context's state is allocated once per context.
         /// </summary>
         public long SaveStarted { get; set; }
-        /// <summary>The transaction that holds saved, not yet committed messages; its commit signals the notifier.</summary>
+        /// <summary>
+        /// The transaction that holds saved, not yet committed messages; its commit signals the notifier. Guid.Empty for one that
+        /// EF does not end (an ambient or enlisted one), or when <see cref="RowsStillAdded"/> leaves it open whether they are
+        /// stored. Null once the messages are committed, or when nobody is to be notified.
+        /// </summary>
         public Guid? SavedIn { get; set; }
+        /// <summary>
+        /// The save that runs inserts outbox rows of an earlier one again: the transaction <see cref="SavedIn"/> ended without a
+        /// commit, and rows are still Added (acceptAllChangesOnSuccess false) or the application made them Added again. A repeat
+        /// without a new message has no attempt, so the next SavedChanges that reports saved rows signals for it. No row is
+        /// remembered here: that would keep its content alive after the application cleared the tracker.
+        /// </summary>
+        public bool RepeatsSavedRow { get; set; }
+        /// <summary>
+        /// The last save that counted as done left its rows Added. Either the caller wanted that (acceptAllChangesOnSuccess
+        /// false), or an interceptor registered after this one answered the save, and EF's callbacks do not tell which. So the
+        /// save signals, and the next one still looks for the rows: a wake may be needless, but none is missed.
+        /// </summary>
+        public bool RowsStillAdded { get; set; }
         /// <summary>A bound add found the outbox interceptor on this context. Not reset per lease: a pool keeps the options.</summary>
         public bool Intercepted { get; set; }
 
@@ -719,7 +812,13 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
                 return;
 
             // A pooled DbContext instance is reused; its lease identifies the logical owner.
-            // Abandon explicit work from a disposed lease and release any ambient snapshot.
+            Abandon();
+            _contextId = currentContextId;
+        }
+
+        /// <summary>Abandons explicit work and releases any ambient snapshot. The list keeps its buffer.</summary>
+        public void Abandon()
+        {
             if (Attempt is { } attempt)
             {
                 foreach (var node in attempt.Ambient)
@@ -731,7 +830,8 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
             AttemptEntry = null;
             SaveStarted = 0;
             SavedIn = null;
-            _contextId = currentContextId;
+            RepeatsSavedRow = false;
+            RowsStillAdded = false;
         }
     }
 
