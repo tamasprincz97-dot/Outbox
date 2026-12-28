@@ -48,7 +48,9 @@ Configuration:
 - The constructor throws `ArgumentException` when `ContentType`, or a type name or constant header value of a NATS wire
   format, does not survive the connection's `NatsOpts.HeaderEncoding` (ASCII by default). The client would send '?' in
   its place without an error, and the row would count as published. Latin-1 text passes when the encoding is Latin-1.
-  The consumers must read headers with the same encoding. [NatsOutboxPublisher.cs:Holds]
+  The consumers must read headers with the same encoding. A strict encoding (`EncoderFallback.ExceptionFallback`) that
+  throws `EncoderFallbackException` counts as not holding the text, in the constructor and for a serializer's content type
+  of one message alike. [NatsOutboxPublisher.cs:Holds]
 - `AckTimeout` must be positive and at most about 49 days, or the constructor throws `ArgumentOutOfRangeException`.
   [NatsOutboxPublisher.cs:MaxAckTimeout]
 - The constructor freezes the `WireFormats` registry, and throws `InvalidOperationException` when a registered type

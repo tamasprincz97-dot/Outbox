@@ -43,10 +43,18 @@ public sealed record OutboxPartitioning
     /// <summary>
     /// Client-side CommandTimeout of one DETACH ... CONCURRENTLY, and of each scan of a partition before its drop. Registration
     /// raises it to max(2 min, 2 * PublishBatchTimeout + BatchReadTimeout) when that is larger, and keeps a larger value.
+    /// Positive and at most 4,294,967 s (about 49.7 days), the longest command timeout Npgsql takes; a store and registration
+    /// refuse other values. The server's statement_timeout also ends a scan.
     /// </summary>
     public TimeSpan DetachTimeout { get; init; } = TimeSpan.FromMinutes(2);
 
     private int DetachSeconds => (int)Math.Ceiling(DetachTimeout.TotalSeconds);
+
+    /// <summary>
+    /// The largest DetachTimeout, in whole seconds: Npgsql arms CancellationTokenSource.CancelAfter with the command timeout,
+    /// which takes at most uint.MaxValue - 1 ms (about 49.7 days).
+    /// </summary>
+    internal static readonly TimeSpan MaxDetachTimeout = TimeSpan.FromSeconds((uint.MaxValue - 1) / 1000);
 
     /// <summary>The transaction-scoped advisory lock ("OutboxPT") that serialises partition maintenance across instances.</summary>
     public const long PartitionLockKey = 0x4F7574626F785054;
@@ -270,11 +278,19 @@ public sealed record OutboxPartitioning
     /// This value with <see cref="DetachTimeout"/> raised to what the dispatch timeouts need, as registration builds it; a larger
     /// value is kept.
     /// </summary>
-    internal OutboxPartitioning WithDetachTimeout(OutboxOptions options) => this with
+    internal OutboxPartitioning WithDetachTimeout(OutboxOptions options)
     {
-        DetachTimeout = TimeSpan.FromTicks(Math.Max(DetachTimeout.Ticks, Math.Max(TimeSpan.FromMinutes(2).Ticks,
-            (PublishPasses * options.PublishBatchTimeout + options.BatchReadTimeout).Ticks))),
-    };
+        // Int128: a PublishBatchTimeout too large for TimeSpan arithmetic gives the largest TimeSpan, which the validator refuses.
+        var needed = (Int128)PublishPasses * options.PublishBatchTimeout.Ticks + options.BatchReadTimeout.Ticks;
+        var ticks = Int128.Max(Int128.Max(DetachTimeout.Ticks, TimeSpan.FromMinutes(2).Ticks), needed);
+        return this with { DetachTimeout = TimeSpan.FromTicks((long)Int128.Min(ticks, long.MaxValue)) };
+    }
+
+    /// <summary>Why Npgsql cannot take <paramref name="detachTimeout"/> as a command timeout; null when it can.</summary>
+    internal static string? DetachTimeoutProblem(TimeSpan detachTimeout) =>
+        detachTimeout > TimeSpan.Zero && detachTimeout <= MaxDetachTimeout ? null
+            : $"{nameof(DetachTimeout)} ({detachTimeout}) must be positive and at most {MaxDetachTimeout} ({MaxDetachTimeout.TotalSeconds:0} s), " +
+              "the longest command timeout Npgsql takes.";
 
     /// <summary>The partition validator's rules; null when they hold.</summary>
     internal static string? Validate(OutboxPartitioning p, OutboxOptions o)
@@ -302,6 +318,7 @@ public sealed record OutboxPartitioning
                    $"{nameof(MaxPartitions)} ({p.MaxPartitions}). Widen the Interval.";
         }
 
+        if (DetachTimeoutProblem(p.DetachTimeout) is { } problem) return problem;
         if (p.DetachTimeout <= o.PublishBatchTimeout + o.BatchReadTimeout)
             return $"{nameof(DetachTimeout)} must exceed {nameof(OutboxOptions.PublishBatchTimeout)} + {nameof(OutboxOptions.BatchReadTimeout)}.";
         return null;
@@ -697,7 +714,7 @@ public sealed record OutboxPartitioning
     }
 
     // Most skips resolve themselves in a later cleanup and stay at Debug. A table that cannot be attached again does not, and a
-    // scan past its limit repeats while the partition is that large.
+    // scan past its limit, the client's or the server's, repeats while the partition is that large.
     // A 42804 from an ATTACH names the table through the statement in its context; the finish step attaches either twin.
     private static void LogSkipped(ILogger logger, string step, string partition, Exception e, string reason, TimeSpan? limit)
     {
@@ -708,11 +725,17 @@ public sealed record OutboxPartitioning
                 pg.MessageText);
         }
         else if (reason == ClientTimeout && limit is { } l) OutboxLogger.LogPartitionScanTimedOut(logger, step, partition, l);
+        // 57014 without a cancel by the caller (Tolerated) ended a scan on the server: statement_timeout, or pg_cancel_backend.
+        else if (reason == "57014" && limit is not null && e is PostgresException canceled)
+        {
+            OutboxLogger.LogPartitionScanCanceled(logger, step, partition, canceled.MessageText);
+        }
         else OutboxLogger.LogPartitionStepSkipped(logger, step, partition, reason);
     }
 
     private const string ClientTimeout = "client timeout";
-    private const string AttachedPartition = @"ATTACH PARTITION outbox\.(\w+)";
+    // With outbox on the search_path PostgreSQL prints the table without its schema.
+    private const string AttachedPartition = @"ATTACH PARTITION (?:outbox\.)?(\w+)";
 
     /// <summary>
     /// The SqlStates (and the client timeout) a maintenance step skips on: 55P03 lock_not_available, 55000 already pending or

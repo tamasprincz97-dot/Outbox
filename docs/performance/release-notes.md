@@ -32,7 +32,9 @@ watches. Each one has its details under [Changes since 0.2.0](#changes-since-020
   in the handler.
 
 **Start.** A host that runs the worker no longer starts while an outbox table is missing, unless it cannot reach the database. Create the schema before the
-host starts, not in a hosted service. Where another application creates it, let the container restart.
+host starts, not in a hosted service. Where another application creates it, let the container restart. With partitioned
+tables, a `DetachTimeout` above 4,294,967 s, which made every cleanup fail, now fails the start, and so does one of zero
+or less.
 
 **Wolverine.** Stay below WolverineFx 7.0. A project that references `WolverineFx.RabbitMQ` or `WolverineFx.Kafka` 7.x
 fails to restore with NU1107. Do not follow NuGet's hint to add `WolverineFx` 7.x directly: the publisher is not tested with it.
@@ -156,11 +158,35 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   moment in one transaction give one signal, not two. Known limit: if an interceptor registered after the outbox one waits
   asynchronously in `SavingChangesAsync` in a scope without async flow, the rows do not join the scope, and the signal can
   come late or not at all; polling finds them. Use `TransactionScopeAsyncFlowOption.Enabled`.
+  A nested `SaveChanges` on the same context that ends without writing (it fails and is caught, or another interceptor
+  answers it) no longer takes the transaction and the commit clock of the save around it. That save now signals for its own
+  transaction, at any depth: at once when it has none, at the end of its `TransactionScope` when it has one, and not at all
+  after a rollback. `outbox.commit_duration` is recorded only when EF itself commits that save, and the value covers that
+  save. This holds also for a nested save that throws before EF's own work begins, in a later interceptor's
+  `SavingChanges`, which EF reports to no callback: the save that writes the rows reads its transaction again. Known
+  limits: in a `TransactionScope` without async flow, a blocking wait on `SaveChangesAsync` around such a nested save can
+  still signal before the scope ends and record `outbox.commit_duration`; and when a save outside any transaction writes
+  the rows after such a nested save in a `Suppress` or completed scope, its `outbox.commit_duration` value starts with the
+  nested save. A save that succeeded no longer fails with `ObjectDisposedException` when the System.Transactions
+  transaction it was enlisted in, or whose scope it read, was disposed before the save ended. The interceptor then
+  signals at once, outside any ambient transaction: the rows may be committed, and a needless wake costs one empty poll. Tests:
+  `EFCoreRetryTests.Interceptor_NestedSaveThatEndsWithoutWriting_TheSaveAroundItSignalsForItsOwnTransaction`,
+  `EFCoreRetryTests.Interceptor_EnlistedTransactionDisposedBeforeTheSaveEnds_SignalsAndTheSaveSucceeds`,
+  `OutboxWriterPerformanceContractTests.CommitDuration_AfterANestedSaveThatEndsWithoutWriting_IsTheOuterSaves`.
 
 - Fixed: AMQP 1.0 with `RoutingKeyForType` or wire formats: a queue that does not answer, such as a quorum queue without a
   majority, no longer stops the other destinations. After 128 unanswered sends its link reports `Unavailable` instead of an
   outage, so the dispatcher goes on with the other types. With one target it stays an outage. Messages in flight when the
   publisher replaces its connection are an outage now, not a missing destination, so they are not charged an attempt.
+  That also holds for a sender link whose open finished while the replacement ran: before, it was used without being
+  marked, and a message that the closing connection released was a missing destination and was charged. Such a link is
+  now left to the closing connection, which ends it, and opened again on the new connection, or the publish is an `Outage`
+  while the old connection is still closing. An accepted message stays published. A replacement that cannot connect leaves
+  the old connection retired, also when the client later recovers it by itself: nothing is opened on it, and the next open
+  after one second replaces it again, so the publisher no longer stays in outage until a restart. A replaced connection that
+  the client recovers is closed again. A publish that replaces the connection waits for the close of the old one until its
+  deadline at most, and not at all while the client is recovering it. Tests: `RabbitMqAmqp10SendGateTests`,
+  `RabbitMqAmqp10OutboxPublisherTests.ABrokerThatStopsAnswering_ThenIsCut_IsPublishedToAgainSoonAfterTheCut`.
   A fresh batch with only rows of the hanging queue still counts as an outage and waits until `ChargeUnavailableAfter` ends
   it; because the result is plain `Unavailable`, the retry lane spends no attempts when no destination answers,
   as long as this process also reads fresh rows.
@@ -168,24 +194,36 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
 - Fixed (partitioned tables): when the scan of an expired partition took longer than the command timeout (30 s by default),
   the whole cleanup ended, every time: no partition was dropped and no row or inbox marker purged. The scan now has
   `DetachTimeout` as its limit (at least 2 minutes; a larger value set by the application is now kept). A scan that takes
-  longer is a warning and skips only the drop of its own partition. After a timeout of the first scan the partition stays
+  longer is a warning and skips only the drop of its own partition. A scan that the server ends first, for example by a
+  `statement_timeout` of the role, is a warning too, with PostgreSQL's message; before, it was logged at Debug. After a
+  timeout of the first scan the partition stays
   attached and the row purge deletes its expired rows; after a timeout of the second scan, just before the drop, it is
   already detached and keeps its rows until a later cleanup finishes that scan. A detached partition that lacks a column
   added to the table later (SQLSTATE 42804) is skipped the same way, with a warning, instead of stopping the cleanup,
   while it holds rows that retention keeps; its pending rows are not sent until the column is added to it. The warning
   names the table that lacks the column, on Split also when that is the records table, and quotes PostgreSQL's message,
-  which names the column. Without such
-  rows it is dropped. On PostgreSQL 18 such a partition with an unfinished detach also stops the detach of all others
+  which names the column, also when `outbox` is on the connection's `search_path` (before, it then named both tables).
+  Without such rows it is dropped. On PostgreSQL 18 such a partition with an unfinished detach also stops the detach of all others
   until then. When the server answers a cancel late and Npgsql closes the connection, the cleanup opens it again. No
   database change. The partition and schema tests now also run on PostgreSQL 18 in CI.
+
+- Added (partitioned tables): `AddOutboxPartitioning(OutboxPartitioning partitioning, bool runCleanupService)`, so
+  `DetachTimeout` and `MaxPartitions` can be set through registration for the stores of both the Npgsql and the EF Core
+  registration. Before, only a store built by hand could set them. Existing calls keep their meaning. `DetachTimeout` must
+  be positive and at most 4,294,967 s (about 49.7 days), the longest command timeout Npgsql takes; a larger value made every
+  cleanup fail with `ArgumentOutOfRangeException`. It is now refused when the store is built, when it is registered, and by
+  the options validator for the value that registration derives. **Behaviour change:** such a configuration no longer
+  starts. Tests: `OutboxPartitioningTests`.
 
 - Fixed: NATS: a wire format type name, a constant header or `ContentType` with a letter that the connection's
   `NatsOpts.HeaderEncoding` cannot hold is refused when the publisher is created. The client sent `?` in its place, the row
   counted as published, and the consumer could not find the type. A serializer's content type is checked for each message,
-  and such a message is `Failed`. **Behaviour change:** such a publisher no longer starts. Use an ASCII name (`TypeName`), or
+  and such a message is `Failed`. A strict `HeaderEncoding` (`EncoderFallback.ExceptionFallback`) is handled the same way,
+  instead of failing with `EncoderFallbackException`. **Behaviour change:** such a publisher no longer starts. Use an ASCII name (`TypeName`), or
   set `HeaderEncoding` to UTF-8 on every connection that sends or reads these messages.
 
-- Fixed: on AMQP 0.9.1 one RabbitMQ quorum queue without a majority no longer stops every other destination. Past 32
+- Fixed: on AMQP 0.9.1 one RabbitMQ quorum queue without a majority, reached through one exchange and routing key, no
+  longer stops every other destination. Past 32
   unanswered messages for one queue on one channel RabbitMQ stops reading the whole connection; with the worker 1,008 of 1,500
   healthy messages went out, and with `ChargeUnavailableAfter` the rest were charged. `RabbitMqOutboxPublisher` now counts the
   unanswered messages for each exchange and routing key on each channel. Once one has passed its time limit, it refuses further
@@ -196,7 +234,26 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   queue that hangs is an outage too and waits until `ChargeUnavailableAfter` ends it. Not covered: more than 32 messages sent
   at once before any timed out, and a new channel, which the first message to such a queue holds for about 65 s. With
   `ChargeUnavailableAfter` shorter than those 65 s, every healthy row of a run on new channels spent 3 of its 5 attempts
-  (retry_count 3 for all 1,500); set it well above 65 s or leave it unset.
+  (retry_count 3 for all 1,500); set it well above 65 s or leave it unset. Also not covered: several routing keys or
+  exchanges bound to one such queue are counted apart, so together they can pass 32 unanswered messages: 16 past their time
+  limit on one key, a window of 16 on a second, then one more on a third. On three RabbitMQ 4.4 nodes, three keys with 16
+  messages each stopped the connection about 3 s later; the healthy queue got 298 messages and then none until the majority
+  was back (with one key, 41,313 in 30 s). Give the types of such a queue one routing key with `RoutingKeyForType` so they
+  count as one destination; a wire format that names its own exchange per type cannot.
+
+- Fixed: on AMQP 0.9.1 a message RabbitMQ never answered no longer makes the confirm tracking of its channel grow with the
+  healthy traffic beside it for as long as the message stayed unanswered, and it never shrank. Such a message is now set
+  aside once its deadline has passed, so the tracking grows at most by the sends made within one publish deadline
+  (`PublishBatchTimeout`, 30 s by default) and then stops growing, however long the destination stays silent; it still never
+  shrinks. One unanswered message beside 4,096 healthy sends within that deadline still grows it from 64 to 8,192 slots. A
+  late answer still brings the destination back without settling another message. Tests: `RabbitMqConfirmRingTests`.
+
+- Fixed: on AMQP 0.9.1 an unroutable retry whose first try was still unanswered past its deadline could be reported
+  `Published`, and the event was lost: the return matched the first try by its row id. A return now marks only a try that
+  is still waited for. Test: `RabbitMqConfirmRingTests.AReturn_OfARetry_BesideItsUnansweredFirstTry_ReachesTheRetry`.
+
+- Fixed: on AMQP 0.9.1 a batch that met a stalled destination while the connection was down went on sending; it now stops
+  at that outage like at any other. Test: `RabbitMqStalledDestinationTests.ABatch_StopsAtTheStalledDestination_WhenTheConnectionIsDown`.
 
 - Fixed: an inbox delivery no longer reports success when its transaction was aborted. A handler that caught a failed SQL
   statement and returned lost its rows and the inbox marker: PostgreSQL answers `COMMIT` of an aborted transaction with a
@@ -285,7 +342,9 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   cleanup service may run in several hosts, `InboxRetentionDuration` needs a margin above `FailedRetentionDuration`, a
   service that only consumes needs a cleanup of its own, a resend count of zero does not prove that every row was queued,
   and the retry lane adds one batch to the publishes in flight. In docs/monitoring.md, the query for long transactions also
-  shows an idle transaction that has only a transaction id, the statement that brings set-aside rows back sends them through
+  shows an idle transaction that has only a transaction id; an idle transaction that has only read appears in that query
+  and holds back VACUUM as long as it keeps a snapshot: in REPEATABLE READ and SERIALIZABLE always, and in READ COMMITTED
+  through Npgsql and EF Core too, until the next statement. Also there: the statement that brings set-aside rows back sends them through
   the retry lane, and completions and retries are never HOT updates.
 
 - Fixed: a unit of work (`IOutboxUnitOfWork`) without an event no longer reports success for an aborted transaction. After
