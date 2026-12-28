@@ -242,13 +242,19 @@ public class InboxMetricsTests(ITestOutputHelper output)
         var singles = Enumerable.Range(0, Rounds).Select(_ => MadeSecondsAgo(1)).ToArray();
         var groups = Enumerable.Range(0, Rounds).Select(_ => new[] { MadeSecondsAgo(1), MadeSecondsAgo(1), MadeSecondsAgo(1), MadeSecondsAgo(1) }).ToArray();
         var repeats = groups.Select(g => new[] { g[0], g[1], g[0], g[2] }).ToArray();
-        var result = new long[3];
-        for (var pass = 0; pass < 2; pass++)
+        var result = new[] { long.MaxValue, long.MaxValue, long.MaxValue };
+        for (var pass = 0; pass < 5; pass++)
         {
-            // The first pass warms up; the second is measured.
-            result[0] = Loop(singles, static (r, id) => InboxProcessor.ProcessAsync(r, id, 1, Succeed, 0, NullLogger.Instance), repository);
-            result[1] = Loop(groups, static (r, ids) => InboxProcessor.ProcessBatchAsync(r, ids, 1, SucceedGroup, 0), repository);
-            result[2] = Loop(repeats, static (r, ids) => InboxProcessor.ProcessBatchAsync(r, ids, 1, SucceedGroup, 0), repository);
+            long[] bytes =
+            [
+                Loop(singles, static (r, id) => InboxProcessor.ProcessAsync(r, id, 1, Succeed, 0, NullLogger.Instance), repository),
+                Loop(groups, static (r, ids) => InboxProcessor.ProcessBatchAsync(r, ids, 1, SucceedGroup, 0), repository),
+                Loop(repeats, static (r, ids) => InboxProcessor.ProcessBatchAsync(r, ids, 1, SucceedGroup, 0), repository),
+            ];
+            // The first pass warms up. Then the smallest of four passes is kept: something the runtime does once on this thread
+            // lands in one pass (CI once saw 3,856 B in 2,000 attempts), an attempt that allocates shows in every pass.
+            for (var i = 0; pass > 0 && i < bytes.Length; i++)
+                result[i] = Math.Min(result[i], bytes[i]);
         }
         return result;
 
