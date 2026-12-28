@@ -107,6 +107,7 @@ printf 'phase\tname\tbuild\tlane\texit\tstarted\tended\tstat_before\tstat_after\
 say() { printf '[%s] %s\n' "$(date -u +%H:%M:%S)" "$*" | tee -a "$results/session.log"; }
 warnings=()
 started_services=0
+refused=0
 commit=$(git -C "$repo" rev-parse HEAD)
 dirty=$([ -n "$(git -C "$repo" status --porcelain)" ] && echo true || echo false)
 
@@ -138,6 +139,8 @@ quiet_check() {
       printf 'The machine is not quiet, so the full run does not start:\n' >&2
       printf '  - %s\n' "${problems[@]}" >&2
       printf 'Nothing was stopped. Wait until they are gone, or run --smoke to check that everything works.\n' >&2
+      printf 'An idle build server (VBCSCompiler, MSBuild node) of your own ends with: dotnet build-server shutdown\n' >&2
+      refused=1
       exit 3
     fi
     for p in "${problems[@]}"; do say "warning: $p"; warnings+=("$p"); done
@@ -178,6 +181,7 @@ finish() {
     for node in r1 r2 r3; do docker logs "qr-$node" > "$results/rabbit-$node.log" 2>&1 || true; done
     write_session 2> /dev/null || true
   fi
+  if [ "$refused" = 1 ]; then exit "$status"; fi
   python3 "$bench/quiet_run.py" summary "$results" > /dev/null 2>> "$results/session.log" \
     || echo "The summary could not be written; see session.log." >&2
   if [ "$started_services" = 1 ]; then
@@ -188,7 +192,10 @@ finish() {
   exit "$status"
 }
 trap finish EXIT
-trap 'say "interrupted"; exit 130' INT TERM HUP
+# Ctrl+C also reaches the running harness, which then ends; the step is recorded before the session stops.
+interrupted=0
+trap 'interrupted=1; say "interrupted; stopping after the current step"' INT TERM HUP
+stop_if_interrupted() { [ "$interrupted" = 0 ] || exit 130; }
 
 say "mode $mode, results in $results"
 print_plan > "$results/plan.txt"
@@ -250,6 +257,7 @@ done
 [ "$busy" -le "$max_busy" ] || warnings+=("the load stayed at ${busy}% after the build")
 
 # ---- 1. facts
+stop_if_interrupted
 say "phase 1: facts and pg_test_fsync"
 {
   echo "commit $commit"; git -C "$repo" status --short; echo
@@ -302,6 +310,7 @@ e2e() { # phase name rate seconds events_per_commit queue extra...
   code=$?; after=$(head -1 /proc/stat)
   record "$phase" "$name" "" "" "$code" "$start" "$(date -u +%FT%TZ)" "$before" "$after" "e2e/$name.json" "e2e/$name.log" ""
   [ "$code" = 0 ] || say "$name failed with exit $code; see e2e/$name.log"
+  stop_if_interrupted
 }
 
 # ---- 3. pilot
@@ -343,6 +352,7 @@ framework() { # round build version lane rows args...
   record frameworks "$name" "$build" "$lane" "$code" "$start" "$(date -u +%FT%TZ)" "$before" "$after" "frameworks/$name" \
     "frameworks/$name.log" "$rows"
   [ "$code" = 0 ] || say "$name failed with exit $code; see frameworks/$name.log"
+  stop_if_interrupted
 }
 for round in $(seq 1 "$fw_rounds"); do
   order=("${builds[@]}")
