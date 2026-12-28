@@ -46,9 +46,13 @@ fails to restore with NU1107. Do not follow NuGet's hint to add `WolverineFx` 7.
 
 **Your own store, serializer or publisher.**
 
-- A store may write `OutboxRetry.NextRetryCount` instead of `RetryCount + 1`. Both are correct.
+- A store may write `OutboxRetry.NextRetryCount` instead of `RetryCount + 1`. Both are correct. `RetryCount` can be -1: the row
+  is then put off without a charge, so do not refuse a negative value.
 - A serializer must store only encodings that `OutboxContentEncoding` names. Rows with another number are no longer sent.
 - A batch publisher does not get a batch that contains such a row; its messages come one by one.
+
+**NATS.** A publisher whose wire format type name, constant header or `ContentType` has a letter that the connection's
+`NatsOpts.HeaderEncoding` (ASCII by default) cannot hold no longer starts. Use an ASCII name (`TypeName`).
 
 **Connections.** The check in front of a `COMMIT` is a prepared statement. An Npgsql inbox with a lock-wait limit, and an
 Npgsql unit of work that commits without an event, therefore no longer work with `Multiplexing=true` in the connection string, or behind
@@ -75,8 +79,9 @@ that limit already needed prepared statements.
   failure rules and unknown payload encodings.
 
 **Advice that has changed.** The README and the guide of 0.2.0 were wrong about MemoryPack contracts, the retry of a stock
-change, Kafka offsets, dropping late events and the retention of inbox markers. The entry "Corrected documentation" below
-says what to check.
+change, Kafka offsets, dropping late events and the retention of inbox markers. They also left out foreign key indexes,
+Kafka groups, NATS PubAcks, failed saves in an outer transaction and the Wolverine listener. The entry "Corrected
+documentation" below says what to check.
 
 **Deliveries that were lost before.** Several defects of 0.2.0 lost events that the outbox shows as published. The upgrade
 does not bring them back. You can look for them while the rows still exist: published rows for 7 days, and only with the completion
@@ -120,6 +125,27 @@ without an event, and an event that was rolled back together with its producer. 
 delivery arrived. The 32 days for inbox markers make a later replay safer, but they do not prove that one is safe.
 
 ## Changes since 0.2.0
+
+- Fixed: with `AddOutboxListenNotify`, a save inside a `TransactionScope` could abort the business transaction. The loop that
+  sends `NOTIFY` started with the first save, and its connection could join the caller's transaction; the commit then failed
+  with `TransactionAbortedException` and stored nothing. The loops of `NOTIFY`, `LISTEN` and the WAL watcher now start
+  without the caller's context. Under a `TransactionScope` or an enlisted transaction the wake signal now comes once, after
+  the commit, and not at the save, where the worker found nothing yet and the event waited for the poll.
+
+- Fixed: AMQP 1.0 with `RoutingKeyForType` or wire formats: a queue that does not answer, such as a quorum queue without a
+  majority, no longer stops the other destinations. After 128 unanswered sends its link reports `Unavailable` instead of an
+  outage, so the dispatcher goes on with the other types. With one target it stays an outage. Messages in flight when the
+  publisher replaces its connection are an outage now, not a missing destination, so they are not charged an attempt.
+
+- Fixed: with partitions, the scan of an expired partition before its drop has the time limit of the detach
+  (`DetachTimeout`) instead of the command timeout, 30 s by default. A timeout there skips only that partition. Before, it
+  ended the whole cleanup every time, and nothing was deleted, also no inbox marker.
+
+- Fixed: NATS: a wire format type name, a constant header or `ContentType` with a letter that the connection's
+  `NatsOpts.HeaderEncoding` cannot hold is refused when the publisher is created. The client sent `?` in its place, the row
+  counted as published, and the consumer could not find the type. A serializer's content type is checked for each message,
+  and such a message is `Failed`. **Behaviour change:** such a publisher no longer starts. Use an ASCII name (`TypeName`), or
+  set `HeaderEncoding` to UTF-8 on every connection that sends or reads these messages.
 
 - Fixed: an inbox delivery no longer reports success when its transaction was aborted. A handler that caught a failed SQL
   statement and returned lost its rows and the inbox marker: PostgreSQL answers `COMMIT` of an aborted transaction with a
@@ -187,10 +213,27 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
     default, a crash can lose a message whose transaction never committed.
   - Dropping late events by a version is right only for events that carry the full state, not for changes such as "3 taken".
 
+  Missing until now, and each of these can lose or change data:
+  - A context that derives from `OutboxDbContext`, or calls `AddOutboxConventions()`, gets no automatic index on any foreign
+    key, also not on the application's own tables. For a one-to-one relation the database then accepts a second row for
+    the same parent. Write the indexes with `HasIndex(...)`, and `HasIndex(...).IsUnique()` for a one-to-one relation
+    ([Indexes on your own foreign keys](../guide.md#indexes-on-your-own-foreign-keys)). A later release brings them back in
+    a migration.
+  - Kafka groups (`ProcessBatchAsync`): set `EnableAutoOffsetStore = false`, store the offsets after the commit, and `Seek`
+    back after a failed group. With the client's defaults 16 of 32 messages were lost.
+  - A NATS PubAck does not mean that a consumer will get the message. A stream with interest retention drops it when no
+    consumer exists for its subject, and a stream with limits deletes unread messages.
+  - Never commit an outer transaction after a failed or canceled EF Core save: without a savepoint a part of the save stays
+    in it, for example the event without its change after a conflict.
+  - A Wolverine listener needs a rule for a database that is away, or every message that arrives meanwhile goes to the dead
+    letter queue, and `AutoPurgeOnStartup()` can delete waiting messages in a host that sends events.
+
   Also corrected: the README's quick start declares a queue, because without one the broker returned every message, the
   cleanup service may run in several hosts, `InboxRetentionDuration` needs a margin above `FailedRetentionDuration`, a
   service that only consumes needs a cleanup of its own, a resend count of zero does not prove that every row was queued,
-  and the retry lane adds one batch to the publishes in flight.
+  and the retry lane adds one batch to the publishes in flight. In docs/monitoring.md, the query for long transactions also
+  shows an idle transaction that has only a transaction id, the statement that brings set-aside rows back sends them through
+  the retry lane, and completions and retries are never HOT updates.
 
 - Fixed: a unit of work (`IOutboxUnitOfWork`) without an event no longer reports success for an aborted transaction. After
   an ignored SQL error, `CommitAsync` of the Npgsql units (every writer mode) and of the EF Core unit stored nothing and

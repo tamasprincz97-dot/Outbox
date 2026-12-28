@@ -278,6 +278,8 @@ builder.Services.AddOutboxServices<OrdersDbContext>(); // the store, for the dis
 
 If your context takes only its options and keeps no state between uses, register it with `AddPooledDbContextFactory` instead: it reuses contexts, which saves about 42 KB of garbage per save ([conditions](docs/performance/options.md#pooled-ef-producer-context)). Like `AddDbContextFactory`, it also registers `OrdersDbContext` as a scoped service, here leased from the pool ([Orders sample](samples/Orders.Api/Program.cs)). In an inbox handler use `session.DbContext`, not an injected context: only the session's context saves together with the marker.
 
+**Indexes on your own foreign keys.** A context that derives from `OutboxDbContext`, or calls `AddOutboxConventions()`, gets no automatic index on any foreign key, also not on your own tables. For a one-to-one relation the missing index is the unique one, so the database accepts a second row for the same parent. Write the indexes in the model, for example `modelBuilder.Entity<Invoice>().HasIndex(i => i.OrderId).IsUnique()` for one invoice per order; the other ways out and a query that finds double rows are in [Indexes on your own foreign keys](docs/guide.md#indexes-on-your-own-foreign-keys). A later release brings these indexes back in a migration.
+
 If an interceptor generates domain events, register it before `UseOutbox`. See the [EF Core save rules](docs/guide.md#ef-core-save-rules). With a retrying execution strategy such as `EnableRetryOnFailure()`, follow [Retrying with EF Core](docs/guide.md#retrying-with-ef-core).
 The [samples](samples/README.md) show both paths end to end.
 
@@ -485,8 +487,14 @@ builder.Host.UseWolverine(opts =>
 {
     opts.UseRabbitMq(new Uri(rabbitUri));
     opts.ListenToRabbitQueue("shipments");
+    // Without a rule, every message that arrives while the database is away goes to the dead letter queue.
+    // OrInner finds the error inside an exception of EF Core.
+    opts.OnException<NpgsqlException>(e => e.IsTransient).OrInner<NpgsqlException>(e => e.IsTransient)
+        .PauseThenRequeue(TimeSpan.FromSeconds(3));
 });
 ```
+
+This needs `using Npgsql;` and `using Wolverine.ErrorHandling;`. Without the rule, 20 of 20 messages that arrived while the database was away for 12 s went to the dead letter queue; with it all 20 were handled after the database came back (WolverineFx.RabbitMQ 6.59.1). Do not call `AutoPurgeOnStartup()` in a host that sends outbox events: at its start it can delete messages that wait in the queues, and the outbox already counts them as published.
 
 A Wolverine handler deduplicates with `InboxProcessor.ProcessAsync(inbox, message.OutboxMessageId, consumerId, handler, state, logger, ct)`; see [Consumers on other transports](docs/guide.md#consumers-on-other-transports).
 
