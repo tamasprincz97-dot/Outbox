@@ -128,6 +128,11 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
 
 ## Changes since 0.2.0
 
+- Added: `RabbitMqMassTransitTopology.DeclareAsync(connection, types)` in `Princz.Outbox.Transport.RabbitMq`, an optional
+  step that declares the exchanges and bindings MassTransit 8.5's own RabbitMQ publisher declares for the given types, and
+  never deletes any. With it a MassTransit consumer of an interface or a base class receives what the direct publisher
+  sends with a `Publish()` wire format. Run it in `connect` or as a command in the deployment
+  ([MassTransit and Wolverine consumers](../guide.md#masstransit-and-wolverine-consumers)).
 - Added: `outbox.For(db).Stage(message)` stages an event on an EF Core context as a tracked row, and the context's normal
   save stores it with the business changes
   ([Staging an event on an EF Core context](../guide.md#staging-an-event-on-an-ef-core-context)). `IOutbox` is the injected service; `AddOutboxWriter` and `AddNpgsqlOutboxServices` register it. The message can be any

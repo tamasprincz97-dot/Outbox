@@ -2293,6 +2293,18 @@ var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new() { Wi
   `UseRawJsonDeserializer()` on the endpoint, and MassTransit then decodes
   `SentTime` from the message id, which is wrong for outbox ids. `MassTransitInterop()` needs `UseMassTransitInterop()` on
   the Wolverine listener, and `RawJson()` needs `DefaultIncomingMessage<T>()`.
+- **Declaring MassTransit's publish topology (optional).** `RabbitMqMassTransitTopology.DeclareAsync(connection, types)`
+  declares what MassTransit 8.5's own publisher declares for each type: a durable fanout exchange named as MassTransit
+  names it (nested and generic types included), and a binding from it straight to the exchange of each base class and
+  interface that MassTransit counts as a message type. A consumer of an interface then receives the direct publisher's
+  messages without changes on the consuming bus; without the binding the message does not reach it. A type marked
+  `[ExcludeFromTopology]` gets no exchange, and the types around it still do. The step never deletes anything and can run
+  again. Call it in `connect` before you return the connection, or from your own entry point as a command in the
+  deployment, for installations where the producer's user may not create exchanges. When the broker refuses a
+  declaration, for an exchange that exists with other settings or for a missing configure right, it throws
+  `InvalidOperationException` with the broker's error, what it declared before (that stays), and the names of all its
+  exchanges; repair the cause and run it again. A type with `[EntityName]` or `[MessageUrn]` throws, because its name is
+  not computed. It was compared with MassTransit 8.5.12 on RabbitMQ 4.4; MassTransit 9 was not run.
 - **The stored JSON.** The bytes reach the consumer unchanged, so they must be what it reads. Both frameworks read
   property names in any case and enums as numbers: a string enum converter in the outbox's `JsonSerializerOptions` makes
   every message fault in the consumer (MassTransit's `_error`, Wolverine's dead-letter queue) while the outbox reports
@@ -2306,7 +2318,7 @@ var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new() { Wi
   retry, because the publisher cannot tell which format it needs. When such rows fill half of a full read and this
   process reads them a second time, they are deferred for one to fifteen minutes, so the rows behind them are still
   published; they are retried until a version that knows the type takes them, and never dead-lettered. Alert on the `outbox.unknown_type` counter.
-- **A missing destination is the message's failure.** The library declares no topology. A format's queue that does not
+- **A missing destination is the message's failure.** The publisher declares no topology (only the optional step above does). A format's queue that does not
   exist, a format's exchange that does not exist, and a format's exchange with nothing bound to it (including a
   `Publish()` before the first subscriber, where MassTransit's own publish succeeds silently) are `Failed`: charged,
   retried, and dead-lettered (replayable) when the retries run out. The publisher's own exchange keeps its rules above.

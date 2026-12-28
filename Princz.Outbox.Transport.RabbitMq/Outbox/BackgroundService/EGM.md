@@ -10,7 +10,8 @@ The work is split over four files. `RabbitMqOutboxPublisher.cs` spreads sends ov
 channels and classifies failures. `RabbitMqConfirmedChannel.cs` wraps one channel and tracks confirms itself, with reusable
 waiters in place of the client's per-message tracking. `RabbitMqWireFormat.cs` holds the resolved MassTransit or Wolverine
 format of one message type. `RabbitMqOutboxServiceCollectionExtensions.cs` registers a publisher that makes its own
-connection on the first publish, through `RabbitMqConnectingPublisher`. A message that closes a channel also interrupts the others in flight on it, so the dispatcher
+connection on the first publish, through `RabbitMqConnectingPublisher`. `RabbitMqMassTransitTopology.cs` is the optional
+step that declares MassTransit 8's publish topology for given message types. A message that closes a channel also interrupts the others in flight on it, so the dispatcher
 republishes each interrupted message alone to find out which one is at fault.
 
 ## Interface
@@ -38,6 +39,10 @@ Public types:
   CancellationToken, Task<IConnection>> connect, Action<RabbitMqOutboxPublisherOptions> configure)` registers a singleton
   `IOutboxPublisher` that calls `connect` and `CreateAsync` on its first publish. It does nothing when an
   `IOutboxPublisher` is already registered. [RabbitMqOutboxServiceCollectionExtensions.cs:AddRabbitMqOutboxPublisher]
+- `RabbitMqMassTransitTopology.DeclareAsync(IConnection, IEnumerable<Type>, CancellationToken)` declares, on one channel,
+  a durable fanout exchange for each type and for each base class and interface that MassTransit counts, plus a binding
+  with an empty routing key from the type's exchange straight to each of those. It returns the declared items, one line
+  each. [RabbitMqMassTransitTopology.cs:DeclareAsync]
 
 Internal types, visible only to this assembly and its friend assemblies:
 - `RabbitMqConfirmedChannel` is one channel with its own confirm tracking. A batch uses `SendLock`, `Arm`, `PublishAsync` and
@@ -55,6 +60,11 @@ Internal types, visible only to this assembly and its friend assemblies:
 
 ## Invariants
 Creation and ownership:
+- `RabbitMqMassTransitTopology` only declares and binds; it never deletes. A type with `[ExcludeFromTopology]` (found by the
+  attribute's full name, so the package does not reference MassTransit) gets no exchange and no binding, and the other
+  types of the hierarchy still do. When the broker refuses a declaration it stops, keeps what it declared, and throws
+  `InvalidOperationException` with the broker's reply, the items declared before and all exchange names of the step.
+  [RabbitMqMassTransitTopology.cs:Plan]
 - The caller of `CreateAsync` owns the connection and the topology. The publisher never closes that connection and declares
   no exchange, queue or binding. [RabbitMqOutboxPublisher.cs:CreateAsync]
 - `ChannelCount` must be between 1 and 64. [RabbitMqOutboxPublisher.cs:MaxChannelCount]
@@ -267,5 +277,9 @@ The library has one test project, and it needs Docker (Testcontainers). Run from
   `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~RabbitMqOutboxPublisherTests|FullyQualifiedName~RabbitMqBatchPublishTests|FullyQualifiedName~RabbitMqPublisherFastPathTests|FullyQualifiedName~SharedChannelDispatchTests|FullyQualifiedName~BrokerOutageTests|FullyQualifiedName~RabbitMqStalledDestination|FullyQualifiedName~RabbitMqConfirmRingTests"`
 - Connecting on the first publish only:
   `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~RabbitMqConnectOnFirstUse"`
+- MassTransit topology step only (names against MassTransit's formatter; on a broker with its management interface:
+  the same topology as the native publisher, an interface consumer, an exchange with other settings, a user without
+  the configure right):
+  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~RabbitMqMassTransitTopology"`
 - Wire format and zero-copy tests only:
   `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~RabbitMqWireFormat|FullyQualifiedName~RabbitMqZeroCopy|FullyQualifiedName~RabbitMqClientBodyOwnerTests"`

@@ -1,0 +1,12 @@
+<Project>
+  <!-- This folder is a solution of its own: these files stop MSBuild from reading the repository's Directory.Build.*
+       and Directory.Packages.props. Nothing here is packed or part of Princz.Outbox.sln. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsPackable>false</IsPackable>
+    <Deterministic>true</Deterministic>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+  </PropertyGroup>
+</Project>
