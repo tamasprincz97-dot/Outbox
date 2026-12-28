@@ -217,9 +217,33 @@ changes now. [OutboxSaveChangesInterceptor.cs:AddPendingMessages] [OutboxSaveCha
   [OutboxSaveChangesInterceptor.cs:OnSaveChangesFailed] [OutboxSaveChangesInterceptor.cs:EndSave]
 
 ### Notification and registration
-- The notifier is signalled right after a save when EF sees no transaction. Inside a transaction that EF sees, it is
-  signalled only when the context that saved commits that transaction through EF.
-  [OutboxSaveChangesInterceptor.cs:SignalOrDefer] [OutboxSaveChangesInterceptor.cs:SignalIfSavedIn]
+- The notifier is signalled right after a save when EF sees no transaction and the connection joined no
+  System.Transactions transaction. Inside a transaction that EF sees, it is signalled only when the context that saved
+  commits that transaction through EF. [OutboxSaveChangesInterceptor.cs:SignalOrDefer]
+  [OutboxSaveChangesInterceptor.cs:SignalIfSavedIn]
+- In a `TransactionScope`, or a System.Transactions transaction the context was enlisted in, the signal comes through the
+  transaction's `TransactionCompleted` event, once for the transaction, for any number of saves, contexts and interceptors
+  of one notifier. It comes for every end but `Aborted`, so also when the answer of the commit was lost (`InDoubt`), and
+  never before the commit. The handler belongs to the notifier, one for each notifier in a process-wide
+  `ConditionalWeakTable`, and is removed and added again under a lock on that handler, so two interceptors of one notifier,
+  and two contexts that save at the same moment, add it once, and another notifier gets its own signal. It holds no context. The notifier is called inside a `Suppress` scope, because after an
+  inner `RequiresNew` scope the outer one is current in the handler and a connection opened there would join it. The
+  transaction is read from EF (`EnlistedTransaction`, else `CurrentAmbientTransaction`), not from `Transaction.Current`: a
+  connection with `Enlist=false` stores its rows at the save, so it signals at the save. It is read when the save begins,
+  on the caller's thread, and kept on the context's state (`Outer`) until the save ends: a blocking wait on
+  `SaveChangesAsync` in a `TransactionScope` without async flow ends the save on another thread, where no transaction is
+  current. A new save reads it again, and a new lease clears it.
+  [OutboxSaveChangesInterceptor.cs:CompletedSignal] [OutboxSaveChangesInterceptor.cs:AmbientOrEnlisted]
+  [OutboxSaveChangesInterceptor.cs:Outer]
+  [Princz.Outbox.Test/TestCases/EFCoreRetryTests.cs:Interceptor_InASystemTransaction_SignalsOnceAfterItsCommit]
+  [Princz.Outbox.Test/TestCases/EFCoreRetryTests.cs:Interceptor_TwoInterceptorsInATransactionScope_SignalEachNotifierOnce]
+  [Princz.Outbox.Test/TestCases/EFCoreRetryTests.cs:Interceptor_InAnInnerRequiresNewScope_SignalsOutsideTheOuterOne]
+  [Princz.Outbox.Test/TestCases/EFCoreInDoubtSignalTests.cs:Interceptor_InATransactionThatEndsInDoubt_Signals]
+  [Princz.Outbox.Test/TestCases/EFCoreRetryTests.cs:Interceptor_BlockingAsyncSaveInADefaultScope_SignalsOnlyAfterItsEnd]
+- Known limit of a `TransactionScope` without async flow: an interceptor registered after the outbox interceptor that
+  gives up its thread in `SavingChangesAsync` makes EF open the connection on another thread, where it joins no
+  transaction. Its rows are then stored at the save, but the signal waits for the end of the scope, and none comes after
+  a rollback, so the messages wait for the poll. [OutboxSaveChangesInterceptor.cs:Outer]
 - A save that repeats a rolled-back one without a new message has no attempt. It is recognised when a save
   begins outside the transaction that holds the saved messages, that transaction ended without a commit that EF saw, and the
   context tracks an outbox row that is `Added`. The save then signals like a first save. Only such a save walks the tracked
@@ -233,9 +257,9 @@ changes now. [OutboxSaveChangesInterceptor.cs:AddPendingMessages] [OutboxSaveCha
   [Princz.Outbox.Test/TestCases/EFCoreRetryTests.cs:Interceptor_RepeatThatAnotherInterceptorAnswered_TheSaveThatWritesTheEventWakes]
 - The interceptor must not keep a saved row or its entry, because that would keep the payload alive for as long as the context
   lives. [Princz.Outbox.Test/TestCases/EFCoreRetryTests.cs:Interceptor_SavedRowThatIsNoLongerTracked_IsNotKeptByTheNextSave]
-- Three cases have no timely signal, and their messages wait for the worker's poll. A shared `DbTransaction` that is
-  committed outside EF or through another context sends none, and neither does a commit whose answer was lost. A
-  `TransactionScope` sends it at the save, before the scope commits. [OutboxSaveChangesInterceptor.cs:TransactionScope]
+- Two cases have no timely signal, and their messages wait for the worker's poll. A shared `DbTransaction` that is
+  committed outside EF or through another context sends none, and neither does an EF commit whose answer was lost.
+  [OutboxSaveChangesInterceptor.cs:SignalIfSavedIn]
 - An explicit `Serializer` must be the only non-keyed `IOutboxSerializer`. A different one makes `AddOutboxWriter`, or
   the later resolve of the interceptor, throw `InvalidOperationException`.
   [OutboxWriterServiceCollectionExtensions.cs:configuredSerializer]
@@ -290,7 +314,7 @@ changes now. [OutboxSaveChangesInterceptor.cs:AddPendingMessages] [OutboxSaveCha
 - The counter `outbox.messages_enqueued` grows by the number of messages when a save succeeds, which can be before the
   enclosing transaction commits or rolls back. [OutboxSaveChangesInterceptor.cs:MessagesEnqueued]
 - `outbox.commit_duration` records, for a save with messages that EF committed itself (no current transaction, no
-  `TransactionScope` and no enlisted transaction), the time from the start of the interceptor's SavingChanges work to the
+  `TransactionScope` or enlisted transaction that its connection joined when the save began), the time from the start of the interceptor's SavingChanges work to the
   end of the save, which includes the wait for a pooled connection when EF opens the connection for the save. A save
   inside a transaction of the application records nothing, and so does a failed, canceled or blocked save. The start is
   kept on the per-context state (`SaveStarted`), not on `SaveAttempt`, so the attempt keeps its size; it is set when an
@@ -302,7 +326,8 @@ changes now. [OutboxSaveChangesInterceptor.cs:AddPendingMessages] [OutboxSaveCha
   is registered in DI. Its exceptions are swallowed and not logged.
   [OutboxSaveChangesInterceptor.cs:SignalNewMessages]
 - The ambient messages live in a process-wide `AsyncLocal`, and the state of each context in a process-wide
-  `ConditionalWeakTable`. All interceptor instances share both. [OutboxSaveChangesInterceptor.cs:ConditionalWeakTable]
+  `ConditionalWeakTable`, and so does the handler of each notifier. All interceptor instances share them.
+  [OutboxSaveChangesInterceptor.cs:ConditionalWeakTable]
 - The state of a context is locked while messages are added, attempts start or end, and commits are reported.
   [OutboxSaveChangesInterceptor.cs:ContextPendingMessages]
 - Each attempt subscribes to the context's `SavedChanges` and `SaveChangesFailed` events and unsubscribes when it

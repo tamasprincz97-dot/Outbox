@@ -309,11 +309,161 @@ public sealed class EFCoreRetryTests(TestDbInDockerFixture fixture) : IClassFixt
         OutboxSaveChangesInterceptor.AddPendingMessage(db, Event(messageId));
         using (new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled))
             await db.SaveChangesAsync(acceptAllChangesOnSuccess: false);
-        notifier.StoredAtSignal.Clear(); // the documented early signal, before the scope ends
+        Assert.Empty(notifier.StoredAtSignal);
 
         await db.SaveChangesAsync();
 
         Assert.Equal([1L], notifier.StoredAtSignal);
+    }
+
+    // A System.Transactions transaction wakes the dispatcher once, after its commit, for any number of saves and contexts.
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public async Task Interceptor_InASystemTransaction_SignalsOnceAfterItsCommit(bool enlisted, bool commit)
+    {
+        var messageId = OutboxMessageIds.New();
+        var notifier = new StoredNotifier(fixture.TestDbInDocker.TestDbContextFactory.ConnectionString, messageId);
+        var interceptor = Interceptor(notifier);
+        using var transaction = new System.Transactions.CommittableTransaction();
+        foreach (var id in new[] { messageId, OutboxMessageIds.New() })
+        {
+            // A clone for each context: the same transaction, another object.
+            using var clone = transaction.DependentClone(System.Transactions.DependentCloneOption.BlockCommitUntilComplete);
+            using (var scope = enlisted ? null : new System.Transactions.TransactionScope(clone, System.Transactions.TransactionScopeAsyncFlowOption.Enabled))
+            {
+                await using var db = fixture.TestDbInDocker.TestDbContextFactory.CreateDbContext(o => o
+                    .UseNpgsql(fixture.TestDbInDocker.TestDbContextFactory.ConnectionString).AddInterceptors(interceptor));
+                if (enlisted)
+                {
+                    await db.Database.OpenConnectionAsync();
+                    System.Transactions.TransactionsDatabaseFacadeExtensions.EnlistTransaction(db.Database, clone);
+                }
+                OutboxSaveChangesInterceptor.AddPendingMessage(db, Event(id));
+                await db.SaveChangesAsync();
+                OutboxSaveChangesInterceptor.AddPendingMessage(db, Event(OutboxMessageIds.New()));
+                await db.SaveChangesAsync();
+                scope?.Complete();
+            }
+            clone.Complete();
+            // Two enlisted contexts would need two connections, so a prepared transaction.
+            if (enlisted) break;
+        }
+        Assert.Empty(notifier.StoredAtSignal);
+
+        if (commit) transaction.Commit(); else transaction.Rollback();
+
+        Assert.Equal(commit ? [1L] : [], notifier.StoredAtSignal);
+    }
+
+    // One signal for the transaction also with two interceptors on one notifier. Another notifier, as of a second host in the
+    // process, gets its own.
+    [Fact]
+    public async Task Interceptor_TwoInterceptorsInATransactionScope_SignalEachNotifierOnce()
+    {
+        var (first, second) = (OutboxMessageIds.New(), OutboxMessageIds.New());
+        var shared = new StoredNotifier(fixture.TestDbInDocker.TestDbContextFactory.ConnectionString, first);
+        var other = new StoredNotifier(fixture.TestDbInDocker.TestDbContextFactory.ConnectionString, second);
+        using (var scope = new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled))
+        {
+            foreach (var (interceptor, id) in new[] { (Interceptor(shared), first), (Interceptor(shared), OutboxMessageIds.New()), (Interceptor(other), second) })
+            {
+                await using var db = fixture.TestDbInDocker.TestDbContextFactory.CreateDbContext(o => o
+                    .UseNpgsql(fixture.TestDbInDocker.TestDbContextFactory.ConnectionString).AddInterceptors(interceptor));
+                OutboxSaveChangesInterceptor.AddPendingMessage(db, Event(id));
+                await db.SaveChangesAsync();
+            }
+            scope.Complete();
+        }
+
+        Assert.Equal([1L], shared.StoredAtSignal);
+        Assert.Equal([1L], other.StoredAtSignal);
+    }
+
+    // After an inner RequiresNew scope the outer one is current when the inner one completes. A connection that the notifier
+    // opens there must not join it: with the outer scope's own connection that makes two, and its commit fails.
+    [Fact]
+    public async Task Interceptor_InAnInnerRequiresNewScope_SignalsOutsideTheOuterOne()
+    {
+        var messageId = OutboxMessageIds.New();
+        var connectionString = fixture.TestDbInDocker.TestDbContextFactory.ConnectionString;
+        var notifier = new StoredNotifier(connectionString, messageId);
+        using (var outer = new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled))
+        {
+            await using var held = new NpgsqlConnection(connectionString);
+            await held.OpenAsync();
+            using (var inner = new System.Transactions.TransactionScope(System.Transactions.TransactionScopeOption.RequiresNew,
+                System.Transactions.TransactionScopeAsyncFlowOption.Enabled))
+            {
+                await using var db = fixture.TestDbInDocker.TestDbContextFactory.CreateDbContext(o => o
+                    .UseNpgsql(connectionString).AddInterceptors(Interceptor(notifier)));
+                OutboxSaveChangesInterceptor.AddPendingMessage(db, Event(messageId));
+                await db.SaveChangesAsync();
+                inner.Complete();
+            }
+            Assert.Equal([1L], notifier.StoredAtSignal);
+            outer.Complete();
+        }
+    }
+
+    // A connection with Enlist=false does not join the scope, so its save is stored at once and signals at once.
+    [Fact]
+    public async Task Interceptor_NotEnlistedInAnOpenScope_SignalsAtTheSave()
+    {
+        var messageId = OutboxMessageIds.New();
+        var notifier = new StoredNotifier(fixture.TestDbInDocker.TestDbContextFactory.ConnectionString, messageId);
+        var notEnlisted = new NpgsqlConnectionStringBuilder(fixture.TestDbInDocker.TestDbContextFactory.ConnectionString) { Enlist = false };
+        using (new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled))
+        {
+            await using var db = fixture.TestDbInDocker.TestDbContextFactory.CreateDbContext(o => o
+                .UseNpgsql(notEnlisted.ConnectionString).AddInterceptors(Interceptor(notifier)));
+            OutboxSaveChangesInterceptor.AddPendingMessage(db, Event(messageId));
+            await db.SaveChangesAsync();
+            Assert.Equal([1L], notifier.StoredAtSignal);
+        }
+
+        Assert.Equal([1L], notifier.StoredAtSignal);
+    }
+
+    // A scope without async flow is current only on its thread, and a blocking wait on SaveChangesAsync ends the save on
+    // another one. The save still signals after the scope, and the same context saved later outside it signals at once.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Interceptor_BlockingAsyncSaveInADefaultScope_SignalsOnlyAfterItsEnd(bool commit)
+    {
+        var messageId = OutboxMessageIds.New();
+        var notifier = new StoredNotifier(fixture.TestDbInDocker.TestDbContextFactory.ConnectionString, messageId);
+        await using var db = fixture.TestDbInDocker.TestDbContextFactory.CreateDbContext(o => o
+            .UseNpgsql(fixture.TestDbInDocker.TestDbContextFactory.ConnectionString)
+            .AddInterceptors(Interceptor(notifier), new YieldAfterCommand()));
+        await Task.Run(() =>
+        {
+            using var scope = new System.Transactions.TransactionScope();
+            OutboxSaveChangesInterceptor.AddPendingMessage(db, Event(messageId));
+            db.SaveChangesAsync().GetAwaiter().GetResult();
+            Assert.Empty(notifier.StoredAtSignal);
+            if (commit) scope.Complete();
+        });
+        Assert.Equal(commit ? [1L] : [], notifier.StoredAtSignal);
+
+        OutboxSaveChangesInterceptor.AddPendingMessage(db, Event(OutboxMessageIds.New()));
+        await db.SaveChangesAsync();
+
+        Assert.Equal(commit ? [1L, 1L] : [0L], notifier.StoredAtSignal);
+    }
+
+    // Lets the rest of the save run on another thread: the blocked caller cannot take the continuation.
+    internal sealed class YieldAfterCommand : DbCommandInterceptor
+    {
+        public override async ValueTask<DbDataReader> ReaderExecutedAsync(DbCommand command, CommandExecutedEventData eventData,
+            DbDataReader result, CancellationToken cancellationToken = default)
+        {
+            await Task.Yield();
+            return result;
+        }
     }
 
     // A long-lived context must not hold the content of rows that the application no longer tracks, committed or rolled back.
@@ -507,10 +657,10 @@ public sealed class EFCoreRetryTests(TestDbInDockerFixture fixture) : IClassFixt
                 n => n.EnableRetryOnFailure(3, TimeSpan.FromMilliseconds(50), null))
             .AddInterceptors(interceptors));
 
-    private static OutboxSaveChangesInterceptor Interceptor(IOutboxNotifier? notifier = null) =>
+    internal static OutboxSaveChangesInterceptor Interceptor(IOutboxNotifier? notifier = null) =>
         new(TestDataFactory.JsonOutboxSerializer, TimeProvider.System, notifier: notifier);
 
-    private static ProductAddedEvent Event(Guid id) =>
+    internal static ProductAddedEvent Event(Guid id) =>
         new() { Id = 1, Name = "retry", CreationDate = DateTime.UtcNow, OutboxMessageId = id };
 
     private IInterceptor Inject(Fault fault, Guid id) => fault switch
@@ -548,7 +698,7 @@ public sealed class EFCoreRetryTests(TestDbInDockerFixture fixture) : IClassFixt
             ValueTask.FromResult(SavingChanges(eventData, result));
     }
 
-    private sealed class StoredNotifier(string connectionString, Guid id) : IOutboxNotifier
+    internal sealed class StoredNotifier(string connectionString, Guid id) : IOutboxNotifier
     {
         public List<long> StoredAtSignal { get; } = [];
 

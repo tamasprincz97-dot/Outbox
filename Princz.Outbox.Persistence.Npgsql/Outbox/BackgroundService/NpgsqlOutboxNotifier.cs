@@ -70,7 +70,7 @@ public sealed class NpgsqlOutboxNotifier : IOutboxNotifier, IAsyncDisposable, ID
         _local.SignalNewMessages();
         _unsent.SignalNewMessages();
         if (_sending is null)
-            lock (_gate) _sending ??= Task.Run(() => SendAsync(_stop.Token), CancellationToken.None);
+            lock (_gate) _sending ??= StartDetached(() => SendAsync(_stop.Token));
     }
 
     /// <summary>Wakes the local waiter only, so a worker's poll does not wake every other dispatcher.</summary>
@@ -79,8 +79,17 @@ public sealed class NpgsqlOutboxNotifier : IOutboxNotifier, IAsyncDisposable, ID
     public ValueTask WaitAsync(CancellationToken ct)
     {
         if (_listening is null)
-            lock (_gate) _listening ??= ListenAsync(_stop.Token);
+            lock (_gate) _listening ??= StartDetached(() => ListenAsync(_stop.Token));
         return _local.WaitAsync(ct);
+    }
+
+    /// <summary>
+    /// Starts a loop that outlives its first caller, so without that caller's context: its connection would join the caller's
+    /// <c>TransactionScope</c> and can abort it, and the caller's trace and async locals would live as long as the loop.
+    /// </summary>
+    internal static Task StartDetached(Func<Task> loop)
+    {
+        using (ExecutionContext.SuppressFlow()) return Task.Run(loop, CancellationToken.None);
     }
 
     internal static string ValidateChannel(string channel)
