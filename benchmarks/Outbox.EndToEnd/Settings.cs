@@ -37,6 +37,8 @@ internal static partial class Program
               --dispatch-trace-every N  (0 disables dispatch phase sampling)
               --producer-diagnostics 0|1  (paced runs with --output: producer stage times and a 10 ms PostgreSQL wait sampler,
                 written to <output>.producer-ops.csv, .producer-samples.csv and .producer-waits.csv)
+              --event-ids admitted|upfront  (paced runs: admitted gives each event a new id when its request is admitted, so
+                the id carries that time; upfront keeps the ids made before the warm-up, the old behaviour, for a control run)
               --output path
             """;
 
@@ -110,6 +112,7 @@ internal static partial class Program
         public bool ProbeInboxReplay { get; init; }
         public bool ProbeBrokerRedelivery { get; init; }
         public bool ProducerDiagnostics { get; init; }
+        public required string EventIds { get; init; }
         public string? Output { get; init; }
 
         public static Settings Parse(string[] args)
@@ -207,6 +210,7 @@ internal static partial class Program
                 ProbeInboxReplay = Number("--probe-inbox-replay", 0, 0, 1) == 1,
                 ProbeBrokerRedelivery = Number("--probe-broker-redelivery", 0, 0, 1) == 1,
                 ProducerDiagnostics = Number("--producer-diagnostics", 0, 0, 1) == 1,
+                EventIds = Choice("--event-ids", "admitted", "admitted", "upfront"),
                 Output = values.Remove("--output", out var path) ? path : null
             };
 

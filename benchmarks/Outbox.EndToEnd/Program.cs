@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Security.Cryptography;
@@ -35,6 +36,9 @@ internal static partial class Program
 
         if (args is ["--check-counters"])
             return CheckCounters(SystemTextJsonOutboxSerializer.CreateSourceGenerated(new JsonSerializerOptions(JsonSerializerDefaults.Web),
+                BenchmarkJsonContext.Default));
+        if (args is ["--check-event-ids"])
+            return CheckEventIds(SystemTextJsonOutboxSerializer.CreateSourceGenerated(new JsonSerializerOptions(JsonSerializerDefaults.Web),
                 BenchmarkJsonContext.Default));
 
         var settings = Settings.Parse(args);
@@ -522,7 +526,7 @@ internal static partial class Program
 
     private sealed class Observation(BenchmarkEvent message, bool measured)
     {
-        public BenchmarkEvent Message { get; } = message;
+        public BenchmarkEvent Message { get; set; } = message;
         public bool Measured { get; } = measured;
         public long ScheduledAt;
         public long OfferedAt;
@@ -556,7 +560,7 @@ internal static partial class Program
 
     private sealed class Workload
     {
-        private readonly Dictionary<Guid, Observation> _expected;
+        private readonly ConcurrentDictionary<Guid, Observation> _expected;
         private readonly Settings _settings;
         private readonly Lock _ackLock = new();
         private int _warmupAcks;
@@ -592,7 +596,24 @@ internal static partial class Program
                 new Observation(new BenchmarkEvent(OutboxMessageIds.New(), messageText), index >= settings.Warmup))];
             Warmup = All[..settings.Warmup];
             Measured = All[settings.Warmup..];
-            _expected = All.ToDictionary(static row => row.Message.OutboxMessageId);
+            _expected = new(All.Select(static row => KeyValuePair.Create(row.Message.OutboxMessageId, row)));
+        }
+
+        /// <summary>A paced run with --event-ids admitted gives each event of an offered group a new id here, so the id carries
+        /// the time its request was admitted, as an application's id does. Ids made before the warm-up are old after about
+        /// 10 s, and the dispatcher then searches without its shortcut (Q7, Q22). --event-ids upfront keeps them.</summary>
+        public void Admit(Observation[] group)
+        {
+            if (_settings.EventIds != "admitted")
+                return;
+            foreach (var row in group)
+            {
+                var made = row.Message.OutboxMessageId;
+                row.Message = row.Message with { OutboxMessageId = OutboxMessageIds.New() };
+                // Consumers read the map while the schedule runs, hence a concurrent one.
+                _expected[row.Message.OutboxMessageId] = row;
+                _expected.TryRemove(made, out _);
+            }
         }
 
         public Observation Validate(Guid transportId, string? contentType, ReadOnlyMemory<byte> body)

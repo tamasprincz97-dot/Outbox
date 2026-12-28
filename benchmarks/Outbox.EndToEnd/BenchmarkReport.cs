@@ -308,6 +308,10 @@ internal static partial class Program
             producerRollbackProbePassed = settings.ProbeProducerRollback,
             inboxReplayProbePassed = settings.ProbeInboxReplay,
             brokerRedeliveryProbePassed = settings.ProbeBrokerRedelivery,
+            // The wall time of the measured start, so the results' ...AtMs times can be laid beside the server log.
+            startedAtUtc = DateTimeOffset.UtcNow - Stopwatch.GetElapsedTime(startedAt),
+            // Only paced runs make ids at admission; closed-loop runs and the warm-up keep ids made before the warm-up.
+            eventIds = paced ? settings.EventIds : "upfront",
             offeredMessagesPerSecond = settings.OfferedRate,
             offeredMessages = workload.Measured.Length,
             admittedMessages = admitted.Length,
