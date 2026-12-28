@@ -12,11 +12,16 @@ namespace Princz.Outbox.Test.TestUtils.PostgreSql;
 public abstract class DbInDocker : IAsyncLifetime
 {
 
+    /// <summary>The PostgreSQL image; OUTBOX_TEST_POSTGRES_IMAGE chooses another one, for example postgres:18-alpine.</summary>
+    private static string Image { get; } = Environment.GetEnvironmentVariable("OUTBOX_TEST_POSTGRES_IMAGE") is { Length: > 0 } image
+        ? image
+        : "postgres:17.11-alpine";
+
     private readonly PostgreSqlContainer _postgreSqlContainer;
 
     protected DbInDocker(Func<PostgreSqlBuilder, PostgreSqlBuilder>? additionalPostgreSqlBuilder = null)
     {
-        var postgreSqlBuilder = new PostgreSqlBuilder("postgres:17.11-alpine");
+        var postgreSqlBuilder = new PostgreSqlBuilder(Image);
 
         if (additionalPostgreSqlBuilder != null)
             postgreSqlBuilder = additionalPostgreSqlBuilder(postgreSqlBuilder);

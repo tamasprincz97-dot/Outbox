@@ -2,7 +2,8 @@ name: Build, test and pack
 
 # GitHub Actions twin of .latchkey/workflows/tests.yml and packages.yml. Standard ubuntu-24.04 runners only (a GitHub Pro
 # account has no larger runners); the measurement workflows (benchmarks, gates, micro, counters) stay on Latchkey.
-# A run on a pull request costs about 35 runner minutes: two layouts, the MassTransit floor and the pack.
+# A run on a pull request costs about 35 runner minutes: two layouts, the MassTransit floor and the pack. The PostgreSQL 18
+# job adds about 10 (estimated, not measured on a runner).
 on:
   pull_request:
     paths: ['**/*.cs', '**/*.csproj', '**/*.props', '**/*.sln', '**/*.sql', '**/xunit.runner.json', 'nuget.config',
@@ -53,6 +54,38 @@ jobs:
         with:
           name: regression-results-${{ matrix.layout }}
           path: artifacts/tests/${{ matrix.layout }}/
+          retention-days: 7
+  # The partition and schema tests also on PostgreSQL 18 (the tests job runs 17): 18 handles a partition whose detach is not
+  # finished differently, and outbox.uuid_constant reads an internal format that a new major version can change.
+  postgres-18:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        layout: [SingleTable, Split]
+    env:
+      OUTBOX_TEST_LAYOUT: ${{ matrix.layout }}
+      OUTBOX_TEST_POSTGRES_IMAGE: postgres:18-alpine
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', 'Directory.Packages.props') }}
+          restore-keys: nuget-${{ runner.os }}-
+      - name: Build the tests
+        run: dotnet build Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release
+      - name: Partition and schema tests on PostgreSQL 18
+        run: dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --no-build --filter "FullyQualifiedName~OutboxPartitioningTests|FullyQualifiedName~Schema|FullyQualifiedName~OutboxLayout" --blame-hang-timeout 5m --blame-hang-dump-type none --logger trx --results-directory artifacts/tests/postgres-18-${{ matrix.layout }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: postgres-18-results-${{ matrix.layout }}
+          path: artifacts/tests/postgres-18-${{ matrix.layout }}/
           retention-days: 7
   # The transport package declares MassTransit [MassTransitFloor, 9.0); the tests job runs on the newest 8.x. This job runs
   # the whole suite on the floor itself, so the declared floor stays true.
