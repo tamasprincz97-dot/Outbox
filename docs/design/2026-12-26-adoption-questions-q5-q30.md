@@ -650,14 +650,16 @@ whose texts only are corrected (they return in step 3, W3), the limits of the Ra
     isolate by queue or by connection.
   - AMQP 0.9.1: one message that the broker never answered made the confirm tracking of its channel grow with the healthy
     traffic beside it, from 64 to 8,192 slots after 4,096 healthy sends, and it never shrank (test). **Repaired, not
-    released:** such a message is set aside, the tracking stays at the size of the sends in flight, and a late answer still
+    released:** such a message is set aside once its deadline has passed, so the tracking grows at most by the sends made
+    within one publish deadline and then stops growing, however long the destination stays silent; a late answer still
     brings its destination back without settling another message (test). A batch that met such a destination while the
     connection was down went on sending; it now stops at that outage (test).
   - AMQP 1.0: when the publisher replaced its connection, messages in flight on other links were reported as a missing
     destination and could be charged one attempt. **Repaired, not released:** they are an outage now and are not charged.
     A link whose open finished during the replacement was used unmarked, with the same fault (test with a held open). Now a
-    replacement marks the old connection as retired before it lists the links; such a link is closed and opened again on the
-    new connection, or the publish is an `Outage` while the old one closes. An accepted message stays published (test).
+    replacement marks the old connection as retired before it lists the links; such a link is left to the closing
+    connection, which ends it, and opened again on the new connection, or the publish is an `Outage` while the old one
+    closes. An accepted message stays published (test).
 - **Partitions:** when the scan of an expired partition took longer than the command timeout, 30 s by default, the whole cleanup
   ended, every time (run with 1 s). Nothing was deleted then, also no inbox marker. Partitions are off by default. **Repaired,
   not released.** The scan now has `DetachTimeout` as its limit, at least 2 minutes, and a larger value set by the application
