@@ -30,6 +30,11 @@ shorten the delay. The dispatcher keeps polling, so a lost signal delays a messa
 - `AddOutboxPartitioning(services, interval, ahead, runCleanupService)` (public) turns on partition maintenance. The
   defaults are 1 day and 7 intervals. The code documents it as experimental.
   [NpgsqlOutboxServiceCollectionExtensions.cs:AddOutboxPartitioning]
+- `AddOutboxPartitioning(services, partitioning, runCleanupService)` (public) does the same with a whole
+  `OutboxPartitioning`, so `DetachTimeout` and `MaxPartitions` reach the stores of both registrations; null means
+  `OutboxPartitioning.Default`. `runCleanupService` has no default, so no earlier call becomes ambiguous. The other
+  overload calls it. [NpgsqlOutboxServiceCollectionExtensions.cs:OutboxPartitioning? partitioning]
+  [Princz.Outbox.Test/TestCases/OutboxPartitioningTests.cs:AddOutboxPartitioning_WithTheWholeRecord_SetsItsDetachTimeoutOnTheStoresOfBothPaths]
 - The internal helpers `AddRetention`, `Configure`, `Lanes` and `RegisteredLayout` are shared with the EF Core package.
   [NpgsqlOutboxServiceCollectionExtensions.cs:RegisteredLayout]
 - `NpgsqlOutboxNotifier(dataSource, channel, logger, timeProvider)` (public) exposes `SignalNewMessages`, `WaitAsync` and
