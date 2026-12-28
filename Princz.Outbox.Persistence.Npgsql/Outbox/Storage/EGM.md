@@ -276,11 +276,15 @@ Partitioning:
   [Princz.Outbox.Test/TestCases/OutboxPartitioningTests.cs:LateCancel_InTheEnsureStepOrARecordsDetach_TheCleanupGoesOn]
 - A column added to a parent does not reach a detached partition, nor one whose detach is not finished. That table then
   cannot be attached again (42804). While it holds rows that retention keeps, such as pending
-  ones, it is skipped in every cleanup with a warning that names it, and its pending rows are not sent until somebody adds
-  the column to it; without such rows it is dropped. On PostgreSQL 17 the FINALIZE of a pending detach works and the attach fails.
+  ones, it is skipped in every cleanup with a warning that names it and quotes PostgreSQL's message, which names the column,
+  and its pending rows are not sent until somebody adds the column to it; without such rows it is dropped. On Split the
+  finish step attaches both twins, and the warning names the one whose attach failed, read from the statement in the
+  error's context; when the context does not show it, the warning names both. On PostgreSQL 17 the FINALIZE of a pending detach works and the attach fails.
   On PostgreSQL 18 the FINALIZE fails too, the partition stays pending, and no other partition of that parent can be
   detached (55000): no partition is dropped until the column is added. The row and inbox purge still run.
   [Princz.Outbox.Test/TestCases/OutboxPartitioningTests.cs:Standalone_WithoutAColumnOfTheParent_IsSkipped_AndTheCleanupGoesOn]
+  [Princz.Outbox.Test/TestCases/OutboxPartitioningTests.cs:Standalone_OnSplitWithoutAColumnOfTheRecordsParent_TheWarningNamesTheRecordsTable]
+  [OutboxPartitioning.cs:LogSkipped]
   [Princz.Outbox.Test/TestCases/OutboxPartitioningTests.cs:PendingDetach_WithoutAColumnOfTheParent_Warns_AndTheInboxPurgeRuns]
 - `OutboxOptions` validation fails when the interval, retention, id age, clock skew and timeouts do not fit the partitioning.
   The exact rules are in `Validate`. [OutboxPartitioning.cs:Validate]

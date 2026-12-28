@@ -508,7 +508,9 @@ Npgsql producer units of work signal the worker after successful commit. Periodi
 polling recovers missed notifications and externally written rows. The EF interceptor signals after a save that EF
 commits itself, when the context commits its explicit transaction through EF, or when the `TransactionScope` or enlisted
 System.Transactions transaction it saved in ends without a rollback, also after a blocking wait on `SaveChangesAsync` in a
-scope without async flow. A save that repeats a rolled-back one signals in the same way. When the answer to a commit by EF
+scope without async flow. If an interceptor registered after the outbox one waits asynchronously in `SavingChangesAsync` in
+a scope without async flow, the rows do not join the scope, and the signal can come late or not at all; polling finds
+them. Use `TransactionScopeAsyncFlowOption.Enabled`. A save that repeats a rolled-back one signals in the same way. When the answer to a commit by EF
 is lost, no signal is sent, and polling finds the rows.
 
 ### Indexes on your own foreign keys

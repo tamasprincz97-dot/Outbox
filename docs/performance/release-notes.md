@@ -131,10 +131,13 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   with `TransactionAbortedException` and stored nothing. The loops of `NOTIFY`, `LISTEN` and the WAL watcher now start
   without the caller's context. Under a `TransactionScope` or an enlisted transaction the wake signal now comes once, after
   the commit, and not at the save, where the worker found nothing yet and the event waited for the poll. The EF interceptor
-  reads the System.Transactions transaction when a save that can store an event begins, so an empty save after
-  `scope.Complete()` does not throw. A blocking wait on `SaveChangesAsync` in a `TransactionScope` without async flow no
+  reads the System.Transactions transaction when a save that can store an event begins. After `scope.Complete()` it finds
+  none, so an empty save there does not throw, and a save with an event there fails on EF's own connection inside EF's save,
+  which keeps its events pending. A blocking wait on `SaveChangesAsync` in a `TransactionScope` without async flow no
   longer signals before the scope ends, and no longer records `outbox.commit_duration`. Two contexts that save at the same
-  moment in one transaction give one signal, not two.
+  moment in one transaction give one signal, not two. Known limit: if an interceptor registered after the outbox one waits
+  asynchronously in `SavingChangesAsync` in a scope without async flow, the rows do not join the scope, and the signal can
+  come late or not at all; polling finds them. Use `TransactionScopeAsyncFlowOption.Enabled`.
 
 - Fixed: AMQP 1.0 with `RoutingKeyForType` or wire formats: a queue that does not answer, such as a quorum queue without a
   majority, no longer stops the other destinations. After 128 unanswered sends its link reports `Unavailable` instead of an
@@ -151,7 +154,9 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   attached and the row purge deletes its expired rows; after a timeout of the second scan, just before the drop, it is
   already detached and keeps its rows until a later cleanup finishes that scan. A detached partition that lacks a column
   added to the table later (SQLSTATE 42804) is skipped the same way, with a warning, instead of stopping the cleanup,
-  while it holds rows that retention keeps; its pending rows are not sent until the column is added to it. Without such
+  while it holds rows that retention keeps; its pending rows are not sent until the column is added to it. The warning
+  names the table that lacks the column, on Split also when that is the records table, and quotes PostgreSQL's message,
+  which names the column. Without such
   rows it is dropped. On PostgreSQL 18 such a partition with an unfinished detach also stops the detach of all others
   until then. When the server answers a cancel late and Npgsql closes the connection, the cleanup opens it again. No
   database change. The partition and schema tests now also run on PostgreSQL 18 in CI.

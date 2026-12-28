@@ -591,15 +591,18 @@ whose texts only are corrected (they return in step 3, W3), the limits of the Ra
   transaction has ended without a rollback, also when the answer of its commit was lost (`InDoubt`), and none after a rollback.
   One handler of each notifier serves every save and every context of one transaction; it is removed and added again under a
   lock, so two contexts that save at the same moment give one signal (a probe without the lock gave two in 10 of 200
-  transactions). The transaction is read when a save that can store an event begins (`Transaction.Current` throws after
-  `scope.Complete()`, and an empty save there must not fail), on the caller's thread, so a blocking wait on
-  `SaveChangesAsync` in a scope without async flow also signals only after the end, and `outbox.commit_duration` records no
-  value for it. The tests fail on the trial, one for each detail: a lost answer gave no signal, two interceptors of one
-  notifier gave two signals, and after an inner `RequiresNew` scope the notifier's connection joined the outer scope, whose
-  commit failed with 55000 (run). 634 tests of the notifier, writer, interceptor and WAL classes passed for each layout (run).
-  Known limit: in a scope without async flow, an interceptor registered after the outbox one that really yields lets EF open
-  the connection on another thread, outside the scope. The rows are then stored at the save even when the scope rolls back,
-  and no signal comes, so the event waits for the poll (probe).
+  transactions). The transaction is read when a save that can store an event begins, on the caller's thread, so a blocking
+  wait on `SaveChangesAsync` in a scope without async flow also signals only after the end, and `outbox.commit_duration`
+  records no value for it. After `scope.Complete()` the read finds no transaction (`Transaction.Current` throws there, and
+  only that is caught), so an empty save works, and a save with an event fails on EF's own connection inside EF's save,
+  whose failure path keeps the rows of a save around it (run). The tests fail on the trial, one for each detail: a lost
+  answer gave no signal, two interceptors of one notifier gave two signals, and after an inner `RequiresNew` scope the
+  notifier's connection joined the outer scope, whose commit failed with 55000 (run). 634 tests of the notifier, writer,
+  interceptor and WAL classes passed for each layout (run).
+  Known limit: in a scope without async flow, an interceptor registered after the outbox one that waits asynchronously lets
+  EF open the connection on another thread, outside the scope. The rows are then stored at the save even when the scope
+  rolls back, and the signal comes late after a commit and not at all after a rollback, so the poll finds them. The guide
+  advises `TransactionScopeAsyncFlowOption.Enabled` (probe).
 - **Foreign key indexes:** a context that derives from `OutboxDbContext`, or calls `AddOutboxConventions()`, gets no automatic
   index on any foreign key, also not on the application's own tables. The next migration of an existing application then contains
   `DropIndex` (run). This was decided on 2026-11-09. For a one-to-one relation the lost index is the unique one, so the database
@@ -648,7 +651,8 @@ whose texts only are corrected (they return in step 3, W3), the limits of the Ra
   `storage-layouts.md` said that a new column reaches every partition. It does not reach a detached one
   ([guide, step 3](2026-12-28-steps-3-to-8-guide.md#2-step-3-wire-contract)), and such a table cannot be attached again
   (42804). Before the repair every cleanup then failed. Now, while that partition holds rows that retention keeps, such as
-  pending ones, the cleanup skips it with a warning, and its pending rows are not sent until the column is added to it;
+  pending ones, the cleanup skips it with a warning that names the table lacking the column, also the records twin on Split,
+  and quotes PostgreSQL's message; its pending rows are not sent until the column is added to it;
   without such rows it is dropped. On PostgreSQL 18 a partition whose detach is not finished then cannot be
   finalized either, and no other partition of the table can be detached, so none is dropped until then; the row and inbox
   purge still run (run on 17 and 18). The text is corrected. The partition and schema tests also run on PostgreSQL 18 in CI.
