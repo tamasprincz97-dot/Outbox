@@ -294,5 +294,16 @@ public static class OutboxInstrumentation
             description: "Time from the message id to the start of its inbox handler.",
             tags: null,
             advice: AgeAdvice);
+
+    /// <summary>
+    /// New inbox messages whose age is not known, one per message just before its handler starts, also in a group: no sent
+    /// time was given, the sent time or the time in the id is more than a minute ahead, or the id carries no time. These
+    /// messages record nothing in <see cref="InboxMessageAgeAtHandler"/>. Instrument name: <c>inbox.message_age_unknown</c>.
+    /// </summary>
+    public static readonly Counter<long> InboxMessageAgeUnknown =
+        Meter.CreateCounter<long>(
+            "inbox.message_age_unknown",
+            unit: MessagesUnit,
+            description: "New inbox messages without a known time, so without a value in inbox.message_age_at_handler.");
 }
 

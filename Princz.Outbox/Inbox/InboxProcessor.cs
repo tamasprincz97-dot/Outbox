@@ -84,6 +84,41 @@ public static class InboxProcessor
     public static ValueTask ProcessAsync<TState>(IInboxRepository repository, Guid messageId, int consumerId,
         Func<TState, IInboxProcessingSession, CancellationToken, ValueTask> handler, TState state, ILogger logger,
         CancellationToken ct = default)
+        => Start(repository, messageId, ageFromId: true, sentTime: null, consumerId, handler, state, logger, ct);
+
+    /// <summary>
+    /// Processes one delivery whose id was not made by this library, such as MassTransit's message id, exactly as the
+    /// overload without <paramref name="sentTime"/> does. Only the age differs:
+    /// <see cref="OutboxInstrumentation.InboxMessageAgeAtHandler"/> records the time from <paramref name="sentTime"/>, never
+    /// from the id, and a message without a known sent time counts in <see cref="OutboxInstrumentation.InboxMessageAgeUnknown"/>.
+    /// </summary>
+    /// <remarks>
+    /// Acknowledgement, the claim, retries, cancellation, the session's rules and the exceptions are those of the other
+    /// overload. Use it when the id may be random or made by another library: an id of <c>OutboxMessageIds.New()</c> carries
+    /// its time already, and the other overload reads it.
+    /// </remarks>
+    /// <typeparam name="TState">What the handler needs besides the session, such as the message.</typeparam>
+    /// <param name="repository">The inbox repository of the delivery's scope.</param>
+    /// <param name="messageId">The dedup key's message half: any id that stays the same for every delivery of the message. Never <see cref="Guid.Empty"/>.</param>
+    /// <param name="sentTime">
+    /// When the producer sent the message, from the transport, or <see langword="null"/> when it is not known. A time more than
+    /// a minute ahead of this host's clock counts as not known; up to a minute ahead records 0.
+    /// </param>
+    /// <param name="consumerId">The consumer half of the dedup key, the same for every delivery to this consumer.</param>
+    /// <param name="handler">The business work; runs only in an attempt that claimed the marker. Pass a static lambda.</param>
+    /// <param name="state">Passed to <paramref name="handler"/> unchanged, so the handler needs no closure.</param>
+    /// <param name="logger">Receives the message-id scope and the duplicate entry, under its own category.</param>
+    /// <param name="ct">Cancels the claim and the handler. Once the handler has returned, the commit runs to completion.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="repository"/>, <paramref name="handler"/> or <paramref name="logger"/> is null.</exception>
+    /// <exception cref="ArgumentException"><paramref name="messageId"/> is <see cref="Guid.Empty"/>.</exception>
+    public static ValueTask ProcessAsync<TState>(IInboxRepository repository, Guid messageId, DateTimeOffset? sentTime, int consumerId,
+        Func<TState, IInboxProcessingSession, CancellationToken, ValueTask> handler, TState state, ILogger logger,
+        CancellationToken ct = default)
+        => Start(repository, messageId, ageFromId: false, sentTime, consumerId, handler, state, logger, ct);
+
+    private static ValueTask Start<TState>(IInboxRepository repository, Guid messageId, bool ageFromId, DateTimeOffset? sentTime,
+        int consumerId, Func<TState, IInboxProcessingSession, CancellationToken, ValueTask> handler, TState state, ILogger logger,
+        CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(repository);
         ArgumentNullException.ThrowIfNull(handler);
@@ -97,7 +132,7 @@ public static class InboxProcessor
 
         // Not async, so a delivery runs one state machine, the attempt's, as InboxConsumer<T> did before.
         return repository.ExecuteProcessingAsync(static (attempt, token) => AttemptAsync(attempt, token),
-            new Attempt<TState>(repository, messageId, consumerId, handler, state, logger), ct);
+            new Attempt<TState>(repository, messageId, ageFromId, sentTime, consumerId, handler, state, logger), ct);
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
@@ -115,8 +150,11 @@ public static class InboxProcessor
             }
 
             OutboxInstrumentation.InboxMessagesProcessed.Add(1);
-            if (OutboxInstrumentation.InboxMessageAgeAtHandler.Enabled)
-                RecordAgeAtHandler(NowUnixMilliseconds(), attempt.MessageId);
+            if (AgeEnabled)
+            {
+                if (attempt.AgeFromId) RecordAgeAtHandler(NowUnixMilliseconds(), attempt.MessageId);
+                else RecordSentAgeAtHandler(NowUnixMilliseconds(), attempt.SentTime);
+            }
             var histogram = OutboxInstrumentation.InboxHandlerDuration;
             var handlerStarted = histogram.Enabled ? Stopwatch.GetTimestamp() : 0;
             try
@@ -169,6 +207,48 @@ public static class InboxProcessor
     public static ValueTask ProcessBatchAsync<TState>(IInboxRepository repository, Guid[] messageIds, int consumerId,
         Func<TState, IInboxBatchProcessingSession, CancellationToken, ValueTask> handler, TState state,
         CancellationToken ct = default)
+        => StartBatch(repository, messageIds, sentTimes: null, consumerId, handler, state, ct);
+
+    /// <summary>
+    /// Processes a group of deliveries whose ids were not made by this library, exactly as the overload without
+    /// <paramref name="sentTimes"/> does. Only the ages differ: each new delivery records its age from its own sent time,
+    /// never from its id, and one without a known sent time counts in
+    /// <see cref="OutboxInstrumentation.InboxMessageAgeUnknown"/>.
+    /// </summary>
+    /// <remarks>
+    /// The handler, atomicity, retries, cancellation and session ownership are those of the other overload. A repeated id
+    /// records the sent time of its first position.
+    /// </remarks>
+    /// <typeparam name="TState">What the handler needs besides the session, such as the deliveries.</typeparam>
+    /// <param name="repository">The inbox repository of the deliveries' scope.</param>
+    /// <param name="messageIds">The dedup keys of the deliveries. None is <see cref="Guid.Empty"/>. Not kept after the call.</param>
+    /// <param name="sentTimes">
+    /// The sent time of the delivery at the same position, or <see langword="null"/> when it is not known; as long as
+    /// <paramref name="messageIds"/>. Not kept after the call.
+    /// </param>
+    /// <param name="consumerId">The consumer half of the dedup key, the same for every delivery to this consumer.</param>
+    /// <param name="handler">The business work for the new deliveries. Pass a static lambda.</param>
+    /// <param name="state">Passed to <paramref name="handler"/> unchanged.</param>
+    /// <param name="ct">Cancels the claim and the handler. Once the handler has returned, the commit runs to completion.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="repository"/>, <paramref name="messageIds"/>, <paramref name="sentTimes"/> or <paramref name="handler"/> is null.</exception>
+    /// <exception cref="ArgumentException">An id is <see cref="Guid.Empty"/>, or <paramref name="sentTimes"/> has another length.</exception>
+    public static ValueTask ProcessBatchAsync<TState>(IInboxRepository repository, Guid[] messageIds, DateTimeOffset?[] sentTimes,
+        int consumerId, Func<TState, IInboxBatchProcessingSession, CancellationToken, ValueTask> handler, TState state,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(sentTimes);
+        if (messageIds is not null && sentTimes.Length != messageIds.Length)
+        {
+            ThrowHelper.ThrowArgumentException(nameof(sentTimes),
+                $"There are {sentTimes.Length} sent times for {messageIds.Length} message ids. Give one for each id, null when it is not known.");
+        }
+
+        return StartBatch(repository, messageIds!, sentTimes, consumerId, handler, state, ct);
+    }
+
+    private static ValueTask StartBatch<TState>(IInboxRepository repository, Guid[] messageIds, DateTimeOffset?[]? sentTimes,
+        int consumerId, Func<TState, IInboxBatchProcessingSession, CancellationToken, ValueTask> handler, TState state,
+        CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(repository);
         ArgumentNullException.ThrowIfNull(messageIds);
@@ -182,7 +262,7 @@ public static class InboxProcessor
         return messageIds.Length == 0
             ? ValueTask.CompletedTask
             : repository.ExecuteProcessingAsync(static (attempt, token) => AttemptBatchAsync(attempt, token),
-                new BatchAttempt<TState>(repository, messageIds, consumerId, handler, state), ct);
+                new BatchAttempt<TState>(repository, messageIds, sentTimes, consumerId, handler, state), ct);
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
@@ -197,8 +277,11 @@ public static class InboxProcessor
 
         var newIds = session.NewMessageIds;
         OutboxInstrumentation.InboxMessagesProcessed.Add(newIds.Count);
-        if (OutboxInstrumentation.InboxMessageAgeAtHandler.Enabled)
-            RecordAgesAtHandler(attempt.MessageIds, newIds);
+        if (AgeEnabled)
+        {
+            if (attempt.SentTimes is null) RecordAgesAtHandler(attempt.MessageIds, newIds);
+            else RecordSentAgesAtHandler(attempt.MessageIds, attempt.SentTimes, newIds);
+        }
         var histogram = OutboxInstrumentation.InboxHandlerDuration;
         var handlerStarted = histogram.Enabled ? Stopwatch.GetTimestamp() : 0;
         try
@@ -244,18 +327,51 @@ public static class InboxProcessor
             RecordAgeAtHandler(now, id);
     }
 
-    private static void RecordAgeAtHandler(long now, Guid id)
+    private static bool AgeEnabled =>
+        OutboxInstrumentation.InboxMessageAgeAtHandler.Enabled || OutboxInstrumentation.InboxMessageAgeUnknown.Enabled;
+
+    // Ids that other systems made may carry no time.
+    private static void RecordAgeAtHandler(long now, Guid id) => RecordAge(now, OutboxMessageIds.GetUnixMilliseconds(id));
+
+    // The id is never read here: an outside id can pass the time check with a false time.
+    private static void RecordSentAgeAtHandler(long now, DateTimeOffset? sentTime) =>
+        RecordAge(now, sentTime is { } sent ? sent.ToUnixTimeMilliseconds() : long.MinValue);
+
+    private static void RecordSentAgesAtHandler(Guid[] ids, DateTimeOffset?[] sentTimes, IReadOnlySet<Guid> newIds)
     {
-        var ms = OutboxMessageIds.GetUnixMilliseconds(id);
-        // Ids that other systems made may carry no time. Up to a minute ahead is clock skew: 0, as histograms expect no
-        // negative values.
-        if (ms >= MinIdUnixMilliseconds && ms <= now + MaxIdLeadMilliseconds)
-            OutboxInstrumentation.InboxMessageAgeAtHandler.Record(Math.Max(0, now - ms) / (double)TimeSpan.MillisecondsPerSecond);
+        var now = NowUnixMilliseconds();
+        // As many new ids as deliveries means every position is new and none repeats.
+        if (newIds.Count == ids.Length)
+        {
+            foreach (var sentTime in sentTimes)
+                RecordSentAgeAtHandler(now, sentTime);
+            return;
+        }
+
+        // The first position of each new id. Allocates on this path only, as the batch consumer does for the same group.
+        var remaining = new HashSet<Guid>(newIds);
+        for (var i = 0; i < ids.Length; i++)
+        {
+            if (remaining.Remove(ids[i]))
+                RecordSentAgeAtHandler(now, sentTimes[i]);
+        }
     }
 
-    private readonly record struct BatchAttempt<TState>(IInboxRepository Repository, Guid[] MessageIds, int ConsumerId,
+    private static void RecordAge(long now, long ms)
+    {
+        // Up to a minute ahead is clock skew: 0, as histograms expect no negative values. Outside the window the time is
+        // not known, and the message is counted instead.
+        if (ms >= MinIdUnixMilliseconds && ms <= now + MaxIdLeadMilliseconds)
+            OutboxInstrumentation.InboxMessageAgeAtHandler.Record(Math.Max(0, now - ms) / (double)TimeSpan.MillisecondsPerSecond);
+        else
+            OutboxInstrumentation.InboxMessageAgeUnknown.Add(1);
+    }
+
+    private readonly record struct BatchAttempt<TState>(IInboxRepository Repository, Guid[] MessageIds, DateTimeOffset?[]? SentTimes,
+        int ConsumerId,
         Func<TState, IInboxBatchProcessingSession, CancellationToken, ValueTask> Handler, TState State);
 
-    private readonly record struct Attempt<TState>(IInboxRepository Repository, Guid MessageId, int ConsumerId,
+    private readonly record struct Attempt<TState>(IInboxRepository Repository, Guid MessageId, bool AgeFromId,
+        DateTimeOffset? SentTime, int ConsumerId,
         Func<TState, IInboxProcessingSession, CancellationToken, ValueTask> Handler, TState State, ILogger Logger);
 }
