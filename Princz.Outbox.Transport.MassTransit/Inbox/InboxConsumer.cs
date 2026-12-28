@@ -5,10 +5,20 @@ namespace Princz.Outbox.Transport.MassTransit;
 
 /// <summary>
 /// A MassTransit consumer that deduplicates through the repository's database transaction alone: a wrapper over
-/// <see cref="InboxProcessor.ProcessAsync{TState}"/>, keyed on the message's <see cref="IOutboxEvent.OutboxMessageId"/> and
-/// <see cref="ConsumerId"/>. A consumer on another transport calls the processor directly.
+/// <c>InboxProcessor.ProcessAsync</c>, keyed on the message's id and <see cref="ConsumerId"/>. A consumer on another
+/// transport calls the processor directly.
 /// </summary>
-public abstract class InboxConsumer<T>(IInboxRepository inboxRepository, ILogger<InboxConsumer<T>> logger) : IConsumer<T> where T : class, IOutboxEvent
+/// <remarks>
+/// <para>
+/// The key's message half: for a message with <see cref="IOutboxEvent"/>, its <see cref="IOutboxEvent.OutboxMessageId"/>, as
+/// before. For any other message, MassTransit's original message id: the header <c>MT-OriginalMessageId</c>, else the message
+/// id. A scheduled redelivery gets a new message id and carries the first one in that header, and a delayed redelivery and a
+/// message moved back from the error queue keep their id, so each of them is a duplicate once the first delivery committed. A
+/// message with neither fails with <see cref="ArgumentException"/> before any database work, and is never skipped. The age
+/// metric of an ordinary message comes from its sent time, never from its id.
+/// </para>
+/// </remarks>
+public abstract class InboxConsumer<T>(IInboxRepository inboxRepository, ILogger<InboxConsumer<T>> logger) : IConsumer<T> where T : class
 {
     // Checked here, so a consumer built without them fails when it is built, not on its first message.
     private readonly IInboxRepository _inboxRepository = inboxRepository ?? throw new ArgumentNullException(nameof(inboxRepository));
@@ -21,17 +31,27 @@ public abstract class InboxConsumer<T>(IInboxRepository inboxRepository, ILogger
     private static FirstConsumer? _first;
 
     /// <summary>
-    /// Runs <see cref="InboxProcessor.ProcessAsync{TState}"/> for the delivery with this consumer's logger. The task completes
-    /// for a duplicate too, so MassTransit acknowledges it; an unset <see cref="IOutboxEvent.OutboxMessageId"/> fails it with
-    /// <see cref="ArgumentException"/> before any database work.
+    /// Runs <c>InboxProcessor.ProcessAsync</c> for the delivery with this consumer's logger. The task completes for a duplicate
+    /// too, so MassTransit acknowledges it; an unset <see cref="IOutboxEvent.OutboxMessageId"/> or a missing message id fails it
+    /// with <see cref="ArgumentException"/> before any database work.
     /// </summary>
     public async Task Consume(ConsumeContext<T> context)
     {
         var message = context.Message;
-        await InboxProcessor.ProcessAsync(_inboxRepository, message.OutboxMessageId, _consumerId ??= ConsumerId,
-            static (state, session, ct) => new ValueTask(state.Consumer.ConsumeMessage(state.Message, session, ct)),
-            (Consumer: this, Message: message), _logger, context.CancellationToken);
+        if (InboxMessage<T>.IsOutboxEvent)
+        {
+            await InboxProcessor.ProcessAsync(_inboxRepository, ((IOutboxEvent)message).OutboxMessageId, _consumerId ??= ConsumerId,
+                Handler, (Consumer: this, Message: message), _logger, context.CancellationToken);
+        }
+        else
+        {
+            await InboxProcessor.ProcessAsync(_inboxRepository, InboxMessage.Key(context), InboxMessage.SentTime(context),
+                _consumerId ??= ConsumerId, Handler, (Consumer: this, Message: message), _logger, context.CancellationToken);
+        }
     }
+
+    private static readonly Func<(InboxConsumer<T> Consumer, T Message), IInboxProcessingSession, CancellationToken, ValueTask> Handler =
+        static (state, session, ct) => new ValueTask(state.Consumer.ConsumeMessage(state.Message, session, ct));
 
     /// <summary>
     /// Handles a delivery while its dedup marker is uncommitted. Use the session's context
