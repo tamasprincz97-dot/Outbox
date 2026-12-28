@@ -279,13 +279,24 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
     /// <summary>
     /// The System.Transactions transaction the context saves in. Read from EF's connection, not from Transaction.Current: a
     /// connection with <c>Enlist=false</c> does not join the ambient one. Without the extension method, which throws for a
-    /// provider without enlistment.
+    /// provider without enlistment. Null after scope.Complete() while the scope is still open, where Transaction.Current
+    /// throws: EF's own connection then throws inside EF's save, whose failure path keeps or blocks the rows as for any failure.
     /// </summary>
-    private static System.Transactions.Transaction? AmbientOrEnlisted(DbContext context) =>
-        context.GetService<Microsoft.EntityFrameworkCore.Storage.IDbContextTransactionManager>()
-            is Microsoft.EntityFrameworkCore.Storage.ITransactionEnlistmentManager manager
-            ? manager.EnlistedTransaction ?? manager.CurrentAmbientTransaction
-            : null;
+    private static System.Transactions.Transaction? AmbientOrEnlisted(DbContext context)
+    {
+        if (context.GetService<Microsoft.EntityFrameworkCore.Storage.IDbContextTransactionManager>()
+            is not Microsoft.EntityFrameworkCore.Storage.ITransactionEnlistmentManager manager)
+            return null;
+        if (manager.EnlistedTransaction is { } enlisted) return enlisted;
+        try
+        {
+            return manager.CurrentAmbientTransaction;
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
+        }
+    }
 
     private void SignalIfSavedIn(TransactionEndEventData eventData)
     {
@@ -405,9 +416,9 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
                 state.RowsStillAdded = false;
                 if (!state.RepeatsSavedRow) state.SavedIn = null;
             }
-            // Read only by a save that can store an event: Transaction.Current throws after scope.Complete() while the scope
-            // is still open, and an empty save there must not fail. A save with an event there throws, as EF's connection
-            // would; its events stay pending. The attempt above has ended, so no open attempt needs the old value.
+            // Read only by a save that can store an event or repeats a saved row. After scope.Complete() it reads null (see
+            // AmbientOrEnlisted), so a save with an event there fails on EF's own connection inside EF's save, and an empty
+            // save works.
             var events = state.Pending.Count != 0 || ambientHead is not null;
             state.Outer = events || state.RepeatsSavedRow ? AmbientOrEnlisted(dbContext) : null;
             if (!events)

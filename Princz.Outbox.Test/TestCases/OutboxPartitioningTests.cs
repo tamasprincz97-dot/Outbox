@@ -1107,8 +1107,9 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
     /// <summary>
     /// A late cancel closes the connection also in the ensure step and in the detach of a records partition (Split). The
     /// cleanup opens it again before the next step: the headroom check runs, the partitions are dropped, and the inbox purge
-    /// runs. The server answers 3 s late: after Npgsql gave up (2 s), and early enough that its locks are gone within the
-    /// 2 s lock_timeout of the next step.
+    /// runs. The server answers 2.5 s late: after Npgsql gave up (2 s after the cancel), and early enough that the old
+    /// backend's locks are gone within the 1 s command timeout (DetachTimeout) of the next DETACH ... CONCURRENTLY, which starts
+    /// right after the reopen. Each side keeps about half a second.
     /// </summary>
     [Theory]
     [InlineData(OutboxStorageLayout.SingleTable, "ensure")]
@@ -1125,7 +1126,7 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
             CREATE FUNCTION public.slow_ddl() RETURNS event_trigger LANGUAGE plpgsql AS $fn$
             BEGIN
                 IF current_query() LIKE '{query}' THEN
-                    BEGIN PERFORM pg_sleep(30); EXCEPTION WHEN query_canceled THEN PERFORM pg_sleep(3); RAISE; END;
+                    BEGIN PERFORM pg_sleep(30); EXCEPTION WHEN query_canceled THEN PERFORM pg_sleep(2.5); RAISE; END;
                 END IF;
             END
             $fn$;
@@ -1193,6 +1194,42 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
         var now = await PartsAsync(db, db.Guard);
         Assert.Contains(now, x => x.Lo == parts[0].Lo && !x.Attached);
         Assert.DoesNotContain(now, x => x.Lo == parts[1].Lo);
+    }
+
+    /// <summary>
+    /// On Split the column can be missing in the records twin only. The warning names that table and PostgreSQL's message, and
+    /// once the column is added there the next cleanup attaches both twins again.
+    /// </summary>
+    [Fact]
+    public async Task Standalone_OnSplitWithoutAColumnOfTheRecordsParent_TheWarningNamesTheRecordsTable()
+    {
+        var db = await CreateDatabaseAsync(OutboxStorageLayout.Split, partitioned: true, Hour, ahead: 4);
+        var t0 = DateTime.UtcNow;
+        var parts = await PartsAsync(db, db.Guard);
+        var suffix = $"{parts[0].LoTime:yyyyMMddHHmmss}";
+        var records = db.Sql.Tables[0];
+        await InsertAsync(db, OutboxMessageIds.New(parts[0].LoTime.AddMinutes(1))); // pending: the guard re-attaches its table
+        foreach (var table in db.Sql.Tables)
+            await ExecuteAsync(db.Source, $"ALTER TABLE outbox.{table} DETACH PARTITION outbox.{table}_p{suffix}");
+        await ExecuteAsync(db.Source, $"ALTER TABLE outbox.{records} ADD COLUMN added_later integer");
+        await InboxMarkerAsync(db, t0.AddDays(-60));
+        var logger = new ListLogger();
+        using var store = Store(db, new ManualClock(t0.AddHours(8)), new OutboxPartitioning { Interval = Hour, Ahead = 4 }, logger);
+
+        await store.PurgeAsync(parts[1].HiTime, t0.AddDays(-30), t0.AddDays(-30), 1000);
+
+        var warning = Assert.Single(logger.Entries, x => x.Level == LogLevel.Warning);
+        Assert.Contains($"partition {records}_p{suffix} lacks a column", warning.Message, StringComparison.Ordinal);
+        Assert.Contains("added_later", warning.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain($"{db.Guard}_p{suffix}", warning.Message, StringComparison.Ordinal);
+
+        await ExecuteAsync(db.Source, $"ALTER TABLE outbox.{records}_p{suffix} ADD COLUMN added_later integer");
+        logger.Entries.Clear();
+        await store.PurgeAsync(parts[1].HiTime, t0.AddDays(-30), t0.AddDays(-30), 1000);
+
+        Assert.DoesNotContain(logger.Entries, x => x.Level >= LogLevel.Warning);
+        Assert.Contains(await PartsAsync(db, db.Guard), x => x.Lo == parts[0].Lo && x.Attached);
+        Assert.Contains(await PartsAsync(db, records), x => x.Lo == parts[0].Lo && x.Attached);
     }
 
     /// <summary>

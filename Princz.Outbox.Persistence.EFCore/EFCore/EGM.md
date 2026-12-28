@@ -233,10 +233,14 @@ changes now. [OutboxSaveChangesInterceptor.cs:AddPendingMessages] [OutboxSaveCha
   can store an event or repeats a saved row, on the caller's thread, and kept on the context's state (`Outer`) until the
   save ends: a blocking wait on `SaveChangesAsync` in a `TransactionScope` without async flow ends the save on another
   thread, where no transaction is current. A new save reads it again, and a new lease clears it. Any other save does not
-  read it: `Transaction.Current` throws after `scope.Complete()` while the scope is still open, so an empty save there
-  returns 0. A save with an event there throws `InvalidOperationException` before anything is written, as EF's own
-  connection would, and its events stay pending for the context's next save.
-  [Princz.Outbox.Test/TestCases/EFCoreRetryTests.cs:Interceptor_SaveAfterTheScopeIsComplete_ThrowsOnlyWithAnEvent]
+  read it. After `scope.Complete()`, while the scope is still open, `Transaction.Current` throws; the read catches only
+  that exception and finds no transaction, so an empty save there returns 0. A save with an event there throws
+  `InvalidOperationException` from EF's own connection when it enlists, inside EF's save, so EF's failure path ends the
+  attempt as for any failure: the events stay pending for the context's next save, and a nested save there whose error is
+  swallowed leaves the rows of the save around it, which stores its row and its event. A connection with `Enlist=false`
+  joins no scope, so a save there stores its rows and signals at once.
+  [Princz.Outbox.Test/TestCases/EFCoreRetryTests.cs:Interceptor_SaveAfterTheScopeIsComplete_ThrowsOnlyWithAnEnlistedEvent]
+  [Princz.Outbox.Test/TestCases/EFCoreRetryTests.cs:Interceptor_NestedSaveInACompletedScope_LeavesTheOuterSaveWhole]
   [OutboxSaveChangesInterceptor.cs:CompletedSignal] [OutboxSaveChangesInterceptor.cs:AmbientOrEnlisted]
   [OutboxSaveChangesInterceptor.cs:Outer]
   [Princz.Outbox.Test/TestCases/EFCoreRetryTests.cs:Interceptor_InASystemTransaction_SignalsOnceAfterItsCommit]
@@ -245,9 +249,10 @@ changes now. [OutboxSaveChangesInterceptor.cs:AddPendingMessages] [OutboxSaveCha
   [Princz.Outbox.Test/TestCases/EFCoreInDoubtSignalTests.cs:Interceptor_InATransactionThatEndsInDoubt_Signals]
   [Princz.Outbox.Test/TestCases/EFCoreRetryTests.cs:Interceptor_BlockingAsyncSaveInADefaultScope_SignalsOnlyAfterItsEnd]
 - Known limit of a `TransactionScope` without async flow: an interceptor registered after the outbox interceptor that
-  gives up its thread in `SavingChangesAsync` makes EF open the connection on another thread, where it joins no
-  transaction. Its rows are then stored at the save, but the signal waits for the end of the scope, and none comes after
-  a rollback, so the messages wait for the poll. [OutboxSaveChangesInterceptor.cs:Outer]
+  waits asynchronously in `SavingChangesAsync` makes EF open the connection on another thread, where no transaction is
+  current, so the rows do not join the scope and are stored at the save. The signal still waits for the scope: it comes
+  late after a commit and not at all after a rollback, and the poll finds the rows. Use
+  `TransactionScopeAsyncFlowOption.Enabled`. [OutboxSaveChangesInterceptor.cs:Outer]
 - A save that repeats a rolled-back one without a new message has no attempt. It is recognised when a save
   begins outside the transaction that holds the saved messages, that transaction ended without a commit that EF saw, and the
   context tracks an outbox row that is `Added`. The save then signals like a first save. Only such a save walks the tracked

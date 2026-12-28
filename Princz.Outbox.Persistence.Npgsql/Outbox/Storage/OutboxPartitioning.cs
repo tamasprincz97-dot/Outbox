@@ -1,6 +1,7 @@
 using System.Data;
 using System.Globalization;
 using System.Text;
+using System.Text.RegularExpressions;
 using CommunityToolkit.Diagnostics;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -591,7 +592,7 @@ public sealed record OutboxPartitioning
         }
         catch (Exception e) when (Tolerated(e, ct) is { } reason)
         {
-            LogSkipped(logger, "guard", partition, reason, p.DetachTimeout);
+            LogSkipped(logger, "guard", partition, e, reason, p.DetachTimeout);
             return false;
         }
     }
@@ -616,7 +617,7 @@ public sealed record OutboxPartitioning
         catch (Exception e) when (Tolerated(e, ct) is { } reason)
         {
             var partition = $"{table}_p{suffix}";
-            LogSkipped(logger, "detach", partition, reason, limit: null);
+            LogSkipped(logger, "detach", partition, e, reason, limit: null);
             return false;
         }
     }
@@ -642,7 +643,8 @@ public sealed record OutboxPartitioning
                 },
             };
             result = (string?)await command.ExecuteScalarAsync(ct);
-        }, "finish", $"{GuardTable(sql)}_p{suffix}", logger, ct, p.DetachTimeout);
+        }, "finish", other is null ? $"{GuardTable(sql)}_p{suffix}" : $"{GuardTable(sql)}_p{suffix} or {other}_p{suffix}", logger, ct,
+            p.DetachTimeout);
         return result;
     }
 
@@ -689,21 +691,28 @@ public sealed record OutboxPartitioning
         }
         catch (Exception e) when (Tolerated(e, ct) is { } reason)
         {
-            LogSkipped(logger, step, target, reason, limit);
+            LogSkipped(logger, step, target, e, reason, limit);
             return false;
         }
     }
 
     // Most skips resolve themselves in a later cleanup and stay at Debug. A table that cannot be attached again does not, and a
     // scan past its limit repeats while the partition is that large.
-    private static void LogSkipped(ILogger logger, string step, string partition, string reason, TimeSpan? limit)
+    // A 42804 from an ATTACH names the table through the statement in its context; the finish step attaches either twin.
+    private static void LogSkipped(ILogger logger, string step, string partition, Exception e, string reason, TimeSpan? limit)
     {
-        if (reason == "42804") OutboxLogger.LogPartitionColumnMissing(logger, partition, step);
+        if (reason == "42804" && e is PostgresException pg)
+        {
+            var attached = pg.Where is { } where ? Regex.Match(where, AttachedPartition) : null;
+            OutboxLogger.LogPartitionColumnMissing(logger, attached is { Success: true } ? attached.Groups[1].Value : partition, step,
+                pg.MessageText);
+        }
         else if (reason == ClientTimeout && limit is { } l) OutboxLogger.LogPartitionScanTimedOut(logger, step, partition, l);
         else OutboxLogger.LogPartitionStepSkipped(logger, step, partition, reason);
     }
 
     private const string ClientTimeout = "client timeout";
+    private const string AttachedPartition = @"ATTACH PARTITION outbox\.(\w+)";
 
     /// <summary>
     /// The SqlStates (and the client timeout) a maintenance step skips on: 55P03 lock_not_available, 55000 already pending or

@@ -427,19 +427,24 @@ public sealed class EFCoreRetryTests(TestDbInDockerFixture fixture) : IClassFixt
         Assert.Equal([1L], notifier.StoredAtSignal);
     }
 
-    // Transaction.Current throws after scope.Complete() while the scope is still open. A save with nothing to store, such as
-    // the last save of a unit of work, must not read it. A save that does store an event there throws, as EF's own connection
-    // would: the scope cannot take more work, and the event stays pending for the context's next save.
+    // Transaction.Current throws after scope.Complete() while the scope is still open, and the interceptor reads no transaction
+    // there. A save with nothing to store, such as the last save of a unit of work, works. A save that does store an event
+    // there throws when its connection enlists, from EF's own connection: the scope cannot take more work, and the event stays
+    // pending for the context's next save. A connection with Enlist=false does not join the scope, so that save works.
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task Interceptor_SaveAfterTheScopeIsComplete_ThrowsOnlyWithAnEvent(bool withNotifier)
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    public async Task Interceptor_SaveAfterTheScopeIsComplete_ThrowsOnlyWithAnEnlistedEvent(bool withNotifier, bool enlist)
     {
         var messageId = OutboxMessageIds.New();
-        var notifier = new StoredNotifier(fixture.TestDbInDocker.TestDbContextFactory.ConnectionString, messageId);
+        var connectionString = new NpgsqlConnectionStringBuilder(fixture.TestDbInDocker.TestDbContextFactory.ConnectionString)
+            { Enlist = enlist }.ConnectionString;
+        // The test notifier opens a connection; with Enlist=false it can do that in the completed scope too.
+        var notifier = new StoredNotifier(connectionString, messageId);
         await using var db = fixture.TestDbInDocker.TestDbContextFactory.CreateDbContext(o => o
-            .UseNpgsql(fixture.TestDbInDocker.TestDbContextFactory.ConnectionString)
-            .AddInterceptors(Interceptor(withNotifier ? notifier : null)));
+            .UseNpgsql(connectionString).AddInterceptors(Interceptor(withNotifier ? notifier : null)));
         var late = OutboxMessageIds.New();
         using (var scope = new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled))
         {
@@ -450,14 +455,75 @@ public sealed class EFCoreRetryTests(TestDbInDockerFixture fixture) : IClassFixt
             Assert.Equal(0, await db.SaveChangesAsync());
 
             OutboxSaveChangesInterceptor.AddPendingMessage(db, Event(late));
-            await Assert.ThrowsAsync<InvalidOperationException>(() => db.SaveChangesAsync());
+            if (enlist)
+                Assert.Contains("TransactionScope", (await Assert.ThrowsAsync<InvalidOperationException>(() => db.SaveChangesAsync())).Message,
+                    StringComparison.Ordinal);
+            else
+                await db.SaveChangesAsync();
         }
-        Assert.Equal(withNotifier ? [1L] : [], notifier.StoredAtSignal);
+        // Without enlistment both saves signal at once; the notifier counts the first event only.
+        Assert.Equal(withNotifier ? enlist ? [1L] : [1L, 1L] : [], notifier.StoredAtSignal);
 
         await db.SaveChangesAsync();
 
         await using var check = fixture.TestDbInDocker.TestDbContextFactory.CreateDbContext();
         Assert.Equal(2, await check.OutboxMessages.CountAsync(x => x.Id == messageId || x.Id == late));
+    }
+
+    // An interceptor after the outbox one saves the same context inside a completed scope and swallows the error. The nested
+    // save reads no transaction there, so it fails on EF's own connection inside EF's failure path, which keeps the rows of the
+    // outer save: that save still stores its row and its event.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Interceptor_NestedSaveInACompletedScope_LeavesTheOuterSaveWhole(bool withNotifier)
+    {
+        var messageId = OutboxMessageIds.New();
+        var notifier = new StoredNotifier(fixture.TestDbInDocker.TestDbContextFactory.ConnectionString, messageId);
+        var nested = new NestedSaveInACompletedScope();
+        await using var db = fixture.TestDbInDocker.TestDbContextFactory.CreateDbContext(o => o
+            .UseNpgsql(fixture.TestDbInDocker.TestDbContextFactory.ConnectionString)
+            .AddInterceptors(Interceptor(withNotifier ? notifier : null), nested));
+        var name = $"outer-{Guid.NewGuid()}";
+        db.Products.Add(new Product { Name = name });
+        OutboxSaveChangesInterceptor.AddPendingMessage(db, Event(messageId));
+
+        await db.SaveChangesAsync();
+
+        Assert.IsType<InvalidOperationException>(nested.Error);
+        Assert.Equal(withNotifier ? [1L] : [], notifier.StoredAtSignal);
+        await using var check = fixture.TestDbInDocker.TestDbContextFactory.CreateDbContext();
+        Assert.Equal(1, await check.OutboxMessages.CountAsync(x => x.Id == messageId));
+        Assert.Equal(1, await check.Products.CountAsync(x => x.Name == name));
+    }
+
+    // Once per outer save: completes a scope, saves the same context in it and keeps the error.
+    private sealed class NestedSaveInACompletedScope : SaveChangesInterceptor
+    {
+        private bool _inside;
+        public Exception? Error { get; private set; }
+
+        public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData eventData,
+            InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (_inside) return result;
+            _inside = true;
+            try
+            {
+                using var scope = new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled);
+                scope.Complete();
+                await eventData.Context!.SaveChangesAsync(cancellationToken);
+            }
+            catch (InvalidOperationException e)
+            {
+                Error = e;
+            }
+            finally
+            {
+                _inside = false;
+            }
+            return result;
+        }
     }
 
     // A scope without async flow is current only on its thread, and a blocking wait on SaveChangesAsync ends the save on
