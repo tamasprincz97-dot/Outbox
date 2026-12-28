@@ -117,9 +117,11 @@ ORDER BY xact_start;
 ```
 
 `backend_xid` finds an idle transaction that has written or locked a row, such as an idle claim: it has a transaction id but
-no `backend_xmin`, and it still holds back VACUUM. This list does not show an idle transaction that has only read. Such a
-transaction does not hold back VACUUM, but it can block a migration. For a statement that waits, `SELECT pg_blocking_pids(<pid>)`
-names the sessions in front of it.
+no `backend_xmin`, and it still holds back VACUUM. An idle transaction in REPEATABLE READ or SERIALIZABLE keeps the snapshot of
+its first statement, also when it has only read: it has a `backend_xmin`, this list shows it, and it holds back VACUUM. Only an
+idle READ COMMITTED transaction that has only read has neither, between its statements: this list does not show it and it does
+not hold back VACUUM (checked with two sessions on PostgreSQL 17). Any of them can still hold locks that block a migration. For
+a statement that waits, `SELECT pg_blocking_pids(<pid>)` names the sessions in front of it.
 
 `UseOutboxDispatchSettings` sets `Application Name=outbox-dispatcher` when none is set, so dispatch sessions are easy to find. Keep `idle_in_transaction_session_timeout` above `PublishBatchTimeout` (30 s) plus the 30 s save, or the server ends the transaction and its messages are published again.
 
