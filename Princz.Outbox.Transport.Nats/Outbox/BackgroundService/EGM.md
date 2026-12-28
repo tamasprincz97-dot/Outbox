@@ -45,6 +45,12 @@ Configuration:
 - The constructor throws when `connection` or `options` is null, `Subject` is blank or contains a space, tab, CR or LF,
   or `ContentType` is blank but not null. The client would refuse a subject with whitespace on every publish, which
   would charge every message. [NatsOutboxPublisher.cs:IndexOfAny]
+- The constructor throws `ArgumentException` when `ContentType`, or a type name or constant header value of a NATS wire
+  format, does not survive the connection's `NatsOpts.HeaderEncoding` (ASCII by default). The client would send '?' in
+  its place without an error, and the row would count as published. Latin-1 text passes when the encoding is Latin-1.
+  The consumers must read headers with the same encoding. A strict encoding (`EncoderFallback.ExceptionFallback`) that
+  throws `EncoderFallbackException` counts as not holding the text, in the constructor and for a serializer's content type
+  of one message alike. [NatsOutboxPublisher.cs:Holds]
 - `AckTimeout` must be positive and at most about 49 days, or the constructor throws `ArgumentOutOfRangeException`.
   [NatsOutboxPublisher.cs:MaxAckTimeout]
 - The constructor freezes the `WireFormats` registry, and throws `InvalidOperationException` when a registered type
@@ -91,8 +97,10 @@ Outcomes:
 - Missing storage, memory or resources, JetStream unavailable or disabled, and any other error with code 503 are
   `Outage`. Other PubAck errors are `Failed`. [NatsOutboxPublisher.cs:ServiceUnavailable]
 - Errors preparing headers, computing the content type or selecting a subject (including an invalid subject) return
-  `Failed` before the send, even before the first connection opens. The dispatcher charges that message and the batch
-  can continue. Cancellation requested by the caller follows the cancellation rules above. [NatsOutboxPublisher.cs:SendAsync]
+  `Failed` before the send, even before the first connection opens. A serializer's content type that the header encoding
+  cannot hold is such an error; the check runs per message and allocates nothing for ASCII text. The dispatcher charges
+  that message and the batch can continue. Cancellation requested by the caller follows the cancellation rules above.
+  [NatsOutboxPublisher.cs:SendAsync] [NatsOutboxPublisher.cs:ContentTypeOf]
 - For a send exception, the publisher checks the payload size first. Any other send failure while the connection is
   not open is `Outage`, so it does not charge the message. [NatsOutboxPublisher.cs:NatsPayloadTooLargeException]
 - On an open connection, a missing reply or blocked writer is `Unavailable`. `NatsConnectionFailedException`,

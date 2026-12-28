@@ -1,5 +1,7 @@
+using System.Data;
 using System.Globalization;
 using System.Text;
+using System.Text.RegularExpressions;
 using CommunityToolkit.Diagnostics;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -39,10 +41,20 @@ public sealed record OutboxPartitioning
     public int MaxPartitions { get; init; } = 48;
 
     /// <summary>
-    /// Client-side CommandTimeout of one DETACH ... CONCURRENTLY. Registration sets max(2 min, 2 * PublishBatchTimeout +
-    /// BatchReadTimeout).
+    /// Client-side CommandTimeout of one DETACH ... CONCURRENTLY, and of each scan of a partition before its drop. Registration
+    /// raises it to max(2 min, 2 * PublishBatchTimeout + BatchReadTimeout) when that is larger, and keeps a larger value.
+    /// Positive and at most 4,294,967 s (about 49.7 days), the longest command timeout Npgsql takes; a store and registration
+    /// refuse other values. The server's statement_timeout also ends a scan.
     /// </summary>
     public TimeSpan DetachTimeout { get; init; } = TimeSpan.FromMinutes(2);
+
+    private int DetachSeconds => (int)Math.Ceiling(DetachTimeout.TotalSeconds);
+
+    /// <summary>
+    /// The largest DetachTimeout, in whole seconds: Npgsql arms CancellationTokenSource.CancelAfter with the command timeout,
+    /// which takes at most uint.MaxValue - 1 ms (about 49.7 days).
+    /// </summary>
+    internal static readonly TimeSpan MaxDetachTimeout = TimeSpan.FromSeconds((uint.MaxValue - 1) / 1000);
 
     /// <summary>The transaction-scoped advisory lock ("OutboxPT") that serialises partition maintenance across instances.</summary>
     public const long PartitionLockKey = 0x4F7574626F785054;
@@ -129,8 +141,8 @@ public sealed record OutboxPartitioning
 
         -- True when every row of the table is one PurgeProcessed/PurgeFailed would delete now. The lane and dead-letter EXISTS use
         -- their partial indexes; the processed one has no index (REVISION 6) and reads the candidate partition's heap.
-        -- ponytail: one heap scan per expired candidate per cleanup cycle; bound it by id range
-        -- if E12 shows the cost.
+        -- ponytail: reads the whole partition, twice for each dropped one. An id range cannot replace it, because a row can be
+        -- processed long after its id. If the cost shows, use a BRIN index on processed_on_utc.
         CREATE OR REPLACE FUNCTION outbox.partition_guard(part regclass, processed_before timestamptz, failed_before timestamptz)
         RETURNS boolean LANGUAGE plpgsql STABLE AS $fn$
         DECLARE v_live boolean; v_name text;
@@ -262,12 +274,23 @@ public sealed record OutboxPartitioning
     // Partitions must outlast the cleanup that is due and the one after it.
     private const int CleanupsAhead = 2;
 
-    /// <summary>This value with <see cref="DetachTimeout"/> derived from the dispatch timeouts, as registration builds it.</summary>
-    internal OutboxPartitioning WithDetachTimeout(OutboxOptions options) => this with
+    /// <summary>
+    /// This value with <see cref="DetachTimeout"/> raised to what the dispatch timeouts need, as registration builds it; a larger
+    /// value is kept.
+    /// </summary>
+    internal OutboxPartitioning WithDetachTimeout(OutboxOptions options)
     {
-        DetachTimeout = TimeSpan.FromTicks(Math.Max(TimeSpan.FromMinutes(2).Ticks,
-            (PublishPasses * options.PublishBatchTimeout + options.BatchReadTimeout).Ticks)),
-    };
+        // Int128: a PublishBatchTimeout too large for TimeSpan arithmetic gives the largest TimeSpan, which the validator refuses.
+        var needed = (Int128)PublishPasses * options.PublishBatchTimeout.Ticks + options.BatchReadTimeout.Ticks;
+        var ticks = Int128.Max(Int128.Max(DetachTimeout.Ticks, TimeSpan.FromMinutes(2).Ticks), needed);
+        return this with { DetachTimeout = TimeSpan.FromTicks((long)Int128.Min(ticks, long.MaxValue)) };
+    }
+
+    /// <summary>Why Npgsql cannot take <paramref name="detachTimeout"/> as a command timeout; null when it can.</summary>
+    internal static string? DetachTimeoutProblem(TimeSpan detachTimeout) =>
+        detachTimeout > TimeSpan.Zero && detachTimeout <= MaxDetachTimeout ? null
+            : $"{nameof(DetachTimeout)} ({detachTimeout}) must be positive and at most {MaxDetachTimeout} ({MaxDetachTimeout.TotalSeconds:0} s), " +
+              "the longest command timeout Npgsql takes.";
 
     /// <summary>The partition validator's rules; null when they hold.</summary>
     internal static string? Validate(OutboxPartitioning p, OutboxOptions o)
@@ -295,6 +318,7 @@ public sealed record OutboxPartitioning
                    $"{nameof(MaxPartitions)} ({p.MaxPartitions}). Widen the Interval.";
         }
 
+        if (DetachTimeoutProblem(p.DetachTimeout) is { } problem) return problem;
         if (p.DetachTimeout <= o.PublishBatchTimeout + o.BatchReadTimeout)
             return $"{nameof(DetachTimeout)} must exceed {nameof(OutboxOptions.PublishBatchTimeout)} + {nameof(OutboxOptions.BatchReadTimeout)}.";
         return null;
@@ -352,6 +376,7 @@ public sealed record OutboxPartitioning
         DateTime now, DateTime processedBefore, DateTime failedBefore, ILogger logger, CancellationToken ct)
     {
         var created = await EnsureAsync(connection, sql, p, now, logger, ct) ?? 0;
+        await ReopenAsync(connection, ct);
         await ReportHeadroomAsync(connection, sql, p, now, logger, ct);
 
         var guard = GuardTable(sql);
@@ -375,6 +400,7 @@ public sealed record OutboxPartitioning
         var dropped = 0;
         foreach (var (suffix, pair) in pairs)
         {
+            await ReopenAsync(connection, ct);
             var candidate = pair.Guard is State.Pending or State.Standalone || pair.Other is State.Pending or State.Standalone
                 || (pair.Guard == State.Attached && Expired(pair.GuardHi, processedBefore))
                 || (pair.Guard == State.Missing && pair.Other == State.Attached && Expired(pair.OtherHi, processedBefore));
@@ -404,7 +430,7 @@ public sealed record OutboxPartitioning
             // 2. The guard table goes only once it is past retention and holds nothing retention would keep.
             if (pair.Guard == State.Attached)
             {
-                if (!Expired(pair.GuardHi, processedBefore) || !await GuardAsync(connection, $"{guard}_p{suffix}", processedBefore, failedBefore, ct))
+                if (!Expired(pair.GuardHi, processedBefore) || !await GuardAsync(connection, $"{guard}_p{suffix}", p, processedBefore, failedBefore, logger, ct))
 #pragma warning disable S907 // One forward jump to the shared last step; a flag through three branches would say less.
                     goto finish;
 #pragma warning restore S907
@@ -423,7 +449,9 @@ public sealed record OutboxPartitioning
             // holds nothing retention would keep, else re-attached. A records partition is dropped with its state twin or when
             // that is gone, and re-attached when the twin is attached.
             if (pair.Guard is State.Attached && pair.Other is not State.Standalone) continue;
-            if (await FinishAsync(connection, sql, suffix, processedBefore, failedBefore, logger, ct) is { } result)
+            // A late cancel in step 3 closes the connection too.
+            await ReopenAsync(connection, ct);
+            if (await FinishAsync(connection, sql, suffix, p, processedBefore, failedBefore, logger, ct) is { } result)
             {
                 if (result == "dropped") dropped++;
                 if (result == "reattached")
@@ -438,6 +466,7 @@ public sealed record OutboxPartitioning
                 }
             }
         }
+        await ReopenAsync(connection, ct);
 
         // The row purge deletes only inside expired partitions that stay attached (their stragglers): never in a partition that
         // is younger, which goes whole once it qualifies.
@@ -465,6 +494,13 @@ public sealed record OutboxPartitioning
             catch (PostgresException e) when (e.SqlState is "42P01") { }
         }
         return await read();
+    }
+
+    // After a client timeout Npgsql waits CancellationTimeout (2 s by default) for the server to answer the cancel, and closes
+    // the connection when it does not. The step was skipped; the next steps need the connection open.
+    private static async ValueTask ReopenAsync(NpgsqlConnection connection, CancellationToken ct)
+    {
+        if (connection.State != ConnectionState.Open) await connection.OpenAsync(ct);
     }
 
     private static bool Expired(Guid hi, DateTime processedBefore) =>
@@ -541,11 +577,17 @@ public sealed record OutboxPartitioning
         if (headroom < p.Interval) OutboxLogger.LogPartitionHeadroomLow(logger, headroom, p.Interval, newest ?? now);
     }
 
-    private static async ValueTask<bool> GuardAsync(NpgsqlConnection connection, string partition, DateTime processedBefore,
-        DateTime failedBefore, CancellationToken ct)
+    /// <summary>
+    /// The guard reads the whole partition, so it gets the DETACH limit, not the connection's 30 s. A timeout (a warning) or
+    /// another tolerated failure skips the drop of this partition only. It stays attached, so the row purge deletes its expired
+    /// rows meanwhile.
+    /// </summary>
+    private static async ValueTask<bool> GuardAsync(NpgsqlConnection connection, string partition, OutboxPartitioning p,
+        DateTime processedBefore, DateTime failedBefore, ILogger logger, CancellationToken ct)
     {
         await using var command = new NpgsqlCommand("SELECT outbox.partition_guard($1::regclass, $2, $3)", connection)
         {
+            CommandTimeout = p.DetachSeconds,
             Parameters =
             {
                 new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = SchemaPrefix + partition },
@@ -565,6 +607,11 @@ public sealed record OutboxPartitioning
         {
             return false; // another instance detached and dropped it meanwhile
         }
+        catch (Exception e) when (Tolerated(e, ct) is { } reason)
+        {
+            LogSkipped(logger, "guard", partition, e, reason, p.DetachTimeout);
+            return false;
+        }
     }
 
     /// <summary>
@@ -577,7 +624,7 @@ public sealed record OutboxPartitioning
     {
         await using var command = new NpgsqlCommand($"ALTER TABLE outbox.{table} DETACH PARTITION outbox.{table}_p{suffix} CONCURRENTLY", connection)
         {
-            CommandTimeout = (int)Math.Ceiling(p.DetachTimeout.TotalSeconds),
+            CommandTimeout = p.DetachSeconds,
         };
         try
         {
@@ -587,12 +634,12 @@ public sealed record OutboxPartitioning
         catch (Exception e) when (Tolerated(e, ct) is { } reason)
         {
             var partition = $"{table}_p{suffix}";
-            OutboxLogger.LogPartitionStepSkipped(logger, "detach", partition, reason);
+            LogSkipped(logger, "detach", partition, e, reason, limit: null);
             return false;
         }
     }
 
-    private static async ValueTask<string?> FinishAsync(NpgsqlConnection connection, OutboxLayoutSql sql, string suffix,
+    private static async ValueTask<string?> FinishAsync(NpgsqlConnection connection, OutboxLayoutSql sql, string suffix, OutboxPartitioning p,
         DateTime processedBefore, DateTime failedBefore, ILogger logger, CancellationToken ct)
     {
         string? result = null;
@@ -602,6 +649,7 @@ public sealed record OutboxPartitioning
             await using var command = new NpgsqlCommand(
                 "SELECT outbox.finish_partition($1::regclass, $2::regclass, $3, $4, $5)", c, tx)
             {
+                CommandTimeout = p.DetachSeconds, // it runs the guard's scan again
                 Parameters =
                 {
                     new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = SchemaPrefix + GuardTable(sql) },
@@ -612,7 +660,8 @@ public sealed record OutboxPartitioning
                 },
             };
             result = (string?)await command.ExecuteScalarAsync(ct);
-        }, "finish", $"{GuardTable(sql)}_p{suffix}", logger, ct);
+        }, "finish", other is null ? $"{GuardTable(sql)}_p{suffix}" : $"{GuardTable(sql)}_p{suffix} or {other}_p{suffix}", logger, ct,
+            p.DetachTimeout);
         return result;
     }
 
@@ -620,10 +669,12 @@ public sealed record OutboxPartitioning
     /// One maintenance transaction: lock_timeout 2 s, the advisory try-lock (skip when another instance holds it), then
     /// LOCK TABLE ONLY on the parents in SHARE UPDATE EXCLUSIVE mode (records before state), which serialises this step against
     /// DETACH CONCURRENTLY and FINALIZE and turns their waits into a 2 s 55P03 skip. ONLY keeps the lock off the partitions,
-    /// so it never conflicts with autovacuum. Tolerated failures roll back and return false.
+    /// so it never conflicts with autovacuum. Tolerated failures roll back and return false. <paramref name="limit"/> is the
+    /// body's CommandTimeout when it scans a partition.
     /// </summary>
     private static async ValueTask<bool> InPrologueAsync(NpgsqlConnection connection, OutboxLayoutSql sql, string? statement,
-        Func<NpgsqlConnection, NpgsqlTransaction, Task>? body, string step, string target, ILogger logger, CancellationToken ct)
+        Func<NpgsqlConnection, NpgsqlTransaction, Task>? body, string step, string target, ILogger logger, CancellationToken ct,
+        TimeSpan? limit = null)
     {
         await using var transaction = await connection.BeginTransactionAsync(ct);
         try
@@ -657,21 +708,47 @@ public sealed record OutboxPartitioning
         }
         catch (Exception e) when (Tolerated(e, ct) is { } reason)
         {
-            OutboxLogger.LogPartitionStepSkipped(logger, step, target, reason);
+            LogSkipped(logger, step, target, e, reason, limit);
             return false;
         }
     }
 
+    // Most skips resolve themselves in a later cleanup and stay at Debug. A table that cannot be attached again does not, and a
+    // scan past its limit, the client's or the server's, repeats while the partition is that large.
+    // A 42804 from an ATTACH names the table through the statement in its context; the finish step attaches either twin.
+    private static void LogSkipped(ILogger logger, string step, string partition, Exception e, string reason, TimeSpan? limit)
+    {
+        if (reason == "42804" && e is PostgresException pg)
+        {
+            var attached = pg.Where is { } where ? Regex.Match(where, AttachedPartition) : null;
+            OutboxLogger.LogPartitionColumnMissing(logger, attached is { Success: true } ? attached.Groups[1].Value : partition, step,
+                pg.MessageText);
+        }
+        else if (reason == ClientTimeout && limit is { } l) OutboxLogger.LogPartitionScanTimedOut(logger, step, partition, l);
+        // 57014 without a cancel by the caller (Tolerated) ended a scan on the server: statement_timeout, or pg_cancel_backend.
+        else if (reason == "57014" && limit is not null && e is PostgresException canceled)
+        {
+            OutboxLogger.LogPartitionScanCanceled(logger, step, partition, canceled.MessageText);
+        }
+        else OutboxLogger.LogPartitionStepSkipped(logger, step, partition, reason);
+    }
+
+    private const string ClientTimeout = "client timeout";
+    // With outbox on the search_path PostgreSQL prints the table without its schema.
+    private const string AttachedPartition = @"ATTACH PARTITION (?:outbox\.)?(\w+)";
+
     /// <summary>
     /// The SqlStates (and the client timeout) a maintenance step skips on: 55P03 lock_not_available, 55000 already pending or
     /// another detach in progress, 42P01 not a partition or already gone, 57014 canceled, 40P01 deadlock (FINALIZE against an
-    /// old REPEATABLE READ reader). Anything else propagates to the cleanup service, which logs it and retries next cycle.
+    /// old REPEATABLE READ reader), 42804 a detached table without a column added to the parent later (it cannot be attached
+    /// again, and on PostgreSQL 18 its FINALIZE fails too; logged as a warning). Anything else propagates to the cleanup service,
+    /// which logs it and retries next cycle.
     /// </summary>
     internal static string? Tolerated(Exception e, CancellationToken ct) => e switch
     {
-        PostgresException { SqlState: "55P03" or "55000" or "42P01" or "40P01" } pg => pg.SqlState,
+        PostgresException { SqlState: "55P03" or "55000" or "42P01" or "40P01" or "42804" } pg => pg.SqlState,
         PostgresException { SqlState: "57014" } pg when !ct.IsCancellationRequested => pg.SqlState,
-        NpgsqlException { InnerException: TimeoutException } when !ct.IsCancellationRequested => "client timeout",
+        NpgsqlException { InnerException: TimeoutException } when !ct.IsCancellationRequested => ClientTimeout,
         _ => null,
     };
 }

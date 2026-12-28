@@ -18,10 +18,13 @@ public sealed class NatsOutboxPublisherOptions
     /// and the next message of the type asks again. It is not called while the connection is reconnecting or has failed.
     /// </summary>
     public Func<int, string?>? SubjectForType { get; set; }
-    /// <summary>Overrides the content type of every message, which otherwise comes from the row's stored format.</summary>
+    /// <summary>Overrides the content type of every message, which otherwise comes from the row's stored format. The constructor
+    /// throws when the connection's <c>NatsOpts.HeaderEncoding</c> (ASCII by default) cannot hold it; so it does for a type
+    /// name of <see cref="WireFormats"/>.</summary>
     public string? ContentType { get; set; }
     /// <summary>Maps custom formats (1000 and above) to a content type. Known formats map through <see cref="OutboxContentTypes"/>
-    /// without it; an unmapped format is sent as application/octet-stream.</summary>
+    /// without it; an unmapped format is sent as application/octet-stream. A content type that the connection's header encoding
+    /// cannot hold makes that message <see cref="OutboxPublishStatus.Failed"/>, and it is not sent.</summary>
     public IOutboxSerializer? Serializer { get; set; }
     /// <summary>
     /// How long a publish waits for the stream's PubAck. Null means the connection's <c>NatsOpts.RequestTimeout</c> (5 seconds

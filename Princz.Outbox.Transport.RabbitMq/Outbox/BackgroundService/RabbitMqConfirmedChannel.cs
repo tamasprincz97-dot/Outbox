@@ -28,9 +28,15 @@ internal sealed class RabbitMqConfirmedChannel
     private readonly System.Threading.Lock _gate = new();
     internal const int InitialPendingSlots = 64;
     // Unconfirmed sends by the low bits of their sequence number, which are consecutive on a channel. A slot holding another
-    // number is not this one's: every lookup checks the waiter's own number, and Arm grows the ring when a slot is taken.
+    // number is not this one's: every lookup checks the waiter's own number. Arm grows the ring when a slot is taken by a
+    // send still waited for, and moves a send whose sender stopped waiting to _late. A send is set aside only after its
+    // deadline, so the ring grows by the numbers sent within one deadline and then stops, however long the destination
+    // stays silent.
     // ponytail: the ring only grows, to the largest window seen; it never shrinks.
     private ConfirmWaiter?[] _pending = new ConfirmWaiter?[InitialPendingSlots];
+    // Abandoned sends that Arm met in the ring, by sequence number, until the broker answers them or the channel shuts down.
+    // Made when first needed; while it is empty, a lookup that misses the ring costs one more check.
+    private Dictionary<ulong, ConfirmWaiter>? _late;
     private readonly Stack<ConfirmWaiter> _free = new();
     // Reading the next sequence number and sending must not interleave with another send on this channel.
     // ponytail: one send at a time per channel; the client serializes frame writes per connection anyway.
@@ -44,6 +50,23 @@ internal sealed class RabbitMqConfirmedChannel
     private ulong _settledThrough;
     // Fixed for the publisher that owns this channel: its ZeroCopyBody option.
     private readonly bool _zeroCopy;
+    // Unanswered sends by destination, under _gate. A quorum queue without a majority answers nothing, and past 32 unanswered
+    // messages for one queue on one channel (quorum_commands_soft_limit) RabbitMQ stops reading the whole connection. A
+    // destination that has a send past its sender's deadline is held below that: at most MaxUnanswered unanswered sends of
+    // its own, and none more once the channel holds MaxAbandoned such sends, which leaves room for one window of the
+    // dispatcher (PublishParallelism 16) when two routing keys lead to one queue. A destination without such a send is never
+    // refused, so a busy healthy one keeps its rate. A late answer lowers the counts, and the destination comes back.
+    // Known limit: a destination is an exchange and routing key, not a queue; the publisher does not know the bindings.
+    // Several keys bound to one hanging queue each start without such a send, so together they can pass 32: 16 past
+    // their deadline on one key, a window of 16 on a second key, then one more on a third. On three RabbitMQ 4.4 nodes,
+    // three keys with 16 each stopped the connection within about 3 s, healthy queue included, until the majority was
+    // back. Refusing every destination without an answer would hold back a healthy new one as long as the queue hangs.
+    // Isolation by queue or by connection belongs to a later step.
+    // ponytail: entries are never removed, one per destination the channel has sent to.
+    private readonly Dictionary<(string Exchange, string RoutingKey), Destination> _destinations = [];
+    private int _abandoned;
+    internal const int MaxUnanswered = 31;
+    internal const int MaxAbandoned = 16;
 
     internal RabbitMqConfirmedChannel(IChannel channel, bool zeroCopy)
     {
@@ -62,6 +85,9 @@ internal sealed class RabbitMqConfirmedChannel
     /// publishes from 1 again, and this object's confirm state belongs to the old numbering. The publisher replaces it.
     /// </summary>
     internal bool IsOpen => Volatile.Read(ref _closed) is null && Channel.IsOpen;
+
+    /// <summary>For tests: the size of the ring of unconfirmed sends.</summary>
+    internal int PendingSlots => Volatile.Read(ref _pending).Length;
 
     internal static CreateChannelOptions Options => new(publisherConfirmationsEnabled: true, publisherConfirmationTrackingEnabled: false);
 
@@ -102,7 +128,7 @@ internal sealed class RabbitMqConfirmedChannel
         try
         {
             var sequence = await Channel.GetNextPublishSequenceNumberAsync(ct);
-            waiter = Arm(sequence, message, contentType, contentEncoding, type, wire);
+            waiter = Arm(sequence, exchange, routingKey, message, contentType, contentEncoding, type, wire);
             try { await PublishAsync(exchange, routingKey, waiter, message, ct); }
             catch
             {
@@ -142,7 +168,7 @@ internal sealed class RabbitMqConfirmedChannel
                 return null;
             }
 #pragma warning disable SS034, VSTHRD002 // Completed successfully (checked above), so reading the result neither waits nor throws.
-            waiter = Arm(sequence.Result, message, contentType, contentEncoding, type, wire);
+            waiter = Arm(sequence.Result, exchange, routingKey, message, contentType, contentEncoding, type, wire);
 #pragma warning restore SS034, VSTHRD002
             var publishing = PublishAsync(exchange, routingKey, waiter, message, ct);
             if (!publishing.IsCompletedSuccessfully)
@@ -177,7 +203,7 @@ internal sealed class RabbitMqConfirmedChannel
         {
             if (waiter is null)
             {
-                waiter = Arm(await sequence, message, contentType, contentEncoding, type, wire);
+                waiter = Arm(await sequence, exchange, routingKey, message, contentType, contentEncoding, type, wire);
                 publishing = PublishAsync(exchange, routingKey, waiter, message, ct);
             }
             await publishing;
@@ -195,19 +221,42 @@ internal sealed class RabbitMqConfirmedChannel
     /// <summary>
     /// Registers the waiter of the message about to be sent as <paramref name="sequence"/>, under <see cref="SendLock"/>. Send
     /// with its <see cref="ConfirmWaiter.Properties"/>, then either await it once or, when the send failed, <see cref="Disarm"/> it.
+    /// Throws <see cref="RabbitMqDestinationStalledException"/>, with nothing armed, when the destination must wait for the
+    /// broker's answers first (<see cref="_destinations"/>).
     /// </summary>
-    internal ConfirmWaiter Arm(ulong sequence, in OutboxStoredMessage message, string contentType, string? contentEncoding, string type,
-        RabbitMqWireFormat? wire)
+    internal ConfirmWaiter Arm(ulong sequence, CachedString exchange, CachedString routingKey, in OutboxStoredMessage message, string contentType,
+        string? contentEncoding, string type, RabbitMqWireFormat? wire)
     {
         lock (_gate)
         {
             if (_closed is { } reason)
                 throw _closedByFormat ? new RabbitMqFormatDestinationException(reason, ownMessage: false) : new OperationInterruptedException(reason);
+            var key = (exchange.Value, routingKey.Value);
+            if (!_destinations.TryGetValue(key, out var target)) _destinations.Add(key, target = new Destination(exchange.Value, routingKey.Value));
+            if (target.Abandoned > 0 && (target.Unanswered >= MaxUnanswered || _abandoned >= MaxAbandoned))
+                throw new RabbitMqDestinationStalledException(target.Stalled);
             var waiter = _free.TryPop(out var reused) ? reused : new ConfirmWaiter(this);
             waiter.Arm(sequence, message, contentType, contentEncoding, type, wire);
-            while (_pending[sequence & (ulong)(_pending.Length - 1)] is not null) _pending = Grown(_pending);
-            _pending[sequence & (ulong)(_pending.Length - 1)] = waiter;
-            return waiter;
+            waiter.Target = target;
+            waiter.Abandoned = false;
+            target.Unanswered++;
+            while (true)
+            {
+                ref var slot = ref _pending[sequence & (ulong)(_pending.Length - 1)];
+                if (slot is null)
+                {
+                    slot = waiter;
+                    return waiter;
+                }
+                // Nobody waits for it, and the broker may still answer it: set aside, so the ring does not grow for it.
+                if (slot.Abandoned)
+                {
+                    (_late ??= []).Add(slot.Sequence, slot);
+                    slot = waiter;
+                    return waiter;
+                }
+                _pending = Grown(_pending);
+            }
         }
     }
 
@@ -225,13 +274,35 @@ internal sealed class RabbitMqConfirmedChannel
     {
         ref var slot = ref _pending[sequence & (ulong)(_pending.Length - 1)];
         waiter = slot;
-        if (waiter is null || waiter.Sequence != sequence)
+        if (waiter is not null && waiter.Sequence == sequence) slot = null;
+        else if (_late is not { Count: > 0 } || !_late.Remove(sequence, out waiter))
         {
             waiter = null;
             return false;
         }
-        slot = null;
+        if (waiter.Target is { } target)
+        {
+            target.Unanswered--;
+            if (waiter.Abandoned)
+            {
+                target.Abandoned--;
+                _abandoned--;
+            }
+        }
         return true;
+    }
+
+    /// <summary>The sender of <paramref name="waiter"/> stopped waiting: while the broker has not answered it, it counts as abandoned.</summary>
+    private void Abandon(ConfirmWaiter waiter)
+    {
+        lock (_gate)
+        {
+            // The sender's wait ends only after this callback, so the waiter has not been reused: still in the ring means unanswered.
+            if (waiter.Abandoned || waiter.Target is not { } target || _pending[waiter.Sequence & (ulong)(_pending.Length - 1)] != waiter) return;
+            waiter.Abandoned = true;
+            target.Abandoned++;
+            _abandoned++;
+        }
     }
 
     /// <summary>A ring twice the size, or larger until every pending number has a slot of its own.</summary>
@@ -287,11 +358,32 @@ internal sealed class RabbitMqConfirmedChannel
 
             // Confirms arrive in order, so a multiple-ack covers every pending sequence number up to its tag. Each number is
             // visited by one multiple-ack at most; numbers already settled singly or disarmed are simply absent.
-            for (var sequence = _settledThrough + 1; sequence <= tag; sequence++)
+            if (tag <= _settledThrough) return;
+            if (tag - _settledThrough <= (ulong)_pending.Length)
             {
-                if (TryRemove(sequence, out var waiter)) Finish(waiter, nack);
+                for (var sequence = _settledThrough + 1; sequence <= tag; sequence++)
+                {
+                    if (TryRemove(sequence, out var waiter)) Finish(waiter, nack);
+                }
             }
-            if (tag > _settledThrough) _settledThrough = tag;
+            else
+            {
+                // A long range, past a send answered late: the waiters are fewer than the numbers.
+                foreach (var waiter in _pending)
+                {
+                    if (waiter is not null && waiter.Sequence > _settledThrough && waiter.Sequence <= tag && TryRemove(waiter.Sequence, out var settled))
+                        Finish(settled, nack);
+                }
+                if (_late is { Count: > 0 })
+                {
+                    // Removing while enumerating is allowed for a Dictionary.
+                    foreach (var sequence in _late.Keys)
+                    {
+                        if (sequence > _settledThrough && sequence <= tag && TryRemove(sequence, out var settled)) Finish(settled, nack);
+                    }
+                }
+            }
+            _settledThrough = tag;
         }
     }
 
@@ -301,15 +393,20 @@ internal sealed class RabbitMqConfirmedChannel
         waiter.Release();
     }
 
-    /// <summary>The broker sends basic.return before the ack of the same message, so the waiter is still pending here.</summary>
+    /// <summary>
+    /// The broker sends basic.return before the ack of the same message, so the waiter is still pending here. A return names
+    /// the message by its id only, which a retry shares with an earlier try that passed its deadline unanswered: the return
+    /// marks the try still waited for, never an abandoned one, whose ack would otherwise leave the retry Published. A late
+    /// return of the earlier try can then mark the retry, which costs a retry and not the message.
+    /// </summary>
     private Task OnReturnAsync(object sender, BasicReturnEventArgs returned)
     {
         if (!Guid.TryParse(returned.BasicProperties.MessageId, out var id)) return Task.CompletedTask;
         lock (_gate)
         {
-            foreach (var waiter in _pending)
+            foreach (var waiter in Unsettled())
             {
-                if (waiter is null || waiter.Id != id) continue;
+                if (waiter.Abandoned || waiter.Id != id) continue;
                 // The exchange and routing key go into the text, which the row stores: they name the missing binding.
                 waiter.Returned = new PublishReturnException(waiter.Sequence,
                     $"The broker returned an unroutable mandatory message (exchange '{returned.Exchange}', routing key '{returned.RoutingKey}').",
@@ -330,24 +427,44 @@ internal sealed class RabbitMqConfirmedChannel
             int inFlight = 0, formatted = 0;
             if (reason.ReplyCode == Constants.NotFound)
             {
-                foreach (var waiter in _pending)
+                foreach (var waiter in Unsettled())
                 {
-                    if (waiter is null) continue;
                     inFlight++;
                     // A queue goes through the default exchange, which cannot be missing.
                     if (waiter.Wire?.ExchangeName is { Length: > 0 }) formatted++;
                 }
             }
             _closedByFormat = formatted > 0;
-            foreach (var waiter in _pending)
+            foreach (var waiter in Unsettled())
             {
-                if (waiter is null) continue;
                 waiter.TrySet(_closedByFormat ? new RabbitMqFormatDestinationException(reason, ownMessage: inFlight == 1) : new OperationInterruptedException(reason));
                 waiter.Release();
             }
             Array.Clear(_pending);
+            _late?.Clear();
         }
         return Task.CompletedTask;
+    }
+
+    /// <summary>Every waiter the broker has not answered, in the ring and set aside. Under <see cref="_gate"/>.</summary>
+    private IEnumerable<ConfirmWaiter> Unsettled()
+    {
+        foreach (var waiter in _pending)
+        {
+            if (waiter is not null) yield return waiter;
+        }
+        if (_late is null) yield break;
+        foreach (var waiter in _late.Values) yield return waiter;
+    }
+
+    /// <summary>One exchange and routing key of this channel, with its counts under <see cref="_gate"/>.</summary>
+    internal sealed class Destination(string exchange, string routingKey)
+    {
+        internal int Unanswered;
+        internal int Abandoned;
+        // Made once per destination: the dispatcher logs an uncharged reason once, so it names no count.
+        internal readonly string Stalled = $"RabbitMQ has not answered messages sent to exchange '{exchange}' with routing key '{routingKey}' on " +
+            "this channel, some of them past their deadline, as a quorum queue without a majority does. More are sent there once it answers.";
     }
 
     /// <summary>
@@ -363,6 +480,7 @@ internal sealed class RabbitMqConfirmedChannel
     internal sealed class ConfirmWaiter(RabbitMqConfirmedChannel owner)
         : IValueTaskSource, IValueTaskSource<OutboxPublishResult>, IThreadPoolWorkItem
     {
+        private readonly RabbitMqConfirmedChannel _owner = owner;
 #pragma warning disable S3459 // A mutable struct that starts from its default value; its own methods write it.
         private ManualResetValueTaskSourceCore<bool> _core;
 #pragma warning restore S3459
@@ -386,6 +504,9 @@ internal sealed class RabbitMqConfirmedChannel
         internal ulong Sequence { get; private set; }
         internal Guid Id { get; private set; }
         internal Exception? Returned;
+        // The send's destination, and whether its sender stopped waiting before the broker answered; under the channel's gate.
+        internal Destination? Target;
+        internal bool Abandoned;
 
         /// <summary>
         /// Reused with the waiter, including the header dictionary the client gives it on its first send (empty: with
@@ -492,18 +613,25 @@ internal sealed class RabbitMqConfirmedChannel
             // A cancellation ends the wait at once; the channel keeps its share until the broker settles the sequence number.
             // A waiter already decided has nothing left to cancel.
             if (ct.CanBeCanceled && Volatile.Read(ref _settled) == 0)
-                // ! The state is this waiter, passed in the same call.
-                _cancellation = ct.UnsafeRegister(static (state, token) => ((ConfirmWaiter)state!).TrySet(new OperationCanceledException(token)), this);
+            {
+                _cancellation = ct.UnsafeRegister(static (state, token) =>
+                {
+                    // ! The state is this waiter, passed in the same call.
+                    var waiter = (ConfirmWaiter)state!;
+                    if (waiter.TrySet(new OperationCanceledException(token))) waiter._owner.Abandon(waiter);
+                }, this);
+            }
         }
 
-        /// <summary>Decides the result once; the first caller wins. The result is set on the thread pool.</summary>
-        internal void TrySet(Exception? error)
+        /// <summary>Decides the result once; the first caller wins, and only it gets true. The result is set on the thread pool.</summary>
+        internal bool TrySet(Exception? error)
         {
-            if (Interlocked.Exchange(ref _settled, 1) != 0) return;
+            if (Interlocked.Exchange(ref _settled, 1) != 0) return false;
             _error = error;
             // Whoever decides holds a share, so the count is above zero here; the completion's share ends in Execute.
             Interlocked.Increment(ref _owners);
             ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+            return true;
         }
 
         void IThreadPoolWorkItem.Execute()
@@ -543,7 +671,7 @@ internal sealed class RabbitMqConfirmedChannel
 
         internal void Release()
         {
-            if (Interlocked.Decrement(ref _owners) == 0) owner.Recycle(this);
+            if (Interlocked.Decrement(ref _owners) == 0) _owner.Recycle(this);
         }
 
         public void GetResult(short token)
@@ -576,3 +704,9 @@ internal sealed class RabbitMqConfirmedChannel
             _core.OnCompleted(continuation, state, token, flags);
     }
 }
+
+/// <summary>A send that was not made because the broker has not answered earlier ones to the same destination on its channel.</summary>
+// Internal and with one constructor, like RabbitMqFormatDestinationException: only this assembly throws and catches it.
+#pragma warning disable CA1032, CA1064, S3871
+internal sealed class RabbitMqDestinationStalledException(string message) : Exception(message);
+#pragma warning restore CA1032, CA1064, S3871

@@ -238,6 +238,71 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         await woken.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
+    // The loops of the notifier outlive their first caller, so they must not join its TransactionScope. A NOTIFY in it would be
+    // sent only at its commit, and a second connection in it makes that commit fail (no prepared transactions).
+    [Fact]
+    public async Task ListenNotify_FirstSignalInsideATransactionScope_IsSentAtOnce_AndTheScopeCommits()
+    {
+        var channel = "outbox_" + Guid.NewGuid().ToString("N");
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        await using var notifier = new NpgsqlOutboxNotifier(source, channel);
+        await using var listen = await source.OpenConnectionAsync();
+        await using (var command = new NpgsqlCommand($"LISTEN {channel}", listen))
+            await command.ExecuteNonQueryAsync();
+        using (var scope = new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled))
+        {
+            await using (await source.OpenConnectionAsync())
+            {
+                notifier.SignalNewMessages();
+                Assert.True(await listen.WaitAsync(TimeSpan.FromSeconds(10)));
+            }
+            scope.Complete();
+        }
+    }
+
+    [Fact]
+    public async Task ListenNotify_FirstWaitInsideATransactionScope_StaysOutOfIt()
+    {
+        var channel = "outbox_" + Guid.NewGuid().ToString("N");
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        await using var notifier = new NpgsqlOutboxNotifier(source, channel);
+        using (var scope = new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled))
+        {
+            // The first wait returns once the LISTEN connection listens.
+            await using (await source.OpenConnectionAsync())
+                await notifier.WaitAsync(CancellationToken.None).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+            scope.Complete();
+        }
+
+        // The LISTEN was not undone with the caller's transaction.
+        var woken = notifier.WaitAsync(CancellationToken.None).AsTask();
+        await using (var command = source.CreateCommand($"SELECT pg_notify('{channel}', '')"))
+            await command.ExecuteNonQueryAsync();
+        await woken.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    // The loop keeps nothing of the first caller's async flow.
+    [Fact]
+    public async Task ListenNotify_FirstSignal_DoesNotKeepTheCallersAsyncLocals()
+    {
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        await using var notifier = new NpgsqlOutboxNotifier(source, "outbox_" + Guid.NewGuid().ToString("N"));
+        var value = await Task.Run(() =>
+        {
+            var held = new object();
+            CallerValue.Value = held;
+            notifier.SignalNewMessages();
+            return new WeakReference(held);
+        });
+
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        Assert.False(value.IsAlive);
+    }
+
+    private static readonly AsyncLocal<object?> CallerValue = new();
+
     [Fact]
     public async Task Notifier_SendsFewNotifiesForManySignals_AndNoneForAWake()
     {
@@ -1219,6 +1284,7 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
     [InlineData("scope", true)]
     [InlineData("enlist", false)]
     [InlineData("enlist", true)]
+    [InlineData("blocking-scope", false)]
     public async Task CommitDuration_IsNotRecorded_ForAnInterceptorSaveInsideAnApplicationTransaction(string transaction, bool sync)
     {
         await ResetAsync();
@@ -1227,7 +1293,7 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
 
         await InCommitScope(async () =>
         {
-            await using var context = TestDbContextFactory.CreateDbContext(o => o.AddInterceptors(interceptor));
+            await using var context = TestDbContextFactory.CreateDbContext(o => o.AddInterceptors(interceptor, new EFCoreRetryTests.YieldAfterCommand()));
             async Task SaveAsync()
             {
                 OutboxSaveChangesInterceptor.AddPendingMessage(context, Message(1));
@@ -1249,6 +1315,16 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
                         await SaveAsync();
                         scope.Complete();
                     }
+                    break;
+                case "blocking-scope":
+                    // Without async flow the scope is current only on this thread, and the save ends on another one.
+                    await Task.Run(() =>
+                    {
+                        using var scope = new System.Transactions.TransactionScope();
+                        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message(1));
+                        context.SaveChangesAsync().GetAwaiter().GetResult();
+                        scope.Complete();
+                    });
                     break;
                 default:
                     using (var enlisted = new System.Transactions.CommittableTransaction())
@@ -1295,6 +1371,57 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         Assert.Equal(2, await verify.OutboxMessages.CountAsync());
         Assert.Equal(2, durations.Values.Count);
         Assert.All(durations.Values, value => Assert.InRange(value, 0, pause.TotalSeconds));
+    }
+
+    /// <summary>
+    /// A nested save that ends without writing gives the save around it back its transaction and its clock: that save records
+    /// a value only when EF committed it itself, and the value covers its time before the nested save. A scope that rolls back
+    /// gives none either. The cases are those of
+    /// <see cref="EFCoreRetryTests.NestedSaves"/>.
+    /// </summary>
+    [Theory]
+    [InlineData("scope/completed", false)]
+    [InlineData("scope/completed", true)]
+    [InlineData("scope/new-fail/completed", false)]
+    [InlineData("none/fail", false)]
+    [InlineData("none/fail", true)]
+    [InlineData("none/new-fail/completed", false)]
+    [InlineData("none/new-fail/completed", true)]
+    [InlineData("scope/suppress-throw", false)]
+    [InlineData("scope/suppress-throw", true)]
+    [InlineData("rollback/suppress-throw", false)]
+    [InlineData("rollback/suppress-throw", true)]
+    [InlineData("rollback/completed-throw", false)]
+    [InlineData("rollback/completed-throw", true)]
+    [InlineData("rollback/new-throw", false)]
+    [InlineData("none/new-throw", false)]
+    [InlineData("none/new-throw", true)]
+    public async Task CommitDuration_AfterANestedSaveThatEndsWithoutWriting_IsTheOuterSaves(string name, bool sync)
+    {
+        await ResetAsync();
+        using var durations = new ScopedDurations(CommitScope);
+        var interceptor = new OutboxSaveChangesInterceptor(TestDataFactory.JsonOutboxSerializer, TimeProvider.System);
+        var pause = TimeSpan.FromMilliseconds(400);
+        var nested = new EFCoreRetryTests.NestedSaves(name, pause: pause);
+
+        await InCommitScope(async () =>
+        {
+            await using var context = TestDbContextFactory.CreateDbContext(o => o.AddInterceptors(interceptor, nested));
+            using var scope = name.StartsWith("none/", StringComparison.Ordinal)
+                ? null : new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled);
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, Message(1));
+            if (sync) context.SaveChanges(); else await context.SaveChangesAsync();
+            nested.AssertEachLevelEnded();
+            if (name.StartsWith("scope/", StringComparison.Ordinal)) scope!.Complete();
+        });
+
+        using var verify = TestDbContextFactory.CreateDbContext();
+        Assert.Equal(name.StartsWith("rollback/", StringComparison.Ordinal) ? 0 : 1, await verify.OutboxMessages.CountAsync());
+        if (!name.StartsWith("none/", StringComparison.Ordinal))
+            Assert.Empty(durations.Values);
+        else
+            // Half the pause: a timer may end it a little early, and a value from the nested save's start is a few ms.
+            Assert.InRange(Assert.Single(durations.Values), pause.TotalSeconds / 2, double.MaxValue);
     }
 
     /// <summary>The value ends before the notifier runs, so a slow notifier is not part of it.</summary>

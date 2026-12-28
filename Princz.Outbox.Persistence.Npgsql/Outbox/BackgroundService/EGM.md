@@ -30,6 +30,11 @@ shorten the delay. The dispatcher keeps polling, so a lost signal delays a messa
 - `AddOutboxPartitioning(services, interval, ahead, runCleanupService)` (public) turns on partition maintenance. The
   defaults are 1 day and 7 intervals. The code documents it as experimental.
   [NpgsqlOutboxServiceCollectionExtensions.cs:AddOutboxPartitioning]
+- `AddOutboxPartitioning(services, partitioning, runCleanupService)` (public) does the same with a whole
+  `OutboxPartitioning`, so `DetachTimeout` and `MaxPartitions` reach the stores of both registrations; null means
+  `OutboxPartitioning.Default`. `runCleanupService` has no default, so no earlier call becomes ambiguous. The other
+  overload calls it. [NpgsqlOutboxServiceCollectionExtensions.cs:OutboxPartitioning? partitioning]
+  [Princz.Outbox.Test/TestCases/OutboxPartitioningTests.cs:AddOutboxPartitioning_WithTheWholeRecord_SetsItsDetachTimeoutOnTheStoresOfBothPaths]
 - The internal helpers `AddRetention`, `Configure`, `Lanes` and `RegisteredLayout` are shared with the EF Core package.
   [NpgsqlOutboxServiceCollectionExtensions.cs:RegisteredLayout]
 - `NpgsqlOutboxNotifier(dataSource, channel, logger, timeProvider)` (public) exposes `SignalNewMessages`, `WaitAsync` and
@@ -87,6 +92,13 @@ Both notifiers:
 - Channel and publication names must match `[a-z_][a-z0-9_]*` with at most 63 characters. The names are placed into SQL
   text, so this check must not be relaxed. [NpgsqlOutboxNotifier.cs:IsValidChannel]
 - `_stop` is never disposed, because late signals and waiters still read its token. [NpgsqlWalOutboxNotifier.cs:_stop]
+- The loops (`NOTIFY`, `LISTEN` and the watcher) start without the context of their first caller, through
+  `ExecutionContext.SuppressFlow` around `Task.Run`. Started in it, a loop's connection would join the caller's
+  `TransactionScope`: the caller's commit then fails, a `LISTEN` is undone with a rollback, and the watcher's new slot
+  waits for the end of that transaction. The loop would also keep the caller's trace and `AsyncLocal` values for its life.
+  [NpgsqlOutboxNotifier.cs:StartDetached]
+  [Princz.Outbox.Test/TestCases/OutboxWriterPerformanceContractTests.cs:ListenNotify_FirstSignalInsideATransactionScope_IsSentAtOnce_AndTheScopeCommits]
+  [Princz.Outbox.Test/TestCases/OutboxWalWatcherTests.cs:FirstWaitInsideATransactionScope_StaysOutOfIt]
 
 LISTEN/NOTIFY:
 

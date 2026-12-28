@@ -70,6 +70,23 @@ public sealed class OutboxWalWatcherTests(WalDbInDockerFixture fixture) : IClass
         await woken.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
+    // The watcher outlives its first caller, so its setup connection must not join that caller's TransactionScope. In it, the
+    // new slot waits for the end of that transaction, so the first wait does not return, and with the caller's own connection
+    // the scope holds two, so its commit fails (no prepared transactions).
+    [Fact]
+    public async Task FirstWaitInsideATransactionScope_StaysOutOfIt()
+    {
+        await using var source = NpgsqlDataSource.Create(ConnectionString);
+        await using var watcher = Watcher();
+        using (var scope = new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled))
+        {
+            // The first wait returns after the watcher has used its setup connection, connected or not.
+            await using (await source.OpenConnectionAsync())
+                await watcher.WaitAsync(CancellationToken.None).AsTask().WaitAsync(TimeSpan.FromSeconds(30));
+            scope.Complete();
+        }
+    }
+
     [Fact]
     public async Task OtherWrites_DoNotWake_AndTheSlotDoesNotHoldTheirWal()
     {

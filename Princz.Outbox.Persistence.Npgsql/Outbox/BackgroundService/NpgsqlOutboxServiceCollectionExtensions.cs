@@ -177,7 +177,9 @@ public static class NpgsqlOutboxServiceCollectionExtensions
     /// <c>AddNpgsqlOutboxServices</c>; call before or after them). The schema must have been created with
     /// <see cref="OutboxPartitioning.EnableSql"/> using the same <paramref name="interval"/>. Also sets
     /// <see cref="OutboxOptions.MaxIdAge"/> to 1 day when it is null, and validates the options against the partitioning.
-    /// A store you build yourself takes <see cref="NpgsqlOutboxStore.Partitioning"/> instead.
+    /// A store you build yourself takes <see cref="NpgsqlOutboxStore.Partitioning"/> instead. To set
+    /// <see cref="OutboxPartitioning.DetachTimeout"/> or <see cref="OutboxPartitioning.MaxPartitions"/>, pass the whole record to
+    /// <see cref="AddOutboxPartitioning(IServiceCollection, OutboxPartitioning, bool)"/>.
     /// Experimental: partitioning has no measured verdict yet (docs/storage-layouts.md).
     /// </summary>
     /// <param name="services">The service collection.</param>
@@ -189,15 +191,33 @@ public static class NpgsqlOutboxServiceCollectionExtensions
     /// Critical when the newest partition ends less than one interval ahead. Everything else this method sets still applies.
     /// </param>
     public static IServiceCollection AddOutboxPartitioning(this IServiceCollection services, TimeSpan? interval = null, int ahead = 7,
-        bool runCleanupService = true)
+        bool runCleanupService = true) =>
+        services.AddOutboxPartitioning(new OutboxPartitioning { Interval = interval ?? TimeSpan.FromDays(1), Ahead = ahead }, runCleanupService);
+
+    /// <summary>
+    /// <see cref="AddOutboxPartitioning(IServiceCollection, TimeSpan?, int, bool)"/> with every value of
+    /// <paramref name="partitioning"/>, such as <see cref="OutboxPartitioning.DetachTimeout"/> and
+    /// <see cref="OutboxPartitioning.MaxPartitions"/>. Registration still raises DetachTimeout to what the dispatch timeouts need.
+    /// Experimental: partitioning has no measured verdict yet (docs/storage-layouts.md).
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="partitioning">The partitioning; null means <see cref="OutboxPartitioning.Default"/>. Its Interval must match
+    /// <see cref="OutboxPartitioning.EnableSql"/>.</param>
+    /// <param name="runCleanupService">As in the other overload.</param>
+    /// <exception cref="ArgumentOutOfRangeException">DetachTimeout is not positive or exceeds what Npgsql takes as a command timeout.</exception>
+    public static IServiceCollection AddOutboxPartitioning(this IServiceCollection services, OutboxPartitioning? partitioning,
+        bool runCleanupService)
     {
-        services.TryAddSingleton(new OutboxPartitioningMarker(new OutboxPartitioning { Interval = interval ?? TimeSpan.FromDays(1), Ahead = ahead }));
+        partitioning ??= OutboxPartitioning.Default;
+        if (OutboxPartitioning.DetachTimeoutProblem(partitioning.DetachTimeout) is { } problem)
+            ThrowHelper.ThrowArgumentOutOfRangeException(nameof(partitioning), partitioning, problem);
+        services.TryAddSingleton(new OutboxPartitioningMarker(partitioning));
         services.AddOptions<OutboxOptions>().PostConfigure(static o => o.MaxIdAge ??= TimeSpan.FromDays(1));
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<OutboxOptions>, OutboxPartitioningValidator>());
         return runCleanupService ? services.AddOutboxCleanupService() : services;
     }
 
-    // The marker's value, with DetachTimeout derived from the dispatch timeouts: a DETACH waits for every claim to end.
+    // The marker's value, with DetachTimeout raised to what the dispatch timeouts need: a DETACH waits for every claim to end.
     private static OutboxPartitioning? Partitioning(IServiceProvider sp) =>
         sp.GetService<OutboxPartitioningMarker>()?.Value.WithDetachTimeout(sp.GetRequiredService<IOptions<OutboxOptions>>().Value);
 

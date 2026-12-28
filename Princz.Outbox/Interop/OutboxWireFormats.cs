@@ -63,6 +63,12 @@ public sealed class OutboxWireFormats
     /// <summary>The registered types. Freezes the registry.</summary>
     internal IEnumerable<Type> Types => ByType.Keys;
 
+    /// <summary>The fixed header texts (type names and constant values) that <paramref name="transport"/> sends. Freezes the registry.</summary>
+    internal IEnumerable<string> HeaderTexts(OutboxWireTransport transport) => ByType.Values
+        .Select(resolved => resolved.ForHeaders(transport).Item1).OfType<OutboxHeaderWireFormat>()
+        .SelectMany(format => format.Headers.Where(h => h.Value == OutboxWireValue.Constant).Select(h => h.Constant).Append(format.TypeName))
+        .OfType<string>();
+
     /// <summary>The RabbitMQ format of a type id. Throws for a type this transport cannot send; <see cref="Validate"/> reports
     /// that when the publisher is created.</summary>
     internal OutboxWireResolution ResolveAmqp(int typeId, out OutboxAmqpWireFormat? format)

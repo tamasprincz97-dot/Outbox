@@ -20,9 +20,10 @@ namespace Princz.Outbox.Persistence.EFCore;
 /// <param name="notifier">
 /// Signalled once a save that added messages is committed: right after a save that EF commits itself, or when a
 /// transaction started through the context commits. A save that repeats a rolled-back one counts too. An enlisted
-/// <c>DbTransaction</c> committed outside EF gives no signal, nor does a commit whose answer was lost; under a
-/// <c>TransactionScope</c> EF sees no transaction, so the signal comes at save, before the scope commits. In all these
-/// cases the messages wait for the worker's poll.
+/// <c>DbTransaction</c> committed outside EF gives no signal, nor does an EF commit whose answer was lost; then the messages
+/// wait for the worker's poll. In a <c>TransactionScope</c>, or a System.Transactions transaction the context was enlisted
+/// in, the signal comes once, when that transaction has ended with any status but <c>Aborted</c>, so also when the answer
+/// of its commit was lost. The notifier is then called without an ambient transaction.
 /// </param>
 public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, TimeProvider timeProvider, TimeSpan? maxIdClockSkew = null,
     TimeSpan? maxIdAge = null, IOutboxNotifier? notifier = null) : SaveChangesInterceptor, IDbTransactionInterceptor
@@ -31,6 +32,8 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
     // Each entry has shared ownership: consuming it survives AsyncLocal value restoration.
     private static readonly AsyncLocal<PendingMessage?> Pending = new();
     private static readonly ConditionalWeakTable<DbContext, ContextPendingMessages> Contexts = new();
+    // One for each notifier, so that every interceptor of a notifier adds the same handler, and another notifier its own.
+    private static readonly ConditionalWeakTable<IOutboxNotifier, CompletedSignal> CompletedSignals = new();
 
     /// <summary>
     /// How many rounds of rows a save builds at most. Building a row runs application code, which may enqueue another event;
@@ -227,22 +230,87 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
     /// <summary>Signals now when EF committed the save itself; inside a transaction, when that transaction commits.</summary>
     private void SignalOrDefer(DbContext? context, int saved)
     {
-        if (saved == 0 || _notifier is null) return;
-        // ! EF passes the context to SavedChanges whenever it saved rows.
-        var transaction = context!.Database.CurrentTransaction;
-        if (Contexts.TryGetValue(context, out var state))
-            lock (state) state.SavedIn = transaction?.TransactionId ?? (state.RowsStillAdded || !IsCommitted(context) ? Guid.Empty : null);
-        if (transaction is null) Signal();
+        // A save that saved messages always has a state.
+        if (context is null || !Contexts.TryGetValue(context, out var state)) return;
+        Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction? transaction;
+        System.Transactions.Transaction? outer;
+        lock (state)
+        {
+            outer = state.Outer;
+            // Kept while an attempt is open: a save around this one may still write it.
+            if (saved > 0 || state.Attempt is null) state.Outer = null;
+            if (saved == 0 || _notifier is null) return;
+            transaction = context.Database.CurrentTransaction;
+            state.SavedIn = transaction?.TransactionId ?? (state.RowsStillAdded || outer is not null ? Guid.Empty : null);
+        }
+        if (transaction is not null) return;
+        if (outer is null)
+        {
+            Signal(_notifier);
+            return;
+        }
+        // Removed before it is added, under one lock, so two contexts that save at the same moment do not both add it: one
+        // registration, so one signal, for any number of saves, contexts and interceptors of one notifier in the transaction.
+        // The list belongs to the transaction itself, so it also works when Transaction.Current is another clone. A
+        // transaction that ended meanwhile calls the handler at once.
+        var signal = CompletedSignals.GetValue(_notifier, static notifier => new CompletedSignal(notifier));
+        System.Transactions.TransactionCompletedEventHandler handler = signal.OnTransactionCompleted;
+        try
+        {
+            lock (signal)
+            {
+                outer.TransactionCompleted -= handler;
+                outer.TransactionCompleted += handler;
+            }
+        }
+        catch (Exception)
+        {
+            // A transaction disposed meanwhile (ObjectDisposedException) cannot say how it ended, and its rows may be committed.
+            // The save succeeded, so it must not fail here; a wake that finds nothing costs the worker one poll.
+            signal.SignalOutsideTransactions();
+        }
+    }
+
+    /// <summary>Signals at the end of a System.Transactions transaction. It holds the notifier only, not a context.</summary>
+    private sealed class CompletedSignal(IOutboxNotifier notifier)
+    {
+        // Every end but a rollback: a commit whose answer was lost (InDoubt) may have stored the rows.
+        public void OnTransactionCompleted(object? sender, System.Transactions.TransactionEventArgs e)
+        {
+            if (e.Transaction?.TransactionInformation.Status == System.Transactions.TransactionStatus.Aborted) return;
+            SignalOutsideTransactions();
+        }
+
+        // Without an ambient transaction: after an inner RequiresNew scope the outer one is current here, and a connection that
+        // the notifier opens would join it.
+        public void SignalOutsideTransactions()
+        {
+            using (new System.Transactions.TransactionScope(System.Transactions.TransactionScopeOption.Suppress))
+                Signal(notifier);
+        }
     }
 
     /// <summary>
-    /// Whether what the context saves is durable at once: no transaction of EF, no ambient one and none it was enlisted in. The
-    /// enlistment is read without the extension method, which throws for a provider without enlistment.
+    /// The System.Transactions transaction the context saves in. Read from EF's connection, not from Transaction.Current: a
+    /// connection with <c>Enlist=false</c> does not join the ambient one. Without the extension method, which throws for a
+    /// provider without enlistment. Null after scope.Complete() while the scope is still open, where Transaction.Current
+    /// throws: EF's own connection then throws inside EF's save, whose failure path keeps or blocks the rows as for any failure.
     /// </summary>
-    private static bool IsCommitted(DbContext context) =>
-        context.Database.CurrentTransaction is null && System.Transactions.Transaction.Current is null
-        && context.GetService<Microsoft.EntityFrameworkCore.Storage.IDbContextTransactionManager>()
-            is not Microsoft.EntityFrameworkCore.Storage.ITransactionEnlistmentManager { EnlistedTransaction: not null };
+    private static System.Transactions.Transaction? AmbientOrEnlisted(DbContext context)
+    {
+        if (context.GetService<Microsoft.EntityFrameworkCore.Storage.IDbContextTransactionManager>()
+            is not Microsoft.EntityFrameworkCore.Storage.ITransactionEnlistmentManager manager)
+            return null;
+        if (manager.EnlistedTransaction is { } enlisted) return enlisted;
+        try
+        {
+            return manager.CurrentAmbientTransaction;
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
+        }
+    }
 
     private void SignalIfSavedIn(TransactionEndEventData eventData)
     {
@@ -252,16 +320,15 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
             if (state.SavedIn != eventData.TransactionId) return;
             state.SavedIn = state.RowsStillAdded ? Guid.Empty : null;
         }
-        Signal();
+        Signal(_notifier);
     }
 
-    private void Signal()
+    private static void Signal(IOutboxNotifier notifier)
     {
-        // The rows are committed, so a notifier that throws must not fail the save.
+        // The rows are committed, so a notifier that throws must not fail the save or the end of the transaction.
         try
         {
-            // ! Both callers checked the notifier.
-            _notifier!.SignalNewMessages();
+            notifier.SignalNewMessages();
         }
         catch (Exception) { /* the poll still finds the rows */ }
     }
@@ -327,6 +394,7 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         // outer attempt as failed; EF then inserts every Added row again and fails with 23505 (a known limit).
         var healedSaved = 0;
         var enclosingSaves = 0;
+        EnclosingSave? enclosing = null;
         lock (state)
         {
             state.ResetForLease(dbContext.ContextId);
@@ -335,7 +403,13 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
                 var written = IsWritten(state);
                 // A blocked attempt has no save left that writes it, so the save around this one is not counted. The answered
                 // saves still open around this one owe a callback too, and none of them ends this save's attempt.
-                if (!written && !open.Blocked) enclosingSaves = open.EnclosingSaves + open.SuppressedSaves + 1;
+                if (!written && !open.Blocked)
+                {
+                    enclosingSaves = open.EnclosingSaves + open.SuppressedSaves + 1;
+                    // Read before FinishSave and SignalOrDefer clear them: the save that owns the open attempt gets them back
+                    // when this one ends without writing.
+                    enclosing = new EnclosingSave(state.Outer, state.SaveStarted, open.EnclosingSaves, state.Enclosing);
+                }
                 try
                 {
                     healedSaved = FinishSave(dbContext, succeeded: written);
@@ -363,7 +437,12 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
                 state.RowsStillAdded = false;
                 if (!state.RepeatsSavedRow) state.SavedIn = null;
             }
-            if (state.Pending.Count == 0 && ambientHead is null)
+            // Read only by a save that can store an event or repeats a saved row. After scope.Complete() it reads null (see
+            // AmbientOrEnlisted), so a save with an event there fails on EF's own connection inside EF's save, and an empty
+            // save works.
+            var events = state.Pending.Count != 0 || ambientHead is not null;
+            state.Outer = events || state.RepeatsSavedRow ? AmbientOrEnlisted(dbContext) : null;
+            if (!events)
                 return false;
             // Sized for every candidate, so neither list grows while the save runs unless building a row enqueues more.
             var capacity = state.Pending.Count;
@@ -382,10 +461,10 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
             if (attempt.Messages.Count == 0)
                 return false;
             state.Attempt = attempt;
-            // A nested save that replaces an open attempt reports from its own start. When it writes the rows, that is the save
-            // that committed them; when it fails and the save around it writes them, the value is too short, because the outer
-            // save's time before the nested save is left out.
+            // A nested save that replaces an open attempt reports from its own start, as the save that writes the rows. When it
+            // ends without writing, EndSave gives the save around it back its own start and transaction (Enclosing).
             state.SaveStarted = started;
+            state.Enclosing = enclosing;
             // A save from a Tracked handler can end the previous attempt after its first row was taken as the evidence.
             state.AttemptEntry = null;
             attempt.EnclosingSaves = enclosingSaves;
@@ -534,6 +613,9 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         {
             if (!ReferenceEquals(state.Attempt, attempt))
                 return;
+            // No save is left that writes the rows, so none reads the transaction it began in.
+            state.Outer = null;
+            state.Enclosing = null;
             if (!attempt.Blocked)
             {
                 attempt.BlockedBy = cause ?? NoCause;
@@ -657,8 +739,44 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
                 state.RowsStillAdded = TracksAddedRow(dbContext);
             }
             if (state.Attempt is null) return repeated ? 1 : 0;
-            return IsWritten(state) ? FinishSave(dbContext, succeeded: true) : 0;
+            if (!IsWritten(state)) return 0;
+            ReadOuterOfTheWritingSave(dbContext, state);
+            return FinishSave(dbContext, succeeded: true);
         }
+    }
+
+    /// <summary>
+    /// Reads again the transaction of the save that wrote a nested replacement's rows. A nested save that throws before EF's try
+    /// (a later interceptor's SavingChanges, DetectChanges) gets no callback, so it cannot give the save around it back its
+    /// transaction and start (<see cref="ContextPendingMessages.Enclosing"/>), and that save would write the rows with the
+    /// nested one's. The current transaction is the writing save's own: when it differs from the recorded one, the innermost
+    /// save around with the same one gives back its start too. Without a current one, the recorded one stays while it is still
+    /// active, which a scope without async flow needs, and also when no save around has none. Not on the heal path of <see cref="AddPendingMessages"/>, where the
+    /// current one can be a nested save's.
+    /// </summary>
+    // ponytail: a nested save in Suppress or a completed scope that throws there, inside a save outside any transaction, has
+    // the same (no) transaction as that save, so the value of outbox.commit_duration starts with the nested save.
+    private static void ReadOuterOfTheWritingSave(DbContext dbContext, ContextPendingMessages state)
+    {
+        if (state.Attempt is not { EnclosingSaves: > 0 }) return;
+        var current = AmbientOrEnlisted(dbContext);
+        if (Equals(state.Outer, current)) return;
+        // A blocking wait in a scope without async flow: the save ended on another thread, still inside its transaction.
+        if (current is null && IsActive(state.Outer!)) return;
+        for (var frame = state.Enclosing; frame is not null; frame = frame.Next)
+        {
+            if (!Equals(frame.Outer, current)) continue;
+            state.Outer = current;
+            state.SaveStarted = frame.Started;
+            return;
+        }
+        if (current is not null) state.Outer = current;
+    }
+
+    private static bool IsActive(System.Transactions.Transaction transaction)
+    {
+        try { return transaction.TransactionInformation.Status == System.Transactions.TransactionStatus.Active; }
+        catch (ObjectDisposedException) { return false; }
     }
 
     /// <summary>
@@ -678,7 +796,9 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
             if (attempt.SuppressedSaves > 0)
             {
                 attempt.SuppressedSaves--;
-                return written ? FinishSave(dbContext, succeeded: true) : 0;
+                if (!written) return 0;
+                ReadOuterOfTheWritingSave(dbContext, state);
+                return FinishSave(dbContext, succeeded: true);
             }
             if (attempt.Blocked) return 0;
             // The callback of a save that an earlier interceptor answered reports the answer as its saved count, which is no
@@ -688,7 +808,11 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
             // ponytail: with acceptAllChangesOnSuccess false a suppressor registered after this interceptor that returns a
             // count this large still looks like a save; nothing in EF's callbacks tells the two apart.
             written |= !answered && saved is { AcceptAllChangesOnSuccess: false } && saved.EntitiesSavedCount >= attempt.AddedMessages.Count;
-            if (written) return FinishSave(dbContext, succeeded: true);
+            if (written)
+            {
+                ReadOuterOfTheWritingSave(dbContext, state);
+                return FinishSave(dbContext, succeeded: true);
+            }
             // The save that built this attempt took it over from one that may still write (a nested save inside that save's
             // SavingChanges). Its rows stay tracked for that save; each nested level that fails uses up one.
             // ponytail: a save that threw before EF's try has no callback and stays counted, so the failure of a later retry, or
@@ -697,6 +821,15 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
             if (attempt.EnclosingSaves > 0)
             {
                 attempt.EnclosingSaves--;
+                // The save around this one may still write the rows in its own transaction, at any depth: a frame applies
+                // while more saves are left than the attempt it was taken from had.
+                while (state.Enclosing is { } frame && attempt.EnclosingSaves < frame.Saves)
+                    state.Enclosing = frame.Next;
+                if (state.Enclosing is { } around)
+                {
+                    state.Outer = around.Outer;
+                    state.SaveStarted = around.Started;
+                }
                 return 0;
             }
             Block(dbContext, state, attempt, failure);
@@ -729,6 +862,7 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
             state.Attempt = null;
             var started = state.SaveStarted;
             state.SaveStarted = 0;
+            state.Enclosing = null;
             state.AttemptEntry = null;
             Unsubscribe(dbContext, attempt);
             foreach (var node in attempt.Ambient)
@@ -744,7 +878,8 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
                 // Saved, not necessarily committed: an enclosing transaction may still roll back.
                 OutboxInstrumentation.MessagesEnqueued.Add(attempt.Messages.Count);
                 // A commit time only for a save that EF committed itself: inside a transaction the rows are not durable yet.
-                if (started != 0 && IsCommitted(dbContext)) OutboxInstrumentation.RecordCommit(started);
+                if (started != 0 && dbContext.Database.CurrentTransaction is null && state.Outer is null)
+                    OutboxInstrumentation.RecordCommit(started);
                 state.Pending.RemoveRange(0, attempt.BoundCount);
             }
         }
@@ -785,11 +920,25 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         /// </summary>
         public long SaveStarted { get; set; }
         /// <summary>
+        /// The transaction and commit-time start of the saves around the open attempt's save that may still write its rows,
+        /// innermost first; null when its <see cref="SaveAttempt.EnclosingSaves"/> is zero. Allocated only by a nested save that
+        /// replaces an open attempt. Kept here, not on the attempt, for the same reason as <see cref="SaveStarted"/>.
+        /// </summary>
+        public EnclosingSave? Enclosing { get; set; }
+        /// <summary>
         /// The transaction that holds saved, not yet committed messages; its commit signals the notifier. Guid.Empty for one that
         /// EF does not end (an ambient or enlisted one), or when <see cref="RowsStillAdded"/> leaves it open whether they are
         /// stored. Null once the messages are committed, or when nobody is to be notified.
         /// </summary>
         public Guid? SavedIn { get; set; }
+        /// <summary>
+        /// The System.Transactions transaction the running save joined, read when it began, on the caller's thread: a blocking
+        /// wait on SaveChangesAsync in a <c>TransactionScope</c> without async flow ends the save on another thread, where
+        /// none is current. Null when there is none, and once the save has ended. A nested save that ends without writing puts
+        /// back the one of the save around it (<see cref="Enclosing"/>); after one that threw before EF's try, the save that
+        /// writes the rows reads it again (<see cref="ReadOuterOfTheWritingSave"/>).
+        /// </summary>
+        public System.Transactions.Transaction? Outer { get; set; }
         /// <summary>
         /// The save that runs inserts outbox rows of an earlier one again: the transaction <see cref="SavedIn"/> ended without a
         /// commit, and rows are still Added (acceptAllChangesOnSuccess false) or the application made them Added again. A repeat
@@ -829,7 +978,9 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
             Attempt = null;
             AttemptEntry = null;
             SaveStarted = 0;
+            Enclosing = null;
             SavedIn = null;
+            Outer = null;
             RepeatsSavedRow = false;
             RowsStillAdded = false;
         }
@@ -877,6 +1028,13 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
             Messages.Add(new PendingEntry(node.MessageType, node.Message!, node.Id, node.TraceParent));
         }
     }
+
+    /// <summary>
+    /// The <see cref="ContextPendingMessages.Outer"/> and <see cref="ContextPendingMessages.SaveStarted"/> of a save that a nested
+    /// save interrupted. They apply again while the attempt has at least <paramref name="Saves"/> enclosing saves left: the
+    /// count the interrupted save's attempt had, so a save around that one takes over below it (<paramref name="Next"/>).
+    /// </summary>
+    private sealed record EnclosingSave(System.Transactions.Transaction? Outer, long Started, int Saves, EnclosingSave? Next);
 
     /// <summary>A buffered message. TraceParent is the traceparent of the Activity recorded when it was added.</summary>
     private readonly record struct PendingEntry(Type MessageType, object Message, Guid Id, string? TraceParent);

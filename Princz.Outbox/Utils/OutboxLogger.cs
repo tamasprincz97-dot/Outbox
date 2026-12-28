@@ -68,6 +68,15 @@ internal static partial class OutboxLogger
     [LoggerMessage(Level = LogLevel.Debug, Message = "Outbox partition step {Step} on {Partition} skipped ({Reason})")]
     internal static partial void LogPartitionStepSkipped(ILogger logger, string step, string partition, string reason);
 
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Outbox partition {Partition} lacks a column of its parent table, or a column has another type (42804), so it cannot be attached again; step {Step} is skipped in every cleanup and its pending messages are not sent. On PostgreSQL 18 a partition whose detach is not finished also stops the detach of every other partition of that parent. Add the missing columns to the named table, with the parent's types. PostgreSQL: {Error}")]
+    internal static partial void LogPartitionColumnMissing(ILogger logger, string partition, string step, string error);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Outbox partition step {Step} on {Partition} took longer than DetachTimeout ({Limit}) and was skipped; the next cleanup tries again. Raise DetachTimeout if this repeats")]
+    internal static partial void LogPartitionScanTimedOut(ILogger logger, string step, string partition, TimeSpan limit);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Outbox partition step {Step} on {Partition} was canceled by the server and was skipped; the next cleanup tries again. A statement_timeout of the role, the database or the connection also limits this scan: keep it above DetachTimeout. PostgreSQL: {Error}")]
+    internal static partial void LogPartitionScanCanceled(ILogger logger, string step, string partition, string error);
+
     [LoggerMessage(Level = LogLevel.Critical, Message = "Outbox tables are partitioned but this process neither maintains partitions nor declares that another process does (AddOutboxPartitioning(runCleanupService: false)); inserts fail with 23514 at {NewestBound:O}")]
     internal static partial void LogPartitionsNotMaintained(ILogger logger, DateTime? newestBound);
 

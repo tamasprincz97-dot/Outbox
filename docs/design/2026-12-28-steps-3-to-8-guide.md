@@ -18,24 +18,26 @@ Words used here:
 | Step | Result for a user | Must exist first | Who holds the key |
 |---|---|---|---|
 | 3 Wire contract | An unchanged MassTransit consumer reads the messages of this library | Step 2, except for part 3.1 | Development |
-| 4 Proof | The promises about speed, memory and outages are measured | Steps 2 and 3, the disk measurement | Owner: machine and start of the runs |
-| 5 Switch | A team can move a running service and move it back | Step 3 | Development, with three facts from the owner |
-| 6 Isolation | One hanging destination no longer slows the others | A design, which does not exist yet | Owner: one broker for each database, or a shared one |
+| 4 Proof | The promises about speed, memory and outages are measured | Steps 2 and 3 | Owner: machine and start of the runs |
+| 5 Switch | A team can move a running service and move it back | Step 3 | Development |
+| 6 Isolation | One hanging destination no longer slows the others | A design, which does not exist yet. It must work with one broker for each database and with a shared one (W23). | Development |
 | 7 Comparison | A fair figure against MassTransit, Wolverine and CAP | Steps 3 and 4 | Owner: machine and start of the runs |
 | 8 Transparent integration | Existing publish calls stay as they are | Step 7 passed | Owner: whether it is still wanted |
 
 **What can run side by side (proposed):**
 
 - Part 3.1, the capture of the native producer, needs nothing from step 2. It can start now.
-- The disk measurement (step 0) takes minutes and can happen at any time. Without it, step 4 cannot start.
 - The missing parts of the test harness for step 4 can be built while step 3 is built. The measured runs cannot: no build and no
   test may run on the machine during a measurement.
 - The operator tools of step 5 (parts 5.2 and 5.3) need nothing from steps 3 and 4. Replay of many dead letters is wanted
   before the first production use, so it is a good candidate to come early.
 - The design of step 6 can be written at any time. It should be built after step 4, so that its effect on speed can be compared.
 
-**The three things that hold up the most, and that only the owner can supply:** the disk measurement, the names of the first two
-or three real applications, and a time window on the measuring machine.
+**One release, after all steps** (decided, W22). Where this guide says "release notes" or "the same release", it means that one.
+
+**What only the owner can supply:** a machine and a time window for the measured runs of steps 4 and 7, and after step 7 whether
+step 8 is still wanted. Facts about one production environment are not needed, because the library serves many different
+applications (decided, W23).
 
 ## 2. Step 3: wire contract
 
@@ -84,7 +86,7 @@ send the wire id instead:
 
 | Place today | What changes |
 |---|---|
-| `outbox.sql`, `outbox-split.sql`, `OutboxMessageEntity` | The new column. With `SingleTable` it is in `outbox_messages`, with `Split` in `outbox_message_records`. One SQL block adds it, in the library's migration and in that of an application. It sets the time limits, locks the table, refuses while a partition waits for the end of its detach, adds the column to detached partitions, and then to the table. An `ADD COLUMN` on the table alone misses such partitions, and then every cleanup fails (run). On PostgreSQL 18 a half detached partition cannot even be finished afterwards (run). The block takes the name of the schema as a value (W11). The column gets no lz4 setting (decided, W18), so `OutboxSchema.PostCreateSql` and `OutboxSchema.PayloadCompressionSql` do not change. |
+| `outbox.sql`, `outbox-split.sql`, `OutboxMessageEntity` | The new column. With `SingleTable` it is in `outbox_messages`, with `Split` in `outbox_message_records`. One SQL block adds it, in the library's migration and in that of an application. It sets the time limits, locks the table, refuses while a partition waits for the end of its detach, adds the column to detached partitions, and then to the table. An `ADD COLUMN` on the table alone misses such partitions (run). Since the repair of the open faults (not released) every cleanup skips such a partition with a warning while it holds rows that retention keeps, and goes on, but its pending rows are not sent. On PostgreSQL 18 a half detached partition cannot even be finished afterwards, and then no other partition is detached either (run). The block takes the name of the schema as a value (W11). The column gets no lz4 setting (decided, W18), so `OutboxSchema.PostCreateSql` and `OutboxSchema.PayloadCompressionSql` do not change. |
 | The read, insert and COPY statements of both layouts, and every writer (Npgsql writer, units of work, EF Core) | All of them carry the new column. A forgotten writer loses the outside id without an error. |
 | The check of the tables at the start | It looks for the new column too. Today it looks only for the tables, so a dispatcher that starts before the migration fails at every read instead of at the start. A host with only `AddOutboxWriter()` has no such check. There the first event fails with SQL state 42703 and its transaction rolls back, so nothing is lost silently. |
 | `OutboxDispatcher` | `metadata` starts with a version number. A row with a higher number than this version knows waits like a row of an unknown type and spends no retry (decided, W8). The names at the top level belong to the library, and the application's headers stand under one of them (proposed). When the number rises, and which one a writer stores, stands in [Q15](2026-12-26-adoption-questions-q5-q30.md#q15-headers-routing-and-serialization). A row whose `metadata` is not valid JSON becomes a dead letter at once (proposed). The other rows of the batch go on in both cases. |
@@ -155,8 +157,8 @@ overload that takes the sent time. The present calls stay as they are.
 | Point | Who | Proposed |
 |---|---|---|
 | Column type: `jsonb`, `text` or `bytea` | development, before the column is released | `text`. It returns the stored text unchanged, takes a little less space than `jsonb` (run), and can be cast to `jsonb` for a search by hand. |
-| Does an application use a correlation rule of its own in MassTransit? | owner | It must register the same rule here |
-| Does a consumer check a signature over the whole envelope? | owner | Assumed: no. Such messages are refused. |
+| An application with a correlation rule of its own in MassTransit | settled by W23 | The guide says that it must register the same rule here |
+| A consumer that checks a signature over the whole envelope | settled by W23 | Such messages are refused with a clear error. The guide says so. |
 
 ### Upgrade
 
@@ -176,7 +178,9 @@ producers. The release notes must say this and the following:
   (run, 4 million rows). So the release notes tell the user to add a second, empty migration and to move the `CreateIndex` calls
   (and their `DropIndex` calls) into it by hand. For large tables the index is written in the model with
   `HasIndex(...).IsCreatedConcurrently()`. For a one-to-one relation, look for double rows first, or the unique index cannot be
-  built.
+  built. Step 3 also corrects the three texts that call this migration planned: the section "Indexes on your own foreign keys"
+  of the guide, the paragraph of the same name in the README, and the first point under "Missing until now" in the release
+  notes.
 - **The way back.** First stop everything that fills `metadata` (outside ids, headers and the native MassTransit content), and wait
   until the open transactions of the producers have ended. Roll back the dispatchers only when no row with `metadata` waits to be
   sent. Rows that wait for a retry count too, dead letters do not. The new column stays. An old dispatcher sends such rows without
@@ -199,18 +203,18 @@ a written list with a reason, and the chain "receive, change, publish" works wit
 
 **Needed before the start**
 
-- **The disk measurement (step 0).** It must run on the volume that holds PostgreSQL's WAL. It writes a test file there, and it
-  takes minutes:
+- **The disk of the test machine.** `pg_test_fsync` must run on the volume that holds PostgreSQL's WAL. It writes a test file there,
+  and it takes minutes. Users can run the same command on their own disk and compare:
 
   ```bash
   pg_test_fsync -f /path/on/the/wal/volume/fsync-test.out
   ```
 
-  Send the whole output, and the result of `SHOW wal_sync_method;`. Only the line of that method counts.
-- The production values of `max_wal_size`, `checkpoint_timeout` and `checkpoint_completion_target`. With the default `max_wal_size`
-  of 1 GB a checkpoint starts about every 108 s at 500 messages per second (calculated), so a steady run of the full path contains
-  the start of one.
-- The free disk, with the WAL archive included. At 500 messages per second, published events of one day need 0.2 to 0.4 TB. One hour
+  The report keeps the whole output and the result of `SHOW wal_sync_method;`. Only the line of that method counts.
+- **A written reference setup** (W23) with the values of `max_wal_size`, `checkpoint_timeout` and `checkpoint_completion_target`.
+  With the default `max_wal_size` of 1 GB a checkpoint starts about every 108 s at 500 messages per second (calculated), so a
+  steady run of the full path contains the start of one.
+- Enough free disk on the test machine. At 500 messages per second, published events of one day need 0.2 to 0.4 TB. One hour
   of outage at 3,000 per second needs 46 to 94 GB (calculated).
 - The free disk of the broker. The dispatcher empties the outbox faster than the consumer works, so most of the backlog can move
   into the queue: about 15 GB for one hour at 500 per second, and about 88 GB at 3,000 (calculated). A quorum queue keeps a copy on
@@ -219,7 +223,7 @@ a written list with a reason, and the chain "receive, change, publish" works wit
 - A choice of the machine: the tuned WSL2 machine or the Linux server. One series that passes is enough (decided, C7). The
   machine is chosen before the first pair. A series on the other machine after a failed one is a new attempt and needs the
   owner's word.
-- The production broker is a cluster with quorum queues (W5). So the series runs on three nodes, see item 4 below.
+- The reference broker is a cluster with quorum queues (W5). So the series runs on three nodes, see item 4 below.
 
 - Step 3, for the runs with the unchanged consumer. The runs of the Npgsql path alone do not depend on it.
 
@@ -247,7 +251,7 @@ Every run uses a PostgreSQL and a RabbitMQ that were started for the series, als
 that holds real data.
 
 1. **Control of the counters.** A known amount must be reported correctly.
-2. **Pilot.** One run of the full path at 500 per second with production settings. It ends when one whole checkpoint has started
+2. **Pilot.** One run of the full path at 500 per second with the reference setup. It ends when one whole checkpoint has started
    **and** ended, as the server log shows, and it is judged in windows of 60 s. With a `checkpoint_timeout` of 5 minutes that takes
    about 10 minutes, unless `max_wal_size` starts one earlier. If a normal checkpoint breaks the 100 ms, stop here and ask the owner
    again about the pass rule (C8). If it passes, a direct run of the same length follows, about 10 minutes more. The two are the
@@ -263,7 +267,7 @@ that holds real data.
    cell (proposed), published without a verdict.
 5. **Allocation pairs,** with a fixed number of GC heaps. They say nothing about latency.
 6. **Capacity:** 3,000 per second with 5 events per commit. It has its own verdict and does not block a release (C9).
-7. **Soak:** 30 minutes at 500 per second, with production settings and cleanup at 1, 14 and 16 days. A second one compares the
+7. **Soak:** 30 minutes at 500 per second, with the reference setup and cleanup at 1, 14 and 16 days. A second one compares the
    vacuum settings of the inbox table (Q26, proposed). The tables already hold 900,000 published rows of 8 KB and as many inbox
    markers, whose age runs out evenly during the 30 minutes. Rows that are past their retention at the start do not help: the first
    cleanup deletes all of them (run). The report gives the start, the duration and the deleted rows of each cleanup, and dropped
@@ -300,7 +304,8 @@ One full run above a 100 ms limit fails the series. The full rule, with the halv
 - **The EF Core path probably misses the 10 KB of extra memory.** This does not block a release (C9). The figure is published.
 - **Twice the peak rate is not shown.** Recovery after an outage needs about 6,000 messages per second if the peak is 3,000. The
   best short bursts reached 6,458 and 7,757, and only with groups in the inbox. If this fails, the text about recovery must change.
-- **A pass on WSL2 says nothing about a slower production disk.** So every published time names its machine.
+- **A pass says nothing about a slower disk.** So every published time names its machine and the time that its disk needs to confirm
+  a write, and the promise is made for the reference setup only (W23).
 
 **Done when** each promise is passed, or the measured limit is published and no text claims more. Every attempted pair is
 published, the voided ones with their reason.
@@ -389,13 +394,15 @@ Part 5.2 comes before 5.3, because a tool that sends thousands of old messages a
 An unchanged consumer without an inbox has no protection against a second copy, before or after the switch. The native window is
 30 minutes in MassTransit and 5 minutes in Wolverine. A copy can arrive later than that, after a broker outage or a manual replay.
 
-### Needed from the owner
+### What the guide covers for every application
 
-| Fact | Assumed until then |
+Nothing is assumed about the applications (W23), so the switch guide must treat these cases:
+
+| Case | What the guide says |
 |---|---|
-| The messages per day for each consumer with an inbox, added up for each database | 2,000 per second for each database, so 0.5 TB for 16 days |
-| Is the message id of the native envelope the same as the id in the body, for types with `IOutboxEvent`? | no, so such an endpoint waits (Q20) |
-| Which services share a database today? | none. If two services share one, both need part 5.7 before they move. |
+| Size of the inbox tables | A table of sizes for messages per day, added up for each database. 2,000 per second need 0.5 TB for 16 days. |
+| The message id of the native envelope can differ from the id in the body, for types with `IOutboxEvent` | How a team checks it. Such an endpoint waits (Q20). |
+| Two services share a database | Both need part 5.7 before they move |
 
 Decided since the first version of this guide: a delayed redelivery takes at most 24 hours (W20), two services never share an inbox
 table (W12), and the Wolverine middleware gets a package of its own (W17). Its name is chosen in this step.
@@ -417,9 +424,11 @@ stands below.
 destination hangs, a lane moves about 3 messages per second (calculated). **The worst case is a full stop.** When as many hanging
 messages as `PublishParallelism` (16) stand first, nothing in the batch succeeds. The library takes that for an outage of the broker
 and reads the same rows again (run, one lane: none of 980 healthy messages was sent in 18 s). `ChargeUnavailableAfter` ends this
-stop, but it is off by default and spends retries. It does not end the stops of the two RabbitMQ publishers after many unanswered
-messages (run, see the open faults). The messages of the hanging destination spend their retries too, whenever others in their batch
-succeed. With the default settings they are dead letters after about 15 minutes (calculated).
+stop, but it is off by default and spends retries. It did not end the stops of the two RabbitMQ publishers after many unanswered
+messages (run). Since the repairs of the open faults (not released) they refuse further messages to such a destination as
+`Unavailable`, so batches that also hold others go on, and a fresh batch of only refused rows is this full stop. The messages
+of the hanging destination spend their retries too, whenever others in their batch succeed. With the default settings they are
+dead letters after about 15 minutes (calculated).
 
 **Two ways, which are probably needed together:**
 
@@ -470,7 +479,14 @@ A trial with the real dispatcher, an imitated broker, both layouts and two dispa
   connection stood still after about 400 messages, without a sign from the broker (run). So a pause must start well before 32 for
   each channel. The candidate also adds one unanswered message with each failed early claim, about one per minute. A long pause then
   reaches the limit too: after about 17 minutes with one channel, after about 2 hours with the default of 4 (calculated). The design
-  must limit this number.
+  must limit this number. Since the repair (not released) the publisher limits it itself: once a message to a destination passed
+  its time limit, it refuses further ones there on that channel as plain `Unavailable` at 31 unanswered, or when the channel holds
+  16 such messages (run). A pause can rely on that, but not on a new channel, which the first message to the queue holds for 65 s
+  (run); with `ChargeUnavailableAfter` below 65 s that hold cost every healthy row 3 of its 5 attempts. A fresh batch made only of
+  refused rows is an outage for the dispatcher, so a pause, not the charge, is what should end it. Step 6 must isolate by
+  physical destination (queue) or by connection: the counts per exchange and routing key cannot see that several keys lead
+  to one quorum queue, and on three RabbitMQ 4.4 nodes three such keys with 16 unanswered messages each stopped the shared
+  connection, healthy queue included (run).
 - A batch keeps its transaction open while it waits, so a long hang also holds back vacuum in the whole database.
 - A total outage must not start a pause for each type.
 
@@ -497,8 +513,9 @@ A trial with the real dispatcher, an imitated broker, both layouts and two dispa
   need a count and an age of their own, and an alert.
 - What is the key? Today the type decides the destination. If step 3 stores a destination for each message, the key must contain it.
 - Does it hold for all transports? With default settings NATS gives up after about 5 s and Kafka after about 20 s (read). The
-  optional batch paths have one time limit for the whole batch. On AMQP 1.0 a destination with 128 unanswered sends is reported as
-  an outage of the broker, and the worker then sends nothing more to any destination
+  optional batch paths have one time limit for the whole batch. On AMQP 1.0 a destination with 128 unanswered sends was reported
+  as an outage of the broker, and the worker then sent nothing more to any destination. Since the repair (not released) that holds
+  only for a publisher with one target; with `RoutingKeyForType` or wire formats it is `Unavailable`
   ([open faults](2026-12-26-adoption-questions-q5-q30.md#open-faults-in-released-code-and-texts)).
 
 **Material that exists:** the experiments `benchmarks/Experiments/e2-broker-stall` and the stall arm in
@@ -506,18 +523,20 @@ A trial with the real dispatcher, an imitated broker, both layouts and two dispa
 **None of them hangs a single destination on a real broker.** That test is new: for example three RabbitMQ nodes, a quorum queue
 with only two members, and a healthy classic queue on a node that stays up. Stop one of the two members. With two nodes stopped
 every quorum queue with the same three members loses its majority, and only the classic queue on the last node still works (run).
-Run it on both table layouts, with used and with new channels, and with more than 32 unanswered messages.
+Run it on both table layouts, with used and with new channels, with more than 32 unanswered messages, and with several
+routing keys bound to the queue that hangs.
 
 **Test at least, on both layouts:** a first batch that hangs completely; a paused row that spent attempts before; healthy messages
 and normal retries beside the pause; a second dispatcher; a restart during the pause; short total stops of the whole broker; one bad
 message among good ones, and one that is the only message of its type. Check that attempts stay unchanged, count the updates per
 paused row, and count second copies for each destination.
 
-**Needed from the owner:** one broker cluster for each service database, or a shared one? With a shared one, partial outages are
-more likely, and this step should move forward. Assumed: one for each database. Production is a cluster with quorum queues (W5), so
-the test with a lost majority is required. The repairs before 0.3.0 (W2) only end the stops of the RabbitMQ publishers after many
-unanswered messages, on AMQP 0.9.1 only if the trial succeeds. They do not end the full stop described above, and they do not pause
-a destination.
+**Both kinds of installation count** (W23): one broker cluster for each service database, and a shared one, where partial outages
+are more likely. The reference broker is a cluster with quorum queues (W5), so the test with a lost majority is required. The
+repairs of the open faults (W2, not released) only end the stops of the RabbitMQ publishers after many unanswered messages; the
+trial on AMQP 0.9.1 succeeded (run). On both transports a refusal is plain `Unavailable`, so a full outage spends no retries as long
+as the process also reads fresh rows, but a fresh batch made only of the hanging queue's rows waits until
+`ChargeUnavailableAfter`. They do not end the full stop described above, and they do not pause a destination.
 
 **Done when** one destination hangs for ten minutes and messages to the others still meet the 100 ms limit (proposed), no event is
 lost, and the number of second copies is counted and documented. The speed without a fault must not drop beyond the noise of
@@ -535,8 +554,12 @@ step 4.
 - Step 3, because one arm is this library's producer with the unchanged native consumer.
 - The harness, the pairs and the reasons to void a run from step 4. Step 7 uses the same ones.
 - Current versions of all three frameworks. On 2026-12-26 NuGet listed MassTransit 8.5.13 and 9.3.1, Wolverine 7.4.3 and CAP
-  10.1.1. The repository tests 8.5.12, 6.59.1 and 10.0.2, and the Wolverine package is limited to versions below 7.0. **Open:** test
-  Wolverine 6, or first support version 7.
+  10.1.1. The repository tests 8.5.12, 6.59.1 and 10.0.2, and the Wolverine package is limited to versions below 7.0.
+- **Wolverine 6 and 7 are both compared** (decided, W25). The two cannot be loaded in one process, so each has a build and a
+  process of its own, and they run in turns. The native arms of version 7 need nothing from this library. An arm with this
+  library's Wolverine package on version 7 needs that package to support 7 first.
+- **The repair for Npgsql 11** ([open faults](2026-12-26-adoption-questions-q5-q30.md#open-faults-in-released-code-and-texts), W26).
+  Wolverine 7.4.3 brings Npgsql 11, and without the repair this library's dispatcher cannot run in the same process.
 
 ### What must be built
 
@@ -544,7 +567,7 @@ step 4.
    and its own text says that it does not measure equal work. On one Linux host all processes share the clock behind `Stopwatch`
    (run), so their time stamps can be compared.
 2. **Five arms for MassTransit:** direct publish without an outbox; native with defaults; native tuned; this library with the
-   unchanged native consumer; this library on both sides. Then Wolverine, then CAP.
+   unchanged native consumer; this library on both sides. Then Wolverine 6 and 7, then CAP.
 3. **Fault tests for every arm:** stop after the commit, kill between send and save, broker restart, lost confirmation (the
    connection stays open and only the answers of the broker are held back; the present test proxies cannot do this), database
    restart, consumer killed before and after its commit, a message without a route, a long outage, a producer switched while
@@ -594,8 +617,10 @@ and does not read the row again. If the gap stays, the report says that the goal
 **Needed before the start**
 
 - Step 7 passed. If the comparison shows no gain, there is no reason to build this step.
-- The wire contract of step 3, proven with a real application. Otherwise one fault spreads to every publish call.
-- A list of the framework features that the first applications really use. It decides what goes into the table below.
+- The wire contract of step 3, proven with an application that is not part of this repository. Otherwise one fault spreads to every
+  publish call.
+- A list of the framework features that applications commonly use, from the public samples of the frameworks (proposed). It decides
+  what goes into the table below.
 - The inbox on the context of the scope, `AddInboxServicesOnSharedContext` (step 2, part 4). With an inbox on a context of its
   own, the events of a handler and its marker are saved in two transactions. So the adapter refuses to start with such an inbox.
   An application without an inbox does not need this registration.
@@ -645,14 +670,12 @@ condition a small RabbitMQ consumer host can be the step in between.
 
 | Needed before | What | Effort |
 |---|---|---|
-| now, at any time | `pg_test_fsync` on the production WAL volume, with `SHOW wal_sync_method;` and a note of the kind of disk, the RAID and the write cache | minutes |
-| now, at any time | Names of the first two or three real applications. Known: System.Text.Json, Newtonsoft, raw JSON, `TransactionScope` and Npgsql are in use (W19). | a list |
-| step 3 | Correlation rules and signatures in use | two answers |
-| step 4 | Distance between application, database and broker; free disk with the WAL archive, and on the broker; `max_wal_size`, `checkpoint_timeout` and `checkpoint_completion_target`; machine and time window | facts and a date |
-| step 5 | Messages per day for each consumer with an inbox; whether the message id of the native envelope is the same as the id in the body; which services share a database today | three answers |
-| step 6 | One broker cluster for each database, or a shared one | one answer |
-| step 7 | Wolverine 6 or 7; machine and time window | one answer and a date |
-| step 8 | Is it still wanted after the comparison? If yes, the first application: one that saves after its publish calls, on one context | one decision and a name |
+| step 4 and step 7 | A quiet machine and a time window for the runs | a date |
+| step 8 | Is it still wanted after the comparison? If yes, one application to prove it: one that saves after its publish calls, on one context | one decision and a name |
+
+The earlier version of this table also asked for the production disk, the distances, the load, the services that share a database
+and the names of applications. The adoption design lists [what takes their
+place](2026-12-26-adoption-questions-q5-q30.md#decided-by-the-owner-on-2026-12-28) (W23).
 
 ## 9. Rules for every step
 
@@ -660,7 +683,8 @@ condition a small RabbitMQ consumer host can be the step in between.
 - Each part is a change of its own that can be merged alone.
 - No text claims a result that was not measured. A figure names its machine and its settings.
 - Repairs of defects go first and never wait for a step.
-- Before a release: the release notes name every change that a present user notices, and the README describes the released version.
+- Before the release, which comes after all steps (W22): the release notes name every change that a present user notices, and the
+  README describes the released version.
 
 ## 10. What was not checked for this guide
 
