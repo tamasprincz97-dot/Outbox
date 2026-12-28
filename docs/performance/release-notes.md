@@ -176,7 +176,8 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   the old connection retired, also when the client later recovers it by itself: nothing is opened on it, and the next open
   after one second replaces it again, so the publisher no longer stays in outage until a restart. A replaced connection that
   the client recovers is closed again. A publish that replaces the connection waits for the close of the old one until its
-  deadline at most, and not at all while the client is recovering it. Tests: `RabbitMqAmqp10SendGateTests`,
+  deadline at most, and not at all while the client is recovering it. When that close outlives the deadline, the next
+  replacement connects without waiting for it. Tests: `RabbitMqAmqp10SendGateTests`,
   `RabbitMqAmqp10OutboxPublisherTests.ABrokerThatStopsAnswering_ThenIsCut_IsPublishedToAgainSoonAfterTheCut`.
   A fresh batch with only rows of the hanging queue still counts as an outage and waits until `ChargeUnavailableAfter` ends
   it; because the result is plain `Unavailable`, the retry lane spends no attempts when no destination answers,
@@ -198,7 +199,7 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   until then. When the server answers a cancel late and Npgsql closes the connection, the cleanup opens it again. No
   database change. The partition and schema tests now also run on PostgreSQL 18 in CI.
 
-- Added (partitioned tables): `AddOutboxPartitioning(OutboxPartitioning partitioning, bool runCleanupService)`, so
+- Added (partitioned tables): `AddOutboxPartitioning(OutboxPartitioning? partitioning, bool runCleanupService)`, so
   `DetachTimeout` and `MaxPartitions` can be set through registration for the stores of both the Npgsql and the EF Core
   registration. Before, only a store built by hand could set them. Existing calls keep their meaning. `DetachTimeout` must
   be positive and at most 4,294,967 s (about 49.7 days), the longest command timeout Npgsql takes; a larger value made every

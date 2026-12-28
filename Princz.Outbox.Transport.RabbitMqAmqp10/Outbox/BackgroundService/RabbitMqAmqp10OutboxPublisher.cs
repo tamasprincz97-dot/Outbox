@@ -156,6 +156,8 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
     // The connection the last replacement began to close, set before it lists the links. Together with _connection it
     // says which connections are retired (see Retired).
     private IConnection? _retiring;
+    // The close of _retiring that a replacement started last; read and written only under _replacing.
+    private Task _retiringClose = Task.CompletedTask;
     private readonly Func<IPublisher, IMessage, Task<PublishResult>> _send;
     private readonly string _exchange;
     private readonly OutboxWireCache<Amqp10WireFormat>? _wires;
@@ -319,7 +321,7 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
     /// current and retired: the client may still recover it by itself, its close cut short, so the next open replaces it
     /// first whatever state it reports. A retired connection that reports open again is closed (see
     /// <see cref="OnRetiredStateChanged"/>), as nothing else would close it. The close is awaited until
-    /// <paramref name="ct"/> at most, and not at all while the client recovers the connection.
+    /// <paramref name="ct"/> at most, once per connection, and not at all while the client recovers the connection.
     /// </summary>
     internal async ValueTask ReplaceConnectionAsync(IConnection failed, bool alone, CancellationToken ct)
     {
@@ -333,7 +335,7 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
             Volatile.Write(ref _replacedAt, Environment.TickCount64);
             // Before the links are listed, with a full fence: an open that publishes its sender after the list was made
             // reads this and does not use that sender (see OpenAsync).
-            Interlocked.Exchange(ref _retiring, failed);
+            var stillClosing = Interlocked.Exchange(ref _retiring, failed) == failed && !_retiringClose.IsCompleted;
             var links = _links.Values.Concat(_formatLinks.Values).ToArray();
             // Its senders end with it; the sends in flight on them are classified against it.
             foreach (var link in links)
@@ -351,11 +353,14 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
             failed.ChangeState -= OnRetiredStateChanged;
             failed.ChangeState += OnRetiredStateChanged;
             // The client's close waits until its recovery ends, without a limit. A connection it is recovering is closed when it
-            // reports open (OnRetiredStateChanged); otherwise the client gives up and closes it itself.
-            if (failed.State != State.Reconnecting)
+            // reports open (OnRetiredStateChanged); otherwise the client gives up and closes it itself. A close that already
+            // outlived the deadline of an earlier replacement is not waited for again, or a broker that answers new
+            // connections would not get one until the client gives that close up.
+            if (!stillClosing && failed.State != State.Reconnecting)
             {
-                try { await CloseQuietlyAsync(failed).WaitAsync(ct); }
-                // The deadline of the send that asked; the close goes on, and a later open replaces the connection.
+                _retiringClose = CloseQuietlyAsync(failed);
+                try { await _retiringClose.WaitAsync(ct); }
+                // The deadline of the send that asked; the close goes on, and a later open connects without waiting for it.
                 catch (OperationCanceledException) { return; }
             }
             IConnection replacement;
@@ -797,7 +802,10 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     if (LeftBehind(ex, connection) is { } leftBehind) await CloseQuietlyAsync(leftBehind);
-                    var targetGone = connection.State == State.Open && Amqp10Outcomes.SaysTargetGone(ex.Message);
+                    // Already replaced: the failure is the old connection's. Kept, it would hold back the link on the new one.
+                    if (attempt == 0 && Connection != connection) continue;
+                    // On a connection that is being replaced the text proves nothing about the target.
+                    var targetGone = connection.State == State.Open && !Retired(connection) && Amqp10Outcomes.SaysTargetGone(ex.Message);
                     // An open that fails under an open connection and names no fault of its own link means that the session
                     // has ended (the client never replaces it) or does not answer: only a new connection opens links again.
                     var sessionEnded = connection.State == State.Open && !targetGone && Amqp10Outcomes.MayMeanTheSessionEnded(ex.Message);
