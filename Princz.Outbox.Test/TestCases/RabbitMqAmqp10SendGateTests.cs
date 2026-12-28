@@ -636,6 +636,69 @@ public sealed class RabbitMqAmqp10SendGateTests
         Assert.Same(second.Proxy, publisher.Connection);
     }
 
+    /// <summary>
+    /// One close per connection: while the first one still runs, a later replacement connects at once. It does not start
+    /// another close and wait for that one until its own deadline.
+    /// </summary>
+    [Fact]
+    public async Task AReplacementBesideACloseThatStillRuns_ConnectsWithoutWaitingForIt()
+    {
+        var first = new FakeConnection();
+        var second = new FakeConnection();
+        var connections = new Queue<FakeConnection>([first, second]);
+        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(
+            _ => Task.FromResult(connections.Dequeue().Proxy), new RabbitMqAmqp10OutboxPublisherOptions { RoutingKey = "queue" },
+            (_, message) => Task.FromResult(Accepted(message)));
+        var old = (LifeCycleProxy)(object)first.Proxy;
+        var closing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        old.Closing = closing.Task;
+        try
+        {
+            using (var deadline = new CancellationTokenSource(TimeSpan.FromMilliseconds(200)))
+                await publisher.ReplaceConnectionAsync(publisher.Connection, alone: false, deadline.Token);
+            Assert.Same(first.Proxy, publisher.Connection);
+            await Task.Delay(RabbitMqAmqp10OutboxPublisher.RetryOpenAfter + TimeSpan.FromMilliseconds(100));
+
+            using var later = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            AssertStatus(OutboxPublishStatus.Published, await publisher.PublishAsync(Message(), later.Token));
+
+            Assert.Same(second.Proxy, publisher.Connection);
+            Assert.Equal(1, old.Closes);
+        }
+        finally { closing.SetResult(); }
+    }
+
+    /// <summary>
+    /// An open that fails because a replacement closed its connection says nothing about the new connection: it is made
+    /// again there, and its failure does not hold the link back.
+    /// </summary>
+    [Fact]
+    public async Task ALinkOpenThatFailsAfterAReplacement_IsMadeAgainOnTheNewConnection()
+    {
+        var first = new FakeConnection();
+        var second = new FakeConnection();
+        var connections = new Queue<FakeConnection>([first, second]);
+        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(
+            _ => Task.FromResult(connections.Dequeue().Proxy),
+            new RabbitMqAmqp10OutboxPublisherOptions { RoutingKey = "queue", RoutingKeyForType = _ => "other" },
+            (_, message) => Task.FromResult(Accepted(message)));
+        var building = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var proceed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        first.BeforeBuild = async () =>
+        {
+            building.TrySetResult();
+            await proceed.Task;
+            throw new InvalidOperationException("The connection is closed.");
+        };
+        var publish = publisher.PublishAsync(Message()).AsTask();
+        await building.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        await publisher.ReplaceConnectionAsync(publisher.Connection, alone: false, default);
+        proceed.SetResult();
+
+        AssertStatus(OutboxPublishStatus.Published, await publish.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
+
     /// <summary>The broker accepted a message while a replacement was closing its connection: it is published.</summary>
     [Fact]
     public async Task ASendInFlight_ThatIsAcceptedWhileAReplacementClosesTheConnection_IsPublished()
