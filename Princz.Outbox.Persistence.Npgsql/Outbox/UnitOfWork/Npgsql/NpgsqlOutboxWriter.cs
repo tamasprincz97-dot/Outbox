@@ -304,6 +304,152 @@ public sealed class NpgsqlOutboxWriter(
     }
 
     /// <summary>
+    /// Serializes one message of any registered type and inserts it, for <see cref="TransactionOutbox"/>. Its id is
+    /// <paramref name="eventId"/>, the id of an <see cref="IOutboxEvent"/>, or a new one. Every mistake is thrown before there is
+    /// a task; cancellation and database errors arrive through it.
+    /// </summary>
+    internal ValueTask<Guid> InsertOneAsync<T>(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        NpgsqlInboxRepository.ProcessingSession? session, T message, Guid? eventId, CancellationToken ct) where T : notnull
+    {
+        // Not ThrowIfNull, which takes an object and could box a struct message.
+        if (message is null) ThrowHelper.ThrowArgumentNullException(nameof(message));
+        EnsureActive(connection, transaction);
+        var type = message.GetType();
+        EnsureRegistered(type, message, "InsertManyAsync");
+        var id = EventId(message, eventId);
+        OutboxMessageIds.EnsureTimeOrdered(id, timeProvider.GetUtcNow(), _maxIdClockSkew, maxIdAge);
+        var buffer = _buffers.Get();
+        try
+        {
+            var writer = buffer.Payload;
+            var typeSerializer = serializer.For(type);
+            var offset = writer.WrittenCount;
+            // Serialize<T> only for the exact type: a message held as an interface keeps all its fields. No box for a struct.
+            var encoding = typeof(T) == type ? typeSerializer.Serialize(message, writer) : typeSerializer.Serialize(message, type, writer);
+            buffer.Add(id, MessageTypeHelper.GetIdFromType(type), offset, writer.WrittenCount - offset, encoding, typeSerializer.Format,
+                OutboxEventId.CurrentTraceParent(), OutboxEventId.CorrelationOf(message));
+        }
+        catch
+        {
+            _buffers.Return(buffer);
+            throw;
+        }
+        if (ct.IsCancellationRequested)
+        {
+            _buffers.Return(buffer);
+            return ValueTask.FromCanceled<Guid>(ct);
+        }
+        return SendAsync(connection, transaction, buffer, session, id, ct);
+    }
+
+    /// <summary>
+    /// Serializes messages of any registered types and inserts them with one statement, for <see cref="TransactionOutbox"/>. Each
+    /// gets the id of its <see cref="IOutboxEvent"/> or a new one. An empty collection sends nothing. Errors as for
+    /// <see cref="InsertOneAsync{T}"/>.
+    /// </summary>
+    internal ValueTask<Guid[]> InsertManyAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        NpgsqlInboxRepository.ProcessingSession? session, IReadOnlyCollection<object> messages, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(messages);
+        EnsureActive(connection, transaction);
+        if (messages.Count == 0)
+            return ct.IsCancellationRequested ? ValueTask.FromCanceled<Guid[]>(ct) : new([]);
+        var ids = new Guid[messages.Count];
+        var buffer = _buffers.Get();
+        try
+        {
+            var writer = buffer.Payload;
+            var now = timeProvider.GetUtcNow();
+            var count = 0;
+            foreach (var message in messages)
+            {
+                if (message is null) ThrowHelper.ThrowArgumentNullException(nameof(messages), "The collection holds a null message.");
+                if (count == ids.Length) ThrowHelper.ThrowArgumentException(nameof(messages), "The collection holds more messages than its Count.");
+                var type = message.GetType();
+                EnsureRegistered(type, message, null);
+                var id = EventId(message, null);
+                OutboxMessageIds.EnsureTimeOrdered(id, now, _maxIdClockSkew, maxIdAge);
+                var typeSerializer = serializer.For(type);
+                var offset = writer.WrittenCount;
+                var encoding = typeSerializer.Serialize(message, type, writer);
+                buffer.Add(id, MessageTypeHelper.GetIdFromType(type), offset, writer.WrittenCount - offset, encoding,
+                    typeSerializer.Format, OutboxEventId.CurrentTraceParent(), OutboxEventId.CorrelationOf(message));
+                ids[count++] = id;
+            }
+            if (count != ids.Length) ThrowHelper.ThrowArgumentException(nameof(messages), "The collection holds fewer messages than its Count.");
+        }
+        catch
+        {
+            _buffers.Return(buffer);
+            throw;
+        }
+        if (ct.IsCancellationRequested)
+        {
+            _buffers.Return(buffer);
+            return ValueTask.FromCanceled<Guid[]>(ct);
+        }
+        return SendAsync(connection, transaction, buffer, session, ids, ct);
+    }
+
+    private static void EnsureActive(NpgsqlConnection connection, NpgsqlTransaction transaction)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        ArgumentNullException.ThrowIfNull(transaction);
+        _ = transaction.IsolationLevel;
+        if (!ReferenceEquals(transaction.Connection, connection))
+            ThrowHelper.ThrowArgumentException(nameof(transaction), "Pass an active transaction from the supplied connection.");
+    }
+
+    private static void EnsureRegistered<T>(Type type, T message, string? callForMany) where T : notnull
+    {
+        if (MessageTypeHelper.IsRegistered(type))
+            return;
+        ThrowHelper.ThrowInvalidOperationException(message is System.Collections.IEnumerable and not string
+            ? $"{type.FullName} is a collection, not a registered message type." + (callForMany is null ? "" : $" Pass several messages to {callForMany}.")
+            : $"The message type {type.FullName} is not registered. Register it with AddType<{type.Name}>(id); a derived type needs a "
+                + "registration of its own.");
+    }
+
+    // Optimized from the first call, as OutboxEventId.CorrelationOf: unoptimized code would box a struct message here.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static Guid EventId<T>(T message, Guid? eventId) where T : notnull
+    {
+        if (eventId == Guid.Empty)
+            ThrowHelper.ThrowArgumentException(nameof(eventId), "The event id is empty.");
+        if (message is not IOutboxEvent)
+            return eventId ?? OutboxMessageIds.New();
+        var own = ((IOutboxEvent)message).OutboxMessageId;
+        if (own == Guid.Empty)
+            ThrowHelper.ThrowArgumentException(nameof(message), $"{message.GetType().Name}.{nameof(IOutboxEvent.OutboxMessageId)} is not set. "
+                + "Give every event its own id, for example OutboxMessageIds.New().");
+        if (eventId is { } id && id != own)
+            ThrowHelper.ThrowArgumentException(nameof(eventId), $"{message.GetType().Name} carries its own id, which differs from {id}.");
+        return own;
+    }
+
+    /// <summary>Inserts the serialized messages with the pooled command and returns <paramref name="result"/>.</summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<TResult> SendAsync<TResult>(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        NpgsqlArrayWriteBuffer buffer, NpgsqlInboxRepository.ProcessingSession? session, TResult result, CancellationToken ct)
+    {
+        var count = buffer.Count;
+        try
+        {
+            var command = buffer.Bind(connection, transaction, buffer.Payload.WrittenMemory, end: false);
+            await command.EnsurePreparedAsync(ct);
+            await command.ExecuteNonQueryAsync(ct);
+        }
+        finally
+        {
+            _buffers.Return(buffer);
+        }
+        OutboxInstrumentation.MessagesEnqueued.Add(count);
+        if (session is not null)
+            session.Inserted = this;
+        return result;
+    }
+
+    /// <summary>
     /// Wakes the dispatcher. Call it after the caller's transaction has committed; called before, it is harmless, and the
     /// dispatcher's polling still finds the rows. An exception of the notifier is swallowed.
     /// </summary>
