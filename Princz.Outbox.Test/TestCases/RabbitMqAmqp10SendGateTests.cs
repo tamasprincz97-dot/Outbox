@@ -574,6 +574,68 @@ public sealed class RabbitMqAmqp10SendGateTests
         AssertStatus(OutboxPublishStatus.Published, await publisher.PublishAsync(Message()));
     }
 
+    /// <summary>
+    /// The client holds its close for as long as it recovers a connection, which a silent broker can make endless. A
+    /// replacement does not wait for that: it connects at once, and the old connection is closed when it reports open.
+    /// </summary>
+    [Fact]
+    public async Task AReplacementOfAConnectionTheClientIsRecovering_DoesNotWaitForItsClose()
+    {
+        var first = new FakeConnection();
+        var second = new FakeConnection();
+        var connections = new Queue<FakeConnection>([first, second]);
+        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(
+            _ => Task.FromResult(connections.Dequeue().Proxy), new RabbitMqAmqp10OutboxPublisherOptions { RoutingKey = "queue" },
+            (_, message) => Task.FromResult(Accepted(message)));
+        var old = (LifeCycleProxy)(object)first.Proxy;
+        var closing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        old.Closing = closing.Task;
+        old.Recovering = true;
+
+        try
+        {
+            await publisher.ReplaceConnectionAsync(publisher.Connection, alone: false, default).AsTask()
+                .WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        finally { closing.SetResult(); }
+
+        Assert.Same(second.Proxy, publisher.Connection);
+        AssertStatus(OutboxPublishStatus.Published, await publisher.PublishAsync(Message()));
+        Assert.Equal(0, old.Closes);
+        old.Recover(announce: true);
+        await WaitUntil(() => old.Closes == 1, "the recovered connection is closed");
+    }
+
+    /// <summary>
+    /// A close that does not end keeps the publish that asked for the replacement no longer than its deadline, and a later
+    /// open replaces the connection.
+    /// </summary>
+    [Fact]
+    public async Task AReplacementWhoseCloseDoesNotEnd_StopsAtTheDeadline_AndALaterOneConnects()
+    {
+        var first = new FakeConnection();
+        var second = new FakeConnection();
+        var connections = new Queue<FakeConnection>([first, second]);
+        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(
+            _ => Task.FromResult(connections.Dequeue().Proxy), new RabbitMqAmqp10OutboxPublisherOptions { RoutingKey = "queue" },
+            (_, message) => Task.FromResult(Accepted(message)));
+        var old = (LifeCycleProxy)(object)first.Proxy;
+        var closing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        old.Closing = closing.Task;
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+
+        try
+        {
+            await publisher.ReplaceConnectionAsync(publisher.Connection, alone: false, deadline.Token).AsTask()
+                .WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Same(first.Proxy, publisher.Connection);
+        }
+        finally { closing.SetResult(); }
+        await Task.Delay(RabbitMqAmqp10OutboxPublisher.RetryOpenAfter + TimeSpan.FromMilliseconds(100));
+        AssertStatus(OutboxPublishStatus.Published, await publisher.PublishAsync(Message()));
+        Assert.Same(second.Proxy, publisher.Connection);
+    }
+
     /// <summary>The broker accepted a message while a replacement was closing its connection: it is published.</summary>
     [Fact]
     public async Task ASendInFlight_ThatIsAcceptedWhileAReplacementClosesTheConnection_IsPublished()
@@ -653,6 +715,10 @@ public sealed class RabbitMqAmqp10SendGateTests
     {
         internal Func<string, object?[]?, object?> Handle = (name, _) => throw new NotSupportedException(name);
         internal Action? Closed;
+        // What a close returns, for one that does not end.
+        internal Task Closing = Task.CompletedTask;
+        // The client is recovering the connection, until Recover.
+        internal volatile bool Recovering;
         private volatile bool _closed;
         private readonly System.Threading.Lock _events = new();
         private Delegate? _stateChanged;
@@ -664,19 +730,20 @@ public sealed class RabbitMqAmqp10SendGateTests
         internal void Recover(bool announce)
         {
             _closed = false;
+            Recovering = false;
             if (announce) Volatile.Read(ref _stateChanged)?.DynamicInvoke(this, Amqp10.State.Reconnecting, Amqp10.State.Open, null);
         }
 
         protected override object? Invoke(MethodInfo? method, object?[]? args)
         {
             var name = method!.Name;
-            if (name == "get_" + nameof(Amqp10.ILifeCycle.State)) return _closed ? Amqp10.State.Closed : Amqp10.State.Open;
+            if (name == "get_" + nameof(Amqp10.ILifeCycle.State)) return Recovering ? Amqp10.State.Reconnecting : _closed ? Amqp10.State.Closed : Amqp10.State.Open;
             if (name == nameof(Amqp10.ILifeCycle.CloseAsync))
             {
                 Interlocked.Increment(ref _closes);
                 if (!_closed) Closed?.Invoke();
                 _closed = true;
-                return Task.CompletedTask;
+                return Closing;
             }
             if (name == "add_" + nameof(Amqp10.ILifeCycle.ChangeState))
             {

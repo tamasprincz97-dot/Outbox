@@ -318,7 +318,8 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
     /// keeps in it, the ones that failed opens left behind included. A connect that fails leaves the old connection
     /// current and retired: the client may still recover it by itself, its close cut short, so the next open replaces it
     /// first whatever state it reports. A retired connection that reports open again is closed (see
-    /// <see cref="OnRetiredStateChanged"/>), as nothing else would close it.
+    /// <see cref="OnRetiredStateChanged"/>), as nothing else would close it. The close is awaited until
+    /// <paramref name="ct"/> at most, and not at all while the client recovers the connection.
     /// </summary>
     internal async ValueTask ReplaceConnectionAsync(IConnection failed, bool alone, CancellationToken ct)
     {
@@ -349,7 +350,14 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
             // Once only, though a connection that could not be replaced is retired again by the next replacement.
             failed.ChangeState -= OnRetiredStateChanged;
             failed.ChangeState += OnRetiredStateChanged;
-            await CloseQuietlyAsync(failed);
+            // The client's close waits until its recovery ends, without a limit. A connection it is recovering is closed when it
+            // reports open (OnRetiredStateChanged); otherwise the client gives up and closes it itself.
+            if (failed.State != State.Reconnecting)
+            {
+                try { await CloseQuietlyAsync(failed).WaitAsync(ct); }
+                // The deadline of the send that asked; the close goes on, and a later open replaces the connection.
+                catch (OperationCanceledException) { return; }
+            }
             IConnection replacement;
             try { replacement = await _connect(ct); }
             catch (Exception)

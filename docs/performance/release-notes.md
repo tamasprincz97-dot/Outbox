@@ -174,7 +174,8 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   while the old connection is still closing. An accepted message stays published. A replacement that cannot connect leaves
   the old connection retired, also when the client later recovers it by itself: nothing is opened on it, and the next open
   after one second replaces it again, so the publisher no longer stays in outage until a restart. A replaced connection that
-  the client recovers is closed again. Tests: `RabbitMqAmqp10SendGateTests`,
+  the client recovers is closed again. A publish that replaces the connection waits for the close of the old one until its
+  deadline at most, and not at all while the client is recovering it. Tests: `RabbitMqAmqp10SendGateTests`,
   `RabbitMqAmqp10OutboxPublisherTests.ABrokerThatStopsAnswering_ThenIsCut_IsPublishedToAgainSoonAfterTheCut`.
   A fresh batch with only rows of the hanging queue still counts as an outage and waits until `ChargeUnavailableAfter` ends
   it; because the result is plain `Unavailable`, the retry lane spends no attempts when no destination answers,

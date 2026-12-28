@@ -784,8 +784,8 @@ public sealed partial class OutboxSaveChangesInterceptor(IOutboxSerializer seria
     /// (a later interceptor's SavingChanges, DetectChanges) gets no callback, so it cannot give the save around it back its
     /// transaction and start (<see cref="ContextPendingMessages.Enclosing"/>), and that save would write the rows with the
     /// nested one's. The current transaction is the writing save's own: when it differs from the recorded one, the innermost
-    /// save around with the same one gives back its start too. Without a current one and without such a save, the recorded
-    /// one stays, which a scope without async flow needs. Not on the heal path of <see cref="AddPendingMessages"/>, where the
+    /// save around with the same one gives back its start too. Without a current one, the recorded one stays while it is still
+    /// active, which a scope without async flow needs, and also when no save around has none. Not on the heal path of <see cref="AddPendingMessages"/>, where the
     /// current one can be a nested save's.
     /// </summary>
     // ponytail: a nested save in Suppress or a completed scope that throws there, inside a save outside any transaction, has
@@ -795,6 +795,8 @@ public sealed partial class OutboxSaveChangesInterceptor(IOutboxSerializer seria
         if (state.Attempt is not { EnclosingSaves: > 0 }) return;
         var current = AmbientOrEnlisted(dbContext);
         if (Equals(state.Outer, current)) return;
+        // A blocking wait in a scope without async flow: the save ended on another thread, still inside its transaction.
+        if (current is null && IsActive(state.Outer!)) return;
         for (var frame = state.Enclosing; frame is not null; frame = frame.Next)
         {
             if (!Equals(frame.Outer, current)) continue;
@@ -803,6 +805,12 @@ public sealed partial class OutboxSaveChangesInterceptor(IOutboxSerializer seria
             return;
         }
         if (current is not null) state.Outer = current;
+    }
+
+    private static bool IsActive(System.Transactions.Transaction transaction)
+    {
+        try { return transaction.TransactionInformation.Status == System.Transactions.TransactionStatus.Active; }
+        catch (ObjectDisposedException) { return false; }
     }
 
     /// <summary>
