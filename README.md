@@ -487,8 +487,14 @@ builder.Host.UseWolverine(opts =>
 {
     opts.UseRabbitMq(new Uri(rabbitUri));
     opts.ListenToRabbitQueue("shipments");
+    // Without a rule, every message that arrives while the database is away goes to the dead letter queue.
+    // OrInner finds the error inside an exception of EF Core.
+    opts.OnException<NpgsqlException>(e => e.IsTransient).OrInner<NpgsqlException>(e => e.IsTransient)
+        .PauseThenRequeue(TimeSpan.FromSeconds(3));
 });
 ```
+
+This needs `using Npgsql;` and `using Wolverine.ErrorHandling;`. Without the rule, 20 of 20 messages that arrived while the database was away for 12 s went to the dead letter queue; with it all 20 were handled after the database came back (WolverineFx.RabbitMQ 6.59.1). Do not call `AutoPurgeOnStartup()` in a host that sends outbox events: at its start it can delete messages that wait in the queues, and the outbox already counts them as published.
 
 A Wolverine handler deduplicates with `InboxProcessor.ProcessAsync(inbox, message.OutboxMessageId, consumerId, handler, state, logger, ct)`; see [Consumers on other transports](docs/guide.md#consumers-on-other-transports).
 
