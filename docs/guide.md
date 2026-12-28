@@ -484,6 +484,53 @@ polling recovers missed notifications and externally written rows. The EF interc
 commits itself, or when the context commits its explicit transaction through EF. A save that repeats a rolled-back one
 signals in the same way. When the answer to a commit is lost, no signal is sent, and polling finds the rows.
 
+### Indexes on your own foreign keys
+
+A context that derives from `OutboxDbContext`, or calls `AddOutboxConventions()` in its `ConfigureConventions`, has EF
+Core's `ForeignKeyIndexConvention` removed for the whole model. No foreign key gets an automatic index then, also not on
+the application's own tables. Joins and cascading deletes on such a key read the whole table. For a one-to-one relation
+the missing index is the unique one, so the database accepts a second row for the same parent: a second invoice for the
+same order was stored on both layouts, where a plain context refuses it with 23505. An existing context that starts to
+derive from `OutboxDbContext` gets `DropIndex` for these indexes in its next migration.
+
+Write the indexes in the model:
+
+```csharp
+protected override void OnModelCreating(ModelBuilder modelBuilder)
+{
+    base.OnModelCreating(modelBuilder);
+    modelBuilder.Entity<Order>().HasIndex(o => o.CustomerId);
+    modelBuilder.Entity<Invoice>().HasIndex(i => i.OrderId).IsUnique(); // one-to-one: one invoice per order
+}
+```
+
+Each of these other ways out gives the same model as a plain context:
+
+- In a derived context, override `ConfigureConventions` and do not call the base method. The base method does nothing else.
+- In a bring-your-own context, leave out the call to `AddOutboxConventions()`. The library's own tables get the same
+  indexes with and without it.
+- Put the convention back after the base call. It needs `using Microsoft.EntityFrameworkCore.Metadata.Conventions;`,
+  `using Microsoft.EntityFrameworkCore.Metadata.Conventions.Infrastructure;` and `using Microsoft.Extensions.DependencyInjection;`:
+
+  ```csharp
+  protected override void ConfigureConventions(ModelConfigurationBuilder configurationBuilder)
+  {
+      base.ConfigureConventions(configurationBuilder);
+      configurationBuilder.Conventions.Add(services => new ForeignKeyIndexConvention(
+          services.GetRequiredService<ProviderConventionSetBuilderDependencies>()));
+  }
+  ```
+
+The next migration then contains `CreateIndex`. Build an index on a large table with `IsCreatedConcurrently()`, in a
+migration of its own: a plain index build blocks the writers of that table while it runs. A unique index cannot be built
+while double rows exist, so look for them first:
+
+```sql
+SELECT order_id, count(*) FROM invoices GROUP BY order_id HAVING count(*) > 1;
+```
+
+The code stays as it is in this release. A later release brings these indexes back in a migration.
+
 ### Retrying with EF Core
 
 A retrying execution strategy such as `EnableRetryOnFailure()` rejects a transaction that was begun outside it: the
