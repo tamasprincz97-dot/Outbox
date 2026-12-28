@@ -399,14 +399,18 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
             state.ResetForLease(dbContext.ContextId);
             // Asked again for every save, because the caller may have given up a repeat that failed.
             state.RepeatsSavedRow = false;
-            state.Outer = AmbientOrEnlisted(dbContext);
             if (state.SavedIn is { } savedIn && savedIn != dbContext.Database.CurrentTransaction?.TransactionId)
             {
                 state.RepeatsSavedRow = TracksAddedRow(dbContext);
                 state.RowsStillAdded = false;
                 if (!state.RepeatsSavedRow) state.SavedIn = null;
             }
-            if (state.Pending.Count == 0 && ambientHead is null)
+            // Read only by a save that can store an event: Transaction.Current throws after scope.Complete() while the scope
+            // is still open, and an empty save there must not fail. A save with an event there throws, as EF's connection
+            // would; its events stay pending. The attempt above has ended, so no open attempt needs the old value.
+            var events = state.Pending.Count != 0 || ambientHead is not null;
+            state.Outer = events || state.RepeatsSavedRow ? AmbientOrEnlisted(dbContext) : null;
+            if (!events)
                 return false;
             // Sized for every candidate, so neither list grows while the save runs unless building a row enqueues more.
             var capacity = state.Pending.Count;

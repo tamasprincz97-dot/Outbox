@@ -427,6 +427,39 @@ public sealed class EFCoreRetryTests(TestDbInDockerFixture fixture) : IClassFixt
         Assert.Equal([1L], notifier.StoredAtSignal);
     }
 
+    // Transaction.Current throws after scope.Complete() while the scope is still open. A save with nothing to store, such as
+    // the last save of a unit of work, must not read it. A save that does store an event there throws, as EF's own connection
+    // would: the scope cannot take more work, and the event stays pending for the context's next save.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Interceptor_SaveAfterTheScopeIsComplete_ThrowsOnlyWithAnEvent(bool withNotifier)
+    {
+        var messageId = OutboxMessageIds.New();
+        var notifier = new StoredNotifier(fixture.TestDbInDocker.TestDbContextFactory.ConnectionString, messageId);
+        await using var db = fixture.TestDbInDocker.TestDbContextFactory.CreateDbContext(o => o
+            .UseNpgsql(fixture.TestDbInDocker.TestDbContextFactory.ConnectionString)
+            .AddInterceptors(Interceptor(withNotifier ? notifier : null)));
+        var late = OutboxMessageIds.New();
+        using (var scope = new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled))
+        {
+            OutboxSaveChangesInterceptor.AddPendingMessage(db, Event(messageId));
+            await db.SaveChangesAsync();
+            scope.Complete();
+
+            Assert.Equal(0, await db.SaveChangesAsync());
+
+            OutboxSaveChangesInterceptor.AddPendingMessage(db, Event(late));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => db.SaveChangesAsync());
+        }
+        Assert.Equal(withNotifier ? [1L] : [], notifier.StoredAtSignal);
+
+        await db.SaveChangesAsync();
+
+        await using var check = fixture.TestDbInDocker.TestDbContextFactory.CreateDbContext();
+        Assert.Equal(2, await check.OutboxMessages.CountAsync(x => x.Id == messageId || x.Id == late));
+    }
+
     // A scope without async flow is current only on its thread, and a blocking wait on SaveChangesAsync ends the save on
     // another one. The save still signals after the scope, and the same context saved later outside it signals at once.
     [Theory]

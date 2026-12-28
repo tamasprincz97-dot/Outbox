@@ -358,6 +358,7 @@ public sealed record OutboxPartitioning
         DateTime now, DateTime processedBefore, DateTime failedBefore, ILogger logger, CancellationToken ct)
     {
         var created = await EnsureAsync(connection, sql, p, now, logger, ct) ?? 0;
+        await ReopenAsync(connection, ct);
         await ReportHeadroomAsync(connection, sql, p, now, logger, ct);
 
         var guard = GuardTable(sql);
@@ -430,6 +431,8 @@ public sealed record OutboxPartitioning
             // holds nothing retention would keep, else re-attached. A records partition is dropped with its state twin or when
             // that is gone, and re-attached when the twin is attached.
             if (pair.Guard is State.Attached && pair.Other is not State.Standalone) continue;
+            // A late cancel in step 3 closes the connection too.
+            await ReopenAsync(connection, ct);
             if (await FinishAsync(connection, sql, suffix, p, processedBefore, failedBefore, logger, ct) is { } result)
             {
                 if (result == "dropped") dropped++;
