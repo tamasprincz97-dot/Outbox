@@ -51,8 +51,8 @@ and finds the same ids, headers and addresses as before.
 **Needed before the start**
 
 - Step 2 with ordinary message types (step 2, part 1) for everything except part 3.1.
-- Room in the calls of step 2 for options such as `MessageId` and headers. If those calls have no place for options, step 3 must add
-  overloads to released methods. So this point must be settled in the design of step 2.
+- Room in the calls of step 2 for options such as `MessageId` and headers. This is settled: step 3 adds one overload with an options
+  object, and the calls of step 2 keep their meaning ([design of step 2](2026-12-27-step-2-publishing-calls.md#3-the-signatures)).
 - A broker for tests that is really used, and an empty one. Some faults show only on one of them.
 
 ### Parts (proposed split)
@@ -78,7 +78,7 @@ send the wire id instead:
 | `outbox.sql`, `outbox-split.sql`, `OutboxMessageEntity` | The new column. With `SingleTable` it is in `outbox_messages`, with `Split` in `outbox_message_records`. The lz4 setting must cover it. |
 | `RabbitMqConfirmedChannel.cs:305` (returned messages) and `:411` (message id) | Match a return first by the publish number in `MT-Outbox-Seq` **and** the wire id, else by the row id. The number alone never decides. |
 | `Amqp10Messages.cs:77`, `MassTransitOutboxPublisher.cs:55`, `KafkaOutboxHeaders` and the Dekaf headers | Wire id instead of row id |
-| `NatsOutboxHeaders.cs:10` | `Nats-Msg-Id` keeps the event id. The outside id travels in another header. |
+| `NatsOutboxHeaders.cs:10` | `Nats-Msg-Id` keeps the event id. The outside id travels in another header (proposed name: `message-id`). |
 | `MassTransitEnvelope` in `OutboxWireFormat.cs:70` | `messageId` takes the wire id. The sent time still comes from the row id. |
 | The age metric of the inbox, and Wolverine's trace lookup | The age never comes from an outside id |
 
@@ -162,25 +162,34 @@ a written list with a reason, and the chain "receive, change, publish" works wit
 | The p99 limit for the wait before the commit, in both halves | the report | It is checked only from the commit to the handler today |
 | Allocation counter, with a control that allocates a known amount | the harness | The counter was wrong in 15 of 20 runs. The likely cause is a fault of .NET 10. |
 | A gauge "wake connected", a line for each reconnect, a counter "work found by the poll" | `OutboxInstrumentation.cs`, the notifiers | Without them a run with a lost wake signal looks like a slow run |
+| A test of the verdict with made-up pairs, and one pair with a planted delay | the harness | Otherwise nothing shows that the gate can turn red |
 | One startup entry with wake mode, retention, cleanup, publisher and schema version | the host | Each run then records its own settings |
 | Reasons to void a run, written down | the runbook | Decided before the series, never after |
 
 ### Order of the runs
 
+Every run uses a PostgreSQL and a RabbitMQ that were started for the series, also on the production server, and never an instance
+that holds real data.
+
 1. **Control of the counters.** A known amount must be reported correctly.
 2. **Pilot.** One run of the full path, longer than 5 minutes, production settings, with one whole checkpoint. If a normal
    checkpoint breaks the 100 ms, stop here and ask the owner again about the pass rule (C8).
 3. **The same build against itself,** six pairs, three in each order. The 95% interval must stay within 5 ms either side of 0.
+   One more pair has a planted delay of 35 ms in one arm, and the harness must find it.
 4. **The series:** ten pairs in the sparse cell (10 per second) and ten in the steady cell (500 per second), one event per commit,
    8 KB. Classic and quorum queues.
-5. **Capacity:** 3,000 per second with 5 events per commit. It has its own verdict and does not block a release (C9).
-6. **Soak:** 30 minutes at 500 per second, with production settings and cleanup at 1, 14 and 16 days.
-7. **Edge runs:** one message after a pause, 1 against 5 events per commit, a table that holds old rows, the inbox on disk with
+5. **Allocation pairs,** with a fixed number of GC heaps. They say nothing about latency.
+6. **Capacity:** 3,000 per second with 5 events per commit. It has its own verdict and does not block a release (C9).
+7. **Soak:** 30 minutes at 500 per second, with production settings and cleanup at 1, 14 and 16 days. The table already holds
+   rows past their retention, or cleanup has nothing to do.
+8. **Edge runs:** one message after a pause, 1 against 5 events per commit, a table that holds old rows, the inbox on disk with
    MassTransit's own ids, the EF Core profile, a separate dispatcher.
-8. **Outage:** the broker is away for one hour. Afterwards the committed events are compared with the committed effects.
+9. **Outage:** the broker is away for one hour. Afterwards the committed events are compared with the committed effects. The
+   published time runs from the return of the broker to the last business commit of the backlog. **Open:** the rate during the
+   outage, proposed 500 per second.
 
-The pairs take about 3.7 hours, and about 7.5 hours with both queue types. Warm-up, pilot, soak and capacity test come on top
-(calculated). The owner starts the runs.
+The pairs of items 3 and 4 take about 3.7 hours, and about 7.5 hours with both queue types (calculated). Warm-up, pilot, the pair
+with the planted delay, the allocation pairs, capacity test, soak, edge runs and the outage come on top. The owner starts the runs.
 
 ### Pass rule in short
 
@@ -214,8 +223,8 @@ endpoint, and can go back.
 | 5.1 Names | A logical name for each consumer at registration, hashed to the same number as today. Two names with one hash in a process stop the start. Without a name, the log prints the constant to paste. | nothing |
 | 5.2 Age limit | `ReplayWindow`: the age of the event id decides whether a message may be sent again. The same check in `ReplayAsync`, in the replay of many and in the SQL statements of the guide (A19). | nothing |
 | 5.3 Replay of many | Filter by type, time or error. A dry run with a count and the attempts left. At most 1,000 rows at a time, through the retry lane, starting with `retry_count = 1`. | 5.2 |
-| 5.4 Alerts | A file with Prometheus rules (C19) | the metrics of step 4 |
-| 5.5 Wolverine inbox | A middleware for the inbox | a decision about its place, see below |
+| 5.4 Alerts | A file with Prometheus rules (C19), with free disk space among them | the metrics of step 4 |
+| 5.5 Wolverine inbox | A middleware for the inbox. A message that a handler returns is a native publish and must become an outbox call. | a decision about its place, see below |
 | 5.6 Switch guide | Producer first, per event type. Then one consumer endpoint at a time. Import of the native duplicate marks. The way back. Both sets of retention values. | step 3, 5.1 |
 
 Part 5.2 comes before 5.3, because a tool that sends thousands of old messages again is dangerous without the limit.
@@ -284,8 +293,9 @@ second, but it cuts off slow and healthy sends, which are then sent twice.
 **Material that exists:** the experiments `benchmarks/Experiments/e2-broker-stall` and the stall arm in
 `benchmarks/Outbox.Gates/StallArm.cs`, and the proxies in the test project that pause or slow down a connection.
 
-**Needed from the owner:** one broker for each service database, or a shared one? With a shared broker, partial outages are more
-likely, and this step should move forward. Assumed: one for each.
+**Needed from the owner:** one broker for each service database, or a shared one? And is it a single broker or a cluster of three?
+With a shared broker, partial outages are more likely, and this step should move forward. Only a cluster needs a test of a lost
+node. Assumed: one broker for each database.
 
 **Done when** one destination hangs for ten minutes and messages to the others still meet the 100 ms limit (proposed), no event is
 lost, and the number of second copies is counted and documented. The speed without a fault must not drop beyond the noise of
@@ -378,12 +388,12 @@ condition a small RabbitMQ consumer host can be the step in between.
 
 | Needed before | What | Effort |
 |---|---|---|
-| now, at any time | `pg_test_fsync` on the production WAL volume | minutes |
+| now, at any time | `pg_test_fsync` on the production WAL volume, with a note of the kind of disk, the RAID and the write cache | minutes |
 | now, at any time | Names of the first two or three real applications, and the framework features that they use | a list |
 | step 3 | What a returned message means for a type without `AllowNoSubscribers()`; correlation rules and signatures in use | three answers |
 | step 4 | Distance between application, database and broker; free disk with the WAL archive; machine and time window | facts and a date |
 | step 5 | Longest delayed redelivery; number of consumers with an inbox; shared inbox tables; place of the Wolverine middleware | four answers |
-| step 6 | One broker for each database, or a shared one | one answer |
+| step 6 | One broker for each database, or a shared one; a single broker or a cluster | two answers |
 | step 7 | Wolverine 6 or 7; machine and time window | one answer and a date |
 | step 8 | Is it still wanted after the comparison? | one decision |
 
@@ -400,5 +410,5 @@ condition a small RabbitMQ consumer host can be the step in between.
 - The split into parts and the "can run side by side" list are proposals. Nobody has tried them.
 - No size or duration of the development work is given, because there is no basis for one. The hours in step 4 are machine time.
 - File names and line numbers were read at step 1 and will move with step 2.
-- An outside review of the design of step 2 is being checked while this guide is written. If it changes the calls, the first
-  requirement of step 3 changes with it.
+- An outside review was checked after the first version of this guide. Its points on steps 3 to 6 are included
+  ([list](2026-12-26-adoption-questions-q5-q30.md#the-review-of-all-documents)).
