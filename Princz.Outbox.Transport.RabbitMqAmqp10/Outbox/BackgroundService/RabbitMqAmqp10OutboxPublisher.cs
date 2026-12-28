@@ -61,7 +61,7 @@ namespace Princz.Outbox.Transport.RabbitMqAmqp10;
 /// A send that passed its deadline stays with the client until the broker answers it. With <c>128</c> of them on a link,
 /// further publishes there are not handed to the client. They are an <see cref="OutboxPublishStatus.Outage"/> when the
 /// link's target is the publisher's only one, and <see cref="OutboxPublishStatus.Unavailable"/> with
-/// <c>RoutingKeyForType</c> or <c>WireFormats</c>, so the other destinations go on. The sends in
+/// <c>RoutingKeyForType</c> or <c>WireFormats</c>, so batches that also hold other destinations go on. The sends in
 /// flight at that moment can pass their deadline too, so the client can hold 127 plus that many.
 /// </para>
 /// <para>
@@ -453,7 +453,8 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
                         return failure.Connection.State == State.Open ? destination.Missing(error) : OutboxPublishResult.Outage(error);
                     }
                 }
-                // By the configured routes, not the links used: the rows of a hanging queue can fill every batch.
+                // By the configured routes: a publisher that has used only the hanging link so far may have others. A fresh
+                // batch with only rows of that link still counts as an outage, until ChargeUnavailableAfter ends it.
                 if (Volatile.Read(ref sender.Abandoned) >= MaxAbandonedSends) return OnlyTarget ? Stalled : StalledLink;
                 // Read before the send: a send abandoned earlier can end with the link error that this message meets.
                 var abandonedBeside = alone && AbandonedOn(sender.Connection);

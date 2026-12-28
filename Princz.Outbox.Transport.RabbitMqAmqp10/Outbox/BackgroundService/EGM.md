@@ -108,8 +108,11 @@ Sending, isolation and disposal:
   counts. [RabbitMqAmqp10OutboxPublisher.cs:TooLarge]
 - When 128 sends on a link have passed their deadline without an outcome, further publishes on that link are not handed to
   the client. They are `Outage` when the link's target is the only one, and `Unavailable` with the same text when
-  `RoutingKeyForType` or wire formats are set, so that one hanging queue does not stop the other destinations. The rule
-  follows the configured routes and not the links used so far: the rows of the hanging queue can fill every batch.
+  `RoutingKeyForType` or wire formats are set, so batches that also hold rows of other destinations go on. The rule follows
+  the configured routes and not the links used so far: a publisher that has used only the hanging link may have others. A
+  fresh batch with only rows of the hanging queue still publishes nothing, so the dispatcher counts it as an outage and reads
+  the same rows again; `ChargeUnavailableAfter` ends that stall. Plain `Unavailable` also spares the retry lane when no
+  destination answers. AMQP 0.9.1 uses the same rule for its refusals.
   [RabbitMqAmqp10OutboxPublisher.cs:MaxAbandonedSends]
 - `PublishAloneAsync` is exclusive for the whole publisher and not only for one link.
   [RabbitMqAmqp10OutboxPublisher.cs:IsolateAsync]
