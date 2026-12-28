@@ -59,6 +59,14 @@ Npgsql unit of work that commits without an event, therefore no longer work with
 PgBouncer in transaction mode with `max_prepared_statements` at 0. The dispatcher, the Npgsql writers and an inbox without
 that limit already needed prepared statements.
 
+**Npgsql 11.** The packages still need Npgsql 10.0.3 or later and now also run with Npgsql 11.0.0, where
+`UseOutboxDispatchSettings` of 0.2.0 threw `MissingMethodException`. Npgsql 11 has no multiplexing and refuses
+`Multiplexing=true` in a connection string. It also brings `Microsoft.Extensions.Logging.Abstractions` and
+`Microsoft.Extensions.DependencyInjection.Abstractions` 11.0.0. Keep the EF Core provider
+`Npgsql.EntityFrameworkCore.PostgreSQL` at 10: version 11.0.0 needs .NET 11 and EF Core 11, and 10.0.3 accepts Npgsql 11.
+With Npgsql 11 a `TransactionScope` that the application completes after a failed save throws
+`TransactionAbortedException` when it ends; with Npgsql 10 it ended without an error. Nothing is stored in either case.
+
 **Timing and storage.**
 
 - A message whose transaction commits more than 10 s after its id was made can go out up to about 5 s later than before.
@@ -126,6 +134,9 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
 
 ## Changes since 0.2.0
 
+- Fixed: `UseOutboxDispatchSettings` threw `MissingMethodException` with Npgsql 11, which removed the `Multiplexing`
+  setting. It now turns multiplexing off by name, only where Npgsql knows the setting. A CI job runs the tests with
+  Npgsql 11 against the library built with Npgsql 10.0.3.
 - Fixed: with `AddOutboxListenNotify`, a save inside a `TransactionScope` could abort the business transaction. The loop that
   sends `NOTIFY` started with the first save, and its connection could join the caller's transaction; the commit then failed
   with `TransactionAbortedException` and stored nothing. The loops of `NOTIFY`, `LISTEN` and the WAL watcher now start
