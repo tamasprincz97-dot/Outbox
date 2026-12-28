@@ -147,7 +147,7 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
 
     private readonly Func<CancellationToken, Task<IConnection>> _connect;
     // Set once the publisher is built, before anything reads it; replaced as a whole. A replacement that could not
-    // connect leaves the closed connection here, and the next open tries again.
+    // connect leaves the old connection here, retired, and the next open replaces it first, whatever state it reports.
     private IConnection _connection = null!;
     // One replacement at a time; disposal waits for it.
     private readonly SemaphoreSlim _replacing = new(1, 1);
@@ -315,8 +315,10 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
     /// Closes <paramref name="failed"/> and opens a new connection in its place, unless it is no longer the current one or
     /// the last replacement began less than <see cref="RetryOpenAfter"/> ago. <paramref name="alone"/>: a message sent
     /// alone met a session that ended, and the limit does not apply. Closing it discards every sender the client
-    /// keeps in it, the ones that failed opens left behind included. A connect that fails leaves the closed connection
-    /// current, and the next open tries again.
+    /// keeps in it, the ones that failed opens left behind included. A connect that fails leaves the old connection
+    /// current and retired: the client may still recover it by itself, its close cut short, so the next open replaces it
+    /// first whatever state it reports. A retired connection that reports open again is closed (see
+    /// <see cref="OnRetiredStateChanged"/>), as nothing else would close it.
     /// </summary>
     internal async ValueTask ReplaceConnectionAsync(IConnection failed, bool alone, CancellationToken ct)
     {
@@ -344,6 +346,9 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
                 }
             }
             failed.ChangeState -= OnConnectionStateChanged;
+            // Once only, though a connection that could not be replaced is retired again by the next replacement.
+            failed.ChangeState -= OnRetiredStateChanged;
+            failed.ChangeState += OnRetiredStateChanged;
             await CloseQuietlyAsync(failed);
             IConnection replacement;
             try { replacement = await _connect(ct); }
@@ -367,6 +372,8 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
     private bool Retired(IConnection connection) => connection != Connection || connection == Volatile.Read(ref _retiring);
 
     private const string RetiredText = "The AMQP connection was being replaced while the sender link opened on it.";
+    private const string NotReplacedText = "The AMQP connection is being replaced, and no new connection is open yet.";
+    private static readonly OutboxPublishResult NotReplaced = OutboxPublishResult.Outage(NotReplacedText);
 
     private bool ReplacedRecently() => Volatile.Read(ref _replacedAt) is var at and not 0
         && Environment.TickCount64 - at < (long)RetryOpenAfter.TotalMilliseconds;
@@ -703,6 +710,17 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
         }
     }
 
+    /// <summary>
+    /// A connection a replacement closed that reports open again: the client recovered it by itself after the close was
+    /// cut short (a broker that stopped answering, then a cut). Nothing else holds it, so it is closed once more, with the
+    /// senders the client reattached in it. A retired connection that is still the current one is replaced by the next
+    /// open anyway. Not awaited, as in <see cref="OnConnectionStateChanged"/>.
+    /// </summary>
+    private static void OnRetiredStateChanged(object changed, State previous, State current, Error? failureCause)
+    {
+        if (current == State.Open && changed is IConnection connection) _ = CloseQuietlyAsync(connection);
+    }
+
     /// <summary>Takes a dead sender out of its link, once, and closes it; the next send opens another.</summary>
     private static void Drop(Link link, Sender sender)
     {
@@ -729,11 +747,19 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
             {
                 var connection = Connection;
                 // A connection given up (by a replacement that could not connect, or by the client after a failed
-                // recovery) opens nothing; it is replaced first.
-                if (connection.State == State.Closed)
+                // recovery) opens nothing; it is replaced first. A retired one is given up whatever its state reads: the
+                // client may recover it by itself, and every open on it would then end as retired.
+                if (connection == Volatile.Read(ref _retiring) || connection.State == State.Closed)
                 {
                     await ReplaceConnectionAsync(connection, alone: false, ct);
                     connection = Connection;
+                }
+                // Still retired: a replacement is running, or one could not connect less than RetryOpenAfter ago.
+                if (connection == Volatile.Read(ref _retiring))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    return (null, new FailedOpen(NotReplaced, new InvalidOperationException(NotReplacedText), targetGone: false,
+                        sessionEnded: false, connection));
                 }
                 try
                 {
@@ -748,9 +774,12 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
                     // marks it, or this open sees the retirement.
                     Interlocked.Exchange(ref link.Current, sender);
                     if (!Retired(connection)) return (sender, null);
-                    // The connection is being replaced under this open: nothing is sent on this sender.
+                    // The connection is being replaced under this open: nothing is sent on this sender. It is taken out of the
+                    // link but not closed here: the client registered it in the connection before the attach, so the
+                    // replacement's close ends it, and a close of ours overlapping that one can make the client's close throw
+                    // before it closes the connection.
                     sender.ConnectionLost = true;
-                    Drop(link, sender);
+                    Interlocked.CompareExchange(ref link.Current, null, sender);
                     // Already replaced: open once more, on the new connection. Still closing: nothing can be sent now.
                     if (attempt == 0 && Connection != connection) continue;
                     var retired = OutboxPublishResult.Outage(RetiredText);

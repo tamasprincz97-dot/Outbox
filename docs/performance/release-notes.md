@@ -157,8 +157,12 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   publisher replaces its connection are an outage now, not a missing destination, so they are not charged an attempt.
   That also holds for a sender link whose open finished while the replacement ran: before, it was used without being
   marked, and a message that the closing connection released was a missing destination and was charged. Such a link is
-  now closed and opened again on the new connection, or the publish is an `Outage` while the old connection is still
-  closing. An accepted message stays published. Tests: `RabbitMqAmqp10SendGateTests`.
+  now left to the closing connection, which ends it, and opened again on the new connection, or the publish is an `Outage`
+  while the old connection is still closing. An accepted message stays published. A replacement that cannot connect leaves
+  the old connection retired, also when the client later recovers it by itself: nothing is opened on it, and the next open
+  after one second replaces it again, so the publisher no longer stays in outage until a restart. A replaced connection that
+  the client recovers is closed again. Tests: `RabbitMqAmqp10SendGateTests`,
+  `RabbitMqAmqp10OutboxPublisherTests.ABrokerThatStopsAnswering_ThenIsCut_IsPublishedToAgainSoonAfterTheCut`.
   A fresh batch with only rows of the hanging queue still counts as an outage and waits until `ChargeUnavailableAfter` ends
   it; because the result is plain `Unavailable`, the retry lane spends no attempts when no destination answers,
   as long as this process also reads fresh rows.
@@ -214,9 +218,15 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   count as one destination; a wire format that names its own exchange per type cannot.
 
 - Fixed: on AMQP 0.9.1 a message RabbitMQ never answered no longer makes the confirm tracking of its channel grow with the
-  healthy traffic beside it. One unanswered message beside 4,096 healthy sends grew it from 64 to 8,192 slots, and it never
-  shrank. It now stays at the size of the sends in flight, and a late answer still brings the destination back without
-  settling another message. Tests: `RabbitMqConfirmRingTests`.
+  healthy traffic beside it for as long as the message stayed unanswered, and it never shrank. Such a message is now set
+  aside once its deadline has passed, so the tracking grows at most by the sends made within one publish deadline
+  (`PublishBatchTimeout`, 30 s by default) and then stops growing, however long the destination stays silent; it still never
+  shrinks. One unanswered message beside 4,096 healthy sends within that deadline still grows it from 64 to 8,192 slots. A
+  late answer still brings the destination back without settling another message. Tests: `RabbitMqConfirmRingTests`.
+
+- Fixed: on AMQP 0.9.1 an unroutable retry whose first try was still unanswered past its deadline could be reported
+  `Published`, and the event was lost: the return matched the first try by its row id. A return now marks only a try that
+  is still waited for. Test: `RabbitMqConfirmRingTests.AReturn_OfARetry_BesideItsUnansweredFirstTry_ReachesTheRetry`.
 
 - Fixed: on AMQP 0.9.1 a batch that met a stalled destination while the connection was down went on sending; it now stops
   at that outage like at any other. Test: `RabbitMqStalledDestinationTests.ABatch_StopsAtTheStalledDestination_WhenTheConnectionIsDown`.

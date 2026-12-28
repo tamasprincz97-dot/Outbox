@@ -29,8 +29,9 @@ internal sealed class RabbitMqConfirmedChannel
     internal const int InitialPendingSlots = 64;
     // Unconfirmed sends by the low bits of their sequence number, which are consecutive on a channel. A slot holding another
     // number is not this one's: every lookup checks the waiter's own number. Arm grows the ring when a slot is taken by a
-    // send still waited for, and moves a send whose sender stopped waiting to _late, so the ring is bounded by the sends
-    // in flight and not by how far the numbers went on past one that is never answered.
+    // send still waited for, and moves a send whose sender stopped waiting to _late. A send is set aside only after its
+    // deadline, so the ring grows by the numbers sent within one deadline and then stops, however long the destination
+    // stays silent.
     // ponytail: the ring only grows, to the largest window seen; it never shrinks.
     private ConfirmWaiter?[] _pending = new ConfirmWaiter?[InitialPendingSlots];
     // Abandoned sends that Arm met in the ring, by sequence number, until the broker answers them or the channel shuts down.
@@ -392,7 +393,12 @@ internal sealed class RabbitMqConfirmedChannel
         waiter.Release();
     }
 
-    /// <summary>The broker sends basic.return before the ack of the same message, so the waiter is still pending here.</summary>
+    /// <summary>
+    /// The broker sends basic.return before the ack of the same message, so the waiter is still pending here. A return names
+    /// the message by its id only, which a retry shares with an earlier try that passed its deadline unanswered: the return
+    /// marks the try still waited for, never an abandoned one, whose ack would otherwise leave the retry Published. A late
+    /// return of the earlier try can then mark the retry, which costs a retry and not the message.
+    /// </summary>
     private Task OnReturnAsync(object sender, BasicReturnEventArgs returned)
     {
         if (!Guid.TryParse(returned.BasicProperties.MessageId, out var id)) return Task.CompletedTask;
@@ -400,7 +406,7 @@ internal sealed class RabbitMqConfirmedChannel
         {
             foreach (var waiter in Unsettled())
             {
-                if (waiter.Id != id) continue;
+                if (waiter.Abandoned || waiter.Id != id) continue;
                 // The exchange and routing key go into the text, which the row stores: they name the missing binding.
                 waiter.Returned = new PublishReturnException(waiter.Sequence,
                     $"The broker returned an unroutable mandatory message (exchange '{returned.Exchange}', routing key '{returned.RoutingKey}').",
