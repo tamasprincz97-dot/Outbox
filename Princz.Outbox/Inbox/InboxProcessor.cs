@@ -8,7 +8,7 @@ namespace Princz.Outbox;
 /// <summary>
 /// The transport-neutral inbox: deduplicates one delivery through an <see cref="IInboxRepository"/> and runs its handler in
 /// the database transaction that holds the uncommitted dedup marker. A consumer on RabbitMQ.Client, Confluent.Kafka, NATS or
-/// any other client calls <see cref="ProcessAsync{TState}"/>; <c>InboxConsumer&lt;T&gt;</c>
+/// any other client calls <c>ProcessAsync</c>; <c>InboxConsumer&lt;T&gt;</c>
 /// (Princz.Outbox.Transport.MassTransit) is a wrapper over it. Stateless and safe to call concurrently.
 /// </summary>
 public static class InboxProcessor
@@ -190,9 +190,9 @@ public static class InboxProcessor
     /// <para>
     /// The group is atomic: when the claim, the handler or the commit throws, every marker and every enlisted write rolls
     /// back and the exception propagates. Do not acknowledge any delivery of the group then. To get past one failing
-    /// message, process the group's deliveries one at a time with <see cref="ProcessAsync{TState}"/>. A group holds its
+    /// message, process the group's deliveries one at a time with <c>ProcessAsync</c>. A group holds its
     /// markers and row locks until the commit, so keep groups small enough to commit quickly. Retries, cancellation and
-    /// session ownership are as for <see cref="ProcessAsync{TState}"/>.
+    /// session ownership are as for <c>ProcessAsync</c>.
     /// </para>
     /// </remarks>
     /// <typeparam name="TState">What the handler needs besides the session, such as the deliveries.</typeparam>
@@ -236,14 +236,15 @@ public static class InboxProcessor
         int consumerId, Func<TState, IInboxBatchProcessingSession, CancellationToken, ValueTask> handler, TState state,
         CancellationToken ct = default)
     {
+        ArgumentNullException.ThrowIfNull(messageIds);
         ArgumentNullException.ThrowIfNull(sentTimes);
-        if (messageIds is not null && sentTimes.Length != messageIds.Length)
+        if (sentTimes.Length != messageIds.Length)
         {
             ThrowHelper.ThrowArgumentException(nameof(sentTimes),
                 $"There are {sentTimes.Length} sent times for {messageIds.Length} message ids. Give one for each id, null when it is not known.");
         }
 
-        return StartBatch(repository, messageIds!, sentTimes, consumerId, handler, state, ct);
+        return StartBatch(repository, messageIds, sentTimes, consumerId, handler, state, ct);
     }
 
     private static ValueTask StartBatch<TState>(IInboxRepository repository, Guid[] messageIds, DateTimeOffset?[]? sentTimes,

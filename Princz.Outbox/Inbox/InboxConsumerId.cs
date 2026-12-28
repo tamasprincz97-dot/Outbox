@@ -5,7 +5,7 @@ namespace Princz.Outbox;
 /// <summary>
 /// The default consumer half of the inbox dedup key: a 32-bit FNV-1a hash over the UTF-16 code units of a consumer type's
 /// stable name. <c>InboxConsumer&lt;T&gt;.ConsumerId</c> defaults to <see cref="Of(Type)"/> of the consumer's type, so a
-/// consumer on another transport that passes the same value to <see cref="InboxProcessor.ProcessAsync{TState}"/> shares its
+/// consumer on another transport that passes the same value to <c>InboxProcessor.ProcessAsync</c> shares its
 /// markers.
 /// </summary>
 /// <remarks>
