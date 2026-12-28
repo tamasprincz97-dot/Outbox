@@ -596,25 +596,29 @@ internal static partial class Program
                 new Observation(new BenchmarkEvent(OutboxMessageIds.New(), messageText), index >= settings.Warmup))];
             Warmup = All[..settings.Warmup];
             Measured = All[settings.Warmup..];
-            _expected = new(All.Select(static row => KeyValuePair.Create(row.Message.OutboxMessageId, row)));
+            // Sized for every event up front, so adding at admission never grows the map during the measured run.
+            _expected = new(Environment.ProcessorCount, All.Length);
+            // A paced run adds each measured event at its admission (Admit), so both id modes do the same map work there.
+            foreach (var row in settings.OfferedRate > 0 ? Warmup : All)
+                _expected[row.Message.OutboxMessageId] = row;
         }
 
-        /// <summary>A paced run with --event-ids admitted gives each event of an offered group a new id here, so the id carries
-        /// the time its request was admitted, as an application's id does. Ids made before the warm-up are old after about
-        /// 10 s, and the dispatcher then searches without its shortcut (Q7, Q22). --event-ids upfront keeps them.</summary>
+        /// <summary>A paced run makes its offered group known to the payload check here. With --event-ids admitted each event
+        /// first gets a new id, so the id carries the time its request was admitted, as an application's id does. Ids made
+        /// before the warm-up are old after about 10 s, and the dispatcher then searches without its shortcut (Q7, Q22).
+        /// --event-ids upfront keeps them; the two modes differ only in where the id comes from.</summary>
         public void Admit(Observation[] group)
         {
-            if (_settings.EventIds != "admitted")
-                return;
             foreach (var row in group)
             {
-                var made = row.Message.OutboxMessageId;
-                row.Message = row.Message with { OutboxMessageId = OutboxMessageIds.New() };
+                if (_settings.EventIds == "admitted")
+                    row.Message = row.Message with { OutboxMessageId = OutboxMessageIds.New() };
                 // Consumers read the map while the schedule runs, hence a concurrent one.
                 _expected[row.Message.OutboxMessageId] = row;
-                _expected.TryRemove(made, out _);
             }
         }
+
+        public Observation? Find(Guid id) => _expected.GetValueOrDefault(id);
 
         public Observation Validate(Guid transportId, string? contentType, ReadOnlyMemory<byte> body)
         {
