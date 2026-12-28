@@ -453,6 +453,18 @@ class Summary(unittest.TestCase):
         write_summary_folder(self.folder, [self.e2e_row('steady-1', notes='CHECKPOINT before the run failed;')])
         self.assertIn('steady-1: disturbed, CHECKPOINT before the run failed', self.failed_part(q.summary(self.folder)[0].read_text()))
 
+    def test_an_empty_framework_table_says_why(self):
+        line = framework_run(self.folder, 'r1-w6-producer', 'w6', '6.59.1', 'producer', 'PrinczArray',
+                             [('PrinczArray', 512, 1, 100.0)], batches='1', notes='1 build processes before;')
+        write_summary_folder(self.folder, [line])
+        self.assertIn('No process entered the table', q.summary(self.folder)[0].read_text())
+
+    def test_several_notes_read_as_a_list(self):
+        notes = 'containers of others before: a b ;2 build processes before;1 build processes after;'
+        write_summary_folder(self.folder, [self.e2e_row('steady-1', notes=notes)])
+        self.assertIn('steady-1: disturbed, containers of others before: a b; 2 build processes before; 1 build processes after\n',
+                      self.failed_part(q.summary(self.folder)[0].read_text()))
+
     def test_steal_on_wsl_that_never_moved_is_not_measurable_and_zero_elsewhere(self):
         line = self.e2e_row('steady-1', stat_before=stat(100, 700, 0), stat_after=stat(200, 1500, 0))
         write_summary_folder(self.folder, [line], dict(mode='full', machine='x, WSL2 Ubuntu, y', exitCode=0))

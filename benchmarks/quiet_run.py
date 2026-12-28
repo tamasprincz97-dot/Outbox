@@ -136,9 +136,9 @@ def host_reasons(run, samples, wsl):
         peak = peak_steal(samples, run.get('started'), run.get('ended'))
         if peak and peak[0] >= STEAL_LIMIT_PERCENT:
             reasons.append(f'steal {peak[0]:.2f}% in the 10 s from {peak[1]:%H:%M:%S}')
-    notes = (run.get('notes') or '').strip().rstrip(';')
+    notes = [n.strip() for n in (run.get('notes') or '').split(';') if n.strip()]
     if notes:
-        reasons.append(notes.replace(';', ','))
+        reasons.append('; '.join(notes))
     return reasons
 
 
@@ -601,6 +601,8 @@ def summary(folder):
                        f"{fmt(w6, 0)} | {fmt(w7, 0)} | {fmt(w7 / w6 if w6 and w7 else None, 3)} | "
                        f"{', '.join(f'{x:.2f}' for x in by_round) or 'none'} | {fmt(build_median(builds, 'w6', 1), 3)} | "
                        f"{fmt(build_median(builds, 'w7', 1), 3)} |")
+        if not cells:
+            out += ['', 'No process entered the table; each one is listed with its reasons under Failed or disturbed.']
         out += ['', 'CAP has a producer row only: the broker lane has no CAP row.', '']
         disturbed_list += failed_rows + disturbed_rows
 
