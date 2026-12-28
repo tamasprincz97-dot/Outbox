@@ -186,6 +186,13 @@ changes now. [OutboxSaveChangesInterceptor.cs:AddPendingMessages] [OutboxSaveCha
   none, has no enclosing save. Saves that an earlier interceptor answered while the replaced attempt was open still owe
   their callbacks, so each counts as an enclosing save too. A missing callback can delay the end until another save on
   the same context. [OutboxSaveChangesInterceptor.cs:EnclosingSaves]
+- Each save that may still write the rows keeps its own transaction and commit-time start. The replacement keeps those of
+  the save it interrupted (`EnclosingSave`, one object per nested replacement, on the per-context state), and a nested
+  failure that uses up an enclosing save puts them back, at any depth. So the save around a nested save that failed, was
+  answered or was canceled signals and records for its own transaction: at once when it has none, at the end of its scope
+  when it has one, and not after a rollback. [OutboxSaveChangesInterceptor.cs:EnclosingSave]
+  [Princz.Outbox.Test/TestCases/EFCoreRetryTests.cs:Interceptor_NestedSaveThatEndsWithoutWriting_TheSaveAroundItSignalsForItsOwnTransaction]
+  [Princz.Outbox.Test/TestCases/OutboxWriterPerformanceContractTests.cs:CommitDuration_AfterANestedSaveThatEndsWithoutWriting_IsTheOuterSaves]
   [Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs:NestedFailureInsideAnAnsweredNestedSave_IsSwallowed_TheOuterSaveWritesEachEvent]
   [Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs:NestedSavesFailAtEveryLevelAndAreSwallowed_TheOuterSaveStillWritesEachMessageOnce]
 - Pooled context cleanup is lazy. The first bound add or intercepted save with a new `ContextId` discards old bound
@@ -231,14 +238,17 @@ changes now. [OutboxSaveChangesInterceptor.cs:AddPendingMessages] [OutboxSaveCha
   transaction is read from EF (`EnlistedTransaction`, else `CurrentAmbientTransaction`), not from `Transaction.Current`: a
   connection with `Enlist=false` stores its rows at the save, so it signals at the save. It is read when a save begins that
   can store an event or repeats a saved row, on the caller's thread, and kept on the context's state (`Outer`) until the
-  save ends: a blocking wait on `SaveChangesAsync` in a `TransactionScope` without async flow ends the save on another
+  save ends (a nested save that ends without writing puts back the one of the save around it, see above): a blocking wait on `SaveChangesAsync` in a `TransactionScope` without async flow ends the save on another
   thread, where no transaction is current. A new save reads it again, and a new lease clears it. Any other save does not
   read it. After `scope.Complete()`, while the scope is still open, `Transaction.Current` throws; the read catches only
   that exception and finds no transaction, so an empty save there returns 0. A save with an event there throws
   `InvalidOperationException` from EF's own connection when it enlists, inside EF's save, so EF's failure path ends the
   attempt as for any failure: the events stay pending for the context's next save, and a nested save there whose error is
   swallowed leaves the rows of the save around it, which stores its row and its event. A connection with `Enlist=false`
-  joins no scope, so a save there stores its rows and signals at once.
+  joins no scope, so a save there stores its rows and signals at once. A transaction that is disposed before the save ends
+  cannot take the handler (`ObjectDisposedException`); the save still succeeds and signals at once, because its rows may
+  be committed and a needless wake costs one empty poll.
+  [Princz.Outbox.Test/TestCases/EFCoreRetryTests.cs:Interceptor_EnlistedTransactionDisposedBeforeTheSaveEnds_SignalsAndTheSaveSucceeds]
   [Princz.Outbox.Test/TestCases/EFCoreRetryTests.cs:Interceptor_SaveAfterTheScopeIsComplete_ThrowsOnlyWithAnEnlistedEvent]
   [Princz.Outbox.Test/TestCases/EFCoreRetryTests.cs:Interceptor_NestedSaveInACompletedScope_LeavesTheOuterSaveWhole]
   [OutboxSaveChangesInterceptor.cs:CompletedSignal] [OutboxSaveChangesInterceptor.cs:AmbientOrEnlisted]
@@ -328,8 +338,8 @@ changes now. [OutboxSaveChangesInterceptor.cs:AddPendingMessages] [OutboxSaveCha
   inside a transaction of the application records nothing, and so does a failed, canceled or blocked save. The start is
   kept on the per-context state (`SaveStarted`), not on `SaveAttempt`, so the attempt keeps its size; it is set when an
   attempt opens, so a nested save that writes the rows reports from its own start, and a new lease clears it. When a
-  nested save fails, is caught, and the outer save writes the rows, the value still starts with the nested save and is
-  too short.
+  nested save ends without writing and the save around it writes the rows, that save's own start and transaction are back,
+  so the value covers that save, and nothing is recorded when it runs inside a transaction.
   [OutboxSaveChangesInterceptor.cs:SaveStarted] [OutboxSaveChangesInterceptor.cs:FinishSave]
 - `IOutboxNotifier.SignalNewMessages` is called as described above, if a notifier was given or, with `AddOutboxWriter`,
   is registered in DI. Its exceptions are swallowed and not logged.

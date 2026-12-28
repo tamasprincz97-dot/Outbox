@@ -255,10 +255,19 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         // transaction that ended meanwhile calls the handler at once.
         var signal = CompletedSignals.GetValue(_notifier, static notifier => new CompletedSignal(notifier));
         System.Transactions.TransactionCompletedEventHandler handler = signal.OnTransactionCompleted;
-        lock (signal)
+        try
         {
-            outer.TransactionCompleted -= handler;
-            outer.TransactionCompleted += handler;
+            lock (signal)
+            {
+                outer.TransactionCompleted -= handler;
+                outer.TransactionCompleted += handler;
+            }
+        }
+        catch (Exception)
+        {
+            // A transaction disposed meanwhile (ObjectDisposedException) cannot say how it ended, and its rows may be committed.
+            // The save succeeded, so it must not fail here; a wake that finds nothing costs the worker one poll.
+            signal.SignalOutsideTransactions();
         }
     }
 
@@ -269,8 +278,13 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         public void OnTransactionCompleted(object? sender, System.Transactions.TransactionEventArgs e)
         {
             if (e.Transaction?.TransactionInformation.Status == System.Transactions.TransactionStatus.Aborted) return;
-            // Without an ambient transaction: after an inner RequiresNew scope the outer one is current here, and a connection
-            // that the notifier opens would join it.
+            SignalOutsideTransactions();
+        }
+
+        // Without an ambient transaction: after an inner RequiresNew scope the outer one is current here, and a connection that
+        // the notifier opens would join it.
+        public void SignalOutsideTransactions()
+        {
             using (new System.Transactions.TransactionScope(System.Transactions.TransactionScopeOption.Suppress))
                 Signal(notifier);
         }
@@ -380,6 +394,7 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         // outer attempt as failed; EF then inserts every Added row again and fails with 23505 (a known limit).
         var healedSaved = 0;
         var enclosingSaves = 0;
+        EnclosingSave? enclosing = null;
         lock (state)
         {
             state.ResetForLease(dbContext.ContextId);
@@ -388,7 +403,13 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
                 var written = IsWritten(state);
                 // A blocked attempt has no save left that writes it, so the save around this one is not counted. The answered
                 // saves still open around this one owe a callback too, and none of them ends this save's attempt.
-                if (!written && !open.Blocked) enclosingSaves = open.EnclosingSaves + open.SuppressedSaves + 1;
+                if (!written && !open.Blocked)
+                {
+                    enclosingSaves = open.EnclosingSaves + open.SuppressedSaves + 1;
+                    // Read before FinishSave and SignalOrDefer clear them: the save that owns the open attempt gets them back
+                    // when this one ends without writing.
+                    enclosing = new EnclosingSave(state.Outer, state.SaveStarted, open.EnclosingSaves, state.Enclosing);
+                }
                 try
                 {
                     healedSaved = FinishSave(dbContext, succeeded: written);
@@ -440,10 +461,10 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
             if (attempt.Messages.Count == 0)
                 return false;
             state.Attempt = attempt;
-            // A nested save that replaces an open attempt reports from its own start. When it writes the rows, that is the save
-            // that committed them; when it fails and the save around it writes them, the value is too short, because the outer
-            // save's time before the nested save is left out.
+            // A nested save that replaces an open attempt reports from its own start, as the save that writes the rows. When it
+            // ends without writing, EndSave gives the save around it back its own start and transaction (Enclosing).
             state.SaveStarted = started;
+            state.Enclosing = enclosing;
             // A save from a Tracked handler can end the previous attempt after its first row was taken as the evidence.
             state.AttemptEntry = null;
             attempt.EnclosingSaves = enclosingSaves;
@@ -594,6 +615,7 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
                 return;
             // No save is left that writes the rows, so none reads the transaction it began in.
             state.Outer = null;
+            state.Enclosing = null;
             if (!attempt.Blocked)
             {
                 attempt.BlockedBy = cause ?? NoCause;
@@ -757,6 +779,15 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
             if (attempt.EnclosingSaves > 0)
             {
                 attempt.EnclosingSaves--;
+                // The save around this one may still write the rows in its own transaction, at any depth: a frame applies
+                // while more saves are left than the attempt it was taken from had.
+                while (state.Enclosing is { } frame && attempt.EnclosingSaves < frame.Saves)
+                    state.Enclosing = frame.Next;
+                if (state.Enclosing is { } around)
+                {
+                    state.Outer = around.Outer;
+                    state.SaveStarted = around.Started;
+                }
                 return 0;
             }
             Block(dbContext, state, attempt, failure);
@@ -789,6 +820,7 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
             state.Attempt = null;
             var started = state.SaveStarted;
             state.SaveStarted = 0;
+            state.Enclosing = null;
             state.AttemptEntry = null;
             Unsubscribe(dbContext, attempt);
             foreach (var node in attempt.Ambient)
@@ -846,6 +878,12 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         /// </summary>
         public long SaveStarted { get; set; }
         /// <summary>
+        /// The transaction and commit-time start of the saves around the open attempt's save that may still write its rows,
+        /// innermost first; null when its <see cref="SaveAttempt.EnclosingSaves"/> is zero. Allocated only by a nested save that
+        /// replaces an open attempt. Kept here, not on the attempt, for the same reason as <see cref="SaveStarted"/>.
+        /// </summary>
+        public EnclosingSave? Enclosing { get; set; }
+        /// <summary>
         /// The transaction that holds saved, not yet committed messages; its commit signals the notifier. Guid.Empty for one that
         /// EF does not end (an ambient or enlisted one), or when <see cref="RowsStillAdded"/> leaves it open whether they are
         /// stored. Null once the messages are committed, or when nobody is to be notified.
@@ -854,7 +892,8 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         /// <summary>
         /// The System.Transactions transaction the running save joined, read when it began, on the caller's thread: a blocking
         /// wait on SaveChangesAsync in a <c>TransactionScope</c> without async flow ends the save on another thread, where
-        /// none is current. Null when there is none, and once the save has ended.
+        /// none is current. Null when there is none, and once the save has ended. A nested save that ends without writing puts
+        /// back the one of the save around it (<see cref="Enclosing"/>).
         /// </summary>
         public System.Transactions.Transaction? Outer { get; set; }
         /// <summary>
@@ -896,6 +935,7 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
             Attempt = null;
             AttemptEntry = null;
             SaveStarted = 0;
+            Enclosing = null;
             SavedIn = null;
             Outer = null;
             RepeatsSavedRow = false;
@@ -945,6 +985,13 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
             Messages.Add(new PendingEntry(node.MessageType, node.Message!, node.Id, node.TraceParent));
         }
     }
+
+    /// <summary>
+    /// The <see cref="ContextPendingMessages.Outer"/> and <see cref="ContextPendingMessages.SaveStarted"/> of a save that a nested
+    /// save interrupted. They apply again while the attempt has at least <paramref name="Saves"/> enclosing saves left: the
+    /// count the interrupted save's attempt had, so a save around that one takes over below it (<paramref name="Next"/>).
+    /// </summary>
+    private sealed record EnclosingSave(System.Transactions.Transaction? Outer, long Started, int Saves, EnclosingSave? Next);
 
     /// <summary>A buffered message. TraceParent is the traceparent of the Activity recorded when it was added.</summary>
     private readonly record struct PendingEntry(Type MessageType, object Message, Guid Id, string? TraceParent);
