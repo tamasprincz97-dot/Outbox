@@ -144,9 +144,14 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   answers it) no longer takes the transaction and the commit clock of the save around it. That save now signals for its own
   transaction, at any depth: at once when it has none, at the end of its `TransactionScope` when it has one, and not at all
   after a rollback. `outbox.commit_duration` is recorded only when EF itself commits that save, and the value covers that
-  save. A save that succeeded no longer fails with `ObjectDisposedException` when the System.Transactions transaction it
-  was enlisted in, or whose scope it read, was disposed before the save ended. The interceptor then signals at once,
-  outside any ambient transaction: the rows may be committed, and a needless wake costs one empty poll. Tests:
+  save. This holds also for a nested save that throws before EF's own work begins, in a later interceptor's
+  `SavingChanges`, which EF reports to no callback: the save that writes the rows reads its transaction again. Known
+  limits: in a `TransactionScope` without async flow, a blocking wait on `SaveChangesAsync` around such a nested save can
+  still signal before the scope ends and record `outbox.commit_duration`; and when a save outside any transaction writes
+  the rows after such a nested save in a `Suppress` or completed scope, its `outbox.commit_duration` value starts with the
+  nested save. A save that succeeded no longer fails with `ObjectDisposedException` when the System.Transactions
+  transaction it was enlisted in, or whose scope it read, was disposed before the save ended. The interceptor then
+  signals at once, outside any ambient transaction: the rows may be committed, and a needless wake costs one empty poll. Tests:
   `EFCoreRetryTests.Interceptor_NestedSaveThatEndsWithoutWriting_TheSaveAroundItSignalsForItsOwnTransaction`,
   `EFCoreRetryTests.Interceptor_EnlistedTransactionDisposedBeforeTheSaveEnds_SignalsAndTheSaveSucceeds`,
   `OutboxWriterPerformanceContractTests.CommitDuration_AfterANestedSaveThatEndsWithoutWriting_IsTheOuterSaves`.
@@ -318,9 +323,9 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   cleanup service may run in several hosts, `InboxRetentionDuration` needs a margin above `FailedRetentionDuration`, a
   service that only consumes needs a cleanup of its own, a resend count of zero does not prove that every row was queued,
   and the retry lane adds one batch to the publishes in flight. In docs/monitoring.md, the query for long transactions also
-  shows an idle transaction that has only a transaction id; an idle transaction in REPEATABLE READ or SERIALIZABLE keeps
-  its snapshot even when it has only read, appears in that query and holds back VACUUM, and only an idle READ COMMITTED
-  read does neither. Also there: the statement that brings set-aside rows back sends them through
+  shows an idle transaction that has only a transaction id; an idle transaction that has only read appears in that query
+  and holds back VACUUM as long as it keeps a snapshot: in REPEATABLE READ and SERIALIZABLE always, and in READ COMMITTED
+  through Npgsql and EF Core too, until the next statement. Also there: the statement that brings set-aside rows back sends them through
   the retry lane, and completions and retries are never HOT updates.
 
 - Fixed: a unit of work (`IOutboxUnitOfWork`) without an event no longer reports success for an aborted transaction. After
