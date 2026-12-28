@@ -943,6 +943,19 @@ after that, for example by a later interceptor, waits for the next save, while E
 6. **Do not clear the change tracker and go on with the same context after a failed save.** `ChangeTracker.Clear()` drops the
    rows, but not the events added with `AddPendingMessage(dbContext, message)`, so the next save on that context stores them.
    Repeat the same save, or use a new context. Only an inbox session that ends without a commit drops them for you.
+7. **Never commit an outer transaction after a failed or canceled save.** EF Core undoes a failed save only with a
+   savepoint. There is none in a `TransactionScope`, with an enlisted transaction, or with `AutoSavepointsEnabled = false`.
+   A part of the save then stays in the transaction, and a commit stores it (run, both layouts):
+   - After a `DbUpdateConcurrencyException` the event is stored without its change. Default settings and one batch are
+     enough.
+   - After an error between two batches the first batch is stored. An order with a database-generated key and one line
+     already gives two batches.
+   - After a cancellation between two batches this also happens with a savepoint, because EF Core uses the canceled token
+     for the rollback to it.
+
+   Let the error leave the transaction, so that it is rolled back. Then clear the tracker and do everything again in a new
+   transaction. In the same transaction neither works: repeating only the save failed with 23505, and doing everything
+   again stored too much, for example one change and two events after a conflict.
 
 These are application responsibilities. Violations need not throw, but the interceptor refuses a save that would
 leave an event without its outbox row. When a save fails inside the interceptor or inside EF (a row that cannot be
@@ -1126,8 +1139,8 @@ no retries left. In a group (`ProcessBatchAsync`, `InboxBatchConsumer<T>`) the w
   session the savepoint undoes only what was sent to the database. Tracked entities and events added with
   `AddPendingMessage(dbContext, message)` are still saved, so add them after the decision.
 - **A failed `SaveChangesAsync`** that the handler called itself leaves the transaction usable when EF Core could roll back to
-  the savepoint it sets before such a save. With `AutoSavepointsEnabled = false` it sets none, and the transaction stays
-  aborted. It also stays aborted when the save is canceled while its statement runs, because EF Core uses the same token for
+  the savepoint it sets before such a save. With `AutoSavepointsEnabled = false` it sets none, and the transaction is
+  aborted, or it still holds a part of the save, for example the event without its change after a conflict. It also stays aborted when the save is canceled while its statement runs, because EF Core uses the same token for
   its rollback to the savepoint. In all these cases the events of the failed save stay with the context. Do not clear the
   change tracker and go on: the rows are then gone, but the session's save still stores their events. Let the error leave the
   handler.
