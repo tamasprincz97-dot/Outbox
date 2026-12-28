@@ -134,6 +134,28 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   committed, also in a `TransactionScope`, an enlisted transaction, or a transaction that a second context joined. A save
   with staged events under `AutoTransactionBehavior.Never` without a transaction throws. `session.GetDbContext<TContext>()`
   returns the context of an EF Core inbox session for a handler.
+- Added: `outbox.For(connection, transaction).InsertAsync(message)` inserts an event of any registered type in an Npgsql
+  transaction of your own, and `outbox.CommitAsync(connection, transaction)` commits it and wakes the dispatcher
+  ([Inserting an event in an Npgsql transaction](../guide.md#inserting-an-event-in-an-npgsql-transaction)).
+  `InsertManyAsync` inserts several messages of different types with one statement. `outbox.For(session)` does the same in
+  the transaction of an Npgsql inbox session, which wakes the dispatcher after its commit. `outbox.NotifyCommitted()` wakes it
+  after a commit that the library does not see. `outbox.CommitAsync` fails on a transaction that PostgreSQL has aborted, looks
+  at the token only before the `COMMIT`, and refuses to run inside a `TransactionScope`. Without `AddOutboxStorageLayout` the
+  handles write `SingleTable`, also in an application with only EF Core.
+- Changed: a commit with an unknown outcome throws the new `OutboxCommitUnknownException` (package
+  Princz.Outbox.Abstractions), with the original error as its `InnerException`. It is not transient. This holds for
+  `outbox.CommitAsync` and for the commits of the Npgsql units of work (`AddNpgsqlOutboxServices`, every writer mode, with
+  and without `CommitWithInsert`): a lost answer, a silent server, a connection ended by the server, and a cancellation that
+  the server reports after the transaction has ended. Before, these arrived as a transient `NpgsqlException` or as a plain
+  cancellation. **A retry loop that catches only `NpgsqlException` with `IsTransient` no longer sees a lost answer to the
+  `COMMIT`**: name `OutboxCommitUnknownException` there, and repeat only when a unique business key or the event ids stop a
+  second effect. A certain failure keeps its error: an error that PostgreSQL reports, also `40001` or a deferred `23505` at
+  the `COMMIT`, and a cancellation while the transaction is still open. The EF Core unit of work and the inbox sessions keep
+  their present errors.
+- Changed: the Npgsql units of work send their separate `COMMIT` without the caller's token, which they look at just before
+  it, and with a time limit of its own: the command timeout of the connection, or 30 s when that is 0. With
+  `Command Timeout=0` a commit to a silent server waited without end. The commit also checks, in the same round trip, that
+  PostgreSQL has not aborted the transaction. With `CommitWithInsert` the token still goes with the batch.
 - Fixed: with `AddOutboxListenNotify`, a save inside a `TransactionScope` could abort the business transaction. The loop that
   sends `NOTIFY` started with the first save, and its connection could join the caller's transaction; the commit then failed
   with `TransactionAbortedException` and stored nothing. The loops of `NOTIFY`, `LISTEN` and the WAL watcher now start

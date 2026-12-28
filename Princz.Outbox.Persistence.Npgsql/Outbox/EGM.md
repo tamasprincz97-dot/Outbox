@@ -2,8 +2,8 @@
 
 ## Overview
 
-This directory groups the PostgreSQL implementation of the outbox. Its one source file, `IOutbox.cs`, holds the injected
-service of the publishing calls. A producer saves
+This directory groups the PostgreSQL implementation of the outbox. Its two source files hold the injected service of the
+publishing calls, `IOutbox.cs`, and the handle of an Npgsql transaction, `TransactionOutbox.cs`. A producer saves
 messages through a unit of work. The dispatcher in `Princz.Outbox` then claims them through a store, publishes them, and
 saves the outcomes through the same store. A notifier shortens the time between those two steps, and retention in the store
 removes finished rows.
@@ -13,10 +13,27 @@ in BackgroundService connect the parts.
 
 ## Interface
 
-- `IOutbox` is a public interface without members of its own. `outbox.For(db).Stage(message)` is an extension method of the
-  EF Core package, so an application without EF Core gets no reference to it. `OutboxService` is its one internal
-  implementation, without state. `AddNpgsqlOutboxServices` and the EF Core `AddOutboxWriter` both register it with `TryAdd`,
-  so their order does not matter. [IOutbox.cs:IOutbox]
+- `IOutbox` is a public interface. `For(connection, transaction)` and `For(session)` return a `TransactionOutbox`;
+  `CommitAsync(connection, transaction, ct)` commits and wakes the dispatcher; `NotifyCommitted()` wakes it after a commit
+  that the library does not see. `outbox.For(db).Stage(message)` is an extension method of the EF Core package, so an
+  application without EF Core gets no reference to it. [IOutbox.cs:IOutbox]
+- `OutboxService` is its one internal implementation. `AddNpgsqlOutboxServices` and the EF Core `AddOutboxWriter` both
+  register it with `TryAdd` and a factory, so their order does not matter. Its only state is the `NpgsqlOutboxWriter` of the
+  handles, taken from the container at the first use, or built there for the registered layout (`SingleTable` without
+  `AddOutboxStorageLayout`) when only EF Core is registered. [IOutbox.cs:CreateWriter]
+- `TransactionOutbox` is a public readonly struct with `InsertAsync(message, ct)`, `InsertAsync(message, eventId, ct)` and
+  `InsertManyAsync(messages, ct)`. It holds the writer, the connection, the transaction and, for `For(session)`, the Npgsql
+  inbox session, which then wakes the dispatcher after its commit. `default` refuses every call. [TransactionOutbox.cs:Writer]
+
+## Invariants
+
+- A mistake that the handles or `CommitAsync` notice is thrown by the call, before there is a task. Cancellation and
+  database errors arrive through the task. [TransactionOutbox.cs:InsertAsync]
+- `CommitAsync` refuses inside a `TransactionScope` (`Transaction.Current`), because a raw `COMMIT` there stores the rows even
+  when the scope is not completed. It wakes the dispatcher after every successful commit and never after a failed or
+  unknown one. [IOutbox.cs:CommitAsync]
+- `For(session)` accepts only a session of the Npgsql inbox repository; the error for another session names
+  `GetDbContext`. [IOutbox.cs:For]
 
 ## Subdirectories & Boundaries
 

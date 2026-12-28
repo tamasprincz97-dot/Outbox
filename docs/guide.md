@@ -998,6 +998,60 @@ injected one: `outbox.For(session.GetDbContext<ShopDbContext>()).Stage(message)`
   same context: an event can be lost. Do not keep the handle beyond the unit of work; after a pooled context went back,
   the handle throws.
 
+### Inserting an event in an Npgsql transaction
+
+`IOutbox` also inserts events in an Npgsql transaction that your code opened, for Npgsql and Dapper code and for inbox
+handlers on the Npgsql repository. The message can be any registered type, as with `Stage`.
+
+```csharp
+// outbox: the injected IOutbox
+await using var connection = await dataSource.OpenConnectionAsync(ct);
+await using var transaction = await connection.BeginTransactionAsync(ct);
+// ... your own statements on this transaction ...
+await outbox.For(connection, transaction).InsertAsync(new OrderPlaced(id, total), ct);
+await outbox.CommitAsync(connection, transaction, ct);   // commits, then wakes the dispatcher
+```
+
+- **The handle.** `For(connection, transaction)` returns a struct and allocates nothing. Use it only for this transaction.
+  `InsertAsync(message)` returns the id the event has if the transaction commits: the id of an `IOutboxEvent`, a new one, or
+  the one you pass with `InsertAsync(message, eventId)`. `InsertManyAsync([a, b])` inserts messages of any registered types
+  with one statement and returns their ids in order; a list of structs or a query goes in as `[.. items]`. Each ordinary
+  message gets a new id there, so a retry that depends on event ids uses `InsertAsync` with an id for each message, or a
+  unique business key. The content, the trace and the correlation id are read at the call.
+- **Mistakes are thrown by the call,** before there is a task, so they show also when the `await` is forgotten: a type that
+  is not registered (a list passed as one message names `InsertManyAsync`), an empty or wrong event id, an ended
+  transaction, a transaction of another connection, an empty handle. The transaction stays usable. A failed insert, and a
+  cancellation while it runs, abort the transaction: roll it back.
+- **`outbox.CommitAsync`** commits with one round trip and fails on a transaction that PostgreSQL has aborted after an error
+  you caught, where Npgsql's own commit rolls back without an error. It wakes the dispatcher after every successful commit,
+  also without an event. It looks at the token only before it sends the `COMMIT`, and its time limit is the command timeout
+  of the connection, or 30 s when that is 0; after a timeout Npgsql still tries to cancel, as configured. It refuses to run
+  inside a `TransactionScope`: complete the scope, then call `outbox.NotifyCommitted()`. Do not use it on a transaction that
+  EF Core uses, because EF Core does not see the commit, or on the transaction of an inbox session.
+- **A commit that the library does not see** wakes nobody: an event from `InsertAsync` that EF Core or
+  `transaction.CommitAsync` commits, or an event staged on a context whose transaction your code commits itself. Call
+  `outbox.NotifyCommitted()` after it, or the event waits for the next poll.
+- **Inbox handlers.** `await outbox.For(session).InsertAsync(message, ct)` inserts in the transaction of the session, for one
+  delivery or a group. The inbox commits the event with its marker and wakes the dispatcher once after that commit; a failed
+  delivery stores and wakes nothing. The EF Core session is refused with a message that names `GetDbContext`.
+- **The table layout** comes from `AddOutboxStorageLayout`, also in an application that otherwise uses only EF Core. Without
+  that registration the handle writes `SingleTable`, and on `Split` tables the insert fails with `42P01`.
+
+What `outbox.CommitAsync` means:
+
+| Result | Meaning |
+|---|---|
+| Returns | Committed |
+| `OperationCanceledException` | The token was canceled before the `COMMIT`. Nothing is committed. |
+| `OutboxCommitUnknownException` | The answer was lost, the server stayed silent until the time limit, the connection was ended, or the `COMMIT` was canceled on the server after the transaction had ended. It may have committed. `EventIds` is empty here. |
+| `InvalidOperationException` | PostgreSQL had aborted the transaction, or it had ended. Nothing is committed. |
+| Another error from PostgreSQL, also `40001` or a deferred `23505` at the `COMMIT` | Nothing is committed |
+
+`OutboxCommitUnknownException` is not transient on purpose: a loop that repeats transient errors would repeat work that
+may be stored. Repeat it only when a unique business key or the event ids stop a second effect. The original error is its
+`InnerException`. The units of work of `AddNpgsqlOutboxServices` follow the same rules for their own commits (see the
+release notes); the EF Core unit of work and the inbox sessions keep their errors.
+
 ### EF Core save rules
 
 For a typical operation, make the business changes, call `AddPendingMessage(dbContext, message)` for each event, then
