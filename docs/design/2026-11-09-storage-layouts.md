@@ -1,6 +1,15 @@
 # Outbox storage seam and optional split layout: final implementation plan
 
-Repo: `C:\Users\tamas\source\repos\Outbox-alloc`. Status: plan only. Nothing was edited, built or run.
+Status: history (note of 2026-12-28). This plan was built in 0.1.0 and changed on the way. For what holds today read
+[storage layouts](../storage-layouts.md) and the code. Different from this text:
+
+- The LIST partitions of REVISION 7 were not measured and are not in the library.
+- `DeleteState` does not exist. The completions are `MarkProcessed` (the default), `DeleteMessage` and `DeleteInline`.
+- The outbox tables have no index on `processed_on_utc` and no foreign key between them, also where the SQL below shows them. The
+  inbox table keeps its index on `processed_on_utc`.
+- `time_bound` is `id_upper_bound`. `create_partitions` sets the storage parameters of each partition.
+- `partition_guard` reads the whole partition. An id range cannot shorten that: a row can be processed long after its id.
+- One claim over 17 partitions takes 35 to 126 relation locks (run), not 33 to 136.
 
 ## REVISION 7 (owner decision, 2026-11-09): E12 arm for the two-partition (processed / unprocessed) design
 

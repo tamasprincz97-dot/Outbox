@@ -152,3 +152,14 @@ the connection object.
 4. [x] Remove or keep the `IConnection` overload (the owner's call; keeping it keeps A's limit for its callers). Removed.
 5. [x] Release notes (breaking change), README "Publishing over AMQP 1.0", `options.md`, the lane's row setup in
    `PublisherComparison`, the sample apps if they use the package (none does).
+
+## Follow-up, 2026-12-28 (client 1.6.0, RabbitMQ 4.4.1)
+
+- The decision stays. The line numbers above belong to client 1.4.1. The client still keeps one session for all senders of a
+  connection, and a separate one for management (read).
+- Finding 1 stays not needed. After ten refused opens on one connection the client's list of publishers still held one entry (run).
+  `CloseAsync` still returns early when an attach was never answered (read), but then the publisher replaces the connection.
+- A link that was opened on the old connection can be stored after the replacement. It is used once, the send is an `Outage`, and
+  the next message goes out on the new connection. No message was lost or counted as published (run).
+- One session for all links has a price: a new link to a quorum queue without a majority blocks all links of the connection. The
+  management session still answers (run).

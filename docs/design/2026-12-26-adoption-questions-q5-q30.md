@@ -3,8 +3,9 @@
 **Status:** Decided, except for the points in [section 12](#12-what-only-the-owner-can-decide). The owner decided Q5.1, a rule
 for Q6, Q7 and Q9 first, then accepted 22 answers after two outside reviews (A1 to A22), and then answered the open questions
 (C1 to C23). [Section 3](#3-decisions-that-stay-fixed) lists all of them with the alternatives. A recommendation without such an
-entry needs the owner's yes to the step that contains it.
-**Date:** 2026-12-26. Third review added on 2026-12-27, review of all documents on 2026-12-28.
+entry needs the owner's yes to the step that contains it. On 2026-12-28 the owner answered the questions that the last reviews
+left open (W1 to W21), and confirmed several earlier decisions.
+**Date:** 2026-12-26. Third review added on 2026-12-27, reviews of all documents on 2026-12-28.
 **Decider:** the owner
 **Code state:** `main` at `e830ede1` (#87), 12 commits after 0.2.0. Line numbers belong to that commit. Step 1 is merged since then
 (#88, `9d6e6dc5`).
@@ -17,7 +18,8 @@ read the changes that it caused, and one more checked the test results behind th
 [after it](#two-reviews-of-these-changes). A review of the built step 1 followed
 ([its points](#the-review-of-step-1)). A review of all documents followed on 2026-12-28. Its points on the publishing calls stand in
 [the design of step 2](2026-12-27-step-2-publishing-calls.md#7-the-outside-review-of-2026-12-28), and
-[the others](#the-review-of-all-documents) below.
+[the others](#the-review-of-all-documents) below. Two more read [the guide](#the-review-of-the-guide), and the last two read
+[all design documents](#two-reviews-of-all-design-documents).
 
 Contents: [1 Summary](#1-summary) · [2 How to read the evidence](#2-how-to-read-the-evidence) ·
 [3 Decisions that stay fixed](#3-decisions-that-stay-fixed) · [4 Defects found](#4-defects-found) ·
@@ -85,7 +87,7 @@ event reported success and stored nothing. It now fails (C1). And `AddPendingMes
 
 **Also decided:**
 
-- Version 0.3.0 contains all of step 1 (C3).
+- Version 0.3.0 contains all of step 1 (C3) and the repairs of the open faults (W1, W2).
 - The one-line call takes an optional event id for a retry after a lost answer (C5).
 - The nine points B1 to B9, which only one review supports, are accepted (C6).
 - The first applications use MassTransit 8 and EF Core (C14).
@@ -99,11 +101,13 @@ event reported success and stored nothing. It now fails (C1). And `AddPendingMes
   Wolverine with one message at a time counts too (C21).
 - None of these applies: several databases in one host, a stable id for every operation, an own need for a full messaging
   library (C22).
-- RabbitMQ is tested with classic and with quorum queues (C23).
+- RabbitMQ is tested with quorum queues on three nodes, and briefly with classic queues (C23, changed by W6).
+- Each service can have a schema of its own for its outbox and inbox tables. Two services never share them (W11, W12).
 
-**What is left for the owner:** the measurement of the production disk before step 4, a few facts, and one decision about foreign
-key indexes (row 9 of section 12). [Section 12](#12-what-only-the-owner-can-decide) lists them. Step 1 of the
-[order of work](#11-proposed-order-of-work) is built with tests, and version 0.3.0 waits for the owner's word to release it.
+**What is left for the owner:** the measurement of the production disk before step 4 and a few facts.
+[Section 12](#12-what-only-the-owner-can-decide) lists them. Step 1 of the [order of work](#11-proposed-order-of-work) is built with
+tests, and version 0.3.0 waits for the repairs of the [open faults](#open-faults-in-released-code-and-texts) (W1) and for the
+owner's word to release it.
 
 **The names of the calls are decided** (2026-12-27,
 [design of step 2](2026-12-27-step-2-publishing-calls.md#6-decided-by-the-owner)): `factory` in this document is the service
@@ -191,7 +195,8 @@ The owner's instruction was to "accept answers where they agree and also you agr
 only when both reviews support it in their own words, and the check against the code supports it too. A review that says
 nothing, or that leaves the point to the owner, does not count as a yes. Names of calls stay open in every row. The owner can
 reopen each row. Some of the questions below still show these points under "Recommended answer". For the points in this table
-and in the tables B1 to B9 and C1 to C23 below, the table counts.
+and in the tables B1 to B9, C1 to C23 and W1 to W21 below, the table counts. Where W1 to W21 change an earlier row, the newer one
+counts.
 
 | No. | Question | Accepted answer | Alternatives, and why they were not taken |
 |---|---|---|---|
@@ -269,7 +274,7 @@ On 2026-12-26 the owner answered the questions that were open in section 12. Wha
 | C11 | Q16: Wolverine cannot notice it by itself | The guide sends users who need it to the direct RabbitMQ publisher with Wolverine's message format. The bus publisher learns to report a missing exchange. | **Send on a channel of the library's own:** works by hand, but Wolverine's tracking and failure rules no longer see the messages. **Retire the Wolverine bus publisher.** |
 | C12 | D6: events sent through the Wolverine bus are lost at a broker restart | Repair it for 0.3.0, in step 1. The library sets the flag for its own sends, or refuses to start without it. A test restarts a real broker, and the guide has a warning. | **Warn in the guide only.** |
 | C13 | Q13: two messages with the same outside id | Both are sent | **Refuse the second one:** protects only until the first row is deleted, and not on a table with partitions. |
-| C14 | Q12, Q17 to Q19: first applications | MassTransit 8 and EF Core. Ordinary headers, no promise about order, no scheduled messages. The texts say that 9 was not run. | **Npgsql or Dapper first. MassTransit 9. Wolverine or CAP.** |
+| C14 | Q12, Q17 to Q19: first applications | MassTransit 8 and EF Core. Ordinary headers, no promise about order, no scheduled messages. The texts say that 9 was not run. (More on the formats in use: W19.) | **Npgsql or Dapper first. MassTransit 9. Wolverine or CAP.** |
 | C15 | Q26: retention in days: published events, dead letters, inbox markers | 1, 14 and 16, in the owner's installation only. The library's defaults stay at 7, 30 and 30. (Changed on 2026-12-27: 32 for inbox markers, row 7 of section 12.) | **7, 30 and 32** (recommended): more time to resend, but 1.3 to 2.6 TB of published events at 500 per second. **New library defaults:** the cleanup would delete rows of present users right after an upgrade. **Keep 7, 30 and 30. Decide later.** |
 | C16 | Q21, Q25: load and setup of the tests | 500 per second with 1 event per commit, 3,000 per second with 5, 8 KB each, one server, one process, no pooler | **Two processes, a pooler, or a small load as the main case.** |
 | C17 | Q27: longest broker outage | 1 hour | **4 hours** (recommended): four times the disk space. **24 hours.** |
@@ -278,7 +283,7 @@ On 2026-12-26 the owner answered the questions that were open in section 12. Wha
 | C20 | Q24: proof that a migration is worth it | At least 1.5 times the highest steady rate of the tuned native path. For users far below that rate: at least 30% less CPU time per message. | **Twice the rate only. Any clear gain.** |
 | C21 | Q24: Wolverine, one message at a time | The case counts. If the gap stays, the report says that the goal is missed for it. | **A named exception.** |
 | C22 | Several databases in one host, a stable id for every operation, an own need for a full messaging library | None of them applies | Each one would add work: one dispatcher per database (Q6.2), a wider recommendation of `CommitWithInsert` (Q10), an earlier start of a bus (Q30). |
-| C23 | Q27: queue type | Classic durable queues and quorum queues are both tested | **Quorum only** (recommended). **Classic only.** |
+| C23 | Q27: queue type | Classic durable queues and quorum queues are both tested. (Changed on 2026-12-28: quorum queues on three nodes, classic queues only in a short run, W6.) | **Quorum only** (recommended). **Classic only.** |
 
 ### The third outside review
 
@@ -339,7 +344,7 @@ same way:
 |---|---|---|
 | D1: an interceptor that answers the inbox session's final save | **Right, and wider than described.** The delivery was acknowledged and its work was lost, with an answer of 0 too (run). | A gap in the repair of [D1](#d1-a-swallowed-sql-error-loses-the-delivery). A tested repair joins step 1. |
 | Q5: "a save that wrote rows" needs a definition | **Right.** The rule gave a false signal in 8 of 12 cases with an answered save (run). | Better evidence in [Q5](#q5-what-a-successful-publish-call-means) |
-| Q5: remove a row at once when there is no transaction | **Right about the text.** The tested rule did so already. | One sentence in Q5 |
+| Q5: remove a row at once when there is no transaction | **Right about the text** of that time. The rule tested then did so already. | Replaced: with the simpler rule in Q5 a written row stays listed |
 | Q5: look for another entity with `Split` | **Wrong.** The EF Core model has one entity for both layouts, `OutboxMessageEntity` (read). | Nothing |
 | Q10: the exception for severity `ERROR` contradicts the finding on `57014` | **Right.** The rule beside it was wrong too: it would have reported a serialization failure as unknown. | New rule in [Q10](#q10-safe-retry-after-a-lost-answer), and in both tables of Q7 |
 | Q10: a canceled one-line call counts as unknown | **Taken over as the cautious choice.** By its source, PostgreSQL 17 cannot report this error after such a commit. | Q10, Q7 |
@@ -464,40 +469,142 @@ code, the source of the named versions and, where possible, a run. The main resu
 | Step 2: the wake rule could refuse an id wrongly | **No,** but the check found another fault (run): an event that is detached and staged again with the same id is counted twice. | Rule 2 in [Q5](#q5-what-a-successful-publish-call-means) |
 | Step 2: a priority attribute for overloads, an options type now, a generic `InsertManyAsync` | **Rejected** (compiled) | Three sentences in the design of step 2 |
 
+### Two reviews of all design documents
+
+Two more outside reviews of 2026-12-28 read this document, the design of step 2 and the guide together. They disagree on one point:
+one wants the texts corrected before the pull request is merged, the other wants it merged as it is. Both want the known faults
+repaired before 0.3.0. Every point was checked against the code, and with a program where a run could decide. The main results:
+
+| Point | Result | What follows |
+|---|---|---|
+| The wake rule was changed after its test and not run again | **Right.** The full set was run again with 97 new cases. A simpler rule with one flag for each row did better than the old one. | New rules 1 to 5 in [Q5](#q5-what-a-successful-publish-call-means) |
+| Use a `ConditionalWeakTable` with the transaction as its key | **Wrong** (run). Clones of one transaction are different objects. | Remove the handler, then add it (rule 4 of Q5) |
+| Other loops of the notifiers start in the caller's context too | **Right** (run) | [Open faults](#open-faults-in-released-code-and-texts) |
+| A failed save in an outer transaction can be committed in part | **Right,** and wider than the review says (run) | [Q7](#q7-publishing-without-business-data) and step 2 |
+| `factory.CommitAsync` for two contexts on one transaction contradicts Q8 | **Right** (run) | Rule 5 in [Q6.1](#q61-how-the-code-names-the-transaction) |
+| The overload with options makes calls of step 2 ambiguous | **Only for a bare `default` or `new()`** as the event id (compiled). Every call refuses the empty id. | One sentence in step 2 |
+| The new column does not reach a detached partition | **Right** (run). Then no cleanup works any more. | Guide, step 3, with one SQL block that does |
+| `text` for the metadata needs a conversion before it can be read as a stream | **Wrong** (run) | Nothing |
+| 14 days of replay and 14 days of inbox markers pass the check at the start | **Right** (run with the real cleanup and an imitated claim): the marker was gone, so the effect would run twice | A warning below 2 days of margin, guide, step 5 |
+| Never write the replay limit as a bound on the id | **Wrong** (run). The rounding refuses a row less than 1 ms too early and never accepts one too late. | A filter by error time uses its own index, guide, step 5 |
+| Imported MassTransit marks can miss | **Right for types with `IOutboxEvent`** (the two ids: run, the import itself: inferred) | Third rule in [Q20](#q20-downtime-for-the-switch) |
+| Spread the replayed rows over 5 to 10 s | **Rejected** (run). The retry lane sends one batch at a time, so there is no burst. | Nothing |
+| 128 unanswered sends on AMQP 1.0 stop every destination | **Right** (run). AMQP 0.9.1 stops in a similar way with 33 or more on one channel, and not with 31. | [Open faults](#open-faults-in-released-code-and-texts) |
+| A probe of the broker tells one hanging queue from a stopped broker | **Right,** with two conditions. The send stays open until the probe has answered (run with an imitated broker). On AMQP 0.9.1 a new connection must be asked too when the own one gives no answer (run). | Guide, step 6 |
+| Put paused rows off to the end of the pause | **Wrong** (run): 6 to 7 updates for each row instead of 3.6. A fixed time with an early claim needs 1. | Guide, step 6 |
+| The harness loses events that the producer could not send in time | **Wrong** (read). It counts them, and such a run fails. | A control run that shows it |
+| The soak table holds rows past their retention | **Our text was wrong** (run). The first cleanup deletes them all. | [Q21](#q21-the-first-standalone-workload), guide, step 4 |
+| The planted delay names no rate | **Right** (calculated) | [Q22](#q22-the-pass-rule) |
+| The direct path of step 7 fails the fault tests | **Right.** It must, and that shows that the test works. | Guide, step 7 |
+| Leave the foreign key indexes as they are in 0.3.0, and describe the effect | **Right.** 0.3.0 then needs no migration. The check found that a one-to-one relation also loses its unique index (run). | W3 |
+
+### Decided by the owner on 2026-12-28
+
+After the two reviews of all design documents the owner answered the questions that were left, and looked at the earlier decisions
+again. "Recommended" marks an alternative that had been recommended.
+
+| No. | Question | Decision | Alternatives not taken |
+|---|---|---|---|
+| W1 | Do the known faults wait? | No. They are repaired before 0.3.0, each fault in the code with a failing test first. Small cleanups of the code without an effect for users wait until after 0.3.0. | **Only the data loss first. Release first, then repair:** users upgrade twice, and known faults go out in a new version. |
+| W2 | One RabbitMQ queue without a majority stops all others. What comes into 0.3.0? | The repair for AMQP 1.0, and one for AMQP 0.9.1 after a trial on three nodes. If the trial fails, 0.3.0 goes out with a warning for AMQP 0.9.1. | **AMQP 0.9.1 only in step 6. Both in step 6:** the production broker is a cluster (W5), so it can meet this fault. |
+| W3 | Automatic indexes on the foreign keys of the application's own tables | 0.3.0 only explains the loss and shows `HasIndex(...).IsUnique()`. The indexes return in the release with the `metadata` column, in a migration of their own. | **In 0.3.0:** every such application needs a migration at once. **Never:** the library then removes a protection from tables that are not its own. |
+| W4 | A failed save in an outer transaction (Q7) | A rule in the guide, with tests: never commit that transaction | **The library rolls back:** it would end a transaction that it does not own, and two cases stay open. **A savepoint of the library:** not tried, and at least one more command for each save. |
+| W5 | What is the production broker? | A cluster with quorum queues | |
+| W6 | On which broker does step 4 measure? This changes C23. | The full series with quorum queues on three nodes, and a short run with classic queues | **Both types on one broker:** no figure for a cluster. **Both, and three nodes in addition:** about 12.6 hours for the pairs alone. |
+| W7 | An event reaches the exchange, but no queue takes it, and its type has no `AllowNoSubscribers()` | `Failed` with retries. After about 12.5 minutes it is a dead letter. | **A dead letter at once:** a queue that is created a little late costs a replay by hand, and a cluster that is rebuilt without its queues makes up to 1.8 million dead letters an hour at 500 per second. **Wait without limit:** healthy events wait too. |
+| W8 | How does an older dispatcher notice a row that it does not understand? | A version number in `metadata` (Q15) | **An unknown name waits, without a number** (recommended): no additional bytes, but a released name may never change its meaning. **No check:** the message goes out incomplete, without an error. |
+| W9 | `ReplayWindow` and the retention of inbox markers | The start refuses a window that is longer than the retention, and logs a warning when the margin is below 2 days | **Refuse below 2 days:** a host that starts today would stop after the upgrade. **No warning:** 14 and 14 days pass in silence. |
+| W10 | Used attempts of a set-aside row that an operator brings back | 0, as today. The monitoring guide names the metric `outbox.messages_deferred`, because such a row can wait again and again. | **1:** an outage of about 13 minutes makes it a dead letter again. |
+| W11 | Several inbox tables in one database | One setting for the schema of all tables of the library, `outbox` by default ([below Q26](#several-services-in-one-database)) | **A setting for the inbox table only:** small, but two services that publish still read each other's events. **The inbox first, the schema later:** two settings, and users change their setup twice. |
+| W12 | How is the rule "two services never share an inbox table" protected? | By the guide, and by a log line at the start that names the tables | **A check of a service name at the start:** finds the mistake, but needs a new name and a stored value. |
+| W13 | A paused destination that never comes back (step 6) | Its messages wait and never become dead letters. An alert reports a pause of 5 minutes. | **Spend attempts after 1 hour, or from the start:** good messages become dead letters in a long outage. |
+| W14 | The outage test of step 4 | 500 per second during and after the outage, and a second outage of 10 minutes with a broker that answers nothing | **3,000 per second:** about 88 GB on the broker, and a recovery rate that has not been shown. **No silent broker:** the path that can spend attempts stays untested. |
+| W15 | Tests on PostgreSQL 18 | A second job on GitHub with the partition and schema tests: 88 tests, about 1.5 minutes | **All tests twice. No.** |
+| W16 | Who creates exchanges and bindings (Q16)? | The step is optional and can run at the start of the producer or as a command in the deployment | **Only one of the two:** some installations give an application no right to create exchanges. |
+| W17 | Place of the Wolverine middleware for the inbox | A package of its own. It needs EF Core, and it must not need RabbitMQ. | **In the present Wolverine package** (recommended): one package less, but that package needs `WolverineFx.RabbitMQ`, and a test forbids it to refer to EF Core (read). |
+| W18 | Compression of `metadata` | No setting of its own | **lz4:** in 50 combinations of sizes the column was compressed only beside a content below 2 KB: 1 of 10 cases with 200 bytes, 2 of 10 with 500 (run). The figures are sizes, not times. A new decision needs a new rule before a new run. |
+| W19 | What the first applications use (adds to C14) | System.Text.Json, Newtonsoft, raw JSON, `TransactionScope` and Npgsql. MessagePack and other fast formats come later, so step 3 does not test them against unchanged consumers. | |
+| W20 | Longest delayed redelivery | 24 hours | |
+| W21 | Wolverine 6 or 7 in step 7 | Decided before step 7. Until then the package stays below 7.0. | **Support 7 first. Compare with 6.** |
+
+**Confirmed again on the same day,** after the new results had been shown: the calls and names of step 2 with `For(batch)`
+(section 6 of its design); the wake after a commit, now with the simpler rule of Q5; C4 and C5 (jobs), C7 and C8 (machine and pass
+rule), C9 (a missed goal does not block a release), C10 and C13 (missing queues, equal outside ids), C15 (1, 14 and 16 days), C20
+and C21 (gain of a migration). The other decisions were not asked again. No new result speaks against them.
+
 ### Open faults in released code and texts
 
 These were found by the checks. They are not part of the design, wait for a change of their own and are **not repaired yet**.
-Proposed order: one small change with these repairs, then version 0.3.0, then part 1 of step 2. For the foreign key indexes that
-change corrects only the texts (row 9 of section 12). Whether 0.3.0 waits for it is the owner's choice.
+**Decided (W1 to W3):** one change with these repairs, then version 0.3.0, then part 1 of step 2. For the foreign key indexes that
+change corrects only the texts. The stop on AMQP 0.9.1 needs a trial first.
 
 - **`LISTEN/NOTIFY` can abort a business transaction** (run, both layouts, also in 0.2.0). It needs `AddOutboxListenNotify` and an
   application that saves inside a `TransactionScope`. The first event save of a process starts the loop that sends the signals. Its
   connection can join the caller's transaction, and then the commit fails with `TransactionAbortedException` and stores nothing. The
   caller sees the error, and a second attempt works. In one test 0 of 10 commits succeeded when 20 ms or more passed between the
   save and the end of the scope. The loop also keeps the trace and the `AsyncLocal` values of the first request for the life of the
-  process. Repair: start the loop without the caller's context, and give the signal at the end of the transaction (next point).
-  Until then: a data source of its own for the notifier, with `Enlist=false`.
+  process. Repair: start all three loops (`NOTIFY`, `LISTEN` and the WAL watcher) without the caller's context, and give the signal
+  after the commit (next point). The last two start with the dispatcher, so only an application that calls `WaitAsync` or starts the
+  host inside a scope meets the fault there. Its commit then fails too, and `LISTEN` hears nothing afterwards, without a log line
+  (run). Until the repair: a data source of its own for the notifier, with `Enlist=false`.
 - **The wake inside a `TransactionScope` or an enlisted transaction comes before the commit** (run). The dispatcher finds
-  nothing, and the event waits for the poll. The guide documents the delay, but not the abort above.
+  nothing, and the event waits for the poll. The guide documents the delay, but not the abort above. Repair: rule 4 of
+  [Q5](#q5-what-a-successful-publish-call-means), with its three details. A trial of both repairs gave the wanted signals in 60 of
+  60 cases, where the released code gave them in 14. The trial signalled only for the status `Committed`, so a commit with a lost
+  answer gave no signal, and it did not contain the third detail. Rule 4 with a lost answer was not run. 863 present and new tests
+  for each layout passed (run). The full suite was not run.
 - **Foreign key indexes:** a context that derives from `OutboxDbContext`, or calls `AddOutboxConventions()`, gets no automatic
   index on any foreign key, also not on the application's own tables. The next migration of an existing application then contains
-  `DropIndex` (run). This was decided on 2026-11-09, but the README and the guide do not say it. A way out exists: override
-  `ConfigureConventions` and do not call the base method (run). See row 9 of [section 12](#12-what-only-the-owner-can-decide).
-- **NATS with Wolverine's format:** a type name with letters outside ASCII arrives with question marks, and the row counts as
-  published (run). The publisher should refuse such a name at the start, unless the connection uses UTF-8 for headers.
+  `DropIndex` (run). This was decided on 2026-11-09, but the README and the guide do not say it. For a one-to-one relation the lost
+  index is the unique one, so the database then accepts a second row for the same parent (run). A way out exists: override
+  `ConfigureConventions` and do not call the base method, or write the index in the model, with `IsUnique()` for a one-to-one
+  relation (run). The indexes return in the release with the `metadata` column (W3).
+- **RabbitMQ, one queue without a majority stops all others** (run, RabbitMQ 4.4.1, three nodes). No event is lost in either case. A
+  single broker without quorum queues cannot lose a majority, but on AMQP 1.0 a queue that hangs for another reason would do the
+  same (read). On AMQP 0.9.1 only a quorum queue was tried.
+  - AMQP 1.0: 128 unanswered sends to one queue count as an outage of the broker, and the worker stops for every destination. 684
+    of 1,500 healthy messages were sent, and `ChargeUnavailableAfter` did not help. Repair: report `Unavailable` when the publisher
+    has more than one destination. In a trial all 1,500 were sent.
+  - AMQP 0.9.1: with 33 or more unanswered messages on one channel the whole connection stood still after about 400 messages. With
+    31 nothing happened. In a run with the worker 1,008 of 1,500 healthy messages were sent. With `ChargeUnavailableAfter` the
+    healthy ones that waited were charged too. A repair is not tried yet. The idea: count the messages that got no answer within the
+    time limit, for each channel and queue. At 16 send no more to that queue on that channel, and report further ones as
+    `Unavailable`. The trial runs on three nodes and decides whether it comes into 0.3.0 (W2). The messages of the queue that hangs
+    then spend their attempts and are dead letters after about 12.5 minutes, until step 6 pauses them.
+  - AMQP 1.0: when the publisher replaces its connection, messages in flight on other links are reported as a missing destination
+    and can be charged one attempt. The repair is one line (run).
+- **Partitions:** when the scan of an expired partition takes longer than the command timeout, 30 s by default, the whole cleanup
+  ends, every time (run with 1 s). Nothing is deleted then, also no inbox marker. Repair: give the scan the longer limit that the
+  detach has, and go on with the other partitions. Partitions are off by default. `storage-layouts.md` says that a new column
+  reaches every partition. It does not reach a detached one
+  ([guide, step 3](2026-12-28-steps-3-to-8-guide.md#2-step-3-wire-contract)).
+- **NATS headers:** a type name of a wire format, or a content type, with letters outside ASCII arrives with question marks, and the
+  row counts as published (run). The publisher should refuse such a text when it is created, unless the header encoding of the
+  connection can hold it. A content type from a serializer of the application must be checked for each message, and such a message
+  then fails (tried in a copy). Every consumer needs the same encoding, so an ASCII name (`TypeName`) is the safe advice.
 - **README and guide:** a warning against Wolverine's `AutoPurgeOnStartup()`. A host that sends events and has it can delete waiting
   messages at its start, which count as published (run: 5 of 5 gone without `AutoProvision()`, none with it). The Wolverine
-  listener example has no rule for a database that is away. The recipe for groups does not name the two Kafka settings that the
-  recipe for single messages has.
+  listener example has no rule for a database that is away: 20 of 20 messages went to the dead letter queue (run). With
+  `PauseThenRequeue` all were handled after its return (run). The recipe for groups does not say, as the recipe for single messages
+  does, that a Kafka consumer needs `EnableAutoOffsetStore = false` and a `Seek` after a failure. Without them messages are lost
+  (run: 16 of 32, and 8 of 32 without the `Seek`).
+- **Guide, a failed save in an outer transaction:** the guide does not warn against committing it
+  ([Q7](#q7-publishing-without-business-data)). Its text for inbox handlers says that without EF Core's savepoint the transaction
+  stays aborted after a failed save. After a conflict it does not, and it can hold a part of the save (run with a plain
+  transaction).
 - **Monitoring guide:** the query for long transactions can miss a transaction that holds only a transaction id, such as an idle
-  claim (run with a plain session; the real dispatcher was listed in all 23 samples), and the text on HOT updates is wrong: a
-  completed row never gets one (run, both layouts). The statement that brings set-aside rows back puts them in front of every new
-  event (run). With `next_retry_at = clock_timestamp()` they go through the retry lane, beside new events. This statement is
-  newer than 0.2.0.
-- **Guide:** three warnings are missing. A JetStream stream with interest retention confirms a message and drops it when no
-  consumer exists, and the row counts as published (run). On a new RabbitMQ channel or link, one message to a quorum queue
-  without a majority also held back the confirmations of healthy queues for more than a minute (run, RabbitMQ 4.4).
-  `InboxFilter<T>` beside MassTransit's own `UseEntityFrameworkOutbox` on the same context fails at every delivery (run).
+  claim (run with a plain session; the real dispatcher was listed in all 23 samples), and the text on HOT updates is wrong, also in
+  `storage-layouts.md`: a completed row never gets one (run, both layouts). The statement that brings set-aside rows back puts them
+  in front of every new event (run). With `next_retry_at = clock_timestamp()` they go through the retry lane, beside new events.
+  With `retry_count = 0` (decided, W10) a row whose destination is still missing on the publisher's own exchange is then put off
+  again and again and does not become a dead letter (run), so the text must name `outbox.messages_deferred`. This statement is newer
+  than 0.2.0.
+- **Guide:** four warnings are missing. A JetStream stream with interest retention confirms a message and drops it when no consumer
+  exists for its subject, and the row counts as published (run). A stream with limits deletes the oldest messages when a limit is
+  reached, also unread ones (run: 3 confirmed, 1 left). So the limits must lie above the longest outage of a consumer, or the stream
+  uses `discard: new`. On a new RabbitMQ channel or link, one message to a quorum queue without a majority also held back the
+  confirmations of healthy queues for more than a minute (run, RabbitMQ 4.4). `InboxFilter<T>` beside MassTransit's own
+  `UseEntityFrameworkOutbox` on the same context fails at every delivery (run).
 - **Release notes:** the upgrade part does not say that a store must accept a `RetryCount` of -1.
 
 ## 4. Defects found
@@ -652,7 +759,7 @@ context that saves first, and then survive the failure of its own order ([Q6](#q
 
 ### D4. Weaknesses found by reading
 
-None of these was run.
+These were found by reading. Only what is marked "run" was tried later.
 
 | Finding | Effect | Proposed handling |
 |---|---|---|
@@ -857,6 +964,8 @@ Rules that hold across all questions:
    as a dead letter. These cases stay silent:
    - an event on a context that nobody saves, or in an Npgsql transaction that nobody commits,
    - an event of the new call, when the code clears the change tracker before the save (Q9),
+   - an outer transaction that is committed after a failed save, or a `TransactionScope` that completes after a caught database
+     error (Q7),
    - an event in a database that nobody sends from (Q6.2),
    - an event that no queue takes, sent through the Wolverine bus or through MassTransit without RabbitMQ (Q16),
    - a one-line call inside a business operation that rolls back (Q7),
@@ -954,52 +1063,62 @@ context for something else, so the migration note must name it.
 - Tracked rows wake nobody today (**probe**: no wake signal, against one for the old call), and `outbox.messages_enqueued`
   does not count them (read). Without a change an event waits for the 5 s poll. `Stage` therefore keeps a short list of its rows
   beside the context. The list decides only about the signal and the count, never about what is stored. The rule for it:
-  1. Keep the rows, not their `EntityEntry`.
+  1. Keep the rows, not their `EntityEntry`. Each listed row has one flag, "signal open". `Stage` opens it.
   2. **Look at the listed rows at three moments:** at the start of every save, after a save, and when a save fails or is canceled.
-     Find each row by its id with `Local.FindEntry`, with `AutoDetectChanges` off for that moment. `Added` means pending.
-     `Unchanged` means that it was written, so a signal is due, unless the row has the mark of rule 3. Without a transaction the
-     row then leaves the list. In a transaction it gets the mark and stays listed until a look finds that this transaction is no
-     longer the current one. Not found means forget the row. A row in any other state stays listed as it is. A row counts as found
-     only when the entry holds this same row object. Otherwise an event that was detached and staged again with the same id is
-     counted twice, and after `SaveChanges(false)` its signal is missing until the next poll (run).
-  3. The number that a save returns is no proof, because an interceptor can answer a save without writing. Only when the rows
-     are still `Added` after a save that succeeded, as after `SaveChanges(false)`, does the number count: it must be at least the
-     number of pending rows, and no earlier interceptor answered the save. Such a row stays listed with a mark that its signal was
-     counted, so a later `AcceptAllChanges()` gives no second one. **The mark goes when a save starts and the row is `Added`,**
-     because that save inserts the row again. It does not depend on a rollback: EF Core reports none when a transaction is
-     disposed without one, or when its commit fails.
-  4. **A due signal is remembered beside the list, not on the rows.** Without a transaction it is given at once. In a transaction
-     it is remembered for the `DbTransaction` object, not for the id that EF Core gives it, because a second context that joins
-     the transaction can have another id. The commit gives the signal, whichever context commits. A rollback drops it, and so does
-     the start of a new transaction on the same object, which Npgsql uses again. So neither `Clear()` nor a forgotten row cancels
-     it. In an ambient or enlisted transaction the signal is given when that transaction ends, through its `TransactionCompleted`
-     event. EF Core does not report that commit. **The signal is never given before the commit:** a notifier that then opens a
-     connection can join the transaction and abort it (run). The event was tried with the present interceptor, on both layouts, and
-     not yet with this list.
-  5. `Stage` looks up the newest listed row, with `AutoDetectChanges` off. Only when the context no longer knows that row does it
-     check the others and remove the unknown ones. So a loop of `Stage` and `Clear()` does not grow the list, and many events
-     before one save do not cost a search of the whole list each.
+     Find each row by its id with `Local.FindEntry`, with `AutoDetectChanges` off for that moment. A row counts as found only when
+     the entry holds this same row object. Otherwise an event that was detached and staged again with the same id is counted twice,
+     and after `SaveChanges(false)` its signal can be missing until the next poll (run). Then:
+     - Not found: forget the row.
+     - `Added` at the start of a save: open the flag. This save inserts the row, perhaps again after a transaction that was lost.
+     - `Unchanged` with an open flag: the row was written. Close the flag. A signal is due.
+     - Anything else: change nothing. A written row stays listed until the context no longer knows it.
+    3. The rows can still be `Added` after a save, as after `SaveChanges(false)`. A signal is then due only when the save succeeded,
+       no earlier interceptor answered it, and it returned at least the number of these rows. The number alone is no proof, because
+       an interceptor can answer a save without writing. Close their flags, so that a later `AcceptAllChanges()` gives no second
+       signal.
+  4. **A due signal belongs to the transaction, not to the rows.** Without a transaction it is given at once. In a transaction it
+     is remembered once for the `DbTransaction` object, for all contexts and interceptors together, because a second context can
+     join the transaction. The commit gives the signal, whichever context commits, as long as that context has the interceptor of
+     the outbox. A rollback drops it, and so does the start of a new transaction on the same object, which Npgsql uses again. So
+     neither `Clear()` nor a forgotten row cancels it.
+
+     EF Core does not report the commit of an ambient or enlisted transaction. There the event `TransactionCompleted` gives the
+     signal, unless the status is `Aborted`, because the event comes after a rollback too (run). Three details:
+     - Subscribe once for each transaction, by removing the handler before adding it. The handler belongs to one object that all
+       interceptors share: with a handler in each interceptor, two interceptors gave two signals (run). A `ConditionalWeakTable`
+       with the `Transaction` as its key does not work, because it compares objects, and clones of one transaction are different
+       objects (run). The handler does not hold the context.
+     - Ask EF Core for the transaction (`EnlistedTransaction`, else `CurrentAmbientTransaction`), not `Transaction.Current`. With
+       `Enlist=false` in the connection string the save commits at once, although a scope is open (run).
+     - Call the notifier without an ambient transaction. After an inner scope with `RequiresNew` the outer one is current in the
+       handler, and a connection that is opened there joins it (run).
+
+     **The signal is never given before the commit:** a notifier that then opens a connection can join the transaction and abort
+     it (run).
+  5. `Stage` does not clean the list. The next save does. Only a loop of `Stage` and `Clear()` that never saves makes it grow.
   6. `Stage` looks for an equal event id, adds its row and changes the list while it holds one lock. The first look at the context,
      which finds out whether it has the outbox, is made under the same lock, in `For(db)` too, because EF Core sets up a new
      context without a lock (run: 299 of 300 new contexts failed with eight threads, and none with the lock). So parallel calls of
      `Stage` on one context are safe with each other. An event id that the context already holds is refused before the row is
      added. Otherwise EF Core throws while it adds the row, and every later save on that context fails (run).
-- **What was run:** a small copy of `Stage` with an earlier form of rules 1 to 4, in 154 cases, each on both layouts and with
-  synchronous and asynchronous calls (616 runs, EF Core 10.0.8, Npgsql 10.0.3, PostgreSQL 17). At that time rule 2 did not ask
-  for the same row object, and rule 4 gave no signal in an ambient or enlisted transaction. 146 cases gave the expected signals.
-  A still earlier form, with a mark that only a rollback removed, was wrong in 40. No event was lost in any case. The
-  shortcut in rule 5 was only counted: 4,000 calls without a save made no search instead of 8 million. The full set was not run
-  with it.
+- **What was run:** a small copy of `Stage` with these rules, except for two details of rule 4. The copy subscribed once through a
+  table of transaction ids, and it did not suppress the ambient transaction for the notifier. Removing and adding the handler was
+  run with the present interceptor. The copy ran in 251 cases, each on both layouts and with synchronous and asynchronous calls
+  (1,004 runs, EF Core 10.0.8, Npgsql 10.0.3, PostgreSQL 17). 154 cases are those of an earlier run. 97 are new: events that are
+  detached and staged again, `TransactionScope`, enlisted and shared transactions. Each run compared the number of signals and the
+  stored rows, each with its own expected value. 239 cases gave exactly the expected signals. The other 12 follow below. No event
+  was lost in any case. An earlier form of the rules kept a transaction for each row and let written rows leave the list. It gave
+  237, and it missed the signal when a rolled-back event was added again after another save.
 - **What the rule does not see.** When an interceptor registered *after* the one of the outbox answers a save with a number that is
-  large enough, the dispatcher is woken once for nothing. That was expected and counts as correct above. Four of the other eight
-  cases have such a needless wake too:
-  - a failed save is given up with `AcceptAllChanges()` instead of `Clear()`,
-  - an interceptor registered *before* the one of the outbox stages an event in `SavedChanges` and does not save it,
-  - the only event of a transaction is undone by a rollback to a savepoint, and the transaction commits.
-
-  Two get their signal late, with the next save of the context: after `SaveChanges(false)`, when an interceptor registered before
-  the one of the outbox throws from `SavedChanges`. Two commit through a `TransactionScope` or an enlisted transaction. They were
-  run before rule 4 gave a signal there, and waited for the poll.
+  large enough, the dispatcher is woken once for nothing. That counts as expected above. The other 12 cases:
+  - Eight have a needless wake too: a failed save is given up with `AcceptAllChanges()` instead of `Clear()` (2), an interceptor
+    registered *before* the one of the outbox stages an event in `SavedChanges` and does not save it, the only event of a
+    transaction is undone by a rollback to a savepoint or removed again, a transaction is rolled back outside EF Core, and an SQL
+    error is swallowed inside a scope or an enlisted transaction that then completes (2). In the last two cases nothing is stored.
+  - Three get their signal late, with the next save of the context: after `SaveChanges(false)`, when an interceptor registered
+    before the one of the outbox throws from `SavedChanges`.
+  - One gets none and waits for the poll: the transaction belongs to a context without the interceptor of the outbox. Such code
+    calls `NotifyCommitted()`.
 - `outbox.messages_enqueued` counts a row when its signal becomes due, as today at the save and not at the commit. A save that is
   repeated after a rollback counts its rows again.
 - Why not simpler. An earlier version of this document read a kept `EntityEntry` after the save. After `Clear()` such an entry
@@ -1011,12 +1130,13 @@ context for something else, so the migration note must name it.
   entities, unless `AutoDetectChanges` is off (run). `Clear()` raises no `StateChanged` event (**probe**), and
   `ChangeTracker.Entries<T>()` scans the whole tracker again (read).
 - Saved event rows stay tracked, as they do with the present call. Each one costs 784 bytes for every later save on the same
-  context (**bytes**, 1,000 rows of 200 B) and about 0.3 µs (lead). The size of the content does not matter: EF Core
-  compares the bytes only when a row holds another array than at its save, and a saved row holds the same one (read, and
-  measured up to 1 MB without a database). But the content stays in memory. The guide should say: use a new context, or clear
-  the tracker, between units of work. The library does not detach them. That is safe only when all of these hold: the changes
-  were accepted, there is no current, enlisted or ambient transaction, and the connection is closed after the save. Without the
-  last two checks an event can be lost after a rollback in a transaction that EF Core does not know. In three such cases the
+  context (**bytes**, 1,000 rows of 200 B) and about 0.3 µs (lead). The list of `Stage` adds two lookups of 32 bytes for each of
+  them (run). The size of the content does not matter: EF Core compares the bytes only when a row holds another array than at its
+  save, and a saved row holds the same one (read, and measured up to 1 MB without a database). But the content stays in memory. The
+  guide should say: use a new context, or clear the tracker, between units of work. After `Clear()` the list of rule 1 still holds
+  the rows until the next save on that context. The library does not detach them. That is safe only when all of these hold: the
+  changes were accepted, there is no current, enlisted or ambient transaction, and the connection is closed after the save. Without
+  the last two checks an event can be lost after a rollback in a transaction that EF Core does not know. In three such cases the
   business row was then stored without its event (run). It would cost 208 bytes per event and save something only when the same
   context saves again.
 - Tests of application code. The injected services, which are the factory and the one-line publisher, have interfaces. The
@@ -1115,9 +1235,11 @@ event and one marker were stored.
    refuses a context without one. The handle refuses work after a pooled context went back to its pool. It checks this on
    every call, and the list for the wake signal starts empty in the next lease.
 4. Mark the two calls without a context obsolete, first as a warning (D3).
-5. When two contexts share a transaction, a commit must also wake the dispatcher for events of the context that joined. A
-   commit on the `NpgsqlTransaction` itself wakes nobody today. Commit there with `factory.CommitAsync`, or call
-   `NotifyCommitted()` afterwards (Q8).
+5. When two contexts share a transaction, a commit must also wake the dispatcher for events of the context that joined. Commit
+   through EF Core, with the context that began the transaction. When that context has the interceptor of the outbox, rule 4 of
+   [Q5](#q5-what-a-successful-publish-call-means) then gives that signal. Otherwise call `NotifyCommitted()`. Today such an event
+   waits for the poll (run). Every other context calls `Database.UseTransaction(null)` after the commit. Otherwise its next save
+   fails (run). Do not use `factory.CommitAsync` there: then the next save fails on every context of the transaction (Q8).
 6. Tests in step 2 pin the borders: a context without the interceptor is refused, a handle is refused after its lease, a
    handle that is kept until a second transaction on the same connection is documented as not noticed, no wake after a
    rollback, and the poll finds the row when the process dies between commit and signal.
@@ -1223,7 +1345,7 @@ registers only EF Core has no such provider (read), and does not need one.
 one-line call that commits its own transaction (C5). It has no helper that recognises a second run (C4). A job that can run
 twice stores a *run row* in its own table, and the guide and a tested sample show how. The form of the one-line call is a
 proposal. "First version" means here the first release that has the new calls. That is step 2 of the
-[order of work](#11-proposed-order-of-work), and not 0.3.0, which has only step 1.
+[order of work](#11-proposed-order-of-work), and not 0.3.0, which has only step 1 and the repairs of the open faults (W1, W2).
 
 The first plan was a helper that makes a fixed event id. This document then recommended a separate key in a small table. [The
 comparison](#where-the-protection-against-a-second-run-lives) below keeps the reasons, and the key is worked out for a later
@@ -1304,9 +1426,9 @@ await publisher.PublishInNewTransactionAsync(new RefreshSearchIndex(shopId), eve
 |---|---|
 | Without an event id | The message is stored and committed. After a lost answer the caller cannot know whether it was stored, and a new call can send a second message. |
 | With an event id, first call | `Stored` |
-| The same id and the same message, while the first row exists | `AlreadyStored`, after a comparison of type, format and content (A3, A4). From step 3 on, another destination, tenant or header counts as a different message too. Trace and correlation ids do not (C6). |
+| The same id and the same message, while the first row exists | `AlreadyStored`, after a comparison of type, format and content (A3, A4). From step 3 on, another `MessageId`, destination, tenant or header that the caller set counts as a different message too. Trace and correlation ids do not (C6). |
 | The same id, another message, while the first row exists | An exception that says what differs. This call stores nothing. |
-| The same id, after the first row was deleted | `Stored`. The message goes out again **with the same event id**, so a consumer with an inbox drops it. |
+| The same id, after the first row was deleted | `Stored`. The message goes out again **with the same event id**, so a consumer with an inbox drops it. From step 3 on a repeat must also bring the same `MessageId`, because that is then the key of the inbox (Q13). Nobody notices another one. |
 | Two calls with the same id at the same time | The second waits. If the first commits, the second returns `AlreadyStored`, or throws the exception when the messages differ. If the first rolls back, the second returns `Stored`. |
 | Error before the insert is sent, or an error of severity `ERROR` that PostgreSQL reports for it, except a cancellation (Q10) | That error. This call stores nothing. |
 | Lost connection, timeout, cancellation or an error of severity `FATAL` after the insert was sent | `OutboxCommitUnknownException` (Q10). With an event id, call again with the same one. That settles it while the first row exists. Later the consumer's inbox must drop the copy. Without an event id a second call can send a second message. |
@@ -1378,14 +1500,28 @@ Job, but the pod does not see it by itself (read). Hangfire gives the time of it
 (read). The sample therefore calculates it from the schedule of the job. An extra run that a person starts on purpose needs a
 run row with another key.
 
-#### Two rules for the normal calls (first version)
+#### Three rules for the normal calls (first version)
 
 **A save that could commit in pieces.** For EF Core, refuse a save that holds events when `AutoTransactionBehavior.Never`
-is set and there is no explicit, enlisted or ambient transaction. A normal `SaveChangesAsync` satisfies the rule, because
-EF Core opens a transaction when a save needs one. The check sees the events that are staged before the interceptor of the outbox
-runs. So an interceptor that stages events is registered before `UseOutbox`, as the guide already asks. Document that
-`ExecuteUpdate`, `ExecuteDelete` and raw SQL commit by themselves outside a transaction, so together with an event they need an
-explicit one. Inside an inbox session they belong to the session's transaction.
+is set and there is no explicit, enlisted or ambient transaction. Ask EF Core for the last two, as in rule 4 of Q5: with
+`Enlist=false` an open scope does not count. A normal `SaveChangesAsync` satisfies the rule, because EF Core opens a transaction
+when a save needs one. The check sees the events that are staged before the interceptor of the outbox runs. So an interceptor that
+stages events is registered before `UseOutbox`, as the guide already asks. Document that `ExecuteUpdate`, `ExecuteDelete` and raw
+SQL commit by themselves outside a transaction, so together with an event they need an explicit one. Inside an inbox session they
+belong to the session's transaction.
+
+**A failed save in an outer transaction.** Never commit that transaction. EF Core undoes a failed save only with a savepoint.
+There is none in a `TransactionScope`, with an enlisted transaction, or with `AutoSavepointsEnabled = false`. A part of the save
+then stays in the transaction, and a commit stores it (run, both layouts, all 32 cases without a savepoint on each):
+
+- After a `DbUpdateConcurrencyException` the event is stored without its change. Default settings and one batch are enough.
+- After an error between two batches the first batch is stored. An order with a database-generated key and one line already
+  gives two batches.
+- After a cancellation between two batches this also happens with a savepoint, because EF Core uses the canceled token for the
+  rollback to it.
+
+Let the error leave the transaction, so that it is rolled back. Then clear the tracker and do everything again. A database error
+inside a `TransactionScope` that is caught before the scope completes is worse: nothing is stored, and there is no error (run).
 
 **A forgotten save.** Add no log on dispose. A request that fails and correctly stores nothing looks the same, so every
 failed request would log an error. With tracked rows, `db.ChangeTracker.HasChanges()` is true, and a test or a development
@@ -1567,7 +1703,7 @@ follows from the decided rule ([section 3](#3-decisions-that-stay-fixed)), and D
 | The handler throws | Marker, rows and events all go |
 | A retrying strategy or the framework runs the handler again | The same. The handler publishes again. An inbox session clears the tracker before each attempt. |
 | The same outside an inbox: a retrying strategy or a loop does the work again on one context | The code calls `ChangeTracker.Clear()` first. Otherwise the event of the failed attempt is stored beside the new one (run: 1 order, 2 events). A message with an id of its own fails loudly there, an ordinary message does not. |
-| The same failed save is repeated on purpose, without a rerun | The event is kept and stored once |
+| The same failed save is repeated on purpose, without a rerun | The event is kept and stored once. In an outer transaction that has no savepoint, roll that transaction back first (Q7). |
 | The handler catches a failed save and clears the tracker | The event goes with the rows |
 | Rollback to a savepoint, Npgsql writer | SQL removes the event |
 | Rollback to a savepoint, EF Core | Clear the context and redo that work, events included |
@@ -1882,7 +2018,9 @@ the caller (C5). Only an event id that the caller gave stops a second insert, an
   so it replaces a value from `metadata`. A message without an outside id never carries it. A return is matched in two steps.
   First, the number names a waiting message that has an outside id, and its wire id equals the returned id. Otherwise, the
   waiting message without an outside id whose row id equals the returned id. **The number alone never decides,** because a
-  copied header could name another message in flight, which would then be lost.
+  copied header could name another message in flight, which would then be lost. A return that fits no waiting message is counted
+  and logged. Normally its message has already passed its time limit. Only when neither step finds a message, but the number names a
+  waiting message with an outside id, does that message count as `Unavailable`, never as published.
   - The name starts with `MT-` because MassTransit does not copy such headers to the next message (run, 8.3.6 and 8.5.12). With
     another name, an unchanged consumer of raw JSON messages copies it. A consumer of the envelope format does not.
   - Tests: two messages in flight with one outside id, of which one is returned. An ordinary returned message with a stale
@@ -1965,8 +2103,8 @@ Recipes for the guide:
 - **Move to another database:** copy the markers in the same pause.
 
 **Strongest objection.** A 32-bit hash can collide. With 100 consumers in one table the chance is about 1 in 870,000
-(calculated), and the startup check finds the cases inside one process. Services that are deployed apart and share one inbox
-table need a common list of names and numbers.
+(calculated), and the startup check finds the cases inside one process. Two services never share an inbox table (W12). Programs
+of one service that are deployed apart share one, and they need a common list of names and numbers.
 
 **Decided (C15):** dead letters stay 14 days, so the replay window is 14 days in the owner's installation. Proposed by
 this document: the switch copies all markers that the inbox still holds.
@@ -2016,9 +2154,10 @@ without regard to upper and lower case. The matching of returned messages reads 
 
 **Where `metadata` stands.** With `SingleTable` in `outbox_messages`. With `Split` in `outbox_message_records`, because every
 completion and every retry writes a new version of the state row. With `SingleTable` metadata costs about 2 bytes of WAL per
-byte when the row is completed (run). Two details for step 3: the lz4 setting must cover the new column too, and `DeleteInline`
-decides today by the size of the content alone. So more rows just below 2,000 bytes are stored out of line and still deleted. That
-is correct and costs one or two more deletes in the TOAST table for each such row (run).
+byte when the row is completed (run). The new column gets no lz4 setting (decided, W18): metadata of 200 bytes was compressed in 1
+of 10 cases, and beside a content of 4 KB nothing up to 1,900 bytes was (run). One detail for step 3: `DeleteInline` decides today
+by the size of the content alone. So more rows just below 2,000 bytes are stored out of line and still deleted. That is correct and
+costs one or two more deletes in the TOAST table for each such row (run).
 
 **Header values.** Supported are `string`, `long`, `double`, `bool`, `Guid` and `DateTimeOffset`. The last two travel as text
 in a fixed format. Everything else, `NaN`, infinity and the character U+0000 are refused at the call. The values are copied at
@@ -2031,6 +2170,15 @@ differ only in upper and lower case are one header, and the last value counts, a
 accepts no space and no colon in a name (run), so its publisher reports such a row as `Failed`, and the guide says so. A value
 with letters outside ASCII arrives on NATS with question marks, unless both sides set `HeaderEncoding` to UTF-8 (run). The
 publisher must report it as failed instead of sending it changed.
+
+**The version number (decided, W8).** `metadata` starts with a small number, about 6 bytes. A dispatcher that meets a higher number
+than it knows treats the row like one of an unknown type: the row waits and spends no attempt. Rows without `metadata` have no
+number. Two rules (proposed): the number rises only when an older dispatcher would send the row wrongly, and a writer stores the
+lowest number that fits the content of the row. Then an older dispatcher still sends all rows that it can send correctly.
+
+**Which formats step 3 proves (W19).** System.Text.Json, Newtonsoft and raw JSON, each with a capture of its own. MessagePack and
+MemoryPack work today between a producer and a consumer that both use this library. An unchanged MassTransit consumer of such a
+format is not part of step 3.
 
 **The column type. Proposed: `text`.** `jsonb` checks the text and can be queried, but the server parses it on insert and writes it
 out again on every read, also with the binary protocol. It changes the order of the keys and takes slightly more space: 193 against
@@ -2080,10 +2228,10 @@ broker showed:
 
 | Bus | Missing queue or binding | What the library will do (step 3) |
 |---|---|---|
-| MassTransit 8 on RabbitMQ (8.3.6 and 8.5.12) | `PublishContext.Mandatory = true` makes `Publish` throw `MessageReturnedException` for exactly the message that no queue took (**probe**). In 1,000 publishes at once, all 500 without a queue failed and all 500 others arrived. No difference in rate or allocation beyond noise (lead). | The library sets the flag and reports `DestinationMissing`. It needs confirms, which are on by default. |
+| MassTransit 8 on RabbitMQ (8.3.6 and 8.5.12) | `PublishContext.Mandatory = true` makes `Publish` throw `MessageReturnedException` for exactly the message that no queue took (**probe**). In 1,000 publishes at once, all 500 without a queue failed and all 500 others arrived. No difference in rate or allocation beyond noise (lead). | The library sets the flag and reports the message as `Failed` (W7). It needs confirms, which are on by default. |
 | MassTransit on other transports | Azure Service Bus, Amazon SQS and SNS and the PostgreSQL transport give no sign (read), nor does the in-memory one (**probe**) | Nothing changes. The guide says so. |
 | Wolverine 6.59.1, binding or queue missing | Confirmed and lost. Wolverine never sends such a message with `mandatory` in the modes that the library allows, and offers no setting for it (**probe**). | The guide sends users to the direct RabbitMQ publisher with Wolverine's message format |
-| Wolverine 6.59.1, exchange missing | The caller gets an error with reply code 404 after four tries, about 0.4 s. The library reports it as `Unavailable` today (**probe**). | The library reports `DestinationMissing` |
+| Wolverine 6.59.1, exchange missing | The caller gets an error with reply code 404 after four tries, about 0.4 s. The library reports it as `Unavailable` today (**probe**). | The library reports `DestinationMissing` when the error has the code 404. In 3 of 20 runs RabbitMQ closed the whole connection, and the messages then failed without it (run). They stay `Unavailable`. |
 
 `AllowNoSubscribers()` must come in the same version, for the direct and the bus publishers together. Otherwise present users
 who publish events that nobody reads yet get retries, pauses and dead letters after the upgrade. The release notes must name
@@ -2098,25 +2246,29 @@ this. The rule finds only "no queue at all". If one of several subscribers is mi
 | A full batch of such events | Put off for a minute or more, again and again. Never a dead letter. |
 | Beside events that were sent | Charged at once, and a dead letter after the last attempt |
 
-`AllowNoSubscribers()` cured all three, but only for the types that it names. For the others step 3 must choose what a returned
-message means. Proposed: `Failed` instead of `DestinationMissing`, as the direct publisher already does for a destination that a
-wire format names. RabbitMQ answered, so a pause gains nothing, and all three cases end in the same way. The price: after a
-broker is rebuilt without its queues, the events are dead letters after about 12.5 minutes instead of waiting. Step 3 tests the
-three cases, the retry lane, a type with `AllowNoSubscribers()`, and a missing exchange. No new package reference is needed: the
-flag is in `MassTransit.Abstractions`, and the exception, which is in `MassTransit.RabbitMQ`, can be recognised by the name of
-its type (run with 8.3.6 and 8.5.12). A test on RabbitMQ guards the name.
+`AllowNoSubscribers()` cured all three, but only for the types that it names. For the others a returned message counts as `Failed`
+instead of `DestinationMissing` (decided, W7), as the direct publisher already does for a destination that a wire format names.
+RabbitMQ answered, so a pause gains nothing, and all three cases end in the same way. The price: after a broker is rebuilt without
+its queues, the events are dead letters after about 12.5 minutes instead of waiting. Step 3 tests the three cases, the retry lane, a
+type with `AllowNoSubscribers()`, and a missing exchange. No new package reference is needed: the flag is in
+`MassTransit.Abstractions`, and the exception, which is in `MassTransit.RabbitMQ`, can be recognised by the name of its type (run
+with 8.3.6 and 8.5.12). A test on RabbitMQ guards the name.
 
 **Silent loss that this does not catch.** The native MassTransit publisher binds the exchange of a type to the exchanges of
 its interfaces. The direct publisher of this library declares nothing. Bindings that the native producer made earlier normally
 stay, so this concerns new event types and an empty broker. If any other queue is bound to the concrete type, the send
-succeeds, and a consumer of the interface gets nothing, with no error (read). The MassTransit bus publisher does not have this
+succeeds, and a consumer of the interface gets nothing, with no error (run). The MassTransit bus publisher does not have this
 problem, because MassTransit declares its own bindings. The guide asks for a change on the consumer's bus
 (`docs/guide.md:1929-1931`), which breaks the rule of unchanged consumers. So add an optional step for the producer or the
 deployment that declares the same exchanges and bindings as the native publisher. It never deletes anything.
 
-**Strongest objection.** Declaring topology can hide a wrong setup, and it needs rights on the broker. It is optional who
-does it: this library, the old producer or a deployment script. It is not optional that the bindings are the same. No text may
-say that consumers stay unchanged unless that was checked, because a send that reaches one queue says nothing about the others.
+**Strongest objection.** Declaring topology can hide a wrong setup, and it needs rights on the broker. It is optional who does it:
+this library, the old producer or a deployment script. The library offers its step both at the start of the producer and as a
+command for the deployment (W16). Where native MassTransit producers may already create exchanges, the start of the producer needs
+no new right. An application that may only publish needs the command. To create an exchange a user needs the right `configure` on
+it, and for the binding `write` on the destination and `read` on the source. It is not optional that the bindings are the same. No
+text may say that consumers stay unchanged unless that was checked, because a send that reaches one queue says nothing about the
+others.
 
 **Decided:** C10 and C11. No event type is exempt unless its application names it.
 
@@ -2179,16 +2331,16 @@ with exceptions inside the measured time. CAP is never started.
 without an outbox; native with defaults; native tuned; this library's publisher with the unchanged native consumer; this
 library on both sides. The native arms keep their own topology.
 
-**Correctness first.** An arm that fails a fault test gets no speed result. Faults: stop after the commit; kill between send
-and save; broker restart; lost confirmation; database restart; consumer killed before and after its commit; a message
-without a route; a long outage; the producer switched while messages wait. The harness must also catch a planted loss and a
-planted double effect.
+**Correctness first.** An arm that fails a fault test gets no speed result. The direct arm is the exception: it is only the
+reference, and a kill between its commit and its send must show a lost event. Faults: stop after the commit; kill between send and
+save; broker restart; lost confirmation; database restart; consumer killed before and after its commit; a message without a route; a
+long outage; the producer switched while messages wait. The harness must also catch a planted loss and a planted double effect.
 
 **Version 9.** The direct publishers write the MassTransit envelope themselves, so version 9 consumers should be able to read
 it. That is not tested.
 
 **Versions.** The repository tests MassTransit 8.5.12, Wolverine 6.59.1 and CAP 10.0.2. On 2026-12-26 NuGet lists 8.5.13 and
-9.3.1, 7.4.3, and 10.1.1. Update before the run.
+9.3.1, 7.4.3, and 10.1.1. Update MassTransit 8 and CAP before the run. Wolverine 6 or 7 is decided before step 7 (W21).
 
 **Strongest objection.** The vendor's site states that support for MassTransit 8 ends on 2026-12-31, so the comparison may
 soon look old. It is still the right first target: the users who look for an alternative are on version 8, and version 9
@@ -2213,7 +2365,7 @@ not the object. Publish a table with three columns:
 | Preserved | Passed through as before | Refused with a clear error |
 |---|---|---|
 | Ids, addresses, headers, transport properties, content type | Request and response | Scheduled messages |
-| Scope and transaction, exactly one durable copy | | Other serializers, encryption |
+| Scope and transaction, exactly one durable copy for each destination | | Other serializers, encryption |
 | Handler output that commits with the marker | | Several contexts in one scope, the saga outbox, expiry |
 
 An adapter that cannot tell which transaction owns an event must refuse it. Storing it in a transaction of its own could
@@ -2243,12 +2395,18 @@ over an unproven wire format it would spread one error to every call.
 - **Consumer, one endpoint at a time:** change the publish calls in the handler, stop the endpoint, import the native
   duplicate marks, start with the new inbox. Import only MassTransit rows that are both consumed and delivered. Downtime: up to
   about 2 minutes per endpoint (estimated). This is not a target, and a longer pause is fine (C18). Rehearse once with the real
-  number of marks, and compare the counts per consumer before the start. Two rules (read in the source of 8.5.12):
+  number of marks, and compare the counts per consumer before the start. Three rules (read in the source of 8.5.12):
   - A row that is consumed but not delivered still owes messages. Count these rows for this consumer only, after the stop. If there
     are any, start the native endpoint again: only a new delivery of the message sends what it still owes. A message in the error
     queue can keep such a row for ever, so decide about it by hand.
   - Import right after the stop. MassTransit's cleanup keeps running in the host and deletes marks that are older than its window
     of 30 minutes. After a long pause nothing may be left.
+  - A type that implements `IOutboxEvent` has two keys: MassTransit marks the message id of the envelope, and this inbox uses the id
+    in the body. They differ when a native producer did not set `MessageId` (run). The table of marks does not hold the id of the
+    body, and equal counts do not show the difference. So move such an endpoint only when the longest delayed redelivery has
+    passed since its producer was switched, and the error queue is empty. Or let the native producer set `MessageId` to that id. The
+    same wait then counts from that change, because older messages still have two ids. The same holds for the way back. Ordinary
+    messages have the same key on both sides.
 - **Back again:** keep both tables until nothing waits. Write back only the marks that are younger than the native window
   (`DuplicateDetectionWindow`). MassTransit's cleanup deletes older ones at once, and the marks protect only as long as that window
   lasts.
@@ -2263,8 +2421,8 @@ owner agrees.
 **Strongest objection.** Consumers first would close that gap. It loses because a producer-only migration must work alone.
 
 **Decided (C18):** a longer pause of an endpoint is fine, for example a maintenance window of 30 minutes. So the switch guide
-shows the simplest safe way, and the 2 minutes above are no longer a target. The longest delayed redelivery was not named. This
-document assumes 24 hours, and the inbox markers of 16 days cover that.
+shows the simplest safe way, and the 2 minutes above are no longer a target. The longest delayed redelivery is 24 hours (W20), and
+the inbox markers of 16 days cover that.
 
 ## 9. Performance, operations and scope
 
@@ -2288,7 +2446,7 @@ document assumes 24 hours, and the inbox markers of 16 days cover that.
 | Sparse | 10/s | 1 | Promise: cost of waking up |
 | Steady | 500/s | 1 | Promise: cost per message |
 | Capacity | 3,000/s | 5 | The two 100 ms limits and zero drops. Reported apart. |
-| Soak, 30 minutes | 500/s | 1 | Production settings, cleanup on, several checkpoints. It starts with a table that already holds rows past their retention, because no row of the run itself is old enough to be deleted. |
+| Soak, 30 minutes | 500/s | 1 | Production settings, cleanup on, several checkpoints. It starts with rows whose age runs out during the run, because no row of the run itself is old enough to be deleted. |
 
 Three more runs at the edge (review R): one message after a real pause, 1 against 5 events per commit at the same rate, and a
 table that already holds old rows while cleanup runs.
@@ -2302,10 +2460,10 @@ numbers, and the two are never averaged.
 **Strongest objection.** The real target is 3,000 per second, so a promise at 500 looks easy. The capacity test therefore has
 its own verdict. Until it passes, the documents claim no 3,000 per second and name the highest rate that did pass.
 
-**Decided (C7, C9, C16, C23):** the cells above, with 8 KB, on one server, with one process and without a pooler. The broker
-runs are made with classic and with quorum queues, which doubles their time. A missed capacity test does not block a release,
-but the measured limit is published, and no text claims a higher rate. Still to measure: `pg_test_fsync` on the production disk.
-It takes minutes and decides whether the work on producer waits is needed at all.
+**Decided (C7, C9, C16, W6):** the cells above, with 8 KB, on one server, with one process and without a pooler. The broker runs use
+quorum queues on three nodes, and classic queues only in a short run (W6). A missed capacity test does not block a release, but the
+measured limit is published, and no text claims a higher rate. Still to measure: `pg_test_fsync` on the production disk. It takes
+minutes and decides whether the work on producer waits is needed at all.
 
 ### Q22. The pass rule
 
@@ -2317,7 +2475,7 @@ runs on the benchmark database rarely contain one, but the soak on production se
 | Option | For | Against |
 |---|---|---|
 | Compare two medians from separate runs | Simple | Host drift enters the result. On the test disk 27% of single rounds passed by chance (`docs/performance/performance-ideas-2026-12-22.md:225`, lead). |
-| Ten interleaved pairs with a one-sided 95% bound | A clear rule that includes noise | About 4.2 hours of machine time (calculated for sparse runs of 300 s, steady runs of 120 s, ten pairs, and eight pairs of the same build; without warm-up, pilot, allocation pairs, capacity test, soak, edge runs and outage). With classic and quorum queues (C23) it is about 8.4 hours. Missing harness parts. |
+| Ten interleaved pairs with a one-sided 95% bound | A clear rule that includes noise | About 4.2 hours of machine time (calculated for sparse runs of 300 s, steady runs of 120 s, ten pairs, and eight pairs of the same build; without warm-up, pilot, allocation pairs, capacity test, soak, edge runs and outage). The short run with classic queues (W6) adds about 28 minutes. Missing harness parts. |
 | Only the 100 ms p99 | Almost exists | Does not test the promise |
 
 **Recommended answer.** The second option, written down before the run:
@@ -2344,8 +2502,9 @@ runs on the benchmark database rarely contain one, but the soak on production se
   of 120 s normally contains no checkpoint, and the ten pairs do not test one. This holds only when `max_wal_size` is large enough:
   with the default of 1 GB a checkpoint starts about every 108 s at 500 messages per second (calculated), mostly in the full path,
   because the direct path writes less WAL. So the production value is noted before the series. A sparse run of 300 s contains the
-  start of one near its end. One longer pair therefore contains a whole checkpoint cycle, and it must meet the two 100 ms limits
-  in every window of 60 s (proposed).
+  start of one near its end. The pilot below therefore contains a whole checkpoint. A direct run of the same length follows it.
+  Together they are one longer pair, which shows the extra mean with a checkpoint in it. It is published and does not count among
+  the ten (proposed).
 - The report names `max_wal_size`, `checkpoint_timeout` and `checkpoint_completion_target`. Both paths use the production
   values. With the default `max_wal_size` of 1 GB, 3,000 messages per second start a checkpoint about every 18 s (calculated
   from 10 KB of WAL per message). For each half the report gives the number of checkpoints, their reason and the WAL bytes.
@@ -2362,7 +2521,8 @@ runs on the benchmark database rarely contain one, but the soak on production se
   that does no harm.
 - **Show that the gate can turn red.** The code that gives the verdict has a test with made-up pairs: 0 ms and 25 ms pass, 35 ms
   fails, and one run over 100 ms fails the series. One more pair of the same build has a planted delay of 35 ms in one arm, and the
-  harness must report a difference nearer to 35 ms than to 0.
+  harness must report 25 to 45 ms (proposed). This pair runs at 10 per second. At 500 per second a sleep of 35 ms needs at least 19
+  workers (with 2 ms of other work for each message), and with fewer a backlog grows and the difference is seconds (calculated).
 - A series on WSL2 without its kept `preflight.txt` does not count. After a failed series the promise is not made, and a new
   attempt needs the owner's word and a rule written before it.
 - The direct arm writes, commits, then sends. It is not crash-safe, and the report says so.
@@ -2548,12 +2708,17 @@ outage without a limit, so an effect that must never repeat also needs a unique 
 **Disk (calculated).** 3,000 messages of 8 KB per second make about 1.1 TB of published rows per day if the content compresses
 like order lines, and 2.3 TB if it does not compress. Published rows then need about 0.3 to 0.6 TB for "small", 1.1 to 2.3 TB
 for "normal", and 7.8 to 15.8 TB for "long", which is also the present default. At 500 per second it is a sixth: 0.2 to 0.4 TB
-for "normal" and 1.3 to 2.6 TB for "long". The inbox markers come on top. For 16 days each consumer needs about 0.5 TB at 3,000
-per second, or 0.1 TB at 500.
+for "normal" and 1.3 to 2.6 TB for "long". The inbox markers come on top. For 16 days a consumer needs about 0.5 TB when it gets
+3,000 messages per second, or 0.1 TB at 500. **What counts is not the number of consumers but the messages that they get,** added up
+over all consumers with an inbox in one database: about 2.2 GB for each million messages a day, or 3 GB with random ids and dead
+rows. Until the owner knows these figures, plan 0.5 TB for each database, which is enough for 2,000 per second (calculated). A
+consumer whose change is safe to repeat, for example because of a unique business key, needs no inbox.
 
 A WAL archive needs about 0.4 TB for each day that it is kept at 500 per second, and 2.6 TB at 3,000, before compression. A standby
 needs the same table space again on its own host. The inbox table has PostgreSQL's default vacuum settings, so it can hold up to
-about 20% dead rows on top (all calculated).
+about 20% dead rows on top. With 691 million rows autovacuum then starts only after 138 million deleted rows, about every three
+days, and on PostgreSQL 18 after 100 million, its default upper limit (all calculated). Proposed: give the inbox table settings by
+row count, as the outbox tables have them, and compare both in the soak of step 4 before they become the default.
 
 With random message ids the markers need about 10% more space and far more WAL ([Q13](#q13-which-identity-survives)).
 
@@ -2589,8 +2754,75 @@ services.Configure<OutboxOptions>(o =>
 ```
 
 What the shorter times cost: a consumer that lost data can ask for old events only for one day, and a dead letter must be
-handled within 14 days. The guide will show both sets of values (step 5). Not known yet: the free disk, WAL archive
-included, and the number of consumers with an inbox. Do not shorten the inbox retention to make cleanup faster.
+handled within 14 days. The guide will show both sets of values (step 5). Not known yet: the free disk, WAL archive included, and
+the messages per day of the consumers with an inbox. Do not shorten the inbox retention to make cleanup faster.
+
+### Several services in one database
+
+**Decided on 2026-12-28 (W11, W12).** Two services never share an inbox table. All processes of one service must share theirs, or a
+second copy is not noticed. The best case stays one database for each service. For services that have to stay in one database, the
+library gets a setting for the schema.
+
+**Today.** The schema name `outbox` is fixed (read), so two services in one database share all tables. Sharing saves no disk,
+because each consumer writes its own marker anyway. It has these effects:
+
+| What is shared | Effect |
+|---|---|
+| Consumer numbers | A number is made from the full name of the consumer class. When two services use the same class, one of them skips what the other one handled, without an error. |
+| Cleanup | It looks only at the time, not at the consumer or the event type (read). So the shortest retention of all services counts for all of them, for inbox markers, published rows and dead letters. |
+| Outbox rows | Each dispatcher also reads the events of the other service. It does not know their types and can put them off for up to 15 minutes. When both use one type number for different events, an event can go out as the wrong type. |
+
+| Option | For | Against |
+|---|---|---|
+| **One setting for the schema of all tables** (decided) | Separates events, markers and retention, and each table is vacuumed by itself | The larger change: every SQL text, both scripts, the partition functions and the EF Core model contain the name |
+| A setting for the inbox table only | About 7 places | Two services that publish still share the outbox |
+| One database for each service, no setting | Nothing to build | Not possible for every team |
+
+**Rules for the design (proposed):**
+
+1. One value for each service, `outbox` by default. A service that only consumes registers no outbox, so the inbox registrations
+   take the value too. The public calls without a registration need it as an argument: `NpgsqlInbox.TryClaimAsync` and
+   `TryClaimManyAsync`, `OutboxPartitioning.EnableSql` and `OutboxSchema.PostCreateSql` (read). With the default every SQL text
+   stays as it is today, so present users see no difference. The value goes into SQL text, so it must be a lowercase identifier,
+   checked at registration with the rule that the notify channel already has. That rule alone is not enough: the SQL texts write the
+   name without quotes, so reserved words such as `order` or `user` are refused too, and names that start with `pg_`. The names that
+   rule 4 makes from it must fit into 63 characters, so with the ending `_wal` at most 59 are left.
+2. With EF Core the model holds the value, fixed for each context type, because EF Core keeps one model for each type. The store,
+   the writer, the inbox and cleanup read it from there, as the outbox does with the layout today (read). Without EF Core the
+   registration holds it. The dispatcher, cleanup, partitions, the check of the tables at the start and the WAL watcher use the same
+   value. The health checks run no SQL (read), so they do not need it. The commands of the inbox live in pools for the whole process
+   today, with a fixed text (read). They need a pool for each schema.
+3. The migrations in the package fit only `outbox`. For another name the application makes its own migration from its model, or runs
+   the SQL script with the name put in. An own migration also needs `OutboxSchema.PostCreateSql` for that schema. The script and the
+   migrations of the package note their steps under fixed names in `__EFMigrationsHistory`, which stands outside the schema (read).
+   A second run in the same database with another schema name finds them there and creates nothing, without an error. So each schema
+   needs a migration history table of its own, and the script must name it.
+4. The notify channel and the name of the WAL publication can be set already (read). For another schema their defaults are made from
+   its name. Otherwise a commit of one service wakes the dispatcher of the other for nothing, and the second WAL watcher uses a
+   publication that names the wrong table. The lock for the partition maintenance has one fixed number for the whole database
+   (`OutboxPartitioning.PartitionLockKey`, read). Each schema needs a number of its own, and `outbox` keeps the present one.
+   Otherwise one service skips its partition step while the other one does its own.
+5. The start logs the tables with their schema (W12). The present check of the tables runs only in a host that registers an outbox
+   store (read), so a host with only an inbox needs this line too. The line cannot show whether another service uses the same
+   tables.
+6. The setting does not move existing tables. A service that leaves a shared schema takes its unsent events and its inbox markers
+   with it, or it sends or handles messages twice or not at all. How it does that is still to be designed.
+
+**What it does not separate.** A long transaction still holds back vacuum in the whole database, and all services share its WAL, its
+connections and its restore.
+
+**If two services cannot be separated before the setting exists,** they need unique consumer numbers, the same values for all three
+retention times (published rows, dead letters and inbox markers), unique event type numbers, and one dispatcher that knows all event
+types.
+
+**Tests at least:** two services with different schemas in one database, both layouts, with the same consumer class and the same
+type number for two different event classes. The two services run in two processes, because the list of event types belongs to the
+process and a second class with the same number throws (read). Each handles every message once, sends only its own events and keeps
+its own retention. Then a cleanup and a partition change of one service while the other one works, and the present suite with a name
+that is not the default.
+
+**Not decided:** the name of the setting, and its place in the order of work. Proposed: a part of step 5, before two services of one
+database move. The SQL block of step 3 takes the schema as a value from the start.
 
 ### Q27. Outages and recovery
 
@@ -2605,7 +2837,7 @@ A failure of a single message is retried for about 12 minutes 35 seconds, plus u
 |---|---|---|
 | Promise total and partial outages, with a long retry plan | Fewer dead letters | A healthy message may wait for hours after the repair. Hanging batches stay. |
 | Promise total outages only; build isolation later | Matches the code today | One hanging destination slows the others until then |
-| Build a time limit per message first, then promise partial outages too | The full promise | More work before the first version. Not designed yet. A message that hits the limit may be sent twice. |
+| Build a time limit per message and a pause per type first, then promise partial outages too | The full promise | More work before the first version. Not designed yet. A message that hits the limit may be sent twice. |
 | Retry without limit | No dead letters | A broken message is retried for ever |
 
 **Recommended answer.** The second option, because it promises what the code can keep today.
@@ -2621,13 +2853,14 @@ A failure of a single message is retried for about 12 minutes 35 seconds, plus u
   was about 2,750 with 8 consumer workers and 3,970 with 16 (lead, `docs/performance/e2e-matrix-results-2026-12-04.md`).
 - **During recovery** new events wait behind the backlog. The 100 ms promise pauses.
 - **Database outage:** nothing is accepted without a commit.
-- **Not promised:** one hanging destination beside healthy ones (D4). It needs a time limit per message, or a pause per type. In the
-  worst case nothing moves at all ([guide, step 6](2026-12-28-steps-3-to-8-guide.md#5-step-6-isolation)).
-  Vacuum is held back too, for up to
-  one batch at a time. There is no way around this inside one database today: the schema name `outbox` is fixed, and an outbox
-  in another database would not commit with the business data. Only services with their own database are separated. A lower
-  `PublishBatchTimeout` is only a stopgap: with 5 to 10 s instead of 30 s a lane still moves about 10 to 20 messages per second
-  instead of 3 (calculated), and a slow but healthy send can be cut off and sent twice.
+- **Not promised:** one hanging destination beside healthy ones (D4). It needs a time limit per message and a pause per type. A
+  limit alone does not end the full stop (run with an imitated broker). In the worst case nothing moves at all
+  ([guide, step 6](2026-12-28-steps-3-to-8-guide.md#5-step-6-isolation)). On RabbitMQ a queue without a majority can also stop the
+  whole connection ([open faults](#open-faults-in-released-code-and-texts)). Vacuum is held back too, for up to
+  one batch at a time. There is no way around this inside one database: a schema of its own (W11) separates the tables, but not this
+  effect, and an outbox in another database would not commit with the business data. Only services with their own database are
+  separated. A lower `PublishBatchTimeout` is only a stopgap: with 5 to 10 s instead of 30 s a lane still moves about 10 to 20
+  messages per second instead of 3 (calculated), and a slow but healthy send can be cut off and sent twice.
 
 **Recovery is complete** when, for five minutes in a row, the oldest waiting message has a normal age, no retry is overdue,
 the queue is normal, no new dead letter appears, and both 100 ms limits hold. A test also compares committed events with
@@ -2637,12 +2870,12 @@ backlog. An empty outbox alone is not enough: in the December runs the consumer 
 **Strongest objection.** One unavailable queue is a realistic failure, so leaving it out weakens the offer. That is why
 isolation has its own step in section 11. To promise it now would be false.
 
-**Decided (C17, C23):** the target is an outage of 1 hour. Classic durable queues and quorum queues are both tested. Assumed:
-one broker per service database. Not known yet: the free disk of the database and of the broker. The broker needs room too,
-because the backlog moves into the queue when the dispatcher is faster than the consumer: about 15 GB for one hour at 500 per
-second and about 88 GB at 3,000 (calculated). A quorum queue survives the loss of a broker only with at least
-three brokers on three different hosts. Still to decide before the test: the rate during the outage. Proposed: 500 per second (C16),
-because twice the peak rate is not shown for 3,000.
+**Decided (C17, W5, W6, W14):** the target is an outage of 1 hour. Production uses a cluster with quorum queues, and the tests use
+three nodes. Assumed: one broker per service database. Not known yet: the free disk of the database and of the broker. The broker
+needs room too, because the backlog moves into the queue when the dispatcher is faster than the consumer: about 15 GB for one hour
+at 500 per second and about 88 GB at 3,000, on each of the three nodes (calculated). A quorum queue survives the loss of a broker
+only with at least three brokers on three different hosts. The test sends 500 per second during and after the outage (W14), because
+twice the peak rate is not shown for 3,000. A second outage of 10 minutes uses a broker that answers nothing.
 
 ### Q28. Help for installation, tests and diagnosis
 
@@ -2665,10 +2898,12 @@ order:
    still missing on the publisher's own exchange is deferred again and again and never becomes a dead letter. (A destination
    chosen by a wire format is charged in both cases.) The cost of 1: the row has four charged attempts
    instead of five, and while the broker hangs, it can be charged and dead-lettered again. The rule is documented for the
-   present resend statements (`docs/monitoring.md:219-222`), but it is easy to miss. The dry run shows the attempts that are
-   left. The start moment is fixed before the first run, and only letters that failed before it are taken. Otherwise a message that
-   fails again at once is replayed without end (run).
-3. One startup entry with wake mode, retention, cleanup on or off, publisher and schema version.
+   present resend statements (`docs/monitoring.md:219-222`), but it is easy to miss. The dry run shows the attempts that are left.
+   With a policy of one attempt that is still one, because a due row is sent before its count is looked at. But then a missing
+   destination makes it a dead letter again at once, and so does a broker that hangs once while the process has no new events to
+   send (run without new events). The start moment is fixed before the first run, and only letters that failed before it are taken.
+   Otherwise a message that fails again at once is replayed without end (run).
+3. One startup entry with wake mode, retention, cleanup on or off, publisher, completion mode and schema version.
 4. Alert rules as a file, with the free disk space of the database among them, because it limits the outage that Q27 promises to
    survive.
 
@@ -2773,7 +3008,7 @@ Checked against `main` at `e830ede1`.
 | Partial outages | open | Q27, step 6 in section 11 |
 | EF Core pooled context, CPU comparison (run C) | open | Low priority |
 | Inbox partitioning by id, insert-only inbox | dropped | Leave dropped. It does not help random ids either (Q13). |
-| `pg_test_fsync` on the production disk; version 0.3.0 | owner | The disk check before step 4 (A22). The release: after all of step 1 (C3). |
+| `pg_test_fsync` on the production disk; version 0.3.0 | owner | The disk check before step 4 (A22). The release: after all of step 1 (C3) and the repairs of the open faults (W1, W2). |
 
 ## 11. Proposed order of work
 
@@ -2786,11 +3021,11 @@ and the check of the bus publishers joined step 3.
 | Step | Content | Needs |
 |---|---|---|
 | 0 | Measure the production disk. Needed before step 4. It does not hold up steps 1 to 3 (A22). | Owner |
-| 1 | **Safety. Built with tests, not released.** D1 for inbox sessions and for units of work, with the gap of an interceptor that answers the save (C1). D2, D5 and D6, with the Wolverine check of row 6 and tests that restart a broker (C12). `OutboxRetry.NextRetryCount`. The two context-free `AddPendingMessage` overloads are obsolete (C2). Worker pause of at most 5 s. Schema scripts in the package, and an error at the start that names a missing table, or a critical log entry when the database was away at the start. The points of the [review of step 1](#the-review-of-step-1). Unknown encodings refused. WolverineFx below 7.0, tried with a real restore. Inbox markers for 32 days (row 7). A guide example and a sample of an EF Core inbox handler that changes data and publishes an event (Q6.3). Wrong advice in the guide and the README corrected, see below. The README and the release notes reordered (row 8), with "Upgrading from 0.2.0". `ci/pack-release.sh` stops while the README still says that it describes `main`. **Left for the release of 0.3.0 (C3):** remove that notice and set the version. | The owner's word |
+| 1 | **Safety. Built with tests, not released.** D1 for inbox sessions and for units of work, with the gap of an interceptor that answers the save (C1). D2, D5 and D6, with the Wolverine check of row 6 and tests that restart a broker (C12). `OutboxRetry.NextRetryCount`. The two context-free `AddPendingMessage` overloads are obsolete (C2). Worker pause of at most 5 s. Schema scripts in the package, and an error at the start that names a missing table, or a critical log entry when the database was away at the start. The points of the [review of step 1](#the-review-of-step-1). Unknown encodings refused. WolverineFx below 7.0, tried with a real restore. Inbox markers for 32 days (row 7). A guide example and a sample of an EF Core inbox handler that changes data and publishes an event (Q6.3). Wrong advice in the guide and the README corrected, see below. The README and the release notes reordered (row 8), with "Upgrading from 0.2.0". `ci/pack-release.sh` stops while the README still says that it describes `main`. **Left for the release of 0.3.0 (C3):** the repairs of W1 and W2. Then remove that notice, set the Status row of the README to 0.3.0, change every "from the version after 0.2.0" there, give the release notes the heading 0.3.0, and set the version. The script checks the README, not the release notes (run). | The owner's word |
 | 2 | **Explicit publishing.** The factory with `For(db)`, `For(connection, transaction)` and `For(session)`, `factory.CommitAsync`, `NotifyCommitted` for a commit that the library does not see (Q8), `session.GetDbContext`, an inbox registration that shares the scope's context, a sample for layered code, ordinary messages, wake for tracked rows and for a context that joined a transaction, `For(batch)`, which runs the caller's statements and the insert in one round trip (decided on 2026-12-27), the "unknown" exception, refusal of a save that could commit in pieces, the one-line call with its registrations for Npgsql and EF Core and an optional event id (C5), and one tested sample of a scheduled job with a run row (C4). Not in this step: `CreateAsync`, and a helper for repeated jobs. | Rules 1 and 2 of Q13 |
 | 3 | **Wire contract.** First the capture of the native producer and the consumer that is built once (A9). This part can run beside step 2. Then the `metadata` column, outside ids, return matching, native JSON style, headers, optional topology step. `AllowNoSubscribers` together with the check of the bus publishers: a missing queue on MassTransit with RabbitMQ, a missing exchange on Wolverine (C10, C11). At the end: ordinary messages in `InboxFilter<T>`, `InboxConsumer<T>` and `InboxBatchConsumer<T>`, with MassTransit's original message id as the key (A13). | Q13, Q15, Q16, Q17 |
-| 4 | **Proof.** Unchanged consumer. Event ids made at admission, then the checkpoint pilot (both Q22). Wake metrics and the startup entry (Q25, Q28), because the runs need them. Direct arm, allocation counter with its control, pass rule, then the paired runs, the capacity test and the soak, with classic and with quorum queues (C23), on one broker. The inbox once on disk with MassTransit's own ids (Q13). A broker outage of 1 hour (C17). | Step 0, Q12, Q21 to Q23, Q25, Q27 |
-| 5 | **Switch.** Logical names, Wolverine middleware (its checked conditions stand in [the interop status](../2026-11-26-feature-gaps-and-interop.md)), a switch guide that may use a longer pause (C18), the age limit for every way to send again (A19), both sets of retention values in the guide (C15), replay of many, alert rules for Prometheus (C19) | Q14, Q20, Q26, Q28 |
+| 4 | **Proof.** Unchanged consumer. Event ids made at admission, then the checkpoint pilot (both Q22). Wake metrics and the startup entry (Q25, Q28), because the runs need them. Direct arm, allocation counter with its control, pass rule, then the paired runs, the capacity test and the soak, with quorum queues on three nodes and a short run with classic queues (W6). The inbox once on disk with MassTransit's own ids (Q13). A broker outage of 1 hour (C17). | Step 0, Q12, Q21 to Q23, Q25, Q27 |
+| 5 | **Switch.** Logical names, Wolverine middleware (its checked conditions stand in [the interop status](../2026-11-26-feature-gaps-and-interop.md)), a switch guide that may use a longer pause (C18), the age limit for every way to send again (A19), both sets of retention values in the guide (C15), replay of many, alert rules for Prometheus (C19), a schema for each service (W11, its place is proposed) | Q14, Q20, Q26, Q28 |
 | 6 | **Isolation.** One hanging destination no longer slows the others | Q27 |
 | 7 | **Comparison** with the frameworks | Q18, Q24 |
 | 8 | **Transparent integration,** then the gates of Q30 | Q19, Q30 |
@@ -2827,23 +3062,26 @@ release.
 ## 12. What only the owner can decide
 
 The owner answered the earlier list of 22 questions on 2026-12-26, except for the disk measurement and a few facts. The answers
-are C1 to C23 in [section 3](#decided-by-the-owner-in-the-second-round). Rows 2 to 5 and row 9 are left. The owner decided rows 1
-and 6 to 8 on 2026-12-27. Rows 6 to 8 are built:
+are C1 to C23 in [section 3](#decided-by-the-owner-in-the-second-round). Rows 2 to 5 are left, and they ask for facts. Smaller facts
+stand in [section 8 of the guide](2026-12-28-steps-3-to-8-guide.md#8-what-the-owner-needs-to-supply-by-date-of-need). The owner
+decided rows 1 and 6 to 8 on 2026-12-27, and row 9 on 2026-12-28. Rows 6 to 8 are built:
 
 | # | Needed before | What is missing | Assumed until then | About |
 |---|---|---|---|---|
 | 1 | decided | The names of the new calls | **`IOutbox`, `Stage` and `IStandaloneOutbox`,** and `For(batch)` belongs to step 2 ([design of step 2](2026-12-27-step-2-publishing-calls.md#6-decided-by-the-owner)) | Q5, Q7 |
 | 2 | step 4 | How long does the production disk need to confirm a write? The PostgreSQL tool `pg_test_fsync` shows it in minutes. Run it on the file system that holds `pg_wal`, and note the kind of disk (local, network, virtual), the RAID and the write cache. | Nothing: it must be measured | Q21 |
-| 3 | step 4 | The distance between application, database and broker in production, the free disk with the WAL archive and on the broker, and the values of `max_wal_size` and `checkpoint_timeout` | The same as in the tests: one server (C16). 500 per second need 0.2 to 0.4 TB for published events of one day. | Q21, Q26 |
-| 4 | step 5 | The longest delayed redelivery in use, and the number of consumers with an inbox | 24 hours, which fits the inbox markers of 16 days | Q20, Q26 |
-| 5 | step 4 and step 6 | Before step 4: is the production broker a single node or a cluster of three? The quorum runs use one node and say nothing about a cluster. Only a cluster needs a test of a lost node. Before step 6: one broker for each service database, or a shared one? | One for each | Q27 |
+| 3 | step 4 | The distance between application, database and broker in production, the free disk with the WAL archive and on the broker, and the values of `max_wal_size`, `checkpoint_timeout` and `checkpoint_completion_target` | The same as in the tests: one server (C16). 500 per second need 0.2 to 0.4 TB for published events of one day. | Q21, Q26 |
+| 4 | step 5 | The messages per day for each consumer with an inbox, added up for each database | 2,000 per second, 0.5 TB for each database. The longest delayed redelivery is 24 hours (W20), which fits the inbox markers of 16 days. | Q20, Q26 |
+| 5 | step 6 | One broker cluster for each service database, or a shared one? The production broker is a cluster with quorum queues (W5), so the tests use three nodes, and one run stops a node. | One for each | Q27 |
 | 6 | decided | A Wolverine sending failure rule can hide a failed send, and the event counts as published. How shall the library react? | **Yes:** check after each send and warn at startup. It caught all seven rules without stopping a host whose rule is harmless. Only an endpoint whose mapper the library cannot wrap is refused. | D6 |
 | 7 | decided | May the default for inbox markers become 32 days? This changes one value of C15. | **Yes:** 30 days for dead letters plus 2 days of margin. The defaults of 7 and 30 days for published events and dead letters stay. | Q26 |
 | 8 | decided | May the README and the published release notes be reordered? | **Yes.** In the README the three sections on usage stand in front of the tuning part, with a short note on speed near the top. The two previews have a file of their own, and internal references are gone from the notes. No fact changed. | README, release notes |
-| 9 | the release with the `metadata` column | Shall a context that derives from `OutboxDbContext` keep EF Core's automatic indexes on the foreign keys of the application's own tables? Today it loses them (decided on 2026-11-09). The library's own tables have the same indexes either way (run). | The behaviour stays, and the README and the guide will say it. **Proposed:** keep the indexes from that release on, because it needs a migration anyway. Every present user with such a context must then add one, or `Migrate` stops at the start (run). | [Open faults](#open-faults-in-released-code-and-texts) |
+| 9 | decided | Shall a context that derives from `OutboxDbContext`, or calls `AddOutboxConventions()`, keep EF Core's automatic indexes on the foreign keys of the application's own tables? | **Yes, from the release with the `metadata` column on** (W3), because it needs a migration anyway. Every present user with such a context must then add one, or `Migrate` stops at the start (run). The indexes go into a migration of their own, because in one migration with the column the outbox is locked while they are built (run). Until then the README and the guide describe the loss. | [Open faults](#open-faults-in-released-code-and-texts) |
 
 ## 13. What was not checked
 
+- The setting for the schema ([below Q26](#several-services-in-one-database)) is a design. Only the places with the fixed name were
+  read and counted. The disk figures for inbox tables are calculated.
 - No speed benchmark was run. Three small timings were made for this document on one machine: the dispatcher's search with and
   without its shortcut (Q7), the cost of rows that stay tracked (Q5), and the bus publishers with and without the new check
   (Q16). All other times come from earlier documents. All of them are leads.
@@ -2871,10 +3109,15 @@ and 6 to 8 on 2026-12-27. Rows 6 to 8 are built:
   Three proposed changes exist only there: the wake list of Q5, the matching rule of Q13 and the check with the `COMMIT` of Q8.
   The repair of the gap in D1, the wrapped mapper of D6 and the check after a Wolverine send are built now, with tests in the
   library.
-- The checks of the reviews of the guide used small programs too. The signal at the end of a `TransactionScope` was tried with the
-  present interceptor, not with `Stage`, and not with two databases in one transaction. The candidate for step 6 ran only with an
-  imitated broker. The checkpoint intervals and disk sizes in Q22 and Q27 are calculated. A consumer that uses MassTransit's
-  Newtonsoft serializer was not tested.
+- The checks of the reviews of the guide used small programs too. The signal at the end of a `TransactionScope` was not tried with
+  two databases in one transaction. The candidate for step 6 ran only with an imitated broker. The checkpoint intervals and disk
+  sizes in Q22 and Q27 are calculated. A consumer that uses MassTransit's Newtonsoft serializer was not tested.
+- The checks of the two reviews of all documents tested copies too: the wake rule with a copy of `Stage`, the repairs with a
+  private copy of the library. The runs of the worker with RabbitMQ used only `SingleTable` and one dispatcher, and the library's
+  tests were not run with the repair for AMQP 1.0. That the worker on AMQP 0.9.1 stopped because of the limit of 32 is inferred from
+  the counts. The SQL block for the new column was not run inside a migration of EF Core. The candidate for step 6 still has only an
+  imitated broker, and exactly 32 unanswered messages on AMQP 0.9.1 were not tried. No rolling deployment with old and new versions
+  was run.
 - The cost of random ids (Q13) was measured in memory with 10 million markers. The figures for 16 days are calculated, and no
   latency was measured. The ids of MassTransit were imitated with a clock that gives half as many places in the index as the
   real one.

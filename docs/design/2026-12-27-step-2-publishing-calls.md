@@ -131,7 +131,7 @@ for (var attempt = 1; ; attempt++)
 {
     try
     {
-        if (attempt > 1) await Task.Delay(TimeSpan.FromSeconds(attempt - 1), ct);
+        if (attempt > 1) await Task.Delay(TimeSpan.FromSeconds(attempt - 1 + Random.Shared.NextDouble()), ct);   // not all at once
         await standalone.PublishInNewTransactionAsync(message, eventId, ct);
         return;
     }
@@ -308,16 +308,18 @@ public readonly struct DbContextOutbox
   commit, also without an event, which costs one needless look at the table. After a failure or a lost answer it wakes nobody.
 - **`outbox.NotifyCommitted()`** is for an event whose commit the library does not see. That is an event from `InsertAsync` that EF
   Core or `transaction.CommitAsync` commits, and an event from `Stage` on a context that uses a transaction of the application,
-  which the application commits itself. Without the call the event waits for the next poll.
+  which the application commits itself. The same holds when a context without the interceptor of the outbox commits the transaction
+  (Q5). Without the call the event waits for the next poll.
 - **`ValueTask` and `Task`.** The handles and `CommitAsync` return `ValueTask` and use the pooled method builder, as
   `NpgsqlOutboxWriter` and the inbox sessions do. Await each result once. `IStandaloneOutbox` returns `Task`: it opens a
   connection of its own, tests may replace it, and callers may combine several with `Task.WhenAll`.
 - **Structs as handles.** `For(...)` then allocates nothing. An empty handle (`default`) refuses every call.
 - **Room for step 3.** Step 3 adds one overload with an options object (event id, outside message id, headers, destination) to each
-  handle. The calls of step 2 keep their meaning (compiled with stand-in types). The handles are concrete, so this breaks nobody.
-  A new member of `IOutbox` or `IStandaloneOutbox` gets a default body for the same reason. In a call, write the name of the
-  options type or the name of the argument, `options: new() { ... }`. A bare `new() { ... }` does not work there, because the
-  compiler cannot choose between the options and `Guid`, or takes it for the token (compiled).
+  handle. Every call of step 2 that works keeps its meaning (compiled). Only a bare `default` or `new()` in the place of the event
+  id no longer compiles. It means the empty id, and every call refuses that. Options that are `null` are refused too. The handles
+  are concrete, so this breaks nobody. A new member of `IOutbox` or `IStandaloneOutbox` gets a default body for the same reason. In
+  a call, write the name of the options type or the name of the argument, `options: new() { ... }`. A bare `new() { ... }` does not
+  work there, because the compiler cannot choose between the options and `Guid`, or takes it for the token (compiled).
 
 ## 4. Mistakes, and who notices them
 
@@ -333,11 +335,13 @@ public readonly struct DbContextOutbox
 | A handle kept after its pooled context went back | the next call on the handle |
 | An EF Core session passed to `For(session)` | `For(session)`. The error names `GetDbContext`. |
 | A transaction that PostgreSQL has aborted | `outbox.CommitAsync` throws |
+| A database error that is caught inside a `TransactionScope` or an enlisted transaction, which then completes | **nobody.** Nothing is stored, also not the earlier saves, and there is no error (run). Let the error leave the scope. |
 | `outbox.CommitAsync` inside a `TransactionScope` | `outbox.CommitAsync` refuses |
 | `outbox.CommitAsync` on a transaction that EF Core uses | **nobody.** The commit works, and the next save on that context fails. Documented. |
 | `outbox.CommitAsync` on the transaction of an inbox session | **nobody.** The marker commits early. If the handler then fails, the rest of its work is lost, because the redelivery counts as a duplicate. Documented. |
 | An event from `InsertAsync` or `Stage` whose commit the library does not see, without `NotifyCommitted()` | **nobody.** It is stored, and sent only at the next poll. |
-| Work done again on the same context after a failed save, without `ChangeTracker.Clear()` | **nobody.** Both events are stored, or an event without its row. Repeat only the save, or clear the tracker and do everything again. |
+| Work done again on the same context after a failed save, without `ChangeTracker.Clear()` | **nobody.** Both events are stored, or an event without its row. Clear the tracker and do everything again. Repeat only the save when it had no outer transaction and surely stored nothing (Q10). |
+| An outer transaction that is committed, or used again, after a failed or canceled save | **nobody.** A part of the save can be stored, for example the event without its change after a conflict (Q7). Roll that transaction back, clear the tracker and do everything again. |
 | Only the save repeated after a failed **commit** or a rollback, also to a savepoint | **nobody.** Neither the row nor the event is stored, and there is no error, because EF Core counts both as saved. Clear the tracker and do everything again, loading included. |
 | Two job runs, or a run and other work, in one save | **nobody.** When one run is already done, the rest is lost with it (section 2). |
 | A handler that returns after a batch that changed no row | **nobody.** The event is committed. Throw instead. |
@@ -375,7 +379,7 @@ otherwise. So a message held as an interface keeps all its fields. For a struct 
 
 | Part | Tests |
 |---|---|
-| 1 | The cases of the wake rule in [Q5](2026-12-26-adoption-questions-q5-q30.md#q5-what-a-successful-publish-call-means), all of them with the shortcut of rule 5. An older event that is detached and staged again with its id, with and without a transaction, and with `SaveChanges(false)`. A `TransactionScope` and an enlisted transaction: one signal after the commit, never before it. A loop that saves and clears inside one transaction, an interceptor that saves again, and one that throws after the commit. Work repeated under a retrying strategy. The same event id twice. Many threads that call `For(db).Stage` on a context that was never used. A message held as an interface. A group session. |
+| 1 | **First, before the other code:** the 251 cases of the wake rule in [Q5](2026-12-26-adoption-questions-q5-q30.md#q5-what-a-successful-publish-call-means), on both layouts. Each checks the number of signals and the stored rows separately. The twelve cases that Q5 names under "What the rule does not see" are pinned with the result named there. An older event that is detached and staged again with its id, with and without a transaction, and with `SaveChanges(false)`. A `TransactionScope` and an enlisted transaction, committed and aborted, with several saves: one signal after the commit, none before it or after a rollback. The same with an inner `RequiresNew` scope, which has a signal of its own after its own commit. With `Enlist=false` the signal comes at each save, also when the scope is not completed. Two contexts on one transaction: an event of the context that joined gives one signal. Both contexts can save again, the one that joined after `Database.UseTransaction(null)`. A save that fails with a conflict, and one that fails between two batches, each in a `TransactionScope`, with an enlisted transaction and without savepoints: after a rollback nothing is stored. A loop that saves and clears inside one transaction, an interceptor that saves again, and one that throws after the commit. Work repeated under a retrying strategy. The same event id twice. Many threads that call `For(db).Stage` on a context that was never used. A message held as an interface. A group session. |
 | 2 | A lost `COMMIT` answer and a silent server, with the proxies that the test project has. A late `57014`, and a `40001` at the `COMMIT`. A batch used twice. A commit through EF Core with and without `NotifyCommitted()`. A group session. |
 | 3 | The retry loop of section 2, over all sequences of outcomes. The same event id beside constant deletes ends with `Stored` or `AlreadyStored`, never without a comparison. A context that comes only from a hand-written factory. |
 | 4 | Two run rows on one context, each with a save of its own, the first one already done. |
@@ -454,8 +458,12 @@ above or in the adoption design:
 - The job sample would have reported "already done" for other runs whose reports were never stored.
 - The handler sample with a batch committed an event for stock that was never taken.
 - The wake rule missed a signal: with `Clear()` between saves in one transaction, with an interceptor that saves again, and with one
-  that throws after the commit. The first corrected rule still missed it when a transaction was disposed without a rollback. An
-  earlier form of the rule gave the expected signals in 146 of 154 cases, and Q5 names the other eight. Rules 2 and 4 were
-  changed after that run, and the cases were not run again.
+  that throws after the commit. The first corrected rule still missed it when a transaction was disposed without a rollback. The
+  rule was then made simpler and run again in 251 cases. 239 gave exactly the expected signals, and Q5 names the other twelve.
 - An event from `InsertAsync` that was committed through EF Core woke nobody, and `IOutbox` had no call for it.
 - Eight threads that called `Stage` on one context at the same time lost 19 of 3,625 events.
+
+Two more outside reviews then read all design documents together
+([results](2026-12-26-adoption-questions-q5-q30.md#two-reviews-of-all-design-documents)). For this document they led to the simpler
+wake rule, the row on an outer transaction after a failed save, the pause with a random part in the retry sample, and the sentence
+on `default` as an event id.
