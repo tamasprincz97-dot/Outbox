@@ -197,7 +197,7 @@ public static class NpgsqlOutboxServiceCollectionExtensions
         return runCleanupService ? services.AddOutboxCleanupService() : services;
     }
 
-    // The marker's value, with DetachTimeout derived from the dispatch timeouts: a DETACH waits for every claim to end.
+    // The marker's value, with DetachTimeout raised to what the dispatch timeouts need: a DETACH waits for every claim to end.
     private static OutboxPartitioning? Partitioning(IServiceProvider sp) =>
         sp.GetService<OutboxPartitioningMarker>()?.Value.WithDetachTimeout(sp.GetRequiredService<IOptions<OutboxOptions>>().Value);
 
