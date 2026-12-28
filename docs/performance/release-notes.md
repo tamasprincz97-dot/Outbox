@@ -76,7 +76,7 @@ that limit already needed prepared statements.
 - Npgsql's traces and command metrics count one more command for each inbox delivery on the Npgsql repository.
 - While the database is away, each worker lane logs an error about every 5 s instead of every 30 s.
 - A new error at the start names an outbox that this host writes but does not dispatch. New warnings name Wolverine
-  failure rules and unknown payload encodings.
+  failure rules, unknown payload encodings, and partitions that the cleanup skips.
 
 **Advice that has changed.** The README and the guide of 0.2.0 were wrong about MemoryPack contracts, the retry of a stock
 change, Kafka offsets, dropping late events and the retention of inbox markers. They also left out foreign key indexes,
@@ -130,22 +130,46 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   sends `NOTIFY` started with the first save, and its connection could join the caller's transaction; the commit then failed
   with `TransactionAbortedException` and stored nothing. The loops of `NOTIFY`, `LISTEN` and the WAL watcher now start
   without the caller's context. Under a `TransactionScope` or an enlisted transaction the wake signal now comes once, after
-  the commit, and not at the save, where the worker found nothing yet and the event waited for the poll.
+  the commit, and not at the save, where the worker found nothing yet and the event waited for the poll. The EF interceptor
+  reads the System.Transactions transaction when a save begins. A blocking wait on `SaveChangesAsync` in a `TransactionScope`
+  without async flow no longer signals before the scope ends, and no longer records `outbox.commit_duration`. Two contexts
+  that save at the same moment in one transaction give one signal, not two.
 
 - Fixed: AMQP 1.0 with `RoutingKeyForType` or wire formats: a queue that does not answer, such as a quorum queue without a
   majority, no longer stops the other destinations. After 128 unanswered sends its link reports `Unavailable` instead of an
   outage, so the dispatcher goes on with the other types. With one target it stays an outage. Messages in flight when the
   publisher replaces its connection are an outage now, not a missing destination, so they are not charged an attempt.
+  A fresh batch with only rows of the hanging queue still counts as an outage and waits until `ChargeUnavailableAfter` ends
+  it; because the result is plain `Unavailable`, the retry lane spends no attempts when no destination answers.
 
-- Fixed: with partitions, the scan of an expired partition before its drop has the time limit of the detach
-  (`DetachTimeout`) instead of the command timeout, 30 s by default. A timeout there skips only that partition. Before, it
-  ended the whole cleanup every time, and nothing was deleted, also no inbox marker.
+- Fixed (partitioned tables): when the scan of an expired partition took longer than the command timeout (30 s by default),
+  the whole cleanup ended, every time: no partition was dropped and no row or inbox marker purged. The scan now has
+  `DetachTimeout` as its limit (at least 2 minutes; a larger value set by the application is now kept). A scan that takes
+  longer is a warning and skips only the drop of its own partition, whose expired rows the row purge then deletes. A
+  detached partition that lacks a column added to the table later (SQLSTATE 42804) is skipped the same way, with a
+  warning, instead of stopping the cleanup; its pending rows are not sent until the column is added to it. On PostgreSQL
+  18 such a partition with an unfinished detach also stops the detach of all others until then. When the server answers
+  a cancel late and Npgsql closes the connection, the cleanup opens it again. No database change. The partition and
+  schema tests now also run on PostgreSQL 18 in CI.
 
 - Fixed: NATS: a wire format type name, a constant header or `ContentType` with a letter that the connection's
   `NatsOpts.HeaderEncoding` cannot hold is refused when the publisher is created. The client sent `?` in its place, the row
   counted as published, and the consumer could not find the type. A serializer's content type is checked for each message,
   and such a message is `Failed`. **Behaviour change:** such a publisher no longer starts. Use an ASCII name (`TypeName`), or
   set `HeaderEncoding` to UTF-8 on every connection that sends or reads these messages.
+
+- Fixed: on AMQP 0.9.1 one RabbitMQ quorum queue without a majority no longer stops every other destination. Past 32
+  unanswered messages for one queue on one channel RabbitMQ stops reading the whole connection; with the worker 1,008 of 1,500
+  healthy messages went out, and with `ChargeUnavailableAfter` the rest were charged. `RabbitMqOutboxPublisher` now counts the
+  unanswered messages for each exchange and routing key on each channel. Once one has passed its time limit, it refuses further
+  ones there as plain `Unavailable` at 31 unanswered, or when the channel holds 16 such messages. A late answer brings the
+  destination back. Measured on three RabbitMQ 4.4 nodes with used channels: 1,500 of 1,500 healthy messages, none charged,
+  and all messages of the queue went out after its majority returned. With two of three nodes stopped, rows that had failed
+  once kept their retry count for the whole outage. The cost of plain `Unavailable`: a fresh batch made only of rows of the
+  queue that hangs is an outage too and waits until `ChargeUnavailableAfter` ends it. Not covered: more than 32 messages sent
+  at once before any timed out, and a new channel, which the first message to such a queue holds for about 65 s. With
+  `ChargeUnavailableAfter` shorter than those 65 s, every healthy row of a run on new channels spent 3 of its 5 attempts
+  (retry_count 3 for all 1,500); set it well above 65 s or leave it unset.
 
 - Fixed: an inbox delivery no longer reports success when its transaction was aborted. A handler that caught a failed SQL
   statement and returned lost its rows and the inbox marker: PostgreSQL answers `COMMIT` of an aborted transaction with a
@@ -222,11 +246,13 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   - Kafka groups (`ProcessBatchAsync`): set `EnableAutoOffsetStore = false`, store the offsets after the commit, and `Seek`
     back after a failed group. With the client's defaults 16 of 32 messages were lost.
   - A NATS PubAck does not mean that a consumer will get the message. A stream with interest retention drops it when no
-    consumer exists for its subject, and a stream with limits deletes unread messages.
+    consumer exists for its subject, and a stream with limits deletes unread messages. `max_age` does so also with
+    `discard: new`.
   - Never commit an outer transaction after a failed or canceled EF Core save: without a savepoint a part of the save stays
     in it, for example the event without its change after a conflict.
   - A Wolverine listener needs a rule for a database that is away, or every message that arrives meanwhile goes to the dead
-    letter queue, and `AutoPurgeOnStartup()` can delete waiting messages in a host that sends events.
+    letter queue, and `AutoPurgeOnStartup()` can delete waiting messages in a host that sends events. The README's rule
+    looks two levels down for a failed EF Core save, which wraps the error in `DbUpdateException`.
 
   Also corrected: the README's quick start declares a queue, because without one the broker returned every message, the
   cleanup service may run in several hosts, `InboxRetentionDuration` needs a margin above `FailedRetentionDuration`, a

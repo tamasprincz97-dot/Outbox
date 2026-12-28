@@ -78,7 +78,7 @@ of it may still exist. EF writers can register them with `AddOutboxWriter(o => o
   exactly once. Decrements may arrive in any order. Changes whose order matters, such as "set" and "add", need more, for
   example a sequence number and a wait for the missing one.
 - **Producer clocks.** The id carries the enqueue time, so a producer whose clock runs ahead has its messages claimed later under a backlog, shifts the oldest-pending gauge and the age histogram, and (with partitioning) lands in a later range. Writers reject an id that is ahead of their own clock by more than `MaxIdClockSkew` (default 1 minute), which bounds the effects of ids that come from another machine; a machine whose own clock is wrong writes ids by that clock and passes the check, so only time synchronisation bounds its effects. A writer reads the clock once per unit of work and accepts later ids up to that reading plus the skew, so a clock stepped backwards during a unit still admits ids by the size of the step; with `MaxIdAge` set, every id reads the clock.
-- **Run the dispatcher as its own deployment** when API replicas scale independently: call `AddOutboxProcessorBackgroundService()` only in the dispatcher's host, so scaling the API does not multiply claim queries and broker channels. A commit then cannot wake the dispatcher in-process, so it waits for its poll (`PollInterval`, default 5 s, sub-second allowed) unless you opt in to LISTEN/NOTIFY: call `AddOutboxListenNotify(listenDataSource)` in the dispatcher (one held LISTEN connection, reconnected with backoff while the poll carries on) and in the producers. After each commit the producers' writers signal the notifier, which sends `NOTIFY` on a pooled connection of `listenDataSource`, outside the producer's transaction: one NOTIFY covers every commit since the previous one. The EF writers, built by hand, take the notifier themselves: the `notifier` argument of `EFCoreOutboxUnitOfWorkProvider` and `OutboxSaveChangesInterceptor`. The interceptor signals right after a save that EF commits itself, or when a transaction started through the context commits. An enlisted `DbTransaction` committed outside EF gives no signal, so its messages wait for the poll; under a `TransactionScope` or an enlisted `System.Transactions` transaction the signal comes once, after the commit, and none after a rollback (experiment E7: p50 2.5 s with the 5 s poll, 4.5 ms with NOTIFY).
+- **Run the dispatcher as its own deployment** when API replicas scale independently: call `AddOutboxProcessorBackgroundService()` only in the dispatcher's host, so scaling the API does not multiply claim queries and broker channels. A commit then cannot wake the dispatcher in-process, so it waits for its poll (`PollInterval`, default 5 s, sub-second allowed) unless you opt in to LISTEN/NOTIFY: call `AddOutboxListenNotify(listenDataSource)` in the dispatcher (one held LISTEN connection, reconnected with backoff while the poll carries on) and in the producers. After each commit the producers' writers signal the notifier, which sends `NOTIFY` on a pooled connection of `listenDataSource`, outside the producer's transaction: one NOTIFY covers every commit since the previous one. The EF writers, built by hand, take the notifier themselves: the `notifier` argument of `EFCoreOutboxUnitOfWorkProvider` and `OutboxSaveChangesInterceptor`. The interceptor signals right after a save that EF commits itself, or when a transaction started through the context commits. An enlisted `DbTransaction` committed outside EF gives no signal, so its messages wait for the poll. In a `TransactionScope`, or a System.Transactions transaction the context was enlisted in, the signal comes once, when that transaction has ended without a rollback, also when the answer of its commit was lost or when the save was awaited by a blocking wait in a scope without async flow (experiment E7: p50 2.5 s with the 5 s poll, 4.5 ms with NOTIFY). The notifier's loops start without the caller's context, so they never join the caller's `TransactionScope`.
 - **LISTEN/NOTIFY has costs.** The NOTIFY is sent after the commit and not inside it, because PostgreSQL takes one cluster-wide lock at the commit of each notifying transaction, so producers that notify in their own transaction commit one at a time (experiment E13: 100 producers committing as fast as they can fell from 13,820 to 1,119 commits/s with NOTIFY in their transaction, and their median commit time rose from 6.5 ms to 79 ms; with the notifier's NOTIFY after the commit their rate could not be told apart from the rate with no wake-up path). What it costs instead: the dispatcher wakes about 0.7 ms after the commit returns, the notifier runs one short transaction per burst of commits (about one NOTIFY per 20 commits at 13,000 commits/s) on a pooled connection of `listenDataSource`, and a process that stops between its commit and its NOTIFY leaves those messages to the poll. A listening session that stays in a long transaction lets the notification queue grow until NOTIFY fails (logged; the poll delivers), and LISTEN does not work through PgBouncer in transaction mode (the poll still delivers). Skip it when `PollInterval` is fast enough.
 - **WAL watcher (optional).** `AddOutboxWalWatcher(connectionString)` in the dispatcher wakes it from PostgreSQL's write-ahead log: one logical replication connection receives each commit that inserted outbox rows. The producers send nothing and need no change, so their commits take no notification lock (E13: 12,702 commits/s against 13,820 with no wake-up path, on one machine that also ran the load; the dispatcher wakes about 0.1 ms after the commit returns, against about 0.7 ms with NOTIFY). The watcher only signals: the dispatcher still claims rows with its usual query and keeps polling, so nothing is published from the log and a missed signal costs latency only. Its replication slot is temporary, so a stopped dispatcher never makes the server keep WAL. It needs `wal_level = logical` (a server restart), a role with `REPLICATION`, a direct connection (a transaction pooler cannot carry replication), and one replication slot and one WAL sender per dispatcher instance; the server decodes all of the database's WAL for each watcher, so its cost follows the total write volume. Creating the slot waits for the transactions open at that moment, so a long transaction delays the first connect (the poll carries on). The publication (`outbox_wal`, inserts only) is created on the first connect when the role owns the outbox table; otherwise create it beforehand on `outbox.outbox_messages` (`outbox.outbox_message_state` under Split). Remove the call to turn the watcher off; the publication stays behind, so drop it (`DROP PUBLICATION outbox_wal`) when you stop using the watcher. Point the connection string at the primary: the watcher is tested only there, and a standby can decode the log only from PostgreSQL 16. Details: [docs/performance/experiments-2026-11-10-e13.md](performance/experiments-2026-11-10-e13.md).
 - **Tracing.** A message enqueued under a recorded `Activity` stores its W3C traceparent (55 bytes; NULL and free otherwise) and the RabbitMQ publisher forwards it as the `traceparent` header, so the consumer continues the producer's trace. `MassTransitOutboxPublisher` forwards it the way a MassTransit consumer reads it (`MT-Activity-Id`), also when the host listens to MassTransit's activity source. The dispatcher's `outbox.dispatch` span (ActivitySource `Princz.Outbox`) links them.
@@ -442,6 +442,27 @@ On a new RabbitMQ channel or AMQP 1.0 link, one message to a quorum queue withou
 confirmations of healthy queues for more than a minute (RabbitMQ 4.4, three nodes). No event was lost, but the healthy
 events waited.
 
+On AMQP 0.9.1 RabbitMQ stops reading the whole connection after 32 unanswered messages for one
+quorum queue on one channel. So once a message to a destination has passed its time limit,
+`RabbitMqOutboxPublisher` refuses further ones to it on that channel while it has 31 unanswered, or
+while the channel holds 16 such messages. A refused message is not sent. Other destinations go on, and
+the destination comes back with the broker's late answer. The refusal is plain `Unavailable`, also with
+`RoutingKeyForType` or wire formats, the same as on AMQP 1.0. So when no destination answers, for
+example with two of three nodes down, the dispatcher sees an outage and the retry lane spends no
+attempts: in a run with two of three nodes stopped for 90 s, 100 rows that had failed once kept
+retry_count 1, and all 2,000 rows went out once the nodes were back. The cost: when the rows of the
+queue that hangs fill a whole fresh batch, that batch publishes nothing and counts as an outage too. The
+fresh lane then reads the same rows again and waits until `ChargeUnavailableAfter` ends the stall, or,
+without that option, until the queue answers. Two cases remain. More than 32 messages sent at once to
+such a queue before any has timed out still stop the connection; with the defaults a channel carries
+about 8, with `BatchPublish` and two lanes up to 32. And on a new channel, after a restart or a closed
+channel, the first message to such a queue holds every confirm of that channel for about 65 s until
+the broker rejects it. Without `ChargeUnavailableAfter` that only delays the healthy messages (in a
+run all 1,500 went out by 197 s, none charged). With `ChargeUnavailableAfter` shorter than the 65 s it
+costs them attempts: with 5 s every one of the 1,500 healthy rows spent 3 of its 5 attempts (retry_count
+3) before it was sent, and the rows of the queue that hung reached 3 as well. Set
+`ChargeUnavailableAfter` well above 65 s, or leave it unset.
+
 Set `OutboxOptions.ChargeUnavailableAfter` to end the stall of the third limit: once fresh batches
 have published nothing for that long, their `Unavailable` messages are charged as on the retry lane,
 and the retry lane charges its own again. With `ConcurrentBatches` above 1, other fresh batches can
@@ -484,8 +505,10 @@ replay preserves identity/content while resetting retry state.
 
 Npgsql producer units of work signal the worker after successful commit. Periodic
 polling recovers missed notifications and externally written rows. The EF interceptor signals after a save that EF
-commits itself, or when the context commits its explicit transaction through EF. A save that repeats a rolled-back one
-signals in the same way. When the answer to a commit is lost, no signal is sent, and polling finds the rows.
+commits itself, when the context commits its explicit transaction through EF, or when the `TransactionScope` or enlisted
+System.Transactions transaction it saved in ends without a rollback, also after a blocking wait on `SaveChangesAsync` in a
+scope without async flow. A save that repeats a rolled-back one signals in the same way. When the answer to a commit by EF
+is lost, no signal is sent, and polling finds the rows.
 
 ### Indexes on your own foreign keys
 
@@ -529,7 +552,7 @@ migration of its own: a plain index build blocks the writers of that table while
 while double rows exist, so look for them first:
 
 ```sql
-SELECT order_id, count(*) FROM invoices GROUP BY order_id HAVING count(*) > 1;
+SELECT order_id, count(*) FROM invoices WHERE order_id IS NOT NULL GROUP BY order_id HAVING count(*) > 1;
 ```
 
 The code stays as it is in this release. A later release brings these indexes back in a migration.
@@ -944,8 +967,9 @@ after that, for example by a later interceptor, waits for the next save, while E
    rows, but not the events added with `AddPendingMessage(dbContext, message)`, so the next save on that context stores them.
    Repeat the same save, or use a new context. Only an inbox session that ends without a commit drops them for you.
 7. **Never commit an outer transaction after a failed or canceled save.** EF Core undoes a failed save only with a
-   savepoint. There is none in a `TransactionScope`, with an enlisted transaction, or with `AutoSavepointsEnabled = false`.
-   A part of the save then stays in the transaction, and a commit stores it (run, both layouts):
+   savepoint. There is none in a `TransactionScope`, in a transaction joined with `EnlistTransaction`, or with
+   `AutoSavepointsEnabled = false`. A part of the save then stays in the transaction, and a commit stores it (run, both
+   layouts):
    - After a `DbUpdateConcurrencyException` the event is stored without its change. Default settings and one batch are
      enough.
    - After an error between two batches the first batch is stored. An order with a database-generated key and one line
@@ -953,9 +977,9 @@ after that, for example by a later interceptor, waits for the next save, while E
    - After a cancellation between two batches this also happens with a savepoint, because EF Core uses the canceled token
      for the rollback to it.
 
-   Let the error leave the transaction, so that it is rolled back. Then clear the tracker and do everything again in a new
-   transaction. In the same transaction neither works: repeating only the save failed with 23505, and doing everything
-   again stored too much, for example one change and two events after a conflict.
+   Let the error leave the transaction, so that it is rolled back. Then do everything again with a new context, in a new
+   transaction (rule 6 says why not on the same context). In the same transaction neither works: repeating only the save
+   failed with 23505, and doing everything again stored too much, for example one change and two events after a conflict.
 
 These are application responsibilities. Violations need not throw, but the interceptor refuses a save that would
 leave an event without its outbox row. When a save fails inside the interceptor or inside EF (a row that cannot be
@@ -2287,7 +2311,8 @@ is down as `Failed`.
 With `NatsOutboxPublisherOptions.WireFormats`, a Wolverine format can set a subject and sends Wolverine's
 `message-type`, `id` and `parent-id` headers with the stored JSON. A format subject with no responders returns
 `Failed` while the connection is open. A wildcard stream that captures a mistyped subject still acknowledges it as
-`Published`.
+`Published`. The type name goes into a header, so it must fit the connection's header encoding
+([Direct Kafka and NATS JetStream publishing](#direct-kafka-and-nats-jetstream-publishing)).
 
 When a registry is supplied, an unregistered type id returns `UnknownType` and a formatted row stored with a non-JSON codec
 or encoding returns `Rejected`. A missing format destination uses `RetryMissingDestinationAfter` if supplied.
@@ -2362,10 +2387,15 @@ publisher sent a message. A message with a delivery delay also carries the heade
   is a missing destination too.
 - A link that cannot be opened is tried again after one second, not for every waiting message.
 - A send that passes its deadline stays with the client, which has no way to withdraw it, and may still be delivered later. The
-  publisher hands a link no further send once 128 of its sends are like that; publishes there are then an outage until the
-  broker answers. With more than one destination (`RoutingKeyForType` or wire formats) they are `Unavailable` instead, so
-  the other destinations go on. The sends already with the client at that moment stay there, so a broker alarm holds up to 127 messages plus
-  the sends in flight when the limit is reached, per link, and can deliver as many duplicates when it ends.
+  publisher hands a link no further send once 128 of its sends are like that. Publishes there are then an outage until the
+  broker answers when the link's target is the publisher's only one. With `RoutingKeyForType` or wire formats they are
+  `Unavailable`, as on AMQP 0.9.1, so batches that also hold rows of other destinations go on: in a run on three nodes all
+  1,500 healthy messages went out, where before the worker stopped after 684. A fresh batch with only rows of the hanging
+  queue still publishes nothing and counts as an outage, so the fresh lane waits on those rows until
+  `ChargeUnavailableAfter` ends the stall, or until the queue answers. Because the result is plain `Unavailable`, the retry
+  lane spends no attempts when no destination answers. The sends already with the client at that moment stay there, so a
+  broker alarm holds up to 127 messages plus the sends in flight when the limit is reached, per link, and can deliver as
+  many duplicates when it ends.
 - A link open that the broker never answered leaves a publisher object registered in the connection until the publisher
   replaces that connection. The client's public surface offers no way to remove it.
 
@@ -2397,7 +2427,12 @@ services.AddSingleton<IOutboxPublisher>(sp => new NatsOutboxPublisher(
     new NatsOutboxPublisherOptions { Subject = "outbox.events" }));
 ```
 
-Register the host-owned `INatsConnection` and provision a JetStream stream that captures the subject. A PubAck says that the stream took the message, not that a consumer will get it, and the row then counts as published. A stream with interest retention drops a message at once when no consumer exists for its subject, also when consumers for other subjects exist, so create the durable consumers first. A stream with limits deletes the oldest messages when a limit is reached, also unread ones (with `max_msgs` 1, 3 messages were confirmed and 1 was left). Set `max_age` and the size limits above your longest consumer outage, or use `discard: new`: the stream then refuses a message at the limit, and the publisher reports `Unavailable`, so the row is sent again later. With `SubjectForType` or wire formats, a subject that no stream captures (no responders) is a missing destination: charged beside a published message, otherwise not charged and deferred once such rows fill half of a full read. With one subject it pauses dispatch as an outage would. The publisher waits for a PubAck and sends the row id as `Nats-Msg-Id`, which enables stream deduplication within its configured window. Dispose the publisher before closing the connection. [Transport options](performance/options.md#kafka-and-nats-jetstream-publishers)
+Register the host-owned `INatsConnection` and provision a JetStream stream that captures the subject. A PubAck says that the stream took the message, not that a consumer will get it, and the row then counts as published. A stream with interest retention drops a message at once when no consumer exists for its subject, also when consumers for other subjects exist, so create the durable consumers first. A stream with limits deletes the oldest messages when a limit is reached, also unread ones (with `max_msgs` 1, 3 messages were confirmed and 1 was left). Set `max_age` above your longest consumer outage: it deletes unread messages also with `discard: new`. Set the size limits above it too, or use `discard: new`: the stream then refuses a message at the limit, and the publisher reports `Unavailable`. The row is tried again, but can become a dead letter when the stream stays full beside other traffic. With `SubjectForType` or wire formats, a subject that no stream captures (no responders) is a missing destination: charged beside a published message, otherwise not charged and deferred once such rows fill half of a full read. With one subject it pauses dispatch as an outage would. The publisher waits for a PubAck and sends the row id as `Nats-Msg-Id`, which enables stream deduplication within its configured window. Dispose the publisher before closing the connection. [Transport options](performance/options.md#kafka-and-nats-jetstream-publishers)
+
+NATS writes header values with the connection's `NatsOpts.HeaderEncoding`, which is ASCII by default, and would send a
+letter it cannot hold as '?'. So the publisher throws when it is created if `ContentType`, or a format's type name or constant
+header, has such a letter, and a serializer's content type with such a letter makes that message `Failed`. Use ASCII names (`TypeName`), or set
+the same `HeaderEncoding` (for example UTF-8) on the publisher's connection and on every consumer's.
 
 ### Publishing to Kafka over Dekaf
 
