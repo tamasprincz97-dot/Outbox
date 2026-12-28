@@ -32,12 +32,12 @@
 #   3    another session holds the lock or the names on the Docker daemon, or the machine is not quiet (full run)
 #   4    the services did not start or were not ready in time
 #   5    the build of Outbox.EndToEnd failed
-#   6    the session ran to its end, but a run (also one that hit its time limit, exit 124), a reset, pg_test_fsync, the
+#   6    the session ran to its end, but a run (also one that hit its time limit, exit 124 or 137), a reset, pg_test_fsync, the
 #        settings query, the counter check, the summary or the removal of the services failed
 #   130  interrupted
 #
-# A framework process may take three times its calculated time plus 5 minutes; then it is ended, recorded with exit 124,
-# and the session goes on. QR_WAIT_SECONDS and QR_FW_LIMIT_SECONDS replace the waits for the services and that limit,
+# A framework process may take three times its calculated time plus 5 minutes; then it is ended, recorded with exit 124
+# (137 when it had to be killed), and the session goes on. QR_WAIT_SECONDS and QR_FW_LIMIT_SECONDS replace the waits for the services and that limit,
 # for the tests only.
 set -uo pipefail
 
@@ -489,6 +489,9 @@ finish() {
     timeout 60 docker logs qr-pg > "$results/pg.log" 2>&1 || true
     for node in r1 r2 r3; do timeout 60 docker logs "qr-$node" > "$results/rabbit-$node.log" 2>&1 || true; done
   fi
+  # One last sample, so that the end of the last run lies in an interval too.
+  kill "$sampler" 2> /dev/null
+  printf '%s\t%s\n' "$(date -u +%FT%TZ)" "$(head -1 /proc/stat)" >> "$results/stat-samples.tsv"
   write_session "$status" 2> /dev/null || true
   python3 "$bench/quiet_run.py" summary "$results" > /dev/null 2>> "$results/session.log"
   rc=$?
@@ -519,7 +522,6 @@ session = json.load(open(sys.argv[1]))
 session['exitCode'] = int(sys.argv[2])
 json.dump(session, open(sys.argv[1], 'w'), indent=2)
 PY
-  kill "$sampler" 2> /dev/null
   say "exit $status"
   echo "Summary: $results/summary.md" >&8
   exit "$status"
@@ -532,10 +534,16 @@ token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
 printf '%s\n' "$token" > "$lock"
 export QR_TOKEN=$token
 if ! run_child docker create --name qr-lock --label "$token_label=$token" "$lock_image" > "$results/lock.log" 2>&1; then
-  # Ctrl+C can come after the daemon made it. The random token says whether it is ours; another session's never matches.
-  if name_owners 2> /dev/null | awk -F'\t' -v t="$token" '$1 == "qr-lock" && $2 == t { found = 1 } END { exit !found }'; then
-    owns_daemon=1
-  fi
+  # Ctrl+C can come after the daemon made it, and the daemon can finish it shortly after its client ended, so ask for a few
+  # seconds. The random token says whether it is ours; another session's never matches.
+  end=$((SECONDS + 4))
+  while :; do
+    if name_owners 2> /dev/null | awk -F'\t' -v t="$token" '$1 == "qr-lock" && $2 == t { found = 1 } END { exit !found }'; then
+      owns_daemon=1; break
+    fi
+    [ "$interrupted" = 1 ] && [ $SECONDS -lt $end ] || break
+    sleep 0.5
+  done
   stop_if_interrupted
   fail 3 "the Docker lock qr-lock could not be created: $(tail -1 "$results/lock.log"). Another session may have just started; nothing was touched"
 fi
@@ -574,7 +582,7 @@ stop_if_interrupted
 if ! cluster_formed; then
   # Peer discovery can leave a node alone when all start at once; join it by hand.
   for node in r2 r3; do
-    run_child docker exec "qr-$node" sh -c 'rabbitmqctl -q stop_app && rabbitmqctl -q reset && rabbitmqctl -q join_cluster rabbit@r1 && rabbitmqctl -q start_app' \
+    run_child timeout --foreground -k 5 120 docker exec "qr-$node" sh -c 'rabbitmqctl -q stop_app && rabbitmqctl -q reset && rabbitmqctl -q join_cluster rabbit@r1 && rabbitmqctl -q start_app' \
       >> "$results/compose-up.log" 2>&1
     stop_if_interrupted
   done
@@ -655,7 +663,7 @@ record facts postgres-settings "" "" "$code" "" "" "" "" "facts/postgres-setting
 [ "$code" = 0 ] || say "warning: the PostgreSQL settings query failed, so facts/postgres-settings.txt is empty"
 stop_if_interrupted
 # The test file lies in the data directory, on the same device as pg_wal (preflight.txt shows both device numbers).
-run_child docker exec -u postgres qr-pg sh -c "pg_test_fsync -s $fsync_seconds -f \"\$PGDATA/qr-fsync.tmp\"; status=\$?; rm -f \"\$PGDATA/qr-fsync.tmp\"; exit \$status" \
+run_child timeout --foreground -k 5 600 docker exec -u postgres qr-pg sh -c "pg_test_fsync -s $fsync_seconds -f \"\$PGDATA/qr-fsync.tmp\"; status=\$?; rm -f \"\$PGDATA/qr-fsync.tmp\"; exit \$status" \
   > "$results/facts/pg_test_fsync.txt" 2>&1
 code=$?
 record facts pg_test_fsync "" "" "$code" "" "" "" "" "facts/pg_test_fsync.txt" "facts/pg_test_fsync.txt" "" "" "" "" "" ""

@@ -603,6 +603,9 @@ case "$1" in
   create) shift; name=; label=
     while [ $# -gt 0 ]; do case "$1" in --name) name=$2; shift ;; --label) label=${2#*=}; shift ;; esac; shift; done
     if cut -f1 "$state" | grep -qx "$name"; then echo "Conflict. The container name /$name is already in use" >&2; exit 125; fi
+    if [ "${STUB_DOCKER_HANG:-}" = create-late ]; then # the daemon finishes the create after its client ended
+      setsid -f bash -c '/bin/sleep 1.5; printf "%s\t%s\n" "$1" "$2" >> "$3"' _ "$name" "$label" "$state"; hang create
+    fi
     printf '%s\t%s\n' "$name" "$label" >> "$state"
     [ "${STUB_DOCKER_HANG:-}" = create ] && hang create ;;
   rm) shift; for n in "$@"; do case "$n" in -f|-v) continue ;; esac; grep -v "^$n	" "$state" > "$state.t"; mv "$state.t" "$state"; done ;;
@@ -777,7 +780,10 @@ class Shell(unittest.TestCase):
         self.assertEqual(sum('--poll-ms 1000' in line for line in e2e), 1)
         summary = (home / 'results' / 'summary.md').read_text()
         self.assertIn('known failure', summary)
-        self.assertGreater(len((home / 'results' / 'stat-samples.tsv').read_text().splitlines()), 1)
+        samples = (home / 'results' / 'stat-samples.tsv').read_text().splitlines()
+        self.assertGreater(len(samples), 1)
+        last_run = (home / 'results' / 'runs.tsv').read_text().splitlines()[-1].split('\t')
+        self.assertGreaterEqual(samples[-1].split('\t')[0], last_run[6], 'the end of the last run lies in no interval')
 
     def test_a_second_home_is_refused_and_harms_nothing(self):
         first = self.start(home='one', STUB_HANG='counters')
@@ -804,6 +810,10 @@ class Shell(unittest.TestCase):
 
     def test_interrupt_after_docker_create_made_the_lock_leaves_no_lock(self):
         self.interrupt_while_hanging(STUB_DOCKER_HANG='create')
+
+    def test_a_lock_that_the_daemon_makes_after_the_interrupt_is_removed_too(self):
+        self.interrupt_while_hanging(STUB_DOCKER_HANG='create-late')
+        self.assertIn('rm -f -v qr-lock', self.read('calls').splitlines())
 
     def test_interrupt_during_a_step_under_timeout_ends_its_command(self):
         # GNU timeout without --foreground leaves the group of the step, so the docker child would live on.
