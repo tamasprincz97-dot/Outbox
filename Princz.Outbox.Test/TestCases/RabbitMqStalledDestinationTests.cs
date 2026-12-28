@@ -1,4 +1,9 @@
+using Microsoft.EntityFrameworkCore;
+using Npgsql;
+using Princz.Outbox.Persistence.EFCore;
+using Princz.Outbox.Persistence.Npgsql;
 using Princz.Outbox.Test.TestUtils;
+using Princz.Outbox.Test.TestUtils.PostgreSql;
 using Princz.Outbox.Transport.RabbitMq;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
@@ -14,14 +19,14 @@ namespace Princz.Outbox.Test.TestCases;
 /// </summary>
 public sealed class RabbitMqStalledDestinationTests
 {
-    private const int Sick = 1, Well = 2, SickByAnotherKey = 3;
+    internal const int Sick = 1, Well = 2, SickByAnotherKey = 3;
 
     private static OutboxStoredMessage Message(int type) =>
         new(Guid.NewGuid(), type, new byte[] { 1 }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None);
 
     /// <summary>One publisher on one fake channel that holds every confirm back. Disposal first closes the channel, which ends
     /// every send still waiting.</summary>
-    private sealed class Setup(FakeConnection connection, ConfirmingChannel channel, RabbitMqOutboxPublisher publisher) : IAsyncDisposable
+    internal sealed class Setup(FakeConnection connection, ConfirmingChannel channel, RabbitMqOutboxPublisher publisher) : IAsyncDisposable
     {
         internal ConfirmingChannel Channel => channel;
         internal RabbitMqOutboxPublisher Publisher => publisher;
@@ -34,7 +39,7 @@ public sealed class RabbitMqStalledDestinationTests
         }
     }
 
-    private static async Task<Setup> CreateAsync()
+    internal static async Task<Setup> CreateAsync()
     {
         var connection = new FakeConnection(capacity: 1_000);
         var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection.Proxy, new RabbitMqOutboxPublisherOptions
@@ -49,7 +54,7 @@ public sealed class RabbitMqStalledDestinationTests
     }
 
     /// <summary>Sends <paramref name="count"/> messages and lets each pass its deadline before the broker answers it.</summary>
-    private static async Task TimeOutAsync(RabbitMqOutboxPublisher publisher, int type, int count)
+    internal static async Task TimeOutAsync(RabbitMqOutboxPublisher publisher, int type, int count)
     {
         for (var i = 0; i < count; i++)
         {
@@ -153,5 +158,55 @@ public sealed class RabbitMqStalledDestinationTests
         Assert.Equal([OutboxPublishStatus.Unavailable, OutboxPublishStatus.Published, OutboxPublishStatus.Unavailable, OutboxPublishStatus.Published],
             results.Select(each => each.Status));
         Assert.Equal(18, channel.Published);
+    }
+}
+
+/// <summary>
+/// No destination answers, as when two of three nodes are down and no quorum queue has a majority. Every send is refused, so
+/// for the dispatcher this is an outage like any other: the retry lane must not spend the attempts of rows that failed before.
+/// </summary>
+public sealed class RabbitMqStalledDestinationDispatchTests(TestDbInDockerFixture fixture) : TestDbTestBase(fixture)
+{
+    [Fact]
+    public async Task WhenNoDestinationAnswers_TheRetryLaneSpendsNoAttempt()
+    {
+        await using var setup = await RabbitMqStalledDestinationTests.CreateAsync();
+        // 16 sends past their deadline on the one channel, to both destinations: from now on both are refused.
+        await RabbitMqStalledDestinationTests.TimeOutAsync(setup.Publisher, RabbitMqStalledDestinationTests.Sick, 8);
+        await RabbitMqStalledDestinationTests.TimeOutAsync(setup.Publisher, RabbitMqStalledDestinationTests.Well, 8);
+
+        // 20 rows of both types; the first 10 failed once before and are due.
+        await using (var db = TestDbContextFactory.CreateDbContext())
+        {
+            await db.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate);
+            var now = DateTimeOffset.UtcNow;
+            for (var i = 0; i < 20; i++)
+                db.OutboxMessages.Add(new OutboxMessageEntity
+                {
+                    Id = OutboxMessageIds.New(now.AddSeconds(i)), TypeId = 1 + i % 2,
+                    ContentFormat = OutboxContentFormat.Raw, ContentEncoding = OutboxContentEncoding.None, Content = [1]
+                });
+            await db.SaveChangesAsync();
+            var due = await db.OutboxMessages.OrderBy(m => m.Id).Select(m => m.Id).Take(10).ToArrayAsync();
+            await db.Database.ExecuteSqlRawAsync(
+                $"UPDATE {TestLayout.Tables.State} SET retry_count = 1, next_retry_at = now() - interval '1 minute' WHERE id = ANY({{0}})", due);
+        }
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
+        var dispatcher = Dispatcher(store, setup.Publisher, TimeSpan.FromSeconds(30), options =>
+        {
+            options.BatchSize = 10;
+            options.RetryIntervals = [.. Enumerable.Repeat(TimeSpan.FromMinutes(1), 4)];
+        });
+
+        await dispatcher.DispatchAsync(OutboxReadLane.Fresh);
+        await dispatcher.DispatchAsync(OutboxReadLane.Due);
+
+        Assert.Equal(16, setup.Channel.Published);
+        await using var check = TestDbContextFactory.CreateDbContext();
+        var rows = await check.OutboxMessages.AsNoTracking().OrderBy(m => m.Id).ToListAsync();
+        Assert.Equal(Enumerable.Repeat(1, 10).Concat(Enumerable.Repeat(0, 10)), rows.Select(row => row.RetryCount));
+        Assert.All(rows, row => Assert.Null(row.ProcessedOnUtc));
+        Assert.All(rows, row => Assert.Null(row.FailedPermanentlyOnUtc));
     }
 }

@@ -142,8 +142,10 @@ Outcomes:
   whose sender stopped waiting (its token ended). Once a destination has such a message, a new send to it on that channel is
   refused while it has 31 unanswered messages or while the channel holds 16 such messages over all destinations. RabbitMQ
   stops reading the whole connection past 32 unanswered messages for one quorum queue on one channel
-  (`quorum_commands_soft_limit`). A refused message is not sent and takes no sequence number. It is `Unavailable`, with
-  `DestinationMissing` when `RoutingKeyForType` or wire formats are set, and a batch goes on with its other messages. A
+  (`quorum_commands_soft_limit`). A refused message is not sent and takes no sequence number. It is plain `Unavailable`,
+  also with `RoutingKeyForType` or wire formats, and a batch goes on with its other messages. So when no destination
+  answers, the dispatcher sees an outage and the retry lane spends no attempts. The cost: a fresh batch with only refused
+  rows is an outage too, and the fresh lane waits on them until `ChargeUnavailableAfter` ends it. A
   destination without such a message is never refused, however many are in flight. A late answer lowers the counts and
   the destination comes back. A new channel starts at zero. [RabbitMqConfirmedChannel.cs:MaxUnanswered]
   [RabbitMqConfirmedChannel.cs:MaxAbandoned]
@@ -242,7 +244,7 @@ Message shape and memory:
 The library has one test project, and it needs Docker (Testcontainers). Run from the repository root:
 - Run: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release`
 - Publisher tests only:
-  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~RabbitMqOutboxPublisherTests|FullyQualifiedName~RabbitMqBatchPublishTests|FullyQualifiedName~RabbitMqPublisherFastPathTests|FullyQualifiedName~SharedChannelDispatchTests|FullyQualifiedName~BrokerOutageTests|FullyQualifiedName~RabbitMqStalledDestinationTests"`
+  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~RabbitMqOutboxPublisherTests|FullyQualifiedName~RabbitMqBatchPublishTests|FullyQualifiedName~RabbitMqPublisherFastPathTests|FullyQualifiedName~SharedChannelDispatchTests|FullyQualifiedName~BrokerOutageTests|FullyQualifiedName~RabbitMqStalledDestination"`
 - Connecting on the first publish only:
   `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~RabbitMqConnectOnFirstUse"`
 - Wire format and zero-copy tests only:

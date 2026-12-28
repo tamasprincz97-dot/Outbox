@@ -71,6 +71,9 @@ public sealed class RabbitMqOutboxPublisherOptions
 /// <see cref="OutboxPublishStatus.Outage"/> at once, and a message in flight whose wait the token ends is one too; a
 /// connection already blocked before <see cref="CreateAsync(IConnection, RabbitMqOutboxPublisherOptions, CancellationToken)"/>
 /// is noticed only at the broker's next notice.
+/// Once a send to an exchange and routing key passed its deadline unanswered, as with a quorum queue without a majority, a new
+/// send there on that channel is <see cref="OutboxPublishStatus.Unavailable"/> without being sent while that destination has 31
+/// unanswered messages or the channel holds 16 that passed their deadline, so RabbitMQ does not stop reading the connection.
 /// </remarks>
 public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposable, IOutboxWireFormatsPublisher
 {
@@ -774,10 +777,10 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                 result = _routingKeyForType is null && _wire is null ? OutboxPublishResult.Unavailable(text) : OutboxPublishResult.MissingDestination(text);
                 return true;
             }
-            // The broker has not answered this destination's earlier messages on the channel: nothing was sent. As for a return,
-            // with one fixed destination nothing else could be sent either.
+            // The broker has not answered this destination's earlier messages on the channel: nothing was sent. Plain Unavailable,
+            // not a missing destination: the queue exists, and when no destination answers the dispatcher must see an outage.
             case RabbitMqDestinationStalledException:
-                result = _routingKeyForType is null && _wire is null ? OutboxPublishResult.Unavailable(ex.Message) : OutboxPublishResult.MissingDestination(ex.Message);
+                result = OutboxPublishResult.Unavailable(ex.Message);
                 return true;
             // A broker nack belongs to this message.
             case PublishException:
