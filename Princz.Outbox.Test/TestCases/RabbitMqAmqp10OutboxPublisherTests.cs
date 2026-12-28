@@ -63,7 +63,7 @@ public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqPublisherFixture 
     }
 
     [Fact]
-    public async Task Publish_WithNoBinding_IsUnavailable_AndSaysItWasReleased()
+    public async Task Publish_WithNoBinding_IsFailed_AndSaysItWasReleased()
     {
         await using var broker = await OpenAsync();
         var exchange = await broker.DeclareExchangeAsync();
@@ -72,7 +72,7 @@ public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqPublisherFixture 
 
         var result = await publisher.PublishAsync(Message());
 
-        AssertStatus(OutboxPublishStatus.Unavailable, result);
+        AssertStatus(OutboxPublishStatus.Failed, result);
         Assert.Contains("released", result.Error, StringComparison.Ordinal);
     }
 
@@ -1020,7 +1020,7 @@ public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqPublisherFixture 
         Assert.StartsWith("amqp:not-found: ", result.Error, StringComparison.Ordinal);
         // Observed: exactly one.
         Assert.True(beforeTheOutage.Count <= 1, $"{beforeTheOutage.Count} results came before the outage.");
-        Assert.All(beforeTheOutage, released => Assert.Equal(OutboxPublishResult.Unavailable("The message was released: no queue is bound for it, or its link was closed before the broker answered."), released));
+        Assert.All(beforeTheOutage, released => Assert.Equal(OutboxPublishResult.Failed("The message was released: no queue is bound for it, or its link was closed before the broker answered."), released));
         // The dead link was dropped, and no new one can be opened while the exchange is missing.
         Assert.Equal(0, publisher.LinkCount);
         var reopening = await publisher.PublishAsync(Message());

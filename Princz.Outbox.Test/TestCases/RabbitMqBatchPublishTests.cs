@@ -128,7 +128,7 @@ public sealed class RabbitMqBatchPublishTests(RabbitMqPublisherFixture fixture) 
                 Assert.Equal(OutboxPublishStatus.Published, results[i].Status);
                 continue;
             }
-            Assert.Equal(OutboxPublishStatus.Unavailable, results[i].Status);
+            Assert.Equal(OutboxPublishStatus.Failed, results[i].Status);
             Assert.Contains(typeof(PublishReturnException).FullName!, results[i].Error);
         }
         Assert.Equal(3u, (await reader.QueueDeclarePassiveAsync(queue.QueueName)).MessageCount);

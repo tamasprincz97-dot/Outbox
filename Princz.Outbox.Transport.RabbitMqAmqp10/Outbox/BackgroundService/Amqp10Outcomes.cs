@@ -22,8 +22,7 @@ internal static class Amqp10Outcomes
     // The client reports the same outcome for a delivery still queued on a link that is closed, this publisher's own close included.
     private const string ReleasedText =
         "The message was released: no queue is bound for it, or its link was closed before the broker answered.";
-    private static readonly OutboxPublishResult Released = OutboxPublishResult.Unavailable(ReleasedText);
-    private static readonly OutboxPublishResult ReleasedMissingDestination = OutboxPublishResult.MissingDestination(ReleasedText);
+    private static readonly OutboxPublishResult Released = OutboxPublishResult.Failed(ReleasedText);
 
     /// <summary>
     /// The result of one outcome. <paramref name="alone"/>: the message was sent through <c>PublishAloneAsync</c>, so a
@@ -31,27 +30,26 @@ internal static class Amqp10Outcomes
     /// <paramref name="onlyTarget"/>: the publisher sends everything to this link's target, so without it no message can
     /// be sent. <paramref name="linkDead"/>: the link must be replaced before the next send.
     /// <paramref name="abandonedBeside"/>: a message alone was sent while a send that passed its deadline was still with the
-    /// client on the same connection, so a link error may be that send's. <paramref name="manyDestinations"/>: the routing
-    /// key depends on the type, or wire formats are set, so a release on an open link is this message's missing destination.
+    /// client on the same connection, so a link error may be that send's. <paramref name="noSubscribersAllowed"/>: the
+    /// message's type has <see cref="MessageTypeHelper.AllowNoSubscribers{T}"/> and the link's target is a named exchange.
     /// </summary>
     internal static OutboxPublishResult Classify(PublishOutcome outcome, bool alone, bool open, bool onlyTarget,
         TimeSpan? queueFullRetryDelay, out bool linkDead, Amqp10WireFormat? destination = null, bool connectionOpen = true,
-        bool abandonedBeside = false, bool manyDestinations = false)
+        bool abandonedBeside = false, bool noSubscribersAllowed = false)
     {
         linkDead = false;
         switch (outcome.State)
         {
             case OutcomeState.Accepted:
                 return OutboxPublishResult.Published;
-            // As with a basic.return on AMQP 0.9.1, the dispatcher charges a release as Unavailable beside a published message,
-            // and on the retry lane outside an outage. With a fixed exchange and routing key a missing binding releases every message; with several
-            // destinations the others may be bound, so the dispatcher puts such rows off instead of letting them block.
             // A link the publisher closed because its connection went down or was replaced releases what it still held:
-            // the connection's fault, not the message's.
+            // the connection's fault, not the message's. On an open link no queue took it, as with a basic.return on AMQP
+            // 0.9.1: the message's failure (W7), unless its type may have no subscribers.
             case OutcomeState.Released:
                 if (!open) return OutboxPublishResult.Outage("The AMQP connection or sender closed before the broker answered.");
+                if (noSubscribersAllowed) return OutboxPublishResult.Published;
                 if (destination is not null) return destination.Missing("No queue is bound for the formatted message.");
-                return manyDestinations ? ReleasedMissingDestination : Released;
+                return Released;
         }
         // A queue's own refusal says nothing about the link or the broker.
         switch (outcome.Exception?.Reason)

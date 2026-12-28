@@ -219,13 +219,13 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
     }
 
     [Fact]
-    public async Task MandatoryUnroutableMessage_FaultsAsUnavailableThatDependsOnTheBatch()
+    public async Task MandatoryUnroutableMessage_IsTheMessagesFailure()
     {
         await using var connection = await new ConnectionFactory { Uri = new Uri(fixture.ConnectionString) }.CreateConnectionAsync();
         await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
             new RabbitMqOutboxPublisherOptions { RoutingKey = $"missing-{Guid.NewGuid():N}" });
         var failure = await publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 1, 2 }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None));
-        Assert.Equal(OutboxPublishStatus.Unavailable, failure.Status);
+        Assert.Equal(OutboxPublishStatus.Failed, failure.Status);
         Assert.Contains(typeof(PublishReturnException).FullName!, failure.Error);
     }
 
@@ -859,7 +859,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
     }
 
     [Fact]
-    public async Task MissingBinding_EveryMessageReturned_PausesWithoutSpendingRetries_ButALoneReturnIsCharged()
+    public async Task MissingBinding_EveryReturnedMessageIsCharged_AndNothingPauses()
     {
         var broker = new RabbitMqBuilder("rabbitmq:4.4-alpine").Build();
         await broker.StartAsync();
@@ -876,12 +876,13 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
             using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
 
             await SeedAsync(IdSpacing, Enumerable.Range(0, 20).Select(i => new[] { (byte)i }).ToArray());
-            var paused = await Dispatcher(store, unbound, parallelism: 8).DispatchAsync();
-            Assert.True(paused.PublisherUnavailable);
-            Assert.Equal(0, paused.Retried);
-            Assert.Equal(20, paused.Released);
+            // The broker answered for each message, so each is charged (W7).
+            var charged = await Dispatcher(store, unbound, parallelism: 8).DispatchAsync();
+            Assert.False(charged.PublisherUnavailable);
+            Assert.Equal(20, charged.Retried);
+            Assert.Equal(0, charged.Released);
             await using (var db = TestDbContextFactory.CreateDbContext())
-                Assert.All(await db.OutboxMessages.ToListAsync(), m => Assert.Equal(0, m.RetryCount));
+                Assert.All(await db.OutboxMessages.ToListAsync(), m => Assert.Equal(1, m.RetryCount));
 
             await SeedAsync(IdSpacing, Enumerable.Range(0, 20).Select(i => new[] { (byte)i }).ToArray());
             var mixed = await Dispatcher(store, new ReturnOnlyThird(bound, unbound), parallelism: 8).DispatchAsync();
@@ -892,12 +893,9 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
         finally { await broker.DisposeAsync(); }
     }
 
-    /// <summary>
-    /// A returned message says that its destination is missing only when the routing key depends on the type: with one fixed
-    /// routing key every message would come back, which is an outage when nothing is published.
-    /// </summary>
+    /// <summary>A returned message is its own failure (W7), with one fixed routing key and with a routing key per type.</summary>
     [Fact]
-    public async Task Return_IsAMissingDestination_OnlyWithRoutingKeyForType()
+    public async Task Return_IsFailed_WithAFixedRoutingKeyAndWithRoutingKeyForType()
     {
         var broker = new RabbitMqBuilder("rabbitmq:4.4-alpine").Build();
         await broker.StartAsync();
@@ -916,8 +914,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
             var results = new OutboxPublishResult[2];
             await perType.PublishBatchAsync([Message(), Message()], results, maxInFlight: 2);
 
-            Assert.Equal((OutboxPublishStatus.Unavailable, false), (one.Status, one.DestinationMissing));
-            Assert.All(results.Append(several), result => Assert.Equal((OutboxPublishStatus.Unavailable, true), (result.Status, result.DestinationMissing)));
+            Assert.All(results.Append(several).Append(one), result => Assert.Equal((OutboxPublishStatus.Failed, false), (result.Status, result.DestinationMissing)));
             // The stored text names the routing key without a binding.
             Assert.Contains($"routing key '{unbound}'", several.Error, StringComparison.Ordinal);
         }

@@ -22,7 +22,8 @@ public sealed class Amqp10OutcomesTests
         { new PublishOutcome(OutcomeState.Accepted, null),                          false, true,  true,  OutboxPublishStatus.Published,   false },
         // The broker took it; a connection that dropped since then does not change that.
         { new PublishOutcome(OutcomeState.Accepted, null),                          false, false, true,  OutboxPublishStatus.Published,   false },
-        { new PublishOutcome(OutcomeState.Released, null),                          false, true,  true,  OutboxPublishStatus.Unavailable, false },
+        // No queue took it (W7).
+        { new PublishOutcome(OutcomeState.Released, null),                          false, true,  true,  OutboxPublishStatus.Failed,      false },
         // Released by the close of a link whose connection went down or was replaced: nothing to charge.
         { new PublishOutcome(OutcomeState.Released, null),                          false, false, true,  OutboxPublishStatus.Outage,      false },
         { Rejected("amqp:resource-limit-exceeded", by: "q", reason: "maxlen"),      false, true,  true,  OutboxPublishStatus.Failed,      false },
@@ -67,20 +68,24 @@ public sealed class Amqp10OutcomesTests
     }
 
     /// <summary>
-    /// A release on an open link (no queue bound) and a target that is gone say that the destination is missing only when the
-    /// publisher has more than one destination; with one, nothing else could be sent either.
+    /// A release on an open link means that no queue took the message: its failure (W7) with one destination or several, and
+    /// published for a type with AllowNoSubscribers. A target that is gone is a missing destination only with several.
     /// </summary>
     [Fact]
-    public void ReleaseAndGoneTarget_AreAMissingDestination_OnlyWithSeveralDestinations()
+    public void ARelease_IsFailed_UnlessNoSubscribersAreAllowed_AndAGoneTarget_IsMissingOnlyWithSeveralDestinations()
     {
         var released = new PublishOutcome(OutcomeState.Released, null);
-        var several = Amqp10Outcomes.Classify(released, false, open: true, onlyTarget: true, null, out _, manyDestinations: true);
-        Assert.Equal((OutboxPublishStatus.Unavailable, true), (several.Status, several.DestinationMissing));
-        Assert.False(Amqp10Outcomes.Classify(released, false, open: true, onlyTarget: true, null, out _).DestinationMissing);
-        // A link that closed releases what it held: the connection's trouble.
-        Assert.Equal(OutboxPublishStatus.Outage, Amqp10Outcomes.Classify(released, false, open: false, onlyTarget: false, null, out _, manyDestinations: true).Status);
+        foreach (var only in new[] { true, false })
+        {
+            var result = Amqp10Outcomes.Classify(released, false, open: true, onlyTarget: only, null, out _);
+            Assert.Equal((OutboxPublishStatus.Failed, false), (result.Status, result.DestinationMissing));
+            Assert.Equal(OutboxPublishStatus.Published,
+                Amqp10Outcomes.Classify(released, false, open: true, onlyTarget: only, null, out _, noSubscribersAllowed: true).Status);
+        }
+        // A link that closed releases what it held: the connection's trouble, also for an exempt type.
+        Assert.Equal(OutboxPublishStatus.Outage, Amqp10Outcomes.Classify(released, false, open: false, onlyTarget: false, null, out _, noSubscribersAllowed: true).Status);
 
-        var gone = Amqp10Outcomes.Classify(Rejected("amqp:not-found"), false, open: true, onlyTarget: false, null, out _, manyDestinations: true);
+        var gone = Amqp10Outcomes.Classify(Rejected("amqp:not-found"), false, open: true, onlyTarget: false, null, out _, noSubscribersAllowed: true);
         Assert.Equal((OutboxPublishStatus.Unavailable, true), (gone.Status, gone.DestinationMissing));
         Assert.True(Amqp10Outcomes.TargetGone("gone", onlyTarget: false).DestinationMissing);
         Assert.Equal(OutboxPublishStatus.Outage, Amqp10Outcomes.TargetGone("gone", onlyTarget: true).Status);
