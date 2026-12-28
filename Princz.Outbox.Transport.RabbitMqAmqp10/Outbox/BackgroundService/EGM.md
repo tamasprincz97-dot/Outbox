@@ -95,8 +95,9 @@ Links and connection:
   replacement of a message alone skips the limit; a second one, when the new connection opens no link either, keeps it.
   A missing target, a broker that cannot be reached and a closed connection keep the limit.
   [RabbitMqAmqp10OutboxPublisher.cs:OpenAsync]
-- When the connection leaves the open state, each sender must be marked `ConnectionLost` before it is dropped. Otherwise its
-  sends would be read as link errors and not as an outage. [RabbitMqAmqp10OutboxPublisher.cs:ConnectionLost]
+- When the connection leaves the open state, or the publisher replaces it, each sender must be marked `ConnectionLost` before
+  it is dropped. Otherwise its sends would be read as link errors, or a release as a missing destination, and not as an
+  outage. [RabbitMqAmqp10OutboxPublisher.cs:ConnectionLost]
 - The close of a sender must not be awaited in the state-change handler, because the handler runs on the client's thread and
   the close would wait for that thread. [RabbitMqAmqp10OutboxPublisher.cs:OnConnectionStateChanged]
 
@@ -105,8 +106,11 @@ Sending, isolation and disposal:
   continues the send and the broker may still accept the message. [RabbitMqAmqp10OutboxPublisher.cs:PublishCoreAsync]
 - Content longer than `MaxMessageBytes` is `Rejected` without a send. For a MassTransit envelope the length of the envelope
   counts. [RabbitMqAmqp10OutboxPublisher.cs:TooLarge]
-- When 128 sends on a link have passed their deadline without an outcome, further publishes on that link are `Outage` and are
-  not handed to the client. [RabbitMqAmqp10OutboxPublisher.cs:MaxAbandonedSends]
+- When 128 sends on a link have passed their deadline without an outcome, further publishes on that link are not handed to
+  the client. They are `Outage` when the link's target is the only one, and `Unavailable` with the same text when
+  `RoutingKeyForType` or wire formats are set, so that one hanging queue does not stop the other destinations. The rule
+  follows the configured routes and not the links used so far: the rows of the hanging queue can fill every batch.
+  [RabbitMqAmqp10OutboxPublisher.cs:MaxAbandonedSends]
 - `PublishAloneAsync` is exclusive for the whole publisher and not only for one link.
   [RabbitMqAmqp10OutboxPublisher.cs:IsolateAsync]
 - A message that is held back by an isolation until its token fires is `NotSent`.
