@@ -20,6 +20,8 @@
     <PackageReference Include="Serilog.Extensions.Logging" />
     <PackageReference Include="Testcontainers.PostgreSql" />
     <PackageReference Include="MassTransit.RabbitMQ" />
+    <!-- ci/test-npgsql-11.sh: the library stays built against the lowest Npgsql it declares, the tests run with this one. -->
+    <PackageReference Include="Npgsql" VersionOverride="$(NpgsqlTestVersion)" Condition="'$(NpgsqlTestVersion)' != ''" />
     <PackageReference Include="WolverineFx.RabbitMQ" />
     <PackageReference Include="WolverineFx.RuntimeCompilation" />
     <PackageReference Include="MassTransit.Kafka" />
