@@ -19,6 +19,13 @@ Only `MessageTypeHelper` is public, and some of its members are internal. All ot
   [MessageTypeHelper.cs:GetIdFromType]
 - `MessageTypeHelper.TryGetTypeFromId(int id, out Type? type)` returns false when this process has no type for the id.
   [MessageTypeHelper.cs:TryGetTypeFromId]
+- `MessageTypeHelper.AllowNoSubscribers<T>()` and `AllowNoSubscribers(Type type)` let a RabbitMQ message of that type count
+  as published when its exchange exists but no queue takes it. Without it such a message is `Failed` (W7).
+  [MessageTypeHelper.cs:AllowNoSubscribers]
+- Internal: `AllowsNoSubscribers(int typeId)` is read by the RabbitMQ and MassTransit publishers on every send and allocates
+  nothing. `RefuseNoSubscribersToAQueue` throws when a RabbitMQ publisher would send such a type to a queue.
+  `ForgetNoSubscribers` is for tests. [MessageTypeHelper.cs:AllowsNoSubscribers]
+  [MessageTypeHelper.cs:RefuseNoSubscribersToAQueue]
 - Internal: `MessageTypeHelper.EnsureExactType` checks that an event is passed as its runtime type. The writers call it
   before they store a message. [MessageTypeHelper.cs:EnsureExactType]
 - Internal: `OutboxEventId.ForEnqueue` returns the id of an event after the checks for an empty id and for its time. One
@@ -38,6 +45,8 @@ Only `MessageTypeHelper` is public, and some of its members are internal. All ot
   a row stored as one type would be read back as another. [MessageTypeHelper.cs:Add]
 - Register all types at startup on one thread. `Add` checks and then adds, which is not atomic. A registration cannot be
   removed. [MessageTypeHelper.cs:Add]
+- No type is exempt from W7 unless its application calls `AllowNoSubscribers`; it cannot be undone outside tests. It
+  covers only "the exchange exists and nothing is bound". [MessageTypeHelper.cs:AllowNoSubscribers]
 - `GetIdFromType` throws `InvalidOperationException` for an unregistered type. The failure is not cached, so a later
   `Add` repairs it. [MessageTypeHelper.cs:ThrowNotRegistered]
 - 0 is a valid type id. The cache marks a cached value with a separate bit, so do not use 0 as a sign for "not set".
@@ -59,8 +68,9 @@ Only `MessageTypeHelper` is public, and some of its members are internal. All ot
   [OutboxThrowHelper.cs:OutboxThrowHelper]
 
 ## Side Effects
-- The type registry is static and mutable, and it is shared by every outbox in the process.
-  [MessageTypeHelper.cs:_typeToIdCache]
+- The type registry is static and mutable, and it is shared by every outbox in the process. So is the set of types with
+  `AllowNoSubscribers`: a second RabbitMQ publisher that sends to a queue refuses to start while any type has it.
+  [MessageTypeHelper.cs:_typeToIdCache] [MessageTypeHelper.cs:_noSubscribers]
 - The log methods write to the logger that the caller passes. Two messages are at Critical level; both say that inserts
   into partitioned tables fail, or will fail, because partitions are missing.
   [OutboxLogger.cs:LogPartitionsNotMaintained] [OutboxLogger.cs:LogPartitionHeadroomCritical]

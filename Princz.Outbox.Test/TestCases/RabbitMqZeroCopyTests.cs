@@ -115,7 +115,7 @@ public sealed class RabbitMqZeroCopyTests(RabbitMqPublisherFixture fixture) : IC
 
         var result = await publisher.PublishAsync(Messages(1, 4096, lease)[0]);
 
-        Assert.Equal(OutboxPublishStatus.Unavailable, result.Status);
+        Assert.Equal(OutboxPublishStatus.Failed, result.Status);
         Assert.Equal(1, lease.Retained);
         await WaitUntil(() => lease.Released == 1, "the client releases the hold of a returned message", seconds: 10);
     }

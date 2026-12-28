@@ -115,10 +115,14 @@ Outcomes:
 - On an open connection, a channel closed with 404 or 403 is `Outage`, because the publisher's own exchange is fixed and no
   message can be sent. Any other channel close is `Interrupted`. A 403 is `Outage` also when the refused exchange is one that
   a wire format chose; the rules below cover a 404 with wire formats. [RabbitMqOutboxPublisher.cs:AccessRefused]
-- A broker nack is `Failed`. An unroutable message is `Unavailable`, unless a wire format chose its destination. With
-  `RoutingKeyForType` or wire formats set it is `Unavailable` with `DestinationMissing`, so the dispatcher can defer
-  those rows instead of letting them block other types; with one routing key a missing binding returns every message,
-  so it stays plain `Unavailable`. [RabbitMqOutboxPublisher.cs:PublishReturnException]
+- A broker nack is `Failed`. A message that the broker returned because no queue took it is `Failed` too (W7): the
+  broker answered, so it is charged and a dead letter after its last retry, with one routing key, with
+  `RoutingKeyForType` and with wire formats alike. [RabbitMqOutboxPublisher.cs:PublishReturnException]
+- A type with `MessageTypeHelper.AllowNoSubscribers` is sent without the `mandatory` flag when its exchange is named, so
+  the broker never returns it and a message that no queue takes is `Published`. To the default exchange (a queue) the flag
+  stays, and `CreateAsync` and the registration's publisher refuse such a type with `InvalidOperationException`, because
+  RabbitMQ confirms a message to a queue that does not exist. A missing exchange is still a 404.
+  [RabbitMqConfirmedChannel.cs:PublishAsync] [RabbitMqOutboxPublisher.cs:WireCache]
 - A destination that a wire format chose and that does not exist, or that has nothing bound to it, is the message's own
   failure. It is `Failed`, with the format's retry delay if it has one, when the broker returned the message, or when a 404
   closed the channel while this message was the only one in flight or was sent alone. [RabbitMqWireFormat.cs:Missing]
@@ -232,7 +236,7 @@ Confirm tracking:
   the retry `Published` and lose the event. [RabbitMqConfirmedChannel.cs:OnReturnAsync]
 
 Message shape and memory:
-- Every message is persistent and mandatory. It carries the row id in `D` format as message id, `type`, `content-type`,
+- Every message is persistent, and mandatory unless its type has `AllowNoSubscribers` on a named exchange. It carries the row id in `D` format as message id, `type`, `content-type`,
   and the time from the row id in seconds. `type` is the type id as text, unless the wire format names a type.
   `content-encoding`, the correlation id and the `traceparent` header are set only when the row has them. A wire format
   can set its own content type and adds its headers. [RabbitMqConfirmedChannel.cs:Properties]

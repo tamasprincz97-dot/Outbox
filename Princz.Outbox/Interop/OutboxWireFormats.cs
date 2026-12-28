@@ -80,6 +80,9 @@ public sealed class OutboxWireFormats
         return OutboxWireResolution.Format;
     }
 
+    /// <summary>The RabbitMQ format of <paramref name="type"/>, or null without one. Freezes the registry.</summary>
+    internal OutboxAmqpWireFormat? AmqpFormat(Type type) => ByType.TryGetValue(type, out var resolved) ? resolved.Amqp : null;
+
     /// <summary>The Kafka or NATS format of a type id; see <see cref="ResolveAmqp"/>.</summary>
     internal OutboxWireResolution ResolveHeaders(int typeId, OutboxWireTransport transport, out OutboxHeaderWireFormat? format)
     {

@@ -87,4 +87,68 @@ public static class MessageTypeHelper
     {
         return _idToTypeCache.TryGetValue(id, out type);
     }
+
+    private static readonly ConcurrentDictionary<Type, byte> _noSubscribers = new();
+    // Read on every RabbitMQ send; ConcurrentDictionary.IsEmpty can take all its locks.
+    private static volatile bool _anyNoSubscribers;
+
+    /// <summary>
+    /// Lets messages of <typeparamref name="T"/> count as published when RabbitMQ takes them but no queue is bound for them,
+    /// for an event that nobody reads yet. Without it such a message is <see cref="OutboxPublishStatus.Failed"/>, and a dead
+    /// letter after its last retry. Call it at startup in every process that dispatches.
+    /// </summary>
+    /// <remarks>
+    /// It covers only "the exchange exists and nothing is bound": the direct RabbitMQ publishers on a named exchange (AMQP
+    /// 0.9.1 sends such a type without the <c>mandatory</c> flag, and on AMQP 1.0 a released message on an open link counts
+    /// as published) and the MassTransit bus publisher on RabbitMQ (no <c>Mandatory</c>). A missing exchange stays a failure.
+    /// A direct publisher whose destination for the type is a queue refuses it when it is created, because RabbitMQ confirms
+    /// a message to a queue that does not exist when the flag is off. It changes nothing on Kafka, NATS, Wolverine and the
+    /// other MassTransit transports. The registry is static, as the type ids are.
+    /// </remarks>
+    public static void AllowNoSubscribers<T>() => AllowNoSubscribers(typeof(T));
+
+    /// <inheritdoc cref="AllowNoSubscribers{T}"/>
+    public static void AllowNoSubscribers(Type type)
+    {
+        ArgumentNullException.ThrowIfNull(type);
+        _noSubscribers.TryAdd(type, 0);
+        _anyNoSubscribers = true;
+    }
+
+    /// <summary>Whether the type of <paramref name="typeId"/> has <see cref="AllowNoSubscribers{T}"/>. Allocates nothing.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool AllowsNoSubscribers(int typeId) =>
+        _anyNoSubscribers && _idToTypeCache.TryGetValue(typeId, out var type) && _noSubscribers.ContainsKey(type);
+
+    /// <summary>The types with <see cref="AllowNoSubscribers{T}"/>.</summary>
+    internal static ICollection<Type> TypesWithoutSubscribers => _noSubscribers.Keys;
+
+    /// <summary>For tests: removes every <see cref="AllowNoSubscribers{T}"/>.</summary>
+    internal static void ForgetNoSubscribers()
+    {
+        _anyNoSubscribers = false;
+        _noSubscribers.Clear();
+    }
+
+    /// <summary>
+    /// Throws <see cref="InvalidOperationException"/> for a type with <see cref="AllowNoSubscribers{T}"/> that a RabbitMQ
+    /// publisher sends to a queue: its wire format names a queue, or it has no RabbitMQ destination of its own and the
+    /// publisher's <paramref name="exchange"/> is empty. Freezes <paramref name="formats"/>.
+    /// </summary>
+    /// <remarks>ponytail: the registry is process-wide, so a host with a second RabbitMQ publisher that sends to a queue is
+    /// refused even when that publisher never sends the type; pass the publisher's own types if such hosts appear.</remarks>
+    internal static void RefuseNoSubscribersToAQueue(string exchange, OutboxWireFormats? formats)
+    {
+        if (!_anyNoSubscribers) return;
+        foreach (var type in _noSubscribers.Keys)
+        {
+            var format = formats?.AmqpFormat(type);
+            var queue = format?.Exchange is { } own ? (own.Length == 0 ? format.RoutingKey : null)
+                : exchange.Length == 0 ? "named by the routing key" : null;
+            if (queue is not null)
+                ThrowHelper.ThrowInvalidOperationException($"{type.FullName} has MessageTypeHelper.AllowNoSubscribers(), but this " +
+                    $"RabbitMQ publisher sends it to a queue ({queue}). RabbitMQ confirms a message to a queue that does not exist, " +
+                    "so a mistyped name would count as published. Send the type to a named exchange, or remove AllowNoSubscribers.");
+        }
+    }
 }
