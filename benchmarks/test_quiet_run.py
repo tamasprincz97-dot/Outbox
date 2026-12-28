@@ -232,6 +232,7 @@ class Summary(unittest.TestCase):
             self.assertTrue(text.split('\n', 2)[2].startswith('This session did not finish'))
             self.assertIn('the services did not start', text)
             self.assertIn('steady-1', text.split('## Failed or disturbed')[1])
+            self.assertIn('session: it ended with exit 4', text.split('## Failed or disturbed')[1])
             self.assertNotIn('- none', text.split('## Failed or disturbed')[1])
 
     def test_broker_lane_without_control_and_npgsql_versions_are_named(self):

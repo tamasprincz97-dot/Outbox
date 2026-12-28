@@ -471,6 +471,8 @@ def summary(folder):
         disturbed_list += failed_rows
 
     out += ['## Failed or disturbed', '']
+    if unfinished:
+        disturbed_list.insert(0, f"session: {what}" + (f", after: {meta['lastMessage']}" if meta.get('lastMessage') else ''))
     disturbed_list += [f'{name}: planned, did not take place' for name in missing]
     out += [f'- {item}' for item in disturbed_list] or ['- none']
     out += ['', '## What these figures may decide', '',
