@@ -26,17 +26,27 @@ internal sealed class NpgsqlCheckedCommit : IPooledResettable
     private readonly NpgsqlBatch _batch = new() { BatchCommands = { new(CheckSql), new("COMMIT") } };
 
     /// <summary>Commits the transaction in one round trip.</summary>
+    /// <param name="transaction">The transaction to commit.</param>
+    /// <param name="ct">Cancels the round trip.</param>
+    /// <param name="timeout">The time limit in seconds; null for the command timeout of the connection.</param>
+    /// <param name="reportUnknown">Throw <see cref="OutboxCommitUnknownException"/> when the round trip that carries the COMMIT
+    /// leaves the outcome unknown (<see cref="NpgsqlOutboxCommit.IsUnknown"/>). The preparation before it is not classified,
+    /// because no COMMIT was sent then.</param>
     /// <exception cref="InvalidOperationException">PostgreSQL has aborted the transaction, or the application has ended it.</exception>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    internal static async ValueTask CommitAsync(NpgsqlTransaction transaction, CancellationToken ct)
+    internal static async ValueTask CommitAsync(NpgsqlTransaction transaction, CancellationToken ct, int? timeout = null,
+        bool reportUnknown = false)
     {
         // Throws when the application ended the transaction itself: outside one, both statements would succeed.
         _ = transaction.IsolationLevel;
+        // ! An active transaction has its connection.
+        var connection = transaction.Connection!;
         var commit = Commits.Get();
         try
         {
-            // ! An active transaction has its connection.
-            var batch = commit._batch.Bind(transaction.Connection!, transaction);
+            var batch = commit._batch.Bind(connection, transaction);
+            // Set on every use: the batch is pooled, and a limit of an earlier use must not stay.
+            batch.Timeout = timeout ?? connection.CommandTimeout;
             // A prepared batch command keeps the statement name of the connection it was prepared on, until its text is set again
             // (NpgsqlPreparation). Without a round trip when this connection has the statements.
             var commands = batch.BatchCommands;
@@ -46,8 +56,15 @@ internal sealed class NpgsqlCheckedCommit : IPooledResettable
             await batch.PrepareAsync(ct);
             // ExecuteNonQuery wraps this reader in one more Task. Read to the last result: the COMMIT's comes after the check's,
             // and disposing the reader earlier would swallow its timeout or cancellation.
-            await using var reader = await batch.ExecuteReaderAsync(ct);
-            while (await reader.NextResultAsync(ct)) { }
+            try
+            {
+                await using var reader = await batch.ExecuteReaderAsync(ct);
+                while (await reader.NextResultAsync(ct)) { }
+            }
+            catch (Exception ex) when (reportUnknown && NpgsqlOutboxCommit.IsUnknown(ex, transaction))
+            {
+                throw new OutboxCommitUnknownException([], ex);
+            }
         }
         catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.InFailedSqlTransaction)
         {

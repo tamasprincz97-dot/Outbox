@@ -142,7 +142,8 @@ public abstract class NpgsqlRetryTests(LayoutDatabases databases, OutboxStorageL
                 await unit.CommitAsync(ct);
                 return;
             }
-            catch (NpgsqlException e) when (e.IsTransient && attempt < 3)
+            // A lost answer to the library's own COMMIT arrives as OutboxCommitUnknownException (A6).
+            catch (Exception e) when (e is OutboxCommitUnknownException or NpgsqlException { IsTransient: true } && attempt < 3)
             {
                 // A restart or a failover takes a while; the next attempt is the check.
                 await Task.Delay(TimeSpan.FromSeconds(attempt), ct);
@@ -173,7 +174,7 @@ public abstract class NpgsqlRetryTests(LayoutDatabases databases, OutboxStorageL
                 await unit.CommitAsync(ct);
                 return;
             }
-            catch (NpgsqlException e) when (e.IsTransient)
+            catch (Exception e) when (e is OutboxCommitUnknownException or NpgsqlException { IsTransient: true })
             {
                 // Asked after the last attempt too: its COMMIT may have reached the server.
                 if (await CommittedAsync(dataSource, transactionId, ct))
@@ -234,7 +235,8 @@ public abstract class NpgsqlRetryTests(LayoutDatabases databases, OutboxStorageL
                 await unit.CommitAsync(ct);
                 return;
             }
-            catch (NpgsqlException e) when (e.IsTransient && attempt < 3)
+            // A lost answer to the library's own COMMIT arrives as OutboxCommitUnknownException (A6).
+            catch (Exception e) when (e is OutboxCommitUnknownException or NpgsqlException { IsTransient: true } && attempt < 3)
             {
             }
         }

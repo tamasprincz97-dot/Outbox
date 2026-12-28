@@ -72,12 +72,18 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
             {
                 var command = _buffer.Bind(_connection, _transaction, _writer.WrittenMemory, CommitWithInsert);
                 await command.EnsurePreparedAsync(ct);
-                // The insert and any combined COMMIT return no rows, so Npgsql reads both before returning the reader.
-                await using (await command.ExecuteReaderAsync(ct)) { }
+                try
+                {
+                    // The insert and any combined COMMIT return no rows, so Npgsql reads both before returning the reader.
+                    await using (await command.ExecuteReaderAsync(ct)) { }
+                }
+                catch (Exception ex) when (CommitWithInsert && NpgsqlOutboxCommit.IsUnknown(ex, _transaction))
+                {
+                    throw new OutboxCommitUnknownException([], ex);
+                }
             }
             // An insert fails by itself in a transaction that PostgreSQL has aborted; without one the commit needs the check.
-            if (_buffer.Count == 0) await NpgsqlCheckedCommit.CommitAsync(_transaction, ct);
-            else if (!CommitWithInsert) await _transaction.CommitAsync(ct);
+            if (_buffer.Count == 0 || !CommitWithInsert) await NpgsqlOutboxCommit.CommitAsync(_transaction, ct);
             _lifetime.Committed(_notifier, _buffer.Count, started);
         }
         catch { _lifetime.CommitFailed(); throw; }
@@ -128,7 +134,7 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
             }
             if (rows != expectedRows)
                 throw new DBConcurrencyException($"The business command affected {rows} row(s), not the {expectedRows} expected. Nothing was committed.");
-            await _transaction.CommitAsync(ct);
+            await NpgsqlOutboxCommit.CommitAsync(_transaction, ct);
             _lifetime.Committed(_notifier, _buffer.Count, started);
         }
         catch { _lifetime.CommitFailed(); throw; }
