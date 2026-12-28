@@ -366,6 +366,8 @@ Four parts, each a change of its own with failing tests first, on both table lay
 | 4 | The inbox on the shared context, the job sample, the layered sample, the rest of the guide and the release notes | parts 1 to 3 |
 
 Each part can be merged alone. **No release between part 1 and part 2,** because part 2 adds members to `IOutbox`.
+The owner approved all four parts on 2026-12-28, and the next version is released after all eight steps (W22, W24 in the
+[adoption design](2026-12-26-adoption-questions-q5-q30.md#decided-by-the-owner-on-2026-12-28)).
 
 **What the new calls cannot use as it is,** because it demands `IOutboxEvent` or the declared type: `AddType<T>`,
 `ValidateMessage` in the interceptor, `OutboxEventId.Of` and `ForEnqueue`, `MessageTypeHelper.EnsureExactType<T>`, and
