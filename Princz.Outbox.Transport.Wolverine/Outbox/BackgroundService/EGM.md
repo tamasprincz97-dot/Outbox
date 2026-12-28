@@ -60,6 +60,11 @@ Publishing:
   so RabbitMQ can confirm and drop an unroutable message and the dispatcher will complete the row. Provision the
   topology first. If returns must be reported, use the direct RabbitMQ publisher with a Wolverine wire format.
   [Princz.Outbox.Test/TestCases/WolverineOutboxPublisherTests.cs:OutsideServerlessWithOutbox_AMissingQueueCanBeConfirmedAndDropped]
+- A send that fails with reply code 404 (the exchange is missing) anywhere in its exception chain is `Unavailable` with
+  `DestinationMissing`. The code is looked for before the connection state, because Wolverine reports the endpoint as
+  disconnected after a 404. When RabbitMQ closes Wolverine's whole connection over it, the sends fail without the code
+  for a few seconds and stay `Unavailable`. `MessageTypeHelper.AllowNoSubscribers` changes nothing here.
+  [WolverineOutboxPublisher.cs:IsNotFound]
 - Every message on an outbox endpoint is persistent, also one that the application sends there itself. Wolverine sets that only
   for durable endpoints. [OutboxEnvelopeMapper.cs:Persistent]
 - A send that returns normally but has `SendAttempts` above 0 was taken by a sending failure rule. It is `Failed`, or
