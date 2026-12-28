@@ -16,6 +16,7 @@ public class InboxMetricsTests(ITestOutputHelper output)
     private const string Processed = "inbox.messages_processed";
     private const string Age = "inbox.message_age_at_handler";
     private const string Duration = "inbox.handler_duration";
+    private const string Unknown = "inbox.message_age_unknown";
 
     private static readonly Func<int, IInboxProcessingSession, CancellationToken, ValueTask> Succeed = static (_, _, _) => ValueTask.CompletedTask;
     private static readonly Func<int, IInboxBatchProcessingSession, CancellationToken, ValueTask> SucceedGroup = static (_, _, _) => ValueTask.CompletedTask;
@@ -183,6 +184,95 @@ public class InboxMetricsTests(ITestOutputHelper output)
         await metrics.RecordAsync(() => InboxProcessor.ProcessBatchAsync(repository, [MadeSecondsAgo(5), MadeSecondsAgo(5)], 1, SucceedGroup, 0));
 
         Assert.Equal(new double[] { 1, 2 }, metrics.Values(Processed));
+    }
+
+    // An id from another system says nothing about the time: with a sent time the age comes from it alone.
+    [Fact]
+    public async Task WithSentTime_TheAgeComesFromTheSentTime_NeverFromTheId()
+    {
+        var repository = new FakeRepository();
+        using var metrics = new InboxMeasurements(Processed, Age, Unknown);
+        var anHourAgo = MadeSecondsAgo(3_600);
+
+        await metrics.RecordAsync(() => InboxProcessor.ProcessAsync(repository, anHourAgo, DateTimeOffset.UtcNow.AddSeconds(-5), 1,
+            Succeed, 0, NullLogger.Instance));
+        await metrics.RecordAsync(() => InboxProcessor.ProcessBatchAsync(repository, [MadeSecondsAgo(3_600)],
+            [DateTimeOffset.UtcNow.AddSeconds(-5)], 1, SucceedGroup, 0));
+
+        Assert.Equal(new double[] { 1, 1 }, metrics.Values(Processed));
+        Assert.All(metrics.Values(Age), age => Assert.InRange(age, 5, 60));
+        Assert.Equal(2, metrics.Values(Age).Length);
+        Assert.Empty(metrics.Values(Unknown));
+    }
+
+    // No sent time, or one more than a minute ahead: the message is counted as one without a known age, even when its id
+    // carries a plausible time. A duplicate counts nothing.
+    [Fact]
+    public async Task WithoutAKnownSentTime_TheMessageIsCounted_AndRecordsNoAge()
+    {
+        var repository = new FakeRepository();
+        using var metrics = new InboxMeasurements(Processed, Age, Unknown);
+        var id = MadeSecondsAgo(5);
+
+        await metrics.RecordAsync(() => InboxProcessor.ProcessAsync(repository, id, null, 1, Succeed, 0, NullLogger.Instance));
+        await metrics.RecordAsync(() => InboxProcessor.ProcessAsync(repository, MadeSecondsAgo(5), DateTimeOffset.UtcNow.AddMinutes(5), 1,
+            Succeed, 0, NullLogger.Instance));
+        repository.Committed!.Add(id);
+        await metrics.RecordAsync(() => InboxProcessor.ProcessAsync(repository, id, null, 1, Succeed, 0, NullLogger.Instance));
+
+        Assert.Equal(new double[] { 1, 1 }, metrics.Values(Processed));
+        Assert.Empty(metrics.Values(Age));
+        Assert.Equal(new double[] { 1, 1 }, metrics.Values(Unknown));
+    }
+
+    // Each new message once, with the sent time at its own position: the repeat and the committed duplicate add nothing.
+    [Fact]
+    public async Task ProcessBatchAsync_WithSentTimes_AgesOrCountsEachNewMessageOnce()
+    {
+        var repository = new FakeRepository();
+        var duplicate = Guid.NewGuid();
+        repository.Committed!.Add(duplicate);
+        var repeated = Guid.NewGuid();
+        var withoutTime = Guid.NewGuid();
+        var now = DateTimeOffset.UtcNow;
+        using var metrics = new InboxMeasurements(Processed, Age, Unknown);
+
+        await metrics.RecordAsync(() => InboxProcessor.ProcessBatchAsync(repository, [repeated, duplicate, withoutTime, repeated],
+            [now.AddSeconds(-10), now.AddSeconds(-30), null, now.AddSeconds(-20)], 1, SucceedGroup, 0));
+
+        Assert.Equal(new double[] { 2 }, metrics.Values(Processed));
+        Assert.InRange(Assert.Single(metrics.Values(Age)), 10, 19);
+        Assert.Equal(new double[] { 1 }, metrics.Values(Unknown));
+    }
+
+    [Fact]
+    public async Task ProcessBatchAsync_SentTimes_MustMatchTheIds()
+    {
+        var repository = new FakeRepository();
+
+        Assert.Throws<ArgumentNullException>("sentTimes", () =>
+            InboxProcessor.ProcessBatchAsync(repository, [Guid.NewGuid()], null!, 1, SucceedGroup, 0));
+        Assert.Throws<ArgumentException>("sentTimes", () =>
+            InboxProcessor.ProcessBatchAsync(repository, [Guid.NewGuid()], [], 1, SucceedGroup, 0));
+        Assert.Throws<ArgumentException>("messageId", () =>
+            InboxProcessor.ProcessAsync(repository, Guid.Empty, DateTimeOffset.UtcNow, 1, Succeed, 0, NullLogger.Instance));
+        await Task.CompletedTask;
+    }
+
+    // The present calls read the time from the id; an id without one is now counted too.
+    [Fact]
+    public async Task PresentCalls_CountIdsWithoutATime()
+    {
+        var repository = new FakeRepository();
+        using var metrics = new InboxMeasurements(Age, Unknown);
+
+        await metrics.RecordAsync(() => InboxProcessor.ProcessAsync(repository, Guid.Parse("00000000-0001-4000-8000-000000000001"), 1,
+            Succeed, 0, NullLogger.Instance));
+        await metrics.RecordAsync(() => InboxProcessor.ProcessBatchAsync(repository,
+            [Guid.Parse("ffffffff-ffff-4fff-bfff-ffffffffffff"), MadeSecondsAgo(5)], 1, SucceedGroup, 0));
+
+        Assert.Single(metrics.Values(Age));
+        Assert.Equal(new double[] { 1, 1 }, metrics.Values(Unknown));
     }
 
     // OpenTelemetry's default limits start at 5, so in seconds a 100 ms target needs its own limits below it.

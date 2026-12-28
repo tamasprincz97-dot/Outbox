@@ -29,18 +29,28 @@ adapters; the transaction rules belong to the core package. All types are in the
 - `InboxFilter<T>(IRegistrationContext context, int consumerId)` is a public sealed class that implements
   `IFilter<ConsumeContext<T>>`. It runs the rest of the pipe, which contains the consumer, as the handler.
   [InboxFilter.cs:InboxFilter]
-- On all three types `T` must be a class that implements `IOutboxEvent`. [InboxFilter.cs:IOutboxEvent]
+- On all three types `T` must be a class. Subclasses and registrations written for the former `IOutboxEvent` constraint
+  compile unchanged, and removing a constraint keeps assemblies built against the earlier version
+  working. [InboxFilter.cs:InboxFilter]
+- Internal: `InboxMessage<T>.IsOutboxEvent`, a constant per message type, chooses the key; `InboxMessage.Key` and
+  `InboxMessage.SentTime` read an ordinary message's key and sent time. [InboxMessage.cs:Key]
 
 ## Invariants
 All three types:
 
-- The deduplication key is the pair of `IOutboxEvent.OutboxMessageId` and the consumer id.
-  [InboxConsumer.cs:OutboxMessageId]
+- The deduplication key is the pair of the message's id and the consumer id. For a message with `IOutboxEvent` the id is
+  its `OutboxMessageId`, as before, so existing markers stay valid. For any other message it is MassTransit's original
+  message id: the header `MT-OriginalMessageId`, else the message id. A scheduled redelivery gets a new message id and
+  carries the first one in that header; a delayed redelivery and a message moved back from the error queue keep their
+  id. Each of them is a duplicate once the first delivery committed. [InboxMessage.cs:Key]
+- The age of an ordinary message comes from MassTransit's sent time, never from its id. A redelivery's sent time is the
+  time it was sent again. [InboxMessage.cs:SentTime]
 - The handler runs while the marker is uncommitted. Database writes made through the session commit together with the
   marker. The processor owns the commit, so a handler must not commit, roll back or dispose the session.
   [Princz.Outbox/Inbox/InboxProcessor.cs:CommitAsync]
-- A message whose `OutboxMessageId` is `Guid.Empty` fails the delivery with `ArgumentException` before any database
-  work. In a batch, one such message fails the whole batch.
+- A message whose `OutboxMessageId` is `Guid.Empty`, or an ordinary message with neither a message id nor the header,
+  fails the delivery with `ArgumentException` before any database work; it is never skipped. In a batch, one such
+  message fails the whole batch, and MassTransit moves all its messages to the error queue unless a retry takes them.
   [Princz.Outbox/Inbox/InboxProcessor.cs:ThrowArgumentException]
 - A duplicate completes normally without running the handler, so MassTransit acknowledges it. [InboxConsumer.cs:Consume]
 - Two consumers of the same message need different consumer ids. With equal ids, one skips what the other has processed.

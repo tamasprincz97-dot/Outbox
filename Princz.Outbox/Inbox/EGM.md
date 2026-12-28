@@ -20,6 +20,11 @@ package wraps the processor in consumer base classes and a consume filter.
 - `InboxProcessor.ProcessBatchAsync<TState>(repository, messageIds, consumerId, handler, state, ct)` processes a group
   of deliveries with one claim, one handler run and one commit. It takes no logger.
   [InboxProcessor.cs:ProcessBatchAsync]
+- `ProcessAsync<TState>(repository, messageId, sentTime, consumerId, handler, state, logger, ct)` and
+  `ProcessBatchAsync<TState>(repository, messageIds, sentTimes, consumerId, handler, state, ct)` do the same for ids that
+  this library did not make, such as MassTransit's message id. Only the age differs: it comes from the sent time, never
+  from the id. `sentTimes` must be as long as `messageIds`, or `ArgumentException`. [InboxProcessor.cs:Start]
+  [InboxProcessor.cs:StartBatch]
 - `InboxConsumerId.Of(Type consumerType)` returns the default consumer id of a type. [InboxConsumerId.cs:Of]
 - Internal: `InboxConsumerId.Hash(Type)` computes the id cached by `Of(Type)`. Tests and benchmarks use
   `StableName(Type)` to build the equivalent name and `Of(string)` to hash a name directly.
@@ -78,7 +83,11 @@ package wraps the processor in consumer base classes and a consume filter.
   duration: 1 for a delivery, the count of new ids for a group. [InboxProcessor.cs:InboxMessagesProcessed]
 - While something listens to `inbox.message_age_at_handler`, each new message records, just before the handler, the
   system clock minus the time in its id, in seconds and at least 0. A repeated id of a group records once. Ids before
-  `OutboxMessageIds.MinTimestamp` or more than a minute ahead record nothing. Without a listener the clock is not read.
+  `OutboxMessageIds.MinTimestamp` or more than a minute ahead record nothing and count once in
+  `inbox.message_age_unknown`. The sent-time overloads record the clock minus the sent time with the same limits, and
+  count a missing sent time there too; they never read the time from the id. Without a listener on either instrument the
+  clock is not read. A mixed group of the sent-time overload allocates one `HashSet<Guid>` to find the first position of
+  each new id. [InboxProcessor.cs:RecordAge] [InboxProcessor.cs:RecordSentAgesAtHandler]
   An all-new group walks the input array. A mixed group walks the distinct claimed ids, using the built-in repositories'
   `HashSet<Guid>` enumerator without boxing. Other repositories may allocate an enumerator once per mixed attempt.
   [InboxProcessor.cs:RecordAgeAtHandler] [InboxProcessor.cs:RecordAgesAtHandler]

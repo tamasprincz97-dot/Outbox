@@ -47,7 +47,10 @@ cached gauge values are internal, and so is `TraceParentUtf8`.
   `inbox.handler_duration` it gives the mean group size. `inbox.message_age_at_handler` measures, in seconds, the time
   from the id to just before the handler, one sample per new message; ids before `MinTimestamp` or more than a minute
   ahead record nothing, which skips almost all random ids (about 0.08% of UUIDv4 ids still record a meaningless age).
+  The inbox overloads that take a sent time measure from it and never from the id.
   [OutboxInstrumentation.cs:InboxMessagesProcessed] [OutboxInstrumentation.cs:InboxMessageAgeAtHandler]
+- `inbox.message_age_unknown` counts the new messages that record no age: no sent time, a time more than a minute
+  ahead, or an id without a time. [OutboxInstrumentation.cs:InboxMessageAgeUnknown]
 - The histograms `outbox.read_duration`, `outbox.publish_duration`, `outbox.save_duration`, `outbox.rollback_duration`
   and `outbox.transaction_duration` measure the phases of a batch in milliseconds. The last one runs from the dispatch
   of a batch to its disposal, so it includes the wait for a connection. An empty read records no `transaction_duration`.
