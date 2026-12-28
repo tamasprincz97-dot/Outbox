@@ -193,6 +193,11 @@ public static void AddOutboxPartitioning(this IServiceCollection services, TimeS
     services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<OutboxOptions>, OutboxPartitioningValidator>());
     if (runCleanupService) services.AddOutboxCleanupService();
 }
+// Added before 0.3.0: the whole record, so DetachTimeout and MaxPartitions can be set. Null means Default; the overload above
+// calls this one. runCleanupService has no default, so AddOutboxPartitioning(null) still binds to the overload above.
+// Throws ArgumentOutOfRangeException for a DetachTimeout of zero or less, or above 4,294,967 s.
+public static IServiceCollection AddOutboxPartitioning(this IServiceCollection services, OutboxPartitioning? partitioning,
+    bool runCleanupService);
 private sealed record PartitioningMarker(OutboxPartitioning Value);
 private static OutboxPartitioning? Partitioning(IServiceProvider sp);   // marker value, DetachTimeout derived from OutboxOptions
 ```
@@ -207,6 +212,8 @@ private static OutboxPartitioning? Partitioning(IServiceProvider sp);   // marke
 3. `MaxIdAge > 0` and `MaxIdAge + MaxIdClockSkew <= ProcessedRetentionDuration`. So no accepted id can land in a partition old enough to be retired, even from a producer whose clock is behind by the full skew.
 4. `ceil(ProcessedRetentionDuration / Interval) + Ahead + 1 <= MaxPartitions`.
 5. `DetachTimeout > PublishBatchTimeout + BatchReadTimeout`.
+6. `DetachTimeout`, also the raised value, is positive and at most 4,294,967 s (about 49.7 days): Npgsql arms `CancelAfter`
+   with the command timeout, which takes at most `uint.MaxValue - 1` ms. Added before 0.3.0.
 
 **`OutboxPurged`** gains trailing members with defaults (source compatible):
 ```csharp
