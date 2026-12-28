@@ -40,6 +40,8 @@ Public types are `OutboxWireFormats`, `MassTransitWireFormat`, `WolverineWireFor
 - Internal: `OutboxWireCache<TWire>.TryGet(in OutboxStoredMessage, out TWire?, out OutboxPublishResult)` gives a
   publisher its format for a row. True with a null format means the publisher's own format. False means that the row
   must not be sent, and the result says why. [OutboxWireCache.cs:TryGet]
+- Internal: `OutboxWireFormats.AmqpFormat(Type)` gives a type's RabbitMQ format or null, for the start-up refusal of
+  `MessageTypeHelper.AllowNoSubscribers` on a queue. [OutboxWireFormats.cs:AmqpFormat]
 - Internal: `OutboxAmqpWireFormat` is a resolved format for AMQP 0.9.1 and 1.0, and `OutboxHeaderWireFormat` one for
   Kafka and NATS. [OutboxWireFormat.cs:OutboxAmqpWireFormat] [OutboxWireFormat.cs:OutboxHeaderWireFormat]
 - Internal: `MassTransitEnvelope` writes the MassTransit JSON envelope around the stored bytes with `GetLength` and
