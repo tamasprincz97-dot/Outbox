@@ -163,13 +163,27 @@ public sealed partial class OutboxSaveChangesInterceptor(IOutboxSerializer seria
             + "services.AddOutboxWriter(), or options.AddInterceptors(interceptor).");
     }
 
-    /// <summary>The first outbox interceptor of the context, or null.</summary>
+    /// <summary>The first outbox interceptor of the context, or null. Allocates nothing: it runs at the first add on each context.</summary>
     private static OutboxSaveChangesInterceptor? FindInterceptor(DbContext dbContext) =>
-        dbContext.GetService<IDbContextOptions>().FindExtension<CoreOptionsExtension>()?.Interceptors
-            ?.OfType<OutboxSaveChangesInterceptor>().FirstOrDefault()
+        (dbContext.GetService<IDbContextOptions>().FindExtension<CoreOptionsExtension>()?.Interceptors
+            ?.FirstOrDefault(static interceptor => interceptor is OutboxSaveChangesInterceptor)
         // The second list: interceptors registered in EF's internal service provider (UseInternalServiceProvider, an options
         // extension).
-        ?? dbContext.GetService<IEnumerable<IInterceptor>>().OfType<OutboxSaveChangesInterceptor>().FirstOrDefault();
+        ?? dbContext.GetService<IEnumerable<IInterceptor>>().FirstOrDefault(static interceptor => interceptor is OutboxSaveChangesInterceptor))
+        as OutboxSaveChangesInterceptor;
+
+    /// <summary>Whether an event added with AddPendingMessage to this lease of the context, and not yet saved, has the id.</summary>
+    private static bool HoldsPendingMessage(DbContext dbContext, Guid id)
+    {
+        if (!Contexts.TryGetValue(dbContext, out var state)) return false;
+        lock (state)
+        {
+            state.ResetForLease(dbContext.ContextId);
+            foreach (var entry in state.Pending)
+                if (entry.Id == id) return true;
+            return false;
+        }
+    }
 
     /// <summary>Returns the message's id, read once here so a retried save writes the same row id.</summary>
     private static Guid ValidateMessage(Type messageType, object message)

@@ -302,7 +302,10 @@ changes now. [OutboxSaveChangesInterceptor.cs:AddPendingMessages] [OutboxSaveCha
 The rule is Q5 of `docs/design/2026-12-26-adoption-questions-q5-q30.md`. [OutboxSaveChangesInterceptor.Stage.cs]
 - `Stage` reads the content, the trace and the correlation id at the call. The runtime type of the message decides the type id
   and the serializer, and must be registered; `Serialize<T>` is used only when `T` is that type. It refuses an event id that
-  the context already holds before it adds the row, so the context stays usable. [OutboxSaveChangesInterceptor.Stage.cs:Stage]
+  the context already holds, as a tracked row or as an unsaved `AddPendingMessage` entry, before it adds the row, so the
+  context stays usable. [OutboxSaveChangesInterceptor.Stage.cs:Stage]
+- `FindInterceptor` allocates nothing: it runs at the first add or stage on each context, so once a message with a new
+  context per request. [OutboxSaveChangesInterceptor.cs:FindInterceptor]
 - `For(db)` and `Stage` take the context's `StagedRows` lock; the first look for the interceptor is made under it, because EF
   sets up a new context without a lock. Parallel `Stage` calls on one context are safe with each other, not beside other
   work on the context. [OutboxSaveChangesInterceptor.Stage.cs:StagedRowsOf]

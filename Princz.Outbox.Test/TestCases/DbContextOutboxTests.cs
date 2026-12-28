@@ -79,6 +79,22 @@ public sealed class DbContextOutboxTests(LayoutDatabases databases) : IClassFixt
         Assert.Single(db.ChangeTracker.Entries<OutboxMessageEntity>());
     }
 
+    // Code moved from AddPendingMessage to Stage may do both for one event: Stage refuses it, and the save stores it once.
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public async Task Stage_OfAnEventTheContextHoldsThroughAddPendingMessage_IsRefused_AndTheContextStaysUsable(OutboxStorageLayout layout)
+    {
+        await using var db = Db(layout);
+        var own = new ProductAddedEvent { Id = 1, Name = "a", CreationDate = DateTime.UtcNow, OutboxMessageId = OutboxMessageIds.New() };
+        OutboxSaveChangesInterceptor.AddPendingMessage(db, own);
+        var refused = Assert.Throws<InvalidOperationException>(() => Outbox.For(db).Stage(own));
+        Assert.Contains("already holds an event with the id", refused.Message, StringComparison.Ordinal);
+        Assert.Empty(db.ChangeTracker.Entries<OutboxMessageEntity>());
+        db.Products.Add(new Product { Name = "pending" });
+        await db.SaveChangesAsync();
+        Assert.Single(await StoredContentAsync(layout, own.OutboxMessageId));
+    }
+
     [Fact]
     public void Stage_AfterThePooledContextWentBack_Throws()
     {
@@ -164,14 +180,15 @@ public sealed class DbContextOutboxTests(LayoutDatabases databases) : IClassFixt
         }
     }
 
-    // EF Core undoes a failed save only with a savepoint, and there is none in a TransactionScope or an enlisted transaction.
-    // A conflict, and an error between two batches: the error leaves the transaction, and after the rollback nothing is stored.
+    // EF Core undoes a failed save only with a savepoint, and there is none in a TransactionScope, an enlisted transaction, or
+    // an EF Core transaction with AutoSavepointsEnabled = false. A conflict, and an error between two batches: the error leaves
+    // the transaction, and after the rollback nothing is stored.
     [Theory]
     [MemberData(nameof(Layouts))]
-    public async Task FailedSave_InAScopeOrAnEnlistedTransaction_StoresNothingAfterTheRollback(OutboxStorageLayout layout)
+    public async Task FailedSave_WithoutASavepoint_StoresNothingAfterTheRollback(OutboxStorageLayout layout)
     {
         var notifier = new CountingNotifier();
-        foreach (var enlisted in new[] { false, true })
+        foreach (var mode in new[] { "scope", "enlisted", "no savepoints" })
         foreach (var betweenBatches in new[] { false, true })
         {
             Guid id = default;
@@ -180,9 +197,12 @@ public sealed class DbContextOutboxTests(LayoutDatabases databases) : IClassFixt
             await using var db = Db(layout, notifier, o => o.UseNpgsql(Cs(layout), n => n.MaxBatchSize(1)));
             var error = await Record.ExceptionAsync(async () =>
             {
-                using var scope = enlisted ? null : new TransactionScope(TransactionScopeAsyncFlowOption.Enabled);
-                using var transaction = enlisted ? new CommittableTransaction() : null;
+                using var scope = mode == "scope" ? new TransactionScope(TransactionScopeAsyncFlowOption.Enabled) : null;
+                using var transaction = mode == "enlisted" ? new CommittableTransaction() : null;
                 if (transaction is not null) { db.Database.OpenConnection(); db.Database.EnlistTransaction(transaction); }
+                db.Database.AutoSavepointsEnabled = mode != "no savepoints";
+                // Disposed without a commit after the error: a rollback.
+                await using var efTransaction = mode == "no savepoints" ? await db.Database.BeginTransactionAsync() : null;
                 id = Outbox.For(db).Stage(new WakeEvent(1));
                 if (betweenBatches)
                     db.Products.AddRange(new Product { Name = "first" }, new Product { Id = int.MaxValue, Name = "duplicate" });

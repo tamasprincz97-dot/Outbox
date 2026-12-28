@@ -981,8 +981,9 @@ injected one: `outbox.For(session.GetDbContext<ShopDbContext>()).Stage(message)`
   when you call `Stage`, so a later change of the object is not stored. Right after the call the event is a tracked
   `OutboxMessageEntity`, so a test of application code needs no database.
 - **The event id.** `Stage` returns the id the event has if the transaction commits. A message with `IOutboxEvent` keeps its
-  own id; another gets a new one, or the one you pass with `Stage(message, eventId)`. An id that the context already holds
-  is refused before anything is added, and the context stays usable.
+  own id; another gets a new one, or the one you pass with `Stage(message, eventId)`. An id that the context already holds,
+  also through `AddPendingMessage(dbContext, message)`, is refused before anything is added, and the context stays usable.
+  The other order is not refused: `AddPendingMessage` after `Stage` with the same id makes every save of the context fail.
 - **The dispatcher is woken** once the save is committed: right after a save without a transaction, at the commit of a
   transaction begun through EF Core, and at the end of a `TransactionScope` or an enlisted transaction that was not
   aborted. A transaction that only a context without the outbox interceptor commits wakes nobody, and the event waits for

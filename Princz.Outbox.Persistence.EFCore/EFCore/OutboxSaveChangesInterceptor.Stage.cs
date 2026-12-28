@@ -56,6 +56,10 @@ public sealed partial class OutboxSaveChangesInterceptor
             TraceParent = OutboxEventId.CurrentTraceParent(),
             CorrelationId = OutboxEventId.CorrelationOf(message),
         };
+        // An event the context holds through AddPendingMessage: its save would add a second row with the id. Looked at outside
+        // the lock below, so the two locks are never held together.
+        if (HoldsPendingMessage(db, eventId))
+            ThrowHelper.ThrowInvalidOperationException($"This context already holds an event with the id {eventId}.");
         lock (rows)
         {
             rows.ResetForLease(db.ContextId);

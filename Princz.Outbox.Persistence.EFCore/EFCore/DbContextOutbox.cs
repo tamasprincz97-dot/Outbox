@@ -49,7 +49,7 @@ public readonly struct DbContextOutbox
     /// </summary>
     /// <exception cref="InvalidOperationException">
     /// The handle is empty or its pooled context went back, the type is not registered, or the context already holds an event
-    /// with this id. Nothing is staged, and the context stays usable.
+    /// with this id, also one added with AddPendingMessage. Nothing is staged, and the context stays usable.
     /// </exception>
     public Guid Stage<T>(T message) where T : notnull
     {
