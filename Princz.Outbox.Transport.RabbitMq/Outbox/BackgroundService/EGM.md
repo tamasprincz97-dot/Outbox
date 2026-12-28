@@ -206,8 +206,9 @@ Confirm tracking:
   of the pending ring or the side map (ack, nack or a failed send) lowers its destination's counts; a closed channel keeps
   stale counts, because nothing is sent on it again. [RabbitMqConfirmedChannel.cs:Abandon] [RabbitMqConfirmedChannel.cs:TryRemove]
 - When a new sequence number meets the ring slot of an abandoned waiter, that waiter moves to a side map by sequence number
-  and the ring does not grow; a slot held by a waiter still waited for grows the ring. So the ring is bounded by the sends
-  in flight, not by how far the numbers went on past one that is never answered. Acks, nacks, multiple acks, returns and
+  and the ring does not grow; a slot held by a waiter still waited for grows the ring. A waiter is set aside only once its
+  deadline has passed, so the ring grows at most by the sequence numbers sent within one publish deadline and then stops,
+  however long the destination stays silent; it never shrinks. Acks, nacks, multiple acks, returns and
   shutdown also look in the side map, and a lookup always checks the waiter's own sequence number, so a late answer brings
   the destination back and never settles another message. [RabbitMqConfirmedChannel.cs:Arm] [RabbitMqConfirmedChannel.cs:_late]
 - A channel that has shut down never counts as open again, even when connection recovery reopens it, because its sequence
@@ -216,8 +217,9 @@ Confirm tracking:
   the waiters in the ring and the side map instead of every number. [RabbitMqConfirmedChannel.cs:Settle]
 - `basic.return` must arrive before the ack. The return handler parses `message-id` as a `Guid` and matches it to a
   pending waiter's row id. Preserve that id in every wire format. A malformed or unmatched id silently loses the
-  return, so the subsequent ack can report an unroutable message as `Published`.
-  [RabbitMqConfirmedChannel.cs:OnReturnAsync]
+  return, so the subsequent ack can report an unroutable message as `Published`. A return marks only a waiter still waited
+  for: a retry shares its row id with an earlier try that passed its deadline unanswered, and marking that try would leave
+  the retry `Published` and lose the event. [RabbitMqConfirmedChannel.cs:OnReturnAsync]
 
 Message shape and memory:
 - Every message is persistent and mandatory. It carries the row id in `D` format as message id, `type`, `content-type`,
