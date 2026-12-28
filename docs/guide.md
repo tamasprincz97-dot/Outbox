@@ -438,6 +438,9 @@ the publish timeouts. To ride out longer outages, add intervals or lengthen the 
 last one is never waited), and replay what was dead-lettered. The same happens when only one
 destination is down while others work (a Kafka partition without a leader, a RabbitMQ quorum queue
 without a majority): its messages share batches with published ones and are charged each time.
+On a new RabbitMQ channel or AMQP 1.0 link, one message to a quorum queue without a majority also held back the
+confirmations of healthy queues for more than a minute (RabbitMQ 4.4, three nodes). No event was lost, but the healthy
+events waited.
 
 Set `OutboxOptions.ChargeUnavailableAfter` to end the stall of the third limit: once fresh batches
 have published nothing for that long, their `Unavailable` messages are charged as on the retry lane,
@@ -1270,6 +1273,9 @@ the order of the calls, so all attempts share one claim, one transaction and one
 
 The filter does not detect either placement. `InboxConsumer<T>` claims inside the consumer, so both placements are outside
 its claim.
+
+**Do not use the filter beside MassTransit's own `UseEntityFrameworkOutbox` on the same context.** Both open a transaction
+on the context, so every delivery fails, because the connection is already in a transaction. Use one of the two.
 
 ### Claiming on your own transaction
 
@@ -2122,6 +2128,10 @@ with `UseInterop(...)` or `UseMassTransitInterop()`. This also covers messages t
 an endpoint. A classic queue writes a persistent message to disk before it confirms, so those sends take longer. Set
 mappers in `UseWolverine()`. The start fails with an error that names the endpoint when its mapper was replaced later, or when the
 endpoint was looked up before the host started.
+
+**Do not purge the queues at the start.** Leave out `AutoPurgeOnStartup()` in a host that sends outbox events. At its start it
+can delete messages that wait in the queues, and the outbox already counts them as published (5 of 5 were gone in a run
+without `AutoProvision()`).
 
 **Do not schedule these messages.** An outgoing rule that delays a message (`ScheduleDelayed`, `ScheduleAt`) makes Wolverine keep
 it in a local queue and return, without a confirmation of RabbitMQ. The publisher refuses such a send before anything is handed over and
