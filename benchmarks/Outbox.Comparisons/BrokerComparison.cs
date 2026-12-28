@@ -41,8 +41,13 @@ internal static class BrokerComparison
         await using var asyncDb = Program.CreateAsyncCommitSource();
         await Program.AssertCommitModes(db, asyncDb);
         // Decision O-2: Princz dispatchers on the documented dispatch source, the Wolverine rows on their default.
-        await using var dispatchDb = await Program.CreateDispatchSource(asyncCommit: false);
-        await using var asyncDispatchDb = await Program.CreateDispatchSource(asyncCommit: true);
+        // A selection without PrinczDispatcher rows gets plain placeholders it never uses, so the other rows still run where
+        // UseOutboxDispatchSettings fails: under Npgsql 11, which Wolverine 7 brings, it throws MissingMethodException
+        // (NpgsqlConnectionStringBuilder.Multiplexing is gone).
+        var needsDispatch = Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_LIBRARIES") is not { Length: > 0 } selection
+            || selection.Contains("PrinczDispatcher", StringComparison.OrdinalIgnoreCase);
+        await using var dispatchDb = needsDispatch ? await Program.CreateDispatchSource(asyncCommit: false) : NpgsqlDataSource.Create(Program.ConnectionString);
+        await using var asyncDispatchDb = needsDispatch ? await Program.CreateDispatchSource(asyncCommit: true) : NpgsqlDataSource.Create(Program.ConnectionString);
         var expected = new ExpectedData();
         var received = Channel.CreateUnbounded<Delivery>(new UnboundedChannelOptions { SingleReader = true });
         var bus = Bus.Factory.CreateUsingRabbitMq(cfg =>

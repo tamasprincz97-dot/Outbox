@@ -2,6 +2,7 @@
   <PropertyGroup>
     <OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable>
     <WolverineVersion Condition="'$(WolverineVersion)' == ''">6.59.1</WolverineVersion>
+    <DefineConstants Condition="$(WolverineVersion.StartsWith('7.'))">$(DefineConstants);WOLVERINE7</DefineConstants>
     <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally><RunAnalyzers>false</RunAnalyzers><NuGetAudit>false</NuGetAudit>
   </PropertyGroup>
   <PropertyGroup Condition="'$(CommandPoolFeed)' != ''">
