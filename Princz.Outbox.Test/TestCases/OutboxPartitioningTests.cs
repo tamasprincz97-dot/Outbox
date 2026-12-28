@@ -157,6 +157,8 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
         // Registration derives DetachTimeout = max(2 min, 2 * publish + read).
         Assert.Equal(TimeSpan.FromMinutes(2), p.WithDetachTimeout(o).DetachTimeout);
         Assert.Equal(TimeSpan.FromSeconds(230), p.WithDetachTimeout(Tweak(o, x => x.PublishBatchTimeout = TimeSpan.FromSeconds(100))).DetachTimeout);
+        // A larger value set by the application is kept.
+        Assert.Equal(TimeSpan.FromMinutes(10), (p with { DetachTimeout = TimeSpan.FromMinutes(10) }).WithDetachTimeout(o).DetachTimeout);
     }
 
     private static OutboxOptions Tweak(OutboxOptions o, Action<OutboxOptions> change)
@@ -874,23 +876,7 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
         var oldest = (await PartsAsync(db, db.Guard))[0];
         var suffix = $"{oldest.LoTime:yyyyMMddHHmmss}";
 
-        // A blocker holds the parent, DETACH CONCURRENTLY waits on it, and is cancelled: the partition stays pending.
-        await using (var blocker = await db.Source.OpenConnectionAsync())
-        await using (var tx = await blocker.BeginTransactionAsync())
-        {
-            await using (var hold = new NpgsqlCommand($"SELECT count(*) FROM outbox.{db.Guard}", blocker, tx)) await hold.ExecuteScalarAsync();
-            await using var detacher = await db.Source.OpenConnectionAsync();
-            var pid = detacher.ProcessID;
-            var detach = Task.Run(async () =>
-            {
-                await using var command = new NpgsqlCommand($"ALTER TABLE outbox.{db.Guard} DETACH PARTITION outbox.{db.Guard}_p{suffix} CONCURRENTLY", detacher);
-                await command.ExecuteNonQueryAsync();
-            });
-            await WaitUntilAsync(db, $"SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = {pid} AND wait_event_type = 'Lock')");
-            await ExecuteAsync(db.Source, $"SELECT pg_cancel_backend({pid})");
-            var cancelled = await Assert.ThrowsAsync<PostgresException>(() => detach);
-            Assert.Equal("57014", cancelled.SqlState);
-        }
+        await PendingDetachAsync(db, suffix);
         Assert.True((await PartsAsync(db, db.Guard))[0].Pending);
 
         using var store = Store(db, clock, new OutboxPartitioning { Interval = Hour, Ahead = 4 });
@@ -907,6 +893,25 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
         Assert.Equal(1, purged.PartitionsDropped);
         Assert.DoesNotContain(await PartsAsync(db, db.Guard), x => x.Lo == oldest.Lo);
         if (db.Other is not null) Assert.DoesNotContain(await PartsAsync(db, db.Other), x => x.Lo == oldest.Lo);
+    }
+
+    /// <summary>A blocker holds the parent, DETACH CONCURRENTLY waits on it, and is cancelled: the partition stays pending.</summary>
+    private static async Task PendingDetachAsync(Db db, string suffix)
+    {
+        await using var blocker = await db.Source.OpenConnectionAsync();
+        await using var tx = await blocker.BeginTransactionAsync();
+        await using (var hold = new NpgsqlCommand($"SELECT count(*) FROM outbox.{db.Guard}", blocker, tx)) await hold.ExecuteScalarAsync();
+        await using var detacher = await db.Source.OpenConnectionAsync();
+        var pid = detacher.ProcessID;
+        var detach = Task.Run(async () =>
+        {
+            await using var command = new NpgsqlCommand($"ALTER TABLE outbox.{db.Guard} DETACH PARTITION outbox.{db.Guard}_p{suffix} CONCURRENTLY", detacher);
+            await command.ExecuteNonQueryAsync();
+        });
+        await WaitUntilAsync(db, $"SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = {pid} AND wait_event_type = 'Lock')");
+        await ExecuteAsync(db.Source, $"SELECT pg_cancel_backend({pid})");
+        var cancelled = await Assert.ThrowsAsync<PostgresException>(() => detach);
+        Assert.Equal("57014", cancelled.SqlState);
     }
 
     private static async Task WaitUntilAsync(Db db, string condition)
@@ -991,6 +996,191 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
         foreach (var table in db.Sql.Tables)
             Assert.All(await PartsAsync(db, table), x => Assert.True(x.Attached && !x.Pending && x.HiTime > processedBefore));
     }
+
+    /// <summary>
+    /// Makes outbox.partition_guard sleep before its scan, as the full scan of a large partition takes long: for every table, or
+    /// only for <paramref name="only"/>; with <paramref name="inFinish"/> only inside finish_partition (the only caller that
+    /// sets lock_timeout 2s). With <paramref name="lateCancel"/> the server answers a cancel that many seconds late, as a
+    /// stalled disk would. Each test has its own database, so no other test sees it.
+    /// </summary>
+    private static Task SlowGuardAsync(Db db, int seconds, string? only = null, bool inFinish = false, int lateCancel = 0) =>
+        ExecuteAsync(db.Source, $"""
+            ALTER FUNCTION outbox.partition_guard(regclass, timestamptz, timestamptz) RENAME TO partition_guard_scan;
+            CREATE FUNCTION outbox.partition_guard(part regclass, processed_before timestamptz, failed_before timestamptz)
+            RETURNS boolean LANGUAGE plpgsql AS $fn$
+            BEGIN
+                IF {(only is null ? "true" : $"part = to_regclass('outbox.{only}')")}
+                   {(inFinish ? "AND current_setting('lock_timeout') = '2s'" : "")} THEN
+                    {(lateCancel == 0 ? $"PERFORM pg_sleep({seconds});"
+                        : $"BEGIN PERFORM pg_sleep({seconds}); EXCEPTION WHEN query_canceled THEN PERFORM pg_sleep({lateCancel}); RAISE; END;")}
+                END IF;
+                RETURN outbox.partition_guard_scan(part, processed_before, failed_before);
+            END
+            $fn$;
+            """);
+
+    /// <summary>The database with a client command timeout of 1 s on every command that sets none of its own.</summary>
+    private static NpgsqlDataSource OneSecondCommands(Db db) =>
+        NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(db.ConnectionString) { CommandTimeout = 1 }.ConnectionString);
+
+    private static Task InboxMarkerAsync(Db db, DateTime processedOn) =>
+        ExecuteAsync(db.Source, "INSERT INTO outbox.inbox_messages (message_id, consumer_id, processed_on_utc) VALUES ($1, 1, $2)",
+            Guid.NewGuid(), processedOn);
+
+    /// <summary>
+    /// A guard scan longer than the connection's command timeout (30 s by default) ended the whole cleanup. The guard, and
+    /// finish_partition, which scans again, run up to DetachTimeout.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public async Task GuardScan_LongerThanTheCommandTimeout_RunsUpToDetachTimeout(OutboxStorageLayout layout)
+    {
+        var db = await CreateDatabaseAsync(layout, partitioned: true, Hour, ahead: 4);
+        var t0 = DateTime.UtcNow;
+        var oldest = (await PartsAsync(db, db.Guard))[0];
+        await SlowGuardAsync(db, seconds: 2);
+        await using var source = OneSecondCommands(db);
+        using var store = Store(db with { Source = source }, new ManualClock(t0.AddHours(8)),
+            new OutboxPartitioning { Interval = Hour, Ahead = 4, DetachTimeout = TimeSpan.FromMinutes(1) });
+
+        var purged = await store.PurgeAsync(oldest.HiTime, t0.AddDays(-30), t0.AddDays(-30), 1000);
+
+        Assert.Equal(1, purged.PartitionsDropped);
+        foreach (var table in db.Sql.Tables) Assert.DoesNotContain(await PartsAsync(db, table), x => x.Lo == oldest.Lo);
+    }
+
+    /// <summary>
+    /// A guard scan longer than DetachTimeout skips the drop of its own partition only, with a warning: the others are dropped,
+    /// the row purge deletes the expired rows of the skipped partition, and the inbox purge runs. With
+    /// <paramref name="lateCancel"/> the server answers the cancel after Npgsql gave up waiting (2 s), which closes the
+    /// connection; the cleanup opens it again.
+    /// </summary>
+    [Theory]
+    [InlineData(OutboxStorageLayout.SingleTable, 0)]
+    [InlineData(OutboxStorageLayout.Split, 0)]
+    [InlineData(OutboxStorageLayout.SingleTable, 4)]
+    [InlineData(OutboxStorageLayout.Split, 4)]
+    public async Task GuardScan_LongerThanDetachTimeout_SkipsOnlyItsPartition_AndTheCleanupGoesOn(OutboxStorageLayout layout, int lateCancel)
+    {
+        var db = await CreateDatabaseAsync(layout, partitioned: true, Hour, ahead: 4);
+        var t0 = DateTime.UtcNow;
+        var parts = await PartsAsync(db, db.Guard);
+        var slow = $"{db.Guard}_p{parts[0].LoTime:yyyyMMddHHmmss}";
+        const int ProcessedRows = 3;
+        for (var i = 0; i < ProcessedRows; i++)
+        {
+            var id = OutboxMessageIds.New(parts[0].LoTime.AddMinutes(1 + i));
+            await InsertAsync(db, id);
+            await ExecuteAsync(db.Source, $"UPDATE outbox.{db.Guard} SET processed_on_utc = $2 WHERE id = $1", id, t0.AddDays(-1));
+        }
+        await SlowGuardAsync(db, seconds: lateCancel == 0 ? 5 : 30, only: slow, lateCancel: lateCancel);
+        await InboxMarkerAsync(db, t0.AddDays(-60));
+        var logger = new ListLogger();
+        await using var source = OneSecondCommands(db);
+        using var store = Store(db with { Source = source }, new ManualClock(t0.AddHours(8)),
+            new OutboxPartitioning { Interval = Hour, Ahead = 4, DetachTimeout = TimeSpan.FromSeconds(1) }, logger);
+
+        var purged = await store.PurgeAsync(parts[1].HiTime, t0.AddDays(-30), t0.AddDays(-30), 1000);
+
+        Assert.Equal(1, purged.PartitionsDropped);
+        Assert.Equal(ProcessedRows, purged.Processed);
+        Assert.Equal(1, purged.Inbox);
+        Assert.Contains(logger.Entries, x => x.Level == LogLevel.Warning && x.Message.Contains($"guard on {slow}", StringComparison.Ordinal)
+            && x.Message.Contains("DetachTimeout (00:00:01)", StringComparison.Ordinal));
+        foreach (var table in db.Sql.Tables)
+        {
+            var now = await PartsAsync(db, table);
+            Assert.Contains(now, x => x.Lo == parts[0].Lo && x.Attached && !x.Pending);
+            Assert.DoesNotContain(now, x => x.Lo == parts[1].Lo);
+            Assert.Equal(0, await CountAsync(db, $"{table}_p{parts[0].LoTime:yyyyMMddHHmmss}"));
+        }
+    }
+
+    /// <summary>finish_partition scans again before the drop; a scan there longer than DetachTimeout is a warning too.</summary>
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public async Task FinishScan_LongerThanDetachTimeout_IsSkippedWithAWarning(OutboxStorageLayout layout)
+    {
+        var db = await CreateDatabaseAsync(layout, partitioned: true, Hour, ahead: 4);
+        var t0 = DateTime.UtcNow;
+        var parts = await PartsAsync(db, db.Guard);
+        var slow = $"{db.Guard}_p{parts[0].LoTime:yyyyMMddHHmmss}";
+        await SlowGuardAsync(db, seconds: 5, only: slow, inFinish: true);
+        await InboxMarkerAsync(db, t0.AddDays(-60));
+        var logger = new ListLogger();
+        await using var source = OneSecondCommands(db);
+        using var store = Store(db with { Source = source }, new ManualClock(t0.AddHours(8)),
+            new OutboxPartitioning { Interval = Hour, Ahead = 4, DetachTimeout = TimeSpan.FromSeconds(1) }, logger);
+
+        var purged = await store.PurgeAsync(parts[1].HiTime, t0.AddDays(-30), t0.AddDays(-30), 1000);
+
+        Assert.Equal(1, purged.PartitionsDropped);
+        Assert.Equal(1, purged.Inbox);
+        Assert.Contains(logger.Entries, x => x.Level == LogLevel.Warning && x.Message.Contains($"finish on {slow}", StringComparison.Ordinal)
+            && x.Message.Contains("DetachTimeout (00:00:01)", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// A column added to the parent while a partition is detached does not reach that table, so attaching it again fails with
+    /// 42804. That partition is skipped with a warning; the others are dropped and the purge runs.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public async Task Standalone_WithoutAColumnOfTheParent_IsSkipped_AndTheCleanupGoesOn(OutboxStorageLayout layout)
+    {
+        var db = await CreateDatabaseAsync(layout, partitioned: true, Hour, ahead: 4);
+        var t0 = DateTime.UtcNow;
+        var parts = await PartsAsync(db, db.Guard);
+        var suffix = $"{parts[0].LoTime:yyyyMMddHHmmss}";
+        await InsertAsync(db, OutboxMessageIds.New(parts[0].LoTime.AddMinutes(1))); // pending: the guard re-attaches its table
+        foreach (var table in db.Sql.Tables)
+            await ExecuteAsync(db.Source, $"ALTER TABLE outbox.{table} DETACH PARTITION outbox.{table}_p{suffix}");
+        await ExecuteAsync(db.Source, $"ALTER TABLE outbox.{db.Guard} ADD COLUMN added_later integer");
+        await InboxMarkerAsync(db, t0.AddDays(-60));
+        var logger = new ListLogger();
+        using var store = Store(db, new ManualClock(t0.AddHours(8)), new OutboxPartitioning { Interval = Hour, Ahead = 4 }, logger);
+
+        var purged = await store.PurgeAsync(parts[1].HiTime, t0.AddDays(-30), t0.AddDays(-30), 1000);
+
+        Assert.Equal(1, purged.PartitionsDropped);
+        Assert.Equal(1, purged.Inbox);
+        AssertColumnMissingWarning(logger, $"{db.Guard}_p{suffix}");
+        var now = await PartsAsync(db, db.Guard);
+        Assert.Contains(now, x => x.Lo == parts[0].Lo && !x.Attached);
+        Assert.DoesNotContain(now, x => x.Lo == parts[1].Lo);
+    }
+
+    /// <summary>
+    /// The same with a detach that was interrupted: on PostgreSQL 17 FINALIZE works and the attach fails, on 18 FINALIZE itself
+    /// fails with 42804, the partition stays pending, and no other partition of the parent can be detached meanwhile (55000).
+    /// Both warn and purge the inbox; whether another partition goes depends on the version.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public async Task PendingDetach_WithoutAColumnOfTheParent_Warns_AndTheInboxPurgeRuns(OutboxStorageLayout layout)
+    {
+        var db = await CreateDatabaseAsync(layout, partitioned: true, Hour, ahead: 4);
+        var t0 = DateTime.UtcNow;
+        var parts = await PartsAsync(db, db.Guard);
+        var suffix = $"{parts[0].LoTime:yyyyMMddHHmmss}";
+        await InsertAsync(db, OutboxMessageIds.New(parts[0].LoTime.AddMinutes(1))); // pending: the guard re-attaches its table
+        await PendingDetachAsync(db, suffix);
+        await ExecuteAsync(db.Source, $"ALTER TABLE outbox.{db.Guard} ADD COLUMN added_later integer");
+        await InboxMarkerAsync(db, t0.AddDays(-60));
+        var logger = new ListLogger();
+        using var store = Store(db, new ManualClock(t0.AddHours(8)), new OutboxPartitioning { Interval = Hour, Ahead = 4 }, logger);
+
+        var purged = await store.PurgeAsync(parts[1].HiTime, t0.AddDays(-30), t0.AddDays(-30), 1000);
+
+        Assert.Equal(1, purged.Inbox);
+        AssertColumnMissingWarning(logger, $"{db.Guard}_p{suffix}");
+        Assert.Contains(await PartsAsync(db, db.Guard), x => x.Lo == parts[0].Lo && !(x.Attached && !x.Pending));
+        Assert.Equal(1, await CountAsync(db, $"{db.Guard}_p{suffix}"));
+    }
+
+    private static void AssertColumnMissingWarning(ListLogger logger, string partition) =>
+        Assert.Contains(logger.Entries, x => x.Level == LogLevel.Warning && x.Message.Contains(partition, StringComparison.Ordinal)
+            && x.Message.Contains("lacks a column of its parent table", StringComparison.Ordinal));
 
     // ------------------------------------------------------------------ startup and mismatch
 

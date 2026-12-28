@@ -143,3 +143,5 @@ Payloads and diagnostics:
 The library has one test project, and it needs Docker (Testcontainers). Run from the repository root:
 - Run: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release`
 - Repeat with `OUTBOX_TEST_LAYOUT=Split` to run the layout-dependent tests against the split tables.
+- `OUTBOX_TEST_POSTGRES_IMAGE` chooses the PostgreSQL image (default `postgres:17.11-alpine`). CI also runs the partition
+  and schema tests on `postgres:18-alpine`. [.github/workflows/tests.yml:postgres-18]
