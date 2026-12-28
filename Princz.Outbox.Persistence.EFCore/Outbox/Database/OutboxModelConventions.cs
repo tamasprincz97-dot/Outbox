@@ -16,11 +16,11 @@ public static class OutboxModelConventions
     /// entities in a derived or bring-your-own context too: index a foreign key explicitly (<c>HasIndex</c>) when
     /// joins or cascading deletes on it need one.
     /// <para>
-    /// A bring-your-own-DbContext consumer must call this from
-    /// <see cref="DbContext.ConfigureConventions(ModelConfigurationBuilder)"/> in addition to calling
-    /// <see cref="ModelBuilderExtensions.AddOutboxEntities"/> from
-    /// <see cref="DbContext.OnModelCreating(ModelBuilder)"/>. EF Core only lets conventions change through
-    /// <c>ConfigureConventions</c>.
+    /// A bring-your-own-DbContext consumer may call this from
+    /// <see cref="DbContext.ConfigureConventions(ModelConfigurationBuilder)"/> to get the same model rules as
+    /// <see cref="OutboxDbContext"/>, but does not have to: the outbox and inbox tables mapped by
+    /// <see cref="ModelBuilderExtensions.AddOutboxEntities"/> get the same indexes with and without it. The call only
+    /// removes the automatic foreign key indexes.
     /// </para>
     /// </summary>
     /// <param name="configurationBuilder">The convention configuration builder.</param>

@@ -7,7 +7,8 @@ and two ready-made contexts. There are two layouts. `SingleTable` stores a messa
 `outbox.outbox_message_state`.
 
 An application either derives its context from `OutboxDbContext` (or `OutboxSplitDbContext`), or implements
-`IOutboxDbContext` on its own context and calls `AddOutboxEntities` and `AddOutboxConventions`. The model must stay in
+`IOutboxDbContext` on its own context and calls `AddOutboxEntities`, and `AddOutboxConventions` if it wants the same
+model rules as `OutboxDbContext`. The model must stay in
 step with the [migrations](../../Migrations/EGM.md) and with the SQL of the Npgsql store.
 
 ## Interface
@@ -20,8 +21,8 @@ step with the [migrations](../../Migrations/EGM.md) and with the SQL of the Npgs
 - `OutboxSplitDbContext` is a public, unsealed context for the split layout. [OutboxDbContext.cs:OutboxSplitDbContext]
 - `AddOutboxEntities(modelBuilder, layout)` is a public extension that applies the mappings of the outbox, type and
   inbox tables. The default layout is `SingleTable`. [ModelBuilderExtensions.cs:AddOutboxEntities]
-- `AddOutboxConventions(configurationBuilder)` is a public extension that applies the conventions the schema needs.
-  [OutboxModelConventions.cs:AddOutboxConventions]
+- `AddOutboxConventions(configurationBuilder)` is a public extension that applies the conventions of
+  `OutboxDbContext`: it removes EF Core's automatic foreign-key indexes. [OutboxModelConventions.cs:AddOutboxConventions]
 - `OutboxMessageEntity` is public and sealed and represents an outbox row: the message data, and the dispatch state
   `ProcessedOnUtc`, `Error`, `RetryCount`, `NextRetryAt` and `FailedPermanentlyOnUtc`.
   [OutboxMessageEntity.cs:OutboxMessageEntity]
@@ -35,9 +36,9 @@ step with the [migrations](../../Migrations/EGM.md) and with the SQL of the Npgs
 ## Invariants
 - A derived context that overrides `OnModelCreating` must call `base.OnModelCreating`. Otherwise the entity is not
   mapped to the outbox tables, and the store fails when it is resolved. [OutboxDbContext.cs:OnModelCreating]
-- A context that does not derive from `OutboxDbContext` must call `AddOutboxEntities` from `OnModelCreating` and also
-  `AddOutboxConventions` from `ConfigureConventions`. Nothing checks the second call.
-  [OutboxModelConventions.cs:ConfigureConventions]
+- A context that does not derive from `OutboxDbContext` must call `AddOutboxEntities` from `OnModelCreating`. The call
+  of `AddOutboxConventions` from `ConfigureConventions` is optional: the outbox and inbox tables get the same indexes
+  with and without it, and it only removes the automatic foreign-key indexes. [OutboxModelConventions.cs:ConfigureConventions]
 - `AddOutboxConventions` removes the automatic foreign-key indexes from the whole model, including the application's
   own entities. Declare an index with `HasIndex` where a foreign key needs one.
   [OutboxModelConventions.cs:ForeignKeyIndexConvention]

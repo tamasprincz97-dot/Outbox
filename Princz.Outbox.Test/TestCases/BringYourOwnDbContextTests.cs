@@ -40,8 +40,8 @@ public class BringYourOwnDbContextTests(TestDbInDockerFixture testDbInDockerFixt
 
         protected override void ConfigureConventions(ModelConfigurationBuilder configurationBuilder)
         {
-            // Required for schema parity with OutboxDbContext: suppresses the automatic index on
-            // outbox_messages.type_id. Without this a BYO context would generate an extra FK index.
+            // The same model rules as OutboxDbContext. The outbox tables get the same indexes without it;
+            // the call only removes the automatic foreign key indexes of the whole model.
             configurationBuilder.AddOutboxConventions();
         }
     }
@@ -52,7 +52,7 @@ public class BringYourOwnDbContextTests(TestDbInDockerFixture testDbInDockerFixt
         // Arrange — wire AddOutboxServices against a context that does NOT derive from OutboxDbContext.
         // Reuse the fixture's container; its schema/tables were created on FirstMicroserviceDbContext.
         // This BYO context maps the same outbox tables/columns via AddOutboxEntities and the same
-        // index set via AddOutboxConventions, so it reads and writes those tables compatibly.
+        // index set as OutboxDbContext, so it reads and writes those tables compatibly.
         var byoFactory = new TestDbContextFactory<BringYourOwnDbContext>(TestDbContextFactory.ConnectionString);
 
         var services = new ServiceCollection();
