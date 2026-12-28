@@ -425,7 +425,8 @@ public sealed class RabbitMqAmqp10SendGateTests
 
     /// <summary>
     /// An open that finishes on a connection a replacement is closing gives a sender of that connection, which the
-    /// replacement never saw. Nothing is sent on it: the publish is an outage, and the stale link is closed.
+    /// replacement never saw. Nothing is sent on it: the publish is an outage, and the stale link leaves the link slot
+    /// without a close of its own, as the connection's close ends it.
     /// </summary>
     [Fact]
     public async Task ALinkOpenThatFinishesWhileAReplacementClosesTheConnection_SendsNothingAndIsAnOutage()
@@ -464,7 +465,9 @@ public sealed class RabbitMqAmqp10SendGateTests
         Assert.True(endedWhileClosing, "The publish did not end while the connection was closing.");
         AssertStatus(OutboxPublishStatus.Outage, await publish);
         Assert.Equal(0, Volatile.Read(ref sends));
-        Assert.Equal(1, first.LinksClosed);
+        // Out of the link, and left to the connection's close: a close of ours could overlap it.
+        Assert.Equal(0, publisher.LinkCount);
+        Assert.Equal(0, first.LinksClosed);
         AssertStatus(OutboxPublishStatus.Published, await publisher.PublishAsync(Message()));
         Assert.Equal(1, Volatile.Read(ref sends));
     }
@@ -494,9 +497,81 @@ public sealed class RabbitMqAmqp10SendGateTests
         proceed.SetResult();
 
         AssertStatus(OutboxPublishStatus.Published, await publish.WaitAsync(TimeSpan.FromSeconds(10)));
-        Assert.Equal(1, first.LinksClosed);
+        Assert.Equal(0, first.LinksClosed);
         // Only the reopened link: the replacement cleared the default one.
         Assert.Equal(1, publisher.LinkCount);
+    }
+
+    /// <summary>
+    /// A replacement that could not connect leaves the old connection current and retired. The client may recover it by
+    /// itself, its close cut short, and it reports open again. Nothing is opened on it: until
+    /// <see cref="RabbitMqAmqp10OutboxPublisher.RetryOpenAfter"/> has passed a publish is an outage, and then the next
+    /// open replaces it and publishing works again.
+    /// </summary>
+    [Fact]
+    public async Task ARetiredConnectionThatReportsOpenAgain_IsReplacedByTheNextOpen()
+    {
+        var first = new FakeConnection();
+        var second = new FakeConnection();
+        var connects = 0;
+        var sends = 0;
+        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(
+            _ => Interlocked.Increment(ref connects) switch
+            {
+                1 => Task.FromResult(first.Proxy),
+                2 => Task.FromException<Amqp10.IConnection>(new TimeoutException("No broker.")),
+                _ => Task.FromResult(second.Proxy),
+            },
+            new RabbitMqAmqp10OutboxPublisherOptions { RoutingKey = "queue" },
+            (_, message) =>
+            {
+                Interlocked.Increment(ref sends);
+                return Task.FromResult(Accepted(message));
+            });
+        var builds = 0;
+        first.BeforeBuild = () =>
+        {
+            Interlocked.Increment(ref builds);
+            return Task.CompletedTask;
+        };
+
+        await publisher.ReplaceConnectionAsync(publisher.Connection, alone: false, default);
+        Assert.Same(first.Proxy, publisher.Connection);
+        ((LifeCycleProxy)(object)first.Proxy).Recover(announce: false);
+
+        AssertStatus(OutboxPublishStatus.Outage, await publisher.PublishAsync(Message()));
+        Assert.Equal(0, Volatile.Read(ref builds));
+        await Task.Delay(RabbitMqAmqp10OutboxPublisher.RetryOpenAfter + TimeSpan.FromMilliseconds(100));
+        AssertStatus(OutboxPublishStatus.Published, await publisher.PublishAsync(Message()));
+
+        Assert.Same(second.Proxy, publisher.Connection);
+        Assert.Equal(0, Volatile.Read(ref builds));
+        Assert.Equal(1, Volatile.Read(ref sends));
+    }
+
+    /// <summary>
+    /// A connection the publisher replaced that the client then recovers by itself is held by nothing else, so it is closed
+    /// once more as soon as it reports open.
+    /// </summary>
+    [Fact]
+    public async Task AReplacedConnectionThatTheClientRecovers_IsClosedAgain()
+    {
+        var first = new FakeConnection();
+        var second = new FakeConnection();
+        var connections = new Queue<FakeConnection>([first, second]);
+        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(
+            _ => Task.FromResult(connections.Dequeue().Proxy), new RabbitMqAmqp10OutboxPublisherOptions { RoutingKey = "queue" },
+            (_, message) => Task.FromResult(Accepted(message)));
+        await publisher.ReplaceConnectionAsync(publisher.Connection, alone: false, default);
+        var old = (LifeCycleProxy)(object)first.Proxy;
+        Assert.Equal(1, old.Closes);
+
+        old.Recover(announce: true);
+
+        await WaitUntil(() => old.Closes == 2, "the recovered connection is closed again");
+        Assert.Equal(Amqp10.State.Closed, first.Proxy.State);
+        Assert.Same(second.Proxy, publisher.Connection);
+        AssertStatus(OutboxPublishStatus.Published, await publisher.PublishAsync(Message()));
     }
 
     /// <summary>The broker accepted a message while a replacement was closing its connection: it is published.</summary>
@@ -573,12 +648,24 @@ public sealed class RabbitMqAmqp10SendGateTests
         }
     }
 
-    /// <summary>Open until closed; events are ignored; anything else goes to <see cref="Handle"/>.</summary>
+    /// <summary>Open until closed; state changes are kept to raise; anything else goes to <see cref="Handle"/>.</summary>
     public class LifeCycleProxy : DispatchProxy
     {
         internal Func<string, object?[]?, object?> Handle = (name, _) => throw new NotSupportedException(name);
         internal Action? Closed;
         private volatile bool _closed;
+        private readonly System.Threading.Lock _events = new();
+        private Delegate? _stateChanged;
+        private int _closes;
+
+        internal int Closes => Volatile.Read(ref _closes);
+
+        /// <summary>Open again, as the client recovers a connection whose close was cut short; announced or not.</summary>
+        internal void Recover(bool announce)
+        {
+            _closed = false;
+            if (announce) Volatile.Read(ref _stateChanged)?.DynamicInvoke(this, Amqp10.State.Reconnecting, Amqp10.State.Open, null);
+        }
 
         protected override object? Invoke(MethodInfo? method, object?[]? args)
         {
@@ -586,9 +673,20 @@ public sealed class RabbitMqAmqp10SendGateTests
             if (name == "get_" + nameof(Amqp10.ILifeCycle.State)) return _closed ? Amqp10.State.Closed : Amqp10.State.Open;
             if (name == nameof(Amqp10.ILifeCycle.CloseAsync))
             {
+                Interlocked.Increment(ref _closes);
                 if (!_closed) Closed?.Invoke();
                 _closed = true;
                 return Task.CompletedTask;
+            }
+            if (name == "add_" + nameof(Amqp10.ILifeCycle.ChangeState))
+            {
+                lock (_events) _stateChanged = Delegate.Combine(_stateChanged, (Delegate)args![0]!);
+                return null;
+            }
+            if (name == "remove_" + nameof(Amqp10.ILifeCycle.ChangeState))
+            {
+                lock (_events) _stateChanged = Delegate.Remove(_stateChanged, (Delegate)args![0]!);
+                return null;
             }
             if (name.StartsWith("add_", StringComparison.Ordinal) || name.StartsWith("remove_", StringComparison.Ordinal)) return null;
             return Handle(name, args);
