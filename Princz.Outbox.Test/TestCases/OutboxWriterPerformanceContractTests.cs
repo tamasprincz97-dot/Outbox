@@ -238,6 +238,71 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         await woken.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
+    // The loops of the notifier outlive their first caller, so they must not join its TransactionScope. A NOTIFY in it would be
+    // sent only at its commit, and a second connection in it makes that commit fail (no prepared transactions).
+    [Fact]
+    public async Task ListenNotify_FirstSignalInsideATransactionScope_IsSentAtOnce_AndTheScopeCommits()
+    {
+        var channel = "outbox_" + Guid.NewGuid().ToString("N");
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        await using var notifier = new NpgsqlOutboxNotifier(source, channel);
+        await using var listen = await source.OpenConnectionAsync();
+        await using (var command = new NpgsqlCommand($"LISTEN {channel}", listen))
+            await command.ExecuteNonQueryAsync();
+        using (var scope = new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled))
+        {
+            await using (await source.OpenConnectionAsync())
+            {
+                notifier.SignalNewMessages();
+                Assert.True(await listen.WaitAsync(TimeSpan.FromSeconds(10)));
+            }
+            scope.Complete();
+        }
+    }
+
+    [Fact]
+    public async Task ListenNotify_FirstWaitInsideATransactionScope_StaysOutOfIt()
+    {
+        var channel = "outbox_" + Guid.NewGuid().ToString("N");
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        await using var notifier = new NpgsqlOutboxNotifier(source, channel);
+        using (var scope = new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled))
+        {
+            // The first wait returns once the LISTEN connection listens.
+            await using (await source.OpenConnectionAsync())
+                await notifier.WaitAsync(CancellationToken.None).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+            scope.Complete();
+        }
+
+        // The LISTEN was not undone with the caller's transaction.
+        var woken = notifier.WaitAsync(CancellationToken.None).AsTask();
+        await using (var command = source.CreateCommand($"SELECT pg_notify('{channel}', '')"))
+            await command.ExecuteNonQueryAsync();
+        await woken.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    // The loop keeps nothing of the first caller's async flow.
+    [Fact]
+    public async Task ListenNotify_FirstSignal_DoesNotKeepTheCallersAsyncLocals()
+    {
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        await using var notifier = new NpgsqlOutboxNotifier(source, "outbox_" + Guid.NewGuid().ToString("N"));
+        var value = await Task.Run(() =>
+        {
+            var held = new object();
+            CallerValue.Value = held;
+            notifier.SignalNewMessages();
+            return new WeakReference(held);
+        });
+
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        Assert.False(value.IsAlive);
+    }
+
+    private static readonly AsyncLocal<object?> CallerValue = new();
+
     [Fact]
     public async Task Notifier_SendsFewNotifiesForManySignals_AndNoneForAWake()
     {

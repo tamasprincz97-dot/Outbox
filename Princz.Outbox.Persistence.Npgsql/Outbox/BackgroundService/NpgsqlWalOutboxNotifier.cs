@@ -84,7 +84,7 @@ public sealed class NpgsqlWalOutboxNotifier : IOutboxNotifier, IAsyncDisposable,
     public ValueTask WaitAsync(CancellationToken ct)
     {
         if (_watching is null)
-            lock (_gate) _watching ??= WatchAsync(_stop.Token);
+            lock (_gate) _watching ??= NpgsqlOutboxNotifier.StartDetached(() => WatchAsync(_stop.Token));
         return _local.WaitAsync(ct);
     }
 
