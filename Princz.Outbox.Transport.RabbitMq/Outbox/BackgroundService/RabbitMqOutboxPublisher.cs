@@ -71,6 +71,9 @@ public sealed class RabbitMqOutboxPublisherOptions
 /// <see cref="OutboxPublishStatus.Outage"/> at once, and a message in flight whose wait the token ends is one too; a
 /// connection already blocked before <see cref="CreateAsync(IConnection, RabbitMqOutboxPublisherOptions, CancellationToken)"/>
 /// is noticed only at the broker's next notice.
+/// Once a send to an exchange and routing key passed its deadline unanswered, as with a quorum queue without a majority, a new
+/// send there on that channel is <see cref="OutboxPublishStatus.Unavailable"/> without being sent while that destination has 31
+/// unanswered messages or the channel holds 16 that passed their deadline, so RabbitMQ does not stop reading the connection.
 /// </remarks>
 public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposable, IOutboxWireFormatsPublisher
 {
@@ -486,9 +489,24 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                     }
                     sending = true;
                     sendingWire = wire;
-                    var waiter = channel.Arm(sequence++, message, ContentTypeOf(message, wire), OutboxContentTypes.ContentEncoding(message.Encoding),
-                        TypeOf(wire, message.TypeId), wire);
-                    try { await channel.PublishAsync(ExchangeOf(wire), RoutingKeyOf(wire, message.TypeId), waiter, message, ct); }
+                    var exchange = ExchangeOf(wire);
+                    var routingKey = RoutingKeyOf(wire, message.TypeId);
+                    RabbitMqConfirmedChannel.ConfirmWaiter waiter;
+                    try
+                    {
+                        waiter = channel.Arm(sequence, exchange, routingKey, message, ContentTypeOf(message, wire),
+                            OutboxContentTypes.ContentEncoding(message.Encoding), TypeOf(wire, message.TypeId), wire);
+                    }
+                    // Like a message its format keeps back: not sent, no sequence number, and the run goes on.
+                    catch (RabbitMqDestinationStalledException stalled) when (TryClassify(stalled, wire, out var refused))
+                    {
+                        results.Span[next] = refused;
+                        waiters[next] = null;
+                        sending = false;
+                        continue;
+                    }
+                    sequence++;
+                    try { await channel.PublishAsync(exchange, routingKey, waiter, message, ct); }
                     catch
                     {
                         channel.Disarm(waiter);
@@ -759,6 +777,11 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                 result = _routingKeyForType is null && _wire is null ? OutboxPublishResult.Unavailable(text) : OutboxPublishResult.MissingDestination(text);
                 return true;
             }
+            // The broker has not answered this destination's earlier messages on the channel: nothing was sent. Plain Unavailable,
+            // not a missing destination: the queue exists, and when no destination answers the dispatcher must see an outage.
+            case RabbitMqDestinationStalledException:
+                result = OutboxPublishResult.Unavailable(ex.Message);
+                return true;
             // A broker nack belongs to this message.
             case PublishException:
                 result = OutboxPublishResult.Failed(OutboxErrorText.Describe(ex));
