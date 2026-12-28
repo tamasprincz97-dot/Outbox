@@ -220,7 +220,8 @@ changes now. [OutboxSaveChangesInterceptor.cs:AddPendingMessages] [OutboxSaveCha
 
 ### Save-time callbacks and nested save limits
 - A swallowed nested failure that leaves an event without a row fails the save around it, whether or not that save
-  has events of its own, and inside a transaction that the application commits nothing is stored.
+  has events of its own, and inside a transaction that the application commits nothing is stored. With Npgsql 11 a
+  completed `TransactionScope` then throws `TransactionAbortedException` when it ends; with Npgsql 10 it ends silently.
   [Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs:NestedSaveFailsAndIsSwallowed_InATransactionThatIsCommitted_NothingIsStored]
 - A nested save that fails before it reaches the outbox interceptor (in an earlier interceptor's `SavingChanges`) is
   not seen. Its events wait for the next save, and the save around it can write the nested code's business changes

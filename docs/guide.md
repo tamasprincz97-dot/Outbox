@@ -1049,7 +1049,9 @@ write its events, the context is blocked: one outbox row without content stays t
 application swallows the failure and the save around it goes on, PostgreSQL refuses that row (SQLSTATE 23502), the
 save is rolled back, and the interceptor throws `InvalidOperationException`. Its inner exception is the failure that
 blocked the context, or EF's exception when there is none. This holds whether or not the outer save has events of its
-own, and inside a transaction that the application commits, nothing of the blocked save is stored. The next save on
+own, and inside a transaction that the application commits, nothing of the blocked save is stored. With Npgsql 11 a
+`TransactionScope` completed after such a failure throws `TransactionAbortedException` when it ends; Npgsql 10 ends it
+without an error. Nothing is stored in either case. The next save on
 the same context ends the block and writes its context-bound events and the ambient events visible in its own flow
 once; a new lease of a pooled context ends the block too.
 
@@ -1920,7 +1922,8 @@ services.Configure<OutboxOptions>(o => o.ConcurrentBatches = 4); // the same num
 (`Minimum Pool Size` = `OutboxOptions.ConcurrentBatches` + 1 for the retry lane, maximum two
 more for dead-letter reads, replays and the oldest-pending gauge), sets `No Reset On Close=true`, since the dispatcher leaves no session
 state behind, `Enlist=false`, since dispatch never joins a `TransactionScope`, keeps
-multiplexing off (the dispatcher prepares statements per connection), sends a keepalive every
+multiplexing off (the dispatcher prepares statements per connection; Npgsql 11 has no multiplexing and
+refuses the keyword `Multiplexing` in a connection string, also with the value false), sends a keepalive every
 30 s to the idle warm connections, and names the sessions `outbox-dispatcher` unless you set
 an application name. Pass the
 same value as `ConcurrentBatches` and the same `connections` mode as the registration, and use
