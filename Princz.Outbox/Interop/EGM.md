@@ -48,6 +48,9 @@ Public types are `OutboxWireFormats`, `MassTransitWireFormat`, `WolverineWireFor
   can see which registry they use. [OutboxWireFormatsServiceCollectionExtensions.cs:IOutboxWireFormatsPublisher]
 - Internal: `OutboxWireNames` computes the names that MassTransit 8.5 and Wolverine 6.59 give a type.
   [OutboxWireNames.cs:OutboxWireNames]
+- Internal: `OutboxWireNames.MassTransitTopologyEntityName` gives MassTransit's RabbitMQ exchange name of any closed type,
+  nested and generic ones included, for the topology step of the RabbitMQ transport. `MassTransitImplementedTypes` gives the
+  base classes and interfaces that both the URN list and that step use. [OutboxWireNames.cs:MassTransitTopologyEntityName]
 
 ## Invariants
 - Finish all format registrations before creating a publisher. The registry freezes on its first read, and a later
@@ -82,7 +85,8 @@ Public types are `OutboxWireFormats`, `MassTransitWireFormat`, `WolverineWireFor
   [Princz.Outbox.Test/TestCases/OutboxWireFormatsTests.cs:RefusedDestination_IsNotKept]
 - When a name has to be computed, the type must have a namespace, must not be nested or generic, and must carry no
   naming attribute of the framework, also not on a base class. Otherwise registration throws and tells which setting to
-  use. For the MassTransit URN list this applies to each base class and interface in the list.
+  use. For the MassTransit URN list this applies to each base class and interface in the list. The exchange names of the
+  topology step are the exception: nested and generic types are named there, and only a naming attribute throws.
   [OutboxWireNames.cs:RequirePlain]
 - A name that is set explicitly is not computed. A MassTransit format with only a Kafka topic computes no URNs, and
   Wolverine `RawJson` without `Publish` computes no type name. [OutboxWireFormatBuilders.cs:Build]
