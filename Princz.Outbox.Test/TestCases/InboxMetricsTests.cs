@@ -228,12 +228,15 @@ public class InboxMetricsTests(ITestOutputHelper output)
             listened = Measure();
         }
 
-        output.WriteLine($"Bytes in 2,000 single attempts, groups of 4 new, groups with a repeated id: quiet {string.Join(", ", quiet)}; " +
+        output.WriteLine($"Bytes in 4 x 2,000 single attempts, groups of 4 new, groups with a repeated id: quiet {string.Join(", ", quiet)}; " +
             $"listened {string.Join(", ", listened)}.");
-        // Without a listener the attempts allocate nothing, as before the instruments existed.
-        Assert.Equal(new long[3], quiet);
-        Assert.Equal(quiet, listened);
+        // Below one byte per attempt, with and without listeners: see Measure for why this bound.
+        Assert.All(quiet, total => Assert.InRange(total, 0, MeasuredAttempts - 1));
+        Assert.All(listened, total => Assert.InRange(total, 0, MeasuredAttempts - 1));
     }
+
+    private const int MeasuredPasses = 4;
+    private const int MeasuredAttempts = MeasuredPasses * 2_000;
 
     private static long[] Measure()
     {
@@ -242,8 +245,8 @@ public class InboxMetricsTests(ITestOutputHelper output)
         var singles = Enumerable.Range(0, Rounds).Select(_ => MadeSecondsAgo(1)).ToArray();
         var groups = Enumerable.Range(0, Rounds).Select(_ => new[] { MadeSecondsAgo(1), MadeSecondsAgo(1), MadeSecondsAgo(1), MadeSecondsAgo(1) }).ToArray();
         var repeats = groups.Select(g => new[] { g[0], g[1], g[0], g[2] }).ToArray();
-        var result = new[] { long.MaxValue, long.MaxValue, long.MaxValue };
-        for (var pass = 0; pass < 5; pass++)
+        var result = new long[3];
+        for (var pass = 0; pass <= MeasuredPasses; pass++)
         {
             long[] bytes =
             [
@@ -251,10 +254,12 @@ public class InboxMetricsTests(ITestOutputHelper output)
                 Loop(groups, static (r, ids) => InboxProcessor.ProcessBatchAsync(r, ids, 1, SucceedGroup, 0), repository),
                 Loop(repeats, static (r, ids) => InboxProcessor.ProcessBatchAsync(r, ids, 1, SucceedGroup, 0), repository),
             ];
-            // The first pass warms up. Then the smallest of four passes is kept: something the runtime does once on this thread
-            // lands in one pass (CI once saw 3,856 B in 2,000 attempts), an attempt that allocates shows in every pass.
+            // The first pass warms up; the four after it are added up, and the test allows less than one byte per attempt
+            // (8,000 B). Something the runtime does once on this thread passes: CI once saw 3,856 B in one pass. One object
+            // per attempt does not (at least 192,000 B), nor a list that keeps every id: it allocates only when it doubles, so
+            // a single pass or the smallest one can show 0, but the sum of four passes holds the doubling.
             for (var i = 0; pass > 0 && i < bytes.Length; i++)
-                result[i] = Math.Min(result[i], bytes[i]);
+                result[i] += bytes[i];
         }
         return result;
 
