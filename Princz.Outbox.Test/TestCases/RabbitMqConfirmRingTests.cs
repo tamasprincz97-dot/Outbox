@@ -154,6 +154,30 @@ public sealed class RabbitMqConfirmRingTests
         await other.WaitAsync(TimeSpan.FromSeconds(10));
     }
 
+    /// <summary>
+    /// The first try of a row passed its deadline unanswered and the retry of the same row is in flight beside it: the
+    /// retry's return is the retry's, so its ack does not read Published and the row is not completed.
+    /// </summary>
+    [Fact]
+    public async Task AReturn_OfARetry_BesideItsUnansweredFirstTry_ReachesTheRetry()
+    {
+        var (channel, confirms) = Create();
+        using var _ = channel;
+        var row = Message();
+        using (var deadline = new CancellationTokenSource())
+        {
+            var first = Arm(confirms, 1, SickKey, row).WaitAsync(deadline.Token).AsTask();
+            await deadline.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
+        }
+        var retry = Arm(confirms, 2, SickKey, row).WaitAsync(CancellationToken.None).AsTask();
+
+        await channel.ReturnAsync(row.Id);
+        await channel.AckAsync(2);
+
+        await Assert.ThrowsAsync<PublishReturnException>(() => retry.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
+
     [Fact]
     public async Task AShutdown_EndsTheMessagesInFlight_WithAbandonedSendsSetAside()
     {
