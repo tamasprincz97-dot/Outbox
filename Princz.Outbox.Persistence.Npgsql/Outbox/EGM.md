@@ -2,8 +2,9 @@
 
 ## Overview
 
-This directory groups the PostgreSQL implementation of the outbox. Its two source files hold the injected service of the
-publishing calls, `IOutbox.cs`, and the handle of an Npgsql transaction, `TransactionOutbox.cs`. A producer saves
+This directory groups the PostgreSQL implementation of the outbox. Its three source files hold the injected service of the
+publishing calls, `IOutbox.cs`, the handle of an Npgsql transaction, `TransactionOutbox.cs`, and the handle of a caller's
+batch, `BatchOutbox.cs`. A producer saves
 messages through a unit of work. The dispatcher in `Princz.Outbox` then claims them through a store, publishes them, and
 saves the outcomes through the same store. A notifier shortens the time between those two steps, and retention in the store
 removes finished rows.
@@ -14,6 +15,7 @@ in BackgroundService connect the parts.
 ## Interface
 
 - `IOutbox` is a public interface. `For(connection, transaction)` and `For(session)` return a `TransactionOutbox`;
+  `For(batch)` and `For(session, batch)` return a `BatchOutbox`;
   `CommitAsync(connection, transaction, ct)` commits and wakes the dispatcher; `NotifyCommitted()` wakes it after a commit
   that the library does not see. `outbox.For(db).Stage(message)` is an extension method of the EF Core package, so an
   application without EF Core gets no reference to it. [IOutbox.cs:IOutbox]
@@ -24,6 +26,11 @@ in BackgroundService connect the parts.
 - `TransactionOutbox` is a public readonly struct with `InsertAsync(message, ct)`, `InsertAsync(message, eventId, ct)` and
   `InsertManyAsync(messages, ct)`. It holds the writer, the connection, the transaction and, for `For(session)`, the Npgsql
   inbox session, which then wakes the dispatcher after its commit. `default` refuses every call. [TransactionOutbox.cs:Writer]
+- `BatchOutbox` is a public readonly struct with `ExecuteAndInsertAsync(message, ct)`, `ExecuteAndInsertAsync(message,
+  eventId, ct)` and `ExecuteAndInsertManyAsync(messages, ct)`. It holds the writer, the caller's `NpgsqlBatch` and, for
+  `For(session, batch)`, the Npgsql inbox session. Each call runs the batch's commands again and the insert after them, as
+  `NpgsqlOutboxWriter.InsertAsync(batch, ...)` does; nothing refuses a second call. `default` refuses every call.
+  [BatchOutbox.cs:Writer]
 
 ## Invariants
 

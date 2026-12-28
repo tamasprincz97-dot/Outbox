@@ -142,6 +142,10 @@ the dispatcher after its commit.
 - `InsertOneAsync` and `InsertManyAsync` (internal) serve `TransactionOutbox`: any registered type, the runtime type for the
   type id and the serializer, `Serialize<T>` only when `T` is the runtime type, so a struct is not boxed. They check and
   serialize synchronously and return the task of the insert only after that. [NpgsqlOutboxWriter.cs:InsertOneAsync]
+- `ExecuteAndInsertOneAsync` and `ExecuteAndInsertManyAsync` (internal) serve `BatchOutbox` in the same way: the checks of
+  the batch overloads (`EnsureBatch`) and the serialization run before there is a task. They and
+  `InsertAsync(batch, ...)` send through one method, `ExecuteBatchAsync`, which appends the insert, sends, and leaves the
+  batch with only its own commands, unprepared, and, after a session, without a connection. [NpgsqlOutboxWriter.cs:ExecuteBatchAsync]
 - The writer rents a buffer per call and returns it in a `finally` block after the command has finished, so concurrent
   calls never share payloads. The transaction must be on the database the dispatcher reads; this is not checked.
   [NpgsqlOutboxWriter.cs:_buffers]

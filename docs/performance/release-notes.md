@@ -142,6 +142,10 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   after a commit that the library does not see. `outbox.CommitAsync` fails on a transaction that PostgreSQL has aborted, looks
   at the token only before the `COMMIT`, and refuses to run inside a `TransactionScope`. Without `AddOutboxStorageLayout` the
   handles write `SingleTable`, also in an application with only EF Core.
+- Added: `outbox.For(batch).ExecuteAndInsertAsync(message)` runs the commands of your `NpgsqlBatch` and inserts the event
+  after them in one round trip, and `ExecuteAndInsertManyAsync` does so for several messages. `outbox.For(session, batch)`
+  does the same in an Npgsql inbox handler and sets the connection and the transaction of the session on the batch for the
+  call. Nothing is committed. Every call runs the commands again, so a second call on one batch runs them twice.
 - Changed: a commit with an unknown outcome throws the new `OutboxCommitUnknownException` (package
   Princz.Outbox.Abstractions), with the original error as its `InnerException`. It is not transient. This holds for
   `outbox.CommitAsync` and for the commits of the Npgsql units of work (`AddNpgsqlOutboxServices`, every writer mode, with
@@ -152,6 +156,10 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   second effect. A certain failure keeps its error: an error that PostgreSQL reports, also `40001` or a deferred `23505` at
   the `COMMIT`, and a cancellation while the transaction is still open. The EF Core unit of work and the inbox sessions keep
   their present errors.
+- Changed: both retry loops of [Retrying with the Npgsql writer](../guide.md#retrying-with-the-npgsql-writer), the business
+  key and the transaction status, now catch `OutboxCommitUnknownException` beside a transient `NpgsqlException` and repeat
+  after it, or ask how the transaction ended. A loop copied from an earlier version of the guide lets a lost answer to the
+  `COMMIT` through to its caller: add the exception to its filter.
 - Changed: the Npgsql units of work send their separate `COMMIT` without the caller's token, which they look at just before
   it, and with a time limit of its own: the command timeout of the connection, or 30 s when that is 0. With
   `Command Timeout=0` a commit to a silent server waited without end. The commit also checks, in the same round trip, that
