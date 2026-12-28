@@ -55,6 +55,12 @@ internal sealed class RabbitMqConfirmedChannel
     // its own, and none more once the channel holds MaxAbandoned such sends, which leaves room for one window of the
     // dispatcher (PublishParallelism 16) when two routing keys lead to one queue. A destination without such a send is never
     // refused, so a busy healthy one keeps its rate. A late answer lowers the counts, and the destination comes back.
+    // Known limit: a destination is an exchange and routing key, not a queue; the publisher does not know the bindings.
+    // Several keys bound to one hanging queue each start without such a send, so together they can pass 32: 16 past
+    // their deadline on one key, a window of 16 on a second key, then one more on a third. On three RabbitMQ 4.4 nodes,
+    // three keys with 16 each stopped the connection within about 3 s, healthy queue included, until the majority was
+    // back. Refusing every destination without an answer would hold back a healthy new one as long as the queue hangs.
+    // Isolation by queue or by connection belongs to a later step.
     // ponytail: entries are never removed, one per destination the channel has sent to.
     private readonly Dictionary<(string Exchange, string RoutingKey), Destination> _destinations = [];
     private int _abandoned;
