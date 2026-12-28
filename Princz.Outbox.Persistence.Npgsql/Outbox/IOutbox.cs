@@ -37,6 +37,23 @@ public interface IOutbox
     TransactionOutbox For(IInboxProcessingSession session);
 
     /// <summary>
+    /// The handle that runs the statements of <paramref name="batch"/> and inserts events after them, in one round trip, in the
+    /// batch's transaction. Nothing is committed. Allocates nothing. Every call on the handle runs the statements again.
+    /// </summary>
+    /// <exception cref="ArgumentNullException"><paramref name="batch"/> is null.</exception>
+    BatchOutbox For(NpgsqlBatch batch);
+
+    /// <summary>
+    /// The handle that runs the statements of <paramref name="batch"/> and inserts events after them, in one round trip, in the
+    /// transaction of an inbox handler's <paramref name="session"/>. Each call sets the session's connection and transaction on the
+    /// batch and unsets them when it ends. The inbox commits with its marker and wakes the dispatcher after that commit: throw to
+    /// roll back, since returning commits. Allocates nothing.
+    /// </summary>
+    /// <exception cref="ArgumentNullException">An argument is null.</exception>
+    /// <exception cref="ArgumentException">The session is not one of the Npgsql inbox repository.</exception>
+    BatchOutbox For(IInboxProcessingSession session, NpgsqlBatch batch);
+
+    /// <summary>
     /// Commits <paramref name="transaction"/>, then wakes the dispatcher, also when it holds no event. The token is looked at only
     /// before the COMMIT is sent. The COMMIT has the command timeout of the connection as its time limit, or 30 s when that is 0.
     /// </summary>
@@ -106,13 +123,31 @@ internal sealed class OutboxService : IOutbox
 
     public TransactionOutbox For(IInboxProcessingSession session)
     {
+        var npgsql = NpgsqlSession(session);
+        return new TransactionOutbox(Writer, npgsql.Connection, npgsql.NpgsqlTransaction, npgsql);
+    }
+
+    public BatchOutbox For(NpgsqlBatch batch)
+    {
+        ArgumentNullException.ThrowIfNull(batch);
+        return new BatchOutbox(Writer, batch, null);
+    }
+
+    public BatchOutbox For(IInboxProcessingSession session, NpgsqlBatch batch)
+    {
+        var npgsql = NpgsqlSession(session);
+        ArgumentNullException.ThrowIfNull(batch);
+        return new BatchOutbox(Writer, batch, npgsql);
+    }
+
+    private static NpgsqlInboxRepository.ProcessingSession NpgsqlSession(IInboxProcessingSession session)
+    {
         ArgumentNullException.ThrowIfNull(session);
-        var npgsql = session as NpgsqlInboxRepository.ProcessingSession
+        return session as NpgsqlInboxRepository.ProcessingSession
             ?? ThrowHelper.ThrowArgumentException<NpgsqlInboxRepository.ProcessingSession>(nameof(session),
                 "This is not a session of the Npgsql inbox repository. With the EF Core inbox, stage the events on the context of the "
                 + "session: outbox.For(session.GetDbContext<TContext>()).Stage(message). With another repository, use "
                 + "outbox.For(connection, transaction) and call NotifyCommitted after the commit.");
-        return new TransactionOutbox(Writer, npgsql.Connection, npgsql.NpgsqlTransaction, npgsql);
     }
 
     public ValueTask CommitAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken ct = default)
