@@ -4,8 +4,8 @@
 Q6, Q7 and Q9 first, then accepted 22 answers after two outside reviews (A1 to A22), and then answered the open questions (C1 to
 C23). [Section 3](#3-decisions-that-stay-fixed) lists all of them with the alternatives. A recommendation without such an entry
 needs the owner's yes to the step that contains it. On 2026-12-28 the owner answered the questions that the last reviews left open
-(W1 to W21), and confirmed several earlier decisions. Four more decisions followed on the same day (W22 to W25). They change the
-plan for the release and remove the questions about one production environment.
+(W1 to W21), and confirmed several earlier decisions. Five more decisions followed on the same day (W22 to W26). They change the
+plan for the release, remove the questions about one production environment and add a repair for Npgsql 11.
 **Date:** 2026-12-26. Third review added on 2026-12-27, reviews of all documents on 2026-12-28.
 **Decider:** the owner
 **Code state:** `main` at `e830ede1` (#87), 12 commits after 0.2.0. Line numbers belong to that commit. Step 1 is merged since then
@@ -198,7 +198,7 @@ The owner's instruction was to "accept answers where they agree and also you agr
 only when both reviews support it in their own words, and the check against the code supports it too. A review that says
 nothing, or that leaves the point to the owner, does not count as a yes. Names of calls stay open in every row. The owner can
 reopen each row. Some of the questions below still show these points under "Recommended answer". For the points in this table
-and in the tables B1 to B9, C1 to C23 and W1 to W25 below, the table counts. Where W1 to W25 change an earlier row, the newer one
+and in the tables B1 to B9, C1 to C23 and W1 to W26 below, the table counts. Where W1 to W26 change an earlier row, the newer one
 counts.
 
 | No. | Question | Accepted answer | Alternatives, and why they were not taken |
@@ -538,6 +538,7 @@ again. "Recommended" marks an alternative that had been recommended.
 | W23 | Which production environment do the plans assume? This changes A22 and C7. | None. This is a library for many different applications, so nobody can measure "the production disk". | **One measured environment:** its figures would hold for that one only. |
 | W24 | What may be built after the repairs? | Everything that does not need the measured runs, each part as a change of its own. That is step 2, step 3, the test harness of step 4, step 5 without the alerts that need its figures, and the harness of step 7. Step 6 starts with its design. Step 8 waits for the result of step 7. | **Only step 2 first** (recommended, and chosen at first): a late change to its calls would mean work twice in step 3. |
 | W25 | Wolverine 6 or 7 in step 7? This changes W21. | Both | **Only one of them.** |
+| W26 | The dispatcher settings fail with Npgsql 11 ([open faults](#open-faults-in-released-code-and-texts)) | The repair is part of the plan. Its place, a change of its own directly after the repairs of W1 and W2 and before step 2, is proposed. | |
 
 What follows from W22:
 
@@ -640,6 +641,21 @@ foreign key indexes that change corrects only the texts. The stop on AMQP 0.9.1 
   confirmations of healthy queues for more than a minute (run, RabbitMQ 4.4). `InboxFilter<T>` beside MassTransit's own
   `UseEntityFrameworkOutbox` on the same context fails at every delivery (run).
 - **Release notes:** the upgrade part does not say that a store must accept a `RetryCount` of -1.
+- **`UseOutboxDispatchSettings` fails with Npgsql 11** (run, W26). Npgsql 11 has no `Multiplexing` setting any more. The library is
+  built against 10.0.3 and sets it, so an application with Npgsql 11 gets a `MissingMethodException` when it builds the data source
+  of the dispatcher. The packages accept Npgsql 11, because they name 10.0.3 only as the lowest version. Wolverine 7.4.3 brings
+  Npgsql 11.0.0 with it. EF Core's provider 10.0.3 has no upper limit for Npgsql either (read).
+  - Repair: set `Multiplexing` to false only where `ContainsKey("Multiplexing")` is true. It is true on 10.0.3 and false on 11.0.0
+    (run). Setting it by name without that question throws on 11.0.0 (run).
+  - It is the only place where the library does not compile against 11.0.0 (run). Without that line, the library built against
+    10.0.3 ran on 11.0.0 with 1,640 PostgreSQL tests for each layout: 1,638 passed. The tests of the brokers were not run.
+  - The two others are one test in its two forms. A `TransactionScope` is completed after a save in it failed and the application
+    ignored the error. On 11.0.0 the end of the scope throws `TransactionAbortedException`, on 10.0.3 it was silent. The test
+    must accept both and still check that nothing is stored. The run stopped before that check. The guide names the difference.
+  - Proof: a failing test first, on Npgsql 11, then a job on GitHub that runs the PostgreSQL tests with Npgsql 11 beside those
+    with 10.0.3 (proposed). The lowest version stays 10.0.3. The guide says that `Multiplexing=true` in a connection string is
+    refused by Npgsql 11 itself.
+  - Four benchmark programs set `Multiplexing` too. They change only when they move to Npgsql 11.
 
 ## 4. Defects found
 
@@ -3058,7 +3074,7 @@ and the check of the bus publishers joined step 3.
 | Step | Content | Needs |
 |---|---|---|
 | 0 | **Dropped** (W23). The disk of the test machine is measured at the start of step 4. | nothing |
-| 1 | **Safety. Built with tests, not released.** D1 for inbox sessions and for units of work, with the gap of an interceptor that answers the save (C1). D2, D5 and D6, with the Wolverine check of row 6 and tests that restart a broker (C12). `OutboxRetry.NextRetryCount`. The two context-free `AddPendingMessage` overloads are obsolete (C2). Worker pause of at most 5 s. Schema scripts in the package, and an error at the start that names a missing table, or a critical log entry when the database was away at the start. The points of the [review of step 1](#the-review-of-step-1). Unknown encodings refused. WolverineFx below 7.0, tried with a real restore. Inbox markers for 32 days (row 7). A guide example and a sample of an EF Core inbox handler that changes data and publishes an event (Q6.3). Wrong advice in the guide and the README corrected, see below. The README and the release notes reordered (row 8), with "Upgrading from 0.2.0". `ci/pack-release.sh` stops while the README still says that it describes `main`. **After it:** the repairs of W1 and W2, as a change of their own. **Left for the release, after all steps (W22):** remove that notice, set the Status row of the README to the new version, change every "from the version after 0.2.0" there, give the release notes their heading, and set the version. The script checks the README, not the release notes (run). | nothing |
+| 1 | **Safety. Built with tests, not released.** D1 for inbox sessions and for units of work, with the gap of an interceptor that answers the save (C1). D2, D5 and D6, with the Wolverine check of row 6 and tests that restart a broker (C12). `OutboxRetry.NextRetryCount`. The two context-free `AddPendingMessage` overloads are obsolete (C2). Worker pause of at most 5 s. Schema scripts in the package, and an error at the start that names a missing table, or a critical log entry when the database was away at the start. The points of the [review of step 1](#the-review-of-step-1). Unknown encodings refused. WolverineFx below 7.0, tried with a real restore. Inbox markers for 32 days (row 7). A guide example and a sample of an EF Core inbox handler that changes data and publishes an event (Q6.3). Wrong advice in the guide and the README corrected, see below. The README and the release notes reordered (row 8), with "Upgrading from 0.2.0". `ci/pack-release.sh` stops while the README still says that it describes `main`. **After it:** the repairs of W1 and W2, as a change of their own, then the repair for Npgsql 11 (W26). **Left for the release, after all steps (W22):** remove that notice, set the Status row of the README to the new version, change every "from the version after 0.2.0" there, give the release notes their heading, and set the version. The script checks the README, not the release notes (run). | nothing |
 | 2 | **Explicit publishing.** The factory with `For(db)`, `For(connection, transaction)` and `For(session)`, `factory.CommitAsync`, `NotifyCommitted` for a commit that the library does not see (Q8), `session.GetDbContext`, an inbox registration that shares the scope's context, a sample for layered code, ordinary messages, wake for tracked rows and for a context that joined a transaction, `For(batch)`, which runs the caller's statements and the insert in one round trip (decided on 2026-12-27), the "unknown" exception, refusal of a save that could commit in pieces, the one-line call with its registrations for Npgsql and EF Core and an optional event id (C5), and one tested sample of a scheduled job with a run row (C4). Not in this step: `CreateAsync`, and a helper for repeated jobs. | Rules 1 and 2 of Q13 |
 | 3 | **Wire contract.** First the capture of the native producer and the consumer that is built once (A9). This part can run beside step 2. Then the `metadata` column, outside ids, return matching, native JSON style, headers, optional topology step. `AllowNoSubscribers` together with the check of the bus publishers: a missing queue on MassTransit with RabbitMQ, a missing exchange on Wolverine (C10, C11). At the end: ordinary messages in `InboxFilter<T>`, `InboxConsumer<T>` and `InboxBatchConsumer<T>`, with MassTransit's original message id as the key (A13). | Q13, Q15, Q16, Q17 |
 | 4 | **Proof.** Unchanged consumer. Event ids made at admission, then the checkpoint pilot (both Q22). Wake metrics and the startup entry (Q25, Q28), because the runs need them. Direct arm, allocation counter with its control, pass rule, then the paired runs, the capacity test and the soak, with quorum queues on three nodes and a short run with classic queues (W6). The inbox once on disk with MassTransit's own ids (Q13). A broker outage of 1 hour (C17). | Q12, Q21 to Q23, Q25, Q27 |

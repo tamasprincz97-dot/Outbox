@@ -543,6 +543,8 @@ step 4.
 - **Wolverine 6 and 7 are both compared** (decided, W25). The two cannot be loaded in one process, so each has a build and a
   process of its own, and they run in turns. The native arms of version 7 need nothing from this library. An arm with this
   library's Wolverine package on version 7 needs that package to support 7 first.
+- **The repair for Npgsql 11** ([open faults](2026-12-26-adoption-questions-q5-q30.md#open-faults-in-released-code-and-texts), W26).
+  Wolverine 7.4.3 brings Npgsql 11, and without the repair this library's dispatcher cannot run in the same process.
 
 ### What must be built
 
