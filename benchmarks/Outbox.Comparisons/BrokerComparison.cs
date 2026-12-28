@@ -41,8 +41,14 @@ internal static class BrokerComparison
         await using var asyncDb = Program.CreateAsyncCommitSource();
         await Program.AssertCommitModes(db, asyncDb);
         // Decision O-2: Princz dispatchers on the documented dispatch source, the Wolverine rows on their default.
-        await using var dispatchDb = await Program.CreateDispatchSource(asyncCommit: false);
-        await using var asyncDispatchDb = await Program.CreateDispatchSource(asyncCommit: true);
+        // A selection without PrinczDispatcher rows gets plain placeholders it never uses, so the other rows still run where
+        // UseOutboxDispatchSettings fails: under Npgsql 11, which Wolverine 7 brings, it throws MissingMethodException
+        // (NpgsqlConnectionStringBuilder.Multiplexing is gone).
+        // White space selects every row, as in FilterAdapters.
+        var selection = Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_LIBRARIES");
+        var needsDispatch = string.IsNullOrWhiteSpace(selection) || selection.Contains("PrinczDispatcher", StringComparison.OrdinalIgnoreCase);
+        await using var dispatchDb = needsDispatch ? await Program.CreateDispatchSource(asyncCommit: false) : NpgsqlDataSource.Create(Program.ConnectionString);
+        await using var asyncDispatchDb = needsDispatch ? await Program.CreateDispatchSource(asyncCommit: true) : NpgsqlDataSource.Create(Program.ConnectionString);
         var expected = new ExpectedData();
         var received = Channel.CreateUnbounded<Delivery>(new UnboundedChannelOptions { SingleReader = true });
         var bus = Bus.Factory.CreateUsingRabbitMq(cfg =>
@@ -152,7 +158,7 @@ internal static class BrokerComparison
                                 Array.Sort(times); var elapsed = times.Sum() / 1000;
                                 var row = new { Library = a.Name, Boundary = a.BrokerBoundary, PayloadBytes = payloadBytes, BatchSize = batchSize, SampleNumber = sample, Iterations = iterations, ElapsedSeconds = elapsed, MessagesPerSecond = iterations * batchSize / elapsed, MeanMilliseconds = times.Average(), P95Milliseconds = times[(int)Math.Ceiling(iterations * .95) - 1], AllocatedBytesPerOperation = (double)allocated / iterations, SortedLatencyMilliseconds = times };
                                 raw.Add(row); Console.WriteLine($"{a.Name,-16} payload={payloadBytes,4} batch={batchSize,3} sample={sample} {row.MessagesPerSecond,9:N0} msg/s {row.MeanMilliseconds,7:N3} ms/op {row.AllocatedBytesPerOperation,12:N0} B/op");
-                                await File.WriteAllTextAsync(Path.Combine(output, "samples.json"), JsonSerializer.Serialize(raw, new JsonSerializerOptions { WriteIndented = true }));
+                                await Program.Save(output, "samples.json", raw);
                                 await a.Reset();
                             }
                         }
@@ -163,7 +169,7 @@ internal static class BrokerComparison
             // A late duplicate from an earlier row fails the next row's identity check, so only the last row needs this wait.
             await Task.Delay(TimeSpan.FromSeconds(2));
             Program.Assert(!received.Reader.TryRead(out _), "Unexpected duplicate delivery after benchmark");
-            await File.WriteAllTextAsync(Path.Combine(output, "environment.json"), JsonSerializer.Serialize(new { completedAtUtc = DateTimeOffset.UtcNow, samples, iterations, payloads, batchSizes, publisher = "Adapter rows: MassTransit8.5.12 RabbitMQ confirms enabled, persistent default messages, durable default queue/exchanges. PrinczDispatcher-*: RabbitMqOutboxPublisher, confirmed, persistent; PrinczDispatcher-kafka-*: KafkaOutboxPublisher, acks=all, idempotent; PrinczDispatcher-nats-*: NatsOutboxPublisher, JetStream PubAck. Wolverine-native-*: its own RabbitMqSender, persistent, with confirms only where stated in limitations", rabbitmq = rabbitMqVersion, mode = $"PrinczDispatcher-* run the real OutboxDispatcher and RabbitMqOutboxPublisher; MassTransit uses its native EF bus-outbox delivery service; Wolverine-native-* run a real Wolverine host with UseRabbitMq and a durable outbox route to the raw queue; Princz, EricksonLopez, SlimMessageBus and Wolverine are single-dispatcher storage adapters over a common MassTransit RabbitMQ publisher, so they do not rank those libraries' native dispatchers", correctness = "Every measured transaction: exact count, unique expected application message IDs, exact Data equality; pending count zero after operation", limitations = Limitations }, new JsonSerializerOptions { WriteIndented = true }));
+            await Program.Save(output, "environment.json", new { completedAtUtc = DateTimeOffset.UtcNow, samples, iterations, payloads, batchSizes, publisher = "Adapter rows: MassTransit8.5.12 RabbitMQ confirms enabled, persistent default messages, durable default queue/exchanges. PrinczDispatcher-*: RabbitMqOutboxPublisher, confirmed, persistent; PrinczDispatcher-kafka-*: KafkaOutboxPublisher, acks=all, idempotent; PrinczDispatcher-nats-*: NatsOutboxPublisher, JetStream PubAck. Wolverine-native-*: its own RabbitMqSender, persistent, with confirms only where stated in limitations", rabbitmq = rabbitMqVersion, mode = $"PrinczDispatcher-* run the real OutboxDispatcher and RabbitMqOutboxPublisher; MassTransit uses its native EF bus-outbox delivery service; Wolverine-native-* run a real Wolverine host with UseRabbitMq and a durable outbox route to the raw queue; Princz, EricksonLopez, SlimMessageBus and Wolverine are single-dispatcher storage adapters over a common MassTransit RabbitMQ publisher, so they do not rank those libraries' native dispatchers", loadedFrameworks = Program.LoadedFrameworks(), correctness = "Every measured transaction: exact count, unique expected application message IDs, exact Data equality; pending count zero after operation", limitations = Limitations });
         }
         finally { await bus.StopAsync(); }
     }
