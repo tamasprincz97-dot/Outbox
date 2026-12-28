@@ -6,8 +6,9 @@ included ([section 7](#7-the-outside-review-of-2026-12-28)). This document turns
 behaviour is decided there. The owner's decisions on the names are in [section 6](#6-decided-by-the-owner).
 
 The signatures and the examples of section 2 were compiled against the library, with empty bodies. That shows which overload the
-compiler takes and which mistakes it stops. It shows nothing about the behaviour. One line was not compiled:
-`AddType<OrderPlaced>(1)` needs the change to `AddType`, which accepts only `IOutboxEvent` today.
+compiler takes and which mistakes it stops. It shows nothing about the behaviour. Two things were not compiled against the
+library: `AddType<OrderPlaced>(1)` needs the change to `AddType`, which accepts only `IOutboxEvent` today, and the return type
+`OutboxPublishReceipt` was added later. It was compiled with stand-ins only.
 
 ## 1. The calls on one page
 
@@ -51,7 +52,7 @@ there the first line matters:
 
 ```csharp
 var strategy = db.Database.CreateExecutionStrategy();
-await strategy.ExecuteAsync(async () =>
+await strategy.ExecuteAsync(async ct =>
 {
     db.ChangeTracker.Clear();   // otherwise the event of a failed attempt is stored too, beside the new one
     // Load, change and stage everything after this line.
@@ -60,7 +61,7 @@ await strategy.ExecuteAsync(async () =>
     outbox.For(db).Stage(new OrderPlaced(order.Id, order.Total));
     await db.SaveChangesAsync(ct);
     await transaction.CommitAsync(ct);
-});
+}, ct);   // with the token here, a cancellation also ends the wait between two attempts
 ```
 
 **Load, change and stage everything inside the delegate.** `Clear()` runs in the first attempt too. A change to an entity that was
@@ -217,10 +218,11 @@ services.AddInboxServicesOnSharedContext<ShopDbContext>();
 // Princz.Outbox.Abstractions
 public interface IStandaloneOutbox
 {
-    Task<Guid> PublishInNewTransactionAsync<T>(T message, CancellationToken ct = default) where T : notnull;
-    Task<OutboxStoreResult> PublishInNewTransactionAsync<T>(T message, Guid eventId, CancellationToken ct = default)
+    Task<OutboxPublishReceipt> PublishInNewTransactionAsync<T>(T message, CancellationToken ct = default) where T : notnull;
+    Task<OutboxPublishReceipt> PublishInNewTransactionAsync<T>(T message, Guid eventId, CancellationToken ct = default)
         where T : notnull;
 }
+public readonly record struct OutboxPublishReceipt(Guid EventId, OutboxStoreResult Result);
 public enum OutboxStoreResult { Stored = 1, AlreadyStored = 2 }
 public sealed class OutboxCommitUnknownException : Exception
 {
@@ -285,13 +287,20 @@ public readonly struct DbContextOutbox
   connection costs more round trips, because the statements are prepared there. **Every call runs the caller's statements again.**
   For several events use `ExecuteAndInsertManyAsync`, or add the others with `For(connection, transaction).InsertAsync`. A batch may
   be used again in a new transaction, so a second use is not refused.
-- **The returned id** means "this event has this id if the transaction commits". For the one-line call the transaction has
-  committed when the call returns.
+- **The returned id** of a handle means "this event has this id if the transaction commits". Nothing is committed yet, so the
+  handles return only the id.
+- **Both one-line calls return `OutboxPublishReceipt`,** with the event id and `Stored` or `AlreadyStored`, because the
+  transaction has committed when they return. The overload of step 3 returns the same type. A return type cannot be changed after
+  the release.
 - **The event id of a message with `IOutboxEvent`** is the one in the message. Another `eventId` is refused. In the one-line call
   without an `eventId` such a message behaves as if its id had been passed: an existing row is compared, a different message is an
-  error, and the id is returned in both good cases.
+  error, and the receipt says which of the two good cases it was.
 - **Several ordinary messages get new ids.** A retry that depends on event ids uses `InsertAsync` with an id for each message, or a
-  unique business key, which is the standard advice (Q10). Ids for several messages come with the options of step 3.
+  unique business key, which is the standard advice (Q10). Ids for several messages come with the options of step 3. If that is
+  an overload with a list of entries, each with its id, the entry is a class. With a struct, a call with an empty list `[]` would
+  become ambiguous (compiled).
+- **`InsertManyAsync` takes `IReadOnlyCollection<object>`** and is not generic, so `[a, b]` works with messages of different
+  types. A list of structs, an `IList<T>` or a LINQ query is passed as `[.. items]`.
 - **`OutboxCommitUnknownException.EventIds`** holds the id of the one-line call, also when the library made it. The caller can then
   repeat the call with that id. After `outbox.CommitAsync` the list is empty, because that call does not know what was inserted.
   The constructor is public, so an application can test its own retry loop.
@@ -306,8 +315,9 @@ public readonly struct DbContextOutbox
 - **Structs as handles.** `For(...)` then allocates nothing. An empty handle (`default`) refuses every call.
 - **Room for step 3.** Step 3 adds one overload with an options object (event id, outside message id, headers, destination) to each
   handle. The calls of step 2 keep their meaning (compiled with stand-in types). The handles are concrete, so this breaks nobody.
-  A new member of `IOutbox` or `IStandaloneOutbox` gets a default body for the same reason. The name of the options type must be
-  written out in a call: `new() { ... }` does not compile there, because the compiler cannot choose between it and `Guid`.
+  A new member of `IOutbox` or `IStandaloneOutbox` gets a default body for the same reason. In a call, write the name of the
+  options type or the name of the argument, `options: new() { ... }`. A bare `new() { ... }` does not work there, because the
+  compiler cannot choose between the options and `Guid`, or takes it for the token (compiled).
 
 ## 4. Mistakes, and who notices them
 
@@ -315,7 +325,7 @@ public readonly struct DbContextOutbox
 |---|---|
 | `CommitAsync` on the handle of a context | the compiler |
 | `DbConnection` and `DbTransaction` instead of the Npgsql types | the compiler. Dapper code that holds the base types casts them. |
-| A list passed to a call for one message | the call. It compiles as one message of type `List<...>`. The error names `InsertManyAsync` or `ExecuteAndInsertManyAsync`. For `Stage` it says: call `Stage` once for each message. |
+| A list passed to a call for one message | the call, after it has not found the type among the registered ones. It compiles as one message of type `List<...>`. The error names `InsertManyAsync` or `ExecuteAndInsertManyAsync`. For `Stage` it says: call `Stage` once for each message. |
 | A batch without a connection or a transaction, passed to `For(batch)` | the call. `For(session, batch)` sets both itself. |
 | A type that is not registered, also a derived type of a registered one | the call |
 | An event id that this context already holds | `Stage`, before it adds the row. The context stays usable. |
@@ -332,7 +342,7 @@ public readonly struct DbContextOutbox
 | Two job runs, or a run and other work, in one save | **nobody.** When one run is already done, the rest is lost with it (section 2). |
 | A handler that returns after a batch that changed no row | **nobody.** The event is committed. Throw instead. |
 | `ExecuteAndInsertAsync` called twice for one batch | **nobody.** The statements run twice. |
-| `Stage` while another thread works on the same context | **nobody.** An event can be lost. Parallel calls of `Stage` alone are safe with each other. |
+| `Stage` while another thread works on the same context | **nobody.** An event can be lost (run: 26 of 31,795 beside `Orders.Add`). Use one context from one thread at a time. `Stage` is no exception. The lock inside it only protects code that moves from `AddPendingMessage`: parallel calls of `Stage` alone are safe with each other. |
 | An injected context in an inbox handler, where the inbox has its own | **nobody.** The event is lost, or commits apart from the marker. Documented. |
 | A handle for a transaction kept until the next transaction on that connection | **nobody.** Documented. |
 | No save after `Stage`, or no commit after `InsertAsync` | **nobody.** Nothing is stored. |
@@ -358,11 +368,14 @@ Each part can be merged alone. **No release between part 1 and part 2,** because
 `WriteAsync` and `Serialize` in `NpgsqlOutboxWriter`. The wire formats, the serializers and `MessageTypeHelper.Add` accept any
 type today.
 
+**Which serializer call.** `Serialize<T>` is used only when `typeof(T) == message.GetType()`, and `Serialize(object, Type)`
+otherwise. So a message held as an interface keeps all its fields. For a struct the comparison allocates nothing (run).
+
 **Tests that each part must bring, beside the normal ones:**
 
 | Part | Tests |
 |---|---|
-| 1 | The cases of the wake rule in [Q5](2026-12-26-adoption-questions-q5-q30.md#q5-what-a-successful-publish-call-means), among them a loop that saves and clears inside one transaction, an interceptor that saves again, and one that throws after the commit. Work repeated under a retrying strategy. The same event id twice. Many threads that call `For(db).Stage` on a context that was never used. A message held as an interface. A group session. |
+| 1 | The cases of the wake rule in [Q5](2026-12-26-adoption-questions-q5-q30.md#q5-what-a-successful-publish-call-means), all of them with the shortcut of rule 5. An older event that is detached and staged again with its id, with and without a transaction, and with `SaveChanges(false)`. A `TransactionScope` and an enlisted transaction: one signal after the commit, never before it. A loop that saves and clears inside one transaction, an interceptor that saves again, and one that throws after the commit. Work repeated under a retrying strategy. The same event id twice. Many threads that call `For(db).Stage` on a context that was never used. A message held as an interface. A group session. |
 | 2 | A lost `COMMIT` answer and a silent server, with the proxies that the test project has. A late `57014`, and a `40001` at the `COMMIT`. A batch used twice. A commit through EF Core with and without `NotifyCommitted()`. A group session. |
 | 3 | The retry loop of section 2, over all sequences of outcomes. The same event id beside constant deletes ends with `Stored` or `AlreadyStored`, never without a comparison. A context that comes only from a hand-written factory. |
 | 4 | Two run rows on one context, each with a save of its own, the first one already done. |
@@ -441,7 +454,8 @@ above or in the adoption design:
 - The job sample would have reported "already done" for other runs whose reports were never stored.
 - The handler sample with a batch committed an event for stock that was never taken.
 - The wake rule missed a signal: with `Clear()` between saves in one transaction, with an interceptor that saves again, and with one
-  that throws after the commit. The first corrected rule still missed it when a transaction was disposed without a rollback. The
-  present rule gave the expected signals in 146 of 154 cases, and Q5 names the other eight.
+  that throws after the commit. The first corrected rule still missed it when a transaction was disposed without a rollback. An
+  earlier form of the rule gave the expected signals in 146 of 154 cases, and Q5 names the other eight. Rules 2 and 4 were
+  changed after that run, and the cases were not run again.
 - An event from `InsertAsync` that was committed through EF Core woke nobody, and `IOutbox` had no call for it.
 - Eight threads that called `Stage` on one context at the same time lost 19 of 3,625 events.
