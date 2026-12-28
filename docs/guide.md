@@ -1350,6 +1350,26 @@ as for `InboxConsumer<T>`. Two things differ from `InboxConsumer<T>`:
   MassTransit's `UseMessageRetry` with the filter instead: it holds back the faults of the attempts it retries and
   publishes one only when the last attempt fails. For an outage, use [the policy above](#a-database-restart-on-a-masstransit-endpoint).
 
+#### Ordinary messages
+
+`InboxFilter<T>`, `InboxConsumer<T>` and `InboxBatchConsumer<T>` take any message class, not only one with
+`IOutboxEvent`. The key's message half then is MassTransit's original message id: the header `MT-OriginalMessageId`, else
+the message id (`GetOriginalMessageId()`). A message with `IOutboxEvent` keeps its `OutboxMessageId` as the key, so the
+markers it already has stay valid.
+
+- **Redeliveries are duplicates.** `UseScheduledRedelivery` sends each redelivery with a new message id and the first one
+  in `MT-OriginalMessageId`. `UseDelayedRedelivery` (without `ReplaceMessageId`) and a message moved back from the error
+  queue keep the id. Once the first delivery committed, all three are skipped, also when another consumer of the same
+  endpoint failed and caused the redelivery (`InboxOrdinaryMessageTests`, RabbitMQ 4.4, both table layouts).
+- **A message without an id fails.** With neither a message id nor the header, the delivery fails with
+  `ArgumentException` before any database work and goes to the error queue; it is never skipped. In a batch, it fails the
+  whole batch. Give such a producer a message id.
+- **The key must stay the same for every delivery.** A producer that makes a new id for each attempt of one message lets
+  every attempt through. Random ids are accepted, but a random id costs the inbox index more than a time-ordered one.
+- **The age.** `inbox.message_age_at_handler` uses MassTransit's sent time for an ordinary message, never its id, and
+  counts a message without a sent time in `inbox.message_age_unknown`. A redelivery's sent time is the time it was sent
+  again.
+
 **Configure retries and redelivery on the receive endpoint, never on the consumer.** On the endpoint the retry is outside the filter: a
 failed attempt rolls back, and the next one claims the marker again in a new scope and transaction.
 
@@ -1548,6 +1568,10 @@ flow of `InboxConsumer<T>` for any client (RabbitMQ.Client, Confluent.Kafka, NAT
   before you parse the id: the handlers below do not, and would reject every such message.
   A missing or empty id is poison, and so is a body that does not decode: reject either without
   requeueing. `ProcessAsync` throws `ArgumentException` for `Guid.Empty` before any database work.
+- **An id from another producer.** For an id that this library did not make, call the overload that takes the transport's
+  sent time, `ProcessAsync(repository, messageId, sentTime, consumerId, handler, state, logger, ct)` (pass null when the
+  message has none), or `ProcessBatchAsync(repository, messageIds, sentTimes, ...)`. The age then comes from the sent time
+  and never from the id: a random id can look like a time. The other calls read the time from the id.
 - **One scope per delivery.** The EF repository is scoped and the Npgsql one shared, so resolve
   `IInboxRepository` from a scope you create for the delivery.
 - **The consumer id** is a fixed value or `InboxConsumerId.Of(typeof(YourConsumer))`.

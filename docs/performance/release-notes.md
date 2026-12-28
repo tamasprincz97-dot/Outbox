@@ -136,6 +136,16 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   committed, also in a `TransactionScope`, an enlisted transaction, or a transaction that a second context joined. A save
   with staged events under `AutoTransactionBehavior.Never` without a transaction throws. `session.GetDbContext<TContext>()`
   returns the context of an EF Core inbox session for a handler.
+- Added: `InboxFilter<T>`, `InboxConsumer<T>` and `InboxBatchConsumer<T>` accept ordinary messages: `T` must be a class,
+  no longer an `IOutboxEvent`. Existing subclasses and registrations compile unchanged, and assemblies built against 0.2.0
+  keep working. A message with `IOutboxEvent` keeps its `OutboxMessageId` as the key, so existing markers stay valid. Any
+  other message is keyed on MassTransit's original message id (`MT-OriginalMessageId`, else the message id), so a
+  scheduled redelivery, a delayed redelivery and a message moved back from the error queue run the effect once. A message
+  without an id fails with `ArgumentException` and is never skipped
+  ([Ordinary messages](../guide.md#ordinary-messages)). `InboxProcessor.ProcessAsync` and `ProcessBatchAsync` have one more
+  overload each that takes the sent time: the age then comes from it, never from the id. The new counter
+  `inbox.message_age_unknown` counts new inbox messages without a known age, also ids without a time on the present calls.
+  Tests: `InboxOrdinaryMessageTests`, `InboxMetricsTests`.
 - Fixed: with `AddOutboxListenNotify`, a save inside a `TransactionScope` could abort the business transaction. The loop that
   sends `NOTIFY` started with the first save, and its connection could join the caller's transaction; the commit then failed
   with `TransactionAbortedException` and stored nothing. The loops of `NOTIFY`, `LISTEN` and the WAL watcher now start

@@ -281,11 +281,13 @@ public static class OutboxInstrumentation
 
     /// <summary>
     /// Seconds from the time in the message id to just before its handler starts, one value per new message, also in a
-    /// group. It includes the producer's transaction, so it is an upper bound for the enqueue-to-handler time, apart from
+    /// group. The <c>InboxProcessor</c> overloads that take a sent time read that time instead and never the id; a message
+    /// without a known time counts in <see cref="InboxMessageAgeUnknown"/>. It includes the producer's transaction, so it is an upper bound for the enqueue-to-handler time, apart from
     /// the offset between the producer's clock and this host's. Ids whose time is before
     /// <see cref="OutboxMessageIds.MinTimestamp"/> or more than a minute ahead record nothing; an id up to a minute ahead
     /// records 0. This skips almost all random ids (UUIDv4) from other systems; about 0.08% of them fall between the two
-    /// limits and record a meaningless age. Instrument name: <c>inbox.message_age_at_handler</c>.
+    /// limits and record a meaningless age, which the sent-time overloads avoid. Instrument name:
+    /// <c>inbox.message_age_at_handler</c>.
     /// </summary>
     public static readonly Histogram<double> InboxMessageAgeAtHandler =
         Meter.CreateHistogram<double>(
