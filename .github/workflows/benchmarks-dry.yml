@@ -43,3 +43,33 @@ jobs:
       # BenchmarkDotNet builds the solution again inside its two-minute default, which a slow runner does not make.
       - name: Run every benchmark once
         run: dotnet run -c Release --project Princz.Outbox.Benchmark -- --job Dry --filter '*' --stopOnFirstError --buildTimeout 600
+
+  # The quiet run's checks that need no broker, no database and no timing; the session itself needs a dedicated host.
+  quiet-run-checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', 'Directory.Packages.props') }}
+          restore-keys: nuget-${{ runner.os }}-
+      - name: Judgements of the summary
+        working-directory: benchmarks
+        run: python3 -m unittest -v test_quiet_run
+      - name: Script syntax and plan
+        run: |
+          bash -n benchmarks/quiet-run.sh
+          bash benchmarks/quiet-run.sh --plan
+      - name: End-to-end harness checks
+        run: |
+          dotnet build -c Release benchmarks/Outbox.EndToEnd
+          dotnet run -c Release --no-build --project benchmarks/Outbox.EndToEnd -- --check-counters
+          dotnet run -c Release --no-build --project benchmarks/Outbox.EndToEnd -- --check-event-ids
+      # The default build (Wolverine 6.59.1) is not built anywhere else either; 7.4.3 is the one with its own code path.
+      - name: Comparisons against Wolverine 7
+        run: dotnet build -c Release benchmarks/Outbox.Comparisons -p:WolverineVersion=7.4.3
