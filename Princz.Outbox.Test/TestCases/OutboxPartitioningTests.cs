@@ -992,6 +992,111 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
             Assert.All(await PartsAsync(db, table), x => Assert.True(x.Attached && !x.Pending && x.HiTime > processedBefore));
     }
 
+    /// <summary>
+    /// Makes outbox.partition_guard sleep before its scan, as the full scan of a large partition takes long: for every table, or
+    /// only for <paramref name="only"/>. Each test has its own database, so no other test sees it.
+    /// </summary>
+    private static Task SlowGuardAsync(Db db, int seconds, string? only = null) =>
+        ExecuteAsync(db.Source, $"""
+            ALTER FUNCTION outbox.partition_guard(regclass, timestamptz, timestamptz) RENAME TO partition_guard_scan;
+            CREATE FUNCTION outbox.partition_guard(part regclass, processed_before timestamptz, failed_before timestamptz)
+            RETURNS boolean LANGUAGE plpgsql AS $fn$
+            BEGIN
+                IF {(only is null ? "true" : $"part = to_regclass('outbox.{only}')")} THEN PERFORM pg_sleep({seconds}); END IF;
+                RETURN outbox.partition_guard_scan(part, processed_before, failed_before);
+            END
+            $fn$;
+            """);
+
+    /// <summary>The database with a client command timeout of 1 s on every command that sets none of its own.</summary>
+    private static NpgsqlDataSource OneSecondCommands(Db db) =>
+        NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(db.ConnectionString) { CommandTimeout = 1 }.ConnectionString);
+
+    private static Task InboxMarkerAsync(Db db, DateTime processedOn) =>
+        ExecuteAsync(db.Source, "INSERT INTO outbox.inbox_messages (message_id, consumer_id, processed_on_utc) VALUES ($1, 1, $2)",
+            Guid.NewGuid(), processedOn);
+
+    /// <summary>
+    /// A guard scan longer than the connection's command timeout (30 s by default) ended the whole cleanup. The guard, and
+    /// finish_partition, which scans again, run up to DetachTimeout.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public async Task GuardScan_LongerThanTheCommandTimeout_RunsUpToDetachTimeout(OutboxStorageLayout layout)
+    {
+        var db = await CreateDatabaseAsync(layout, partitioned: true, Hour, ahead: 4);
+        var t0 = DateTime.UtcNow;
+        var oldest = (await PartsAsync(db, db.Guard))[0];
+        await SlowGuardAsync(db, seconds: 2);
+        await using var source = OneSecondCommands(db);
+        using var store = Store(db with { Source = source }, new ManualClock(t0.AddHours(8)),
+            new OutboxPartitioning { Interval = Hour, Ahead = 4, DetachTimeout = TimeSpan.FromMinutes(1) });
+
+        var purged = await store.PurgeAsync(oldest.HiTime, t0.AddDays(-30), t0.AddDays(-30), 1000);
+
+        Assert.Equal(1, purged.PartitionsDropped);
+        foreach (var table in db.Sql.Tables) Assert.DoesNotContain(await PartsAsync(db, table), x => x.Lo == oldest.Lo);
+    }
+
+    /// <summary>A guard scan longer than DetachTimeout skips its own partition only: the others are dropped and the purge runs.</summary>
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public async Task GuardScan_LongerThanDetachTimeout_SkipsOnlyItsPartition_AndTheCleanupGoesOn(OutboxStorageLayout layout)
+    {
+        var db = await CreateDatabaseAsync(layout, partitioned: true, Hour, ahead: 4);
+        var t0 = DateTime.UtcNow;
+        var parts = await PartsAsync(db, db.Guard);
+        var slow = $"{db.Guard}_p{parts[0].LoTime:yyyyMMddHHmmss}";
+        await SlowGuardAsync(db, seconds: 5, only: slow);
+        await InboxMarkerAsync(db, t0.AddDays(-60));
+        var logger = new ListLogger(LogLevel.Debug);
+        await using var source = OneSecondCommands(db);
+        using var store = Store(db with { Source = source }, new ManualClock(t0.AddHours(8)),
+            new OutboxPartitioning { Interval = Hour, Ahead = 4, DetachTimeout = TimeSpan.FromSeconds(1) }, logger);
+
+        var purged = await store.PurgeAsync(parts[1].HiTime, t0.AddDays(-30), t0.AddDays(-30), 1000);
+
+        Assert.Equal(1, purged.PartitionsDropped);
+        Assert.Equal(1, purged.Inbox);
+        Assert.Contains(logger.Entries, x => x.Message.Contains($"guard on {slow} skipped (client timeout)", StringComparison.Ordinal));
+        foreach (var table in db.Sql.Tables)
+        {
+            var now = await PartsAsync(db, table);
+            Assert.Contains(now, x => x.Lo == parts[0].Lo && x.Attached && !x.Pending);
+            Assert.DoesNotContain(now, x => x.Lo == parts[1].Lo);
+        }
+    }
+
+    /// <summary>
+    /// A column added to the parent while a partition is detached does not reach that table, so attaching it again fails with
+    /// 42804. That partition is skipped and logged; the others are dropped and the purge runs.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public async Task Standalone_WithoutAColumnOfTheParent_IsSkipped_AndTheCleanupGoesOn(OutboxStorageLayout layout)
+    {
+        var db = await CreateDatabaseAsync(layout, partitioned: true, Hour, ahead: 4);
+        var t0 = DateTime.UtcNow;
+        var parts = await PartsAsync(db, db.Guard);
+        var suffix = $"{parts[0].LoTime:yyyyMMddHHmmss}";
+        await InsertAsync(db, OutboxMessageIds.New(parts[0].LoTime.AddMinutes(1))); // pending: the guard re-attaches its table
+        foreach (var table in db.Sql.Tables)
+            await ExecuteAsync(db.Source, $"ALTER TABLE outbox.{table} DETACH PARTITION outbox.{table}_p{suffix}");
+        await ExecuteAsync(db.Source, $"ALTER TABLE outbox.{db.Guard} ADD COLUMN added_later integer");
+        await InboxMarkerAsync(db, t0.AddDays(-60));
+        var logger = new ListLogger(LogLevel.Debug);
+        using var store = Store(db, new ManualClock(t0.AddHours(8)), new OutboxPartitioning { Interval = Hour, Ahead = 4 }, logger);
+
+        var purged = await store.PurgeAsync(parts[1].HiTime, t0.AddDays(-30), t0.AddDays(-30), 1000);
+
+        Assert.Equal(1, purged.PartitionsDropped);
+        Assert.Equal(1, purged.Inbox);
+        Assert.Contains(logger.Entries, x => x.Message.Contains($"finish on {db.Guard}_p{suffix} skipped (42804)", StringComparison.Ordinal));
+        var now = await PartsAsync(db, db.Guard);
+        Assert.Contains(now, x => x.Lo == parts[0].Lo && !x.Attached);
+        Assert.DoesNotContain(now, x => x.Lo == parts[1].Lo);
+    }
+
     // ------------------------------------------------------------------ startup and mismatch
 
     [Theory]
@@ -1257,14 +1362,15 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
         public void Advance(TimeSpan by) => _now += by;
     }
 
-    private sealed class ListLogger : ILogger
+    /// <summary>Keeps entries above Debug, or from <paramref name="lowest"/> on.</summary>
+    private sealed class ListLogger(LogLevel lowest = LogLevel.Information) : ILogger
     {
         public List<(LogLevel Level, string Message)> Entries { get; } = [];
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
         public bool IsEnabled(LogLevel logLevel) => true;
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
         {
-            if (logLevel <= LogLevel.Debug) return;
+            if (logLevel < lowest) return;
             lock (Entries) Entries.Add((logLevel, formatter(state, exception)));
         }
     }

@@ -39,10 +39,12 @@ public sealed record OutboxPartitioning
     public int MaxPartitions { get; init; } = 48;
 
     /// <summary>
-    /// Client-side CommandTimeout of one DETACH ... CONCURRENTLY. Registration sets max(2 min, 2 * PublishBatchTimeout +
-    /// BatchReadTimeout).
+    /// Client-side CommandTimeout of one DETACH ... CONCURRENTLY, and of each scan of a partition before its drop. Registration
+    /// sets max(2 min, 2 * PublishBatchTimeout + BatchReadTimeout).
     /// </summary>
     public TimeSpan DetachTimeout { get; init; } = TimeSpan.FromMinutes(2);
+
+    private int DetachSeconds => (int)Math.Ceiling(DetachTimeout.TotalSeconds);
 
     /// <summary>The transaction-scoped advisory lock ("OutboxPT") that serialises partition maintenance across instances.</summary>
     public const long PartitionLockKey = 0x4F7574626F785054;
@@ -129,8 +131,8 @@ public sealed record OutboxPartitioning
 
         -- True when every row of the table is one PurgeProcessed/PurgeFailed would delete now. The lane and dead-letter EXISTS use
         -- their partial indexes; the processed one has no index (REVISION 6) and reads the candidate partition's heap.
-        -- ponytail: one heap scan per expired candidate per cleanup cycle; bound it by id range
-        -- if E12 shows the cost.
+        -- ponytail: reads the whole partition, twice for each dropped one. An id range cannot replace it, because a row can be
+        -- processed long after its id. If the cost shows, use a BRIN index on processed_on_utc.
         CREATE OR REPLACE FUNCTION outbox.partition_guard(part regclass, processed_before timestamptz, failed_before timestamptz)
         RETURNS boolean LANGUAGE plpgsql STABLE AS $fn$
         DECLARE v_live boolean; v_name text;
@@ -404,7 +406,7 @@ public sealed record OutboxPartitioning
             // 2. The guard table goes only once it is past retention and holds nothing retention would keep.
             if (pair.Guard == State.Attached)
             {
-                if (!Expired(pair.GuardHi, processedBefore) || !await GuardAsync(connection, $"{guard}_p{suffix}", processedBefore, failedBefore, ct))
+                if (!Expired(pair.GuardHi, processedBefore) || !await GuardAsync(connection, $"{guard}_p{suffix}", p, processedBefore, failedBefore, logger, ct))
 #pragma warning disable S907 // One forward jump to the shared last step; a flag through three branches would say less.
                     goto finish;
 #pragma warning restore S907
@@ -423,7 +425,7 @@ public sealed record OutboxPartitioning
             // holds nothing retention would keep, else re-attached. A records partition is dropped with its state twin or when
             // that is gone, and re-attached when the twin is attached.
             if (pair.Guard is State.Attached && pair.Other is not State.Standalone) continue;
-            if (await FinishAsync(connection, sql, suffix, processedBefore, failedBefore, logger, ct) is { } result)
+            if (await FinishAsync(connection, sql, suffix, p, processedBefore, failedBefore, logger, ct) is { } result)
             {
                 if (result == "dropped") dropped++;
                 if (result == "reattached")
@@ -541,11 +543,16 @@ public sealed record OutboxPartitioning
         if (headroom < p.Interval) OutboxLogger.LogPartitionHeadroomLow(logger, headroom, p.Interval, newest ?? now);
     }
 
-    private static async ValueTask<bool> GuardAsync(NpgsqlConnection connection, string partition, DateTime processedBefore,
-        DateTime failedBefore, CancellationToken ct)
+    /// <summary>
+    /// The guard reads the whole partition, so it gets the DETACH limit, not the connection's 30 s. A timeout or another
+    /// tolerated failure skips this partition only.
+    /// </summary>
+    private static async ValueTask<bool> GuardAsync(NpgsqlConnection connection, string partition, OutboxPartitioning p,
+        DateTime processedBefore, DateTime failedBefore, ILogger logger, CancellationToken ct)
     {
         await using var command = new NpgsqlCommand("SELECT outbox.partition_guard($1::regclass, $2, $3)", connection)
         {
+            CommandTimeout = p.DetachSeconds,
             Parameters =
             {
                 new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = SchemaPrefix + partition },
@@ -565,6 +572,11 @@ public sealed record OutboxPartitioning
         {
             return false; // another instance detached and dropped it meanwhile
         }
+        catch (Exception e) when (Tolerated(e, ct) is { } reason)
+        {
+            OutboxLogger.LogPartitionStepSkipped(logger, "guard", partition, reason);
+            return false;
+        }
     }
 
     /// <summary>
@@ -577,7 +589,7 @@ public sealed record OutboxPartitioning
     {
         await using var command = new NpgsqlCommand($"ALTER TABLE outbox.{table} DETACH PARTITION outbox.{table}_p{suffix} CONCURRENTLY", connection)
         {
-            CommandTimeout = (int)Math.Ceiling(p.DetachTimeout.TotalSeconds),
+            CommandTimeout = p.DetachSeconds,
         };
         try
         {
@@ -592,7 +604,7 @@ public sealed record OutboxPartitioning
         }
     }
 
-    private static async ValueTask<string?> FinishAsync(NpgsqlConnection connection, OutboxLayoutSql sql, string suffix,
+    private static async ValueTask<string?> FinishAsync(NpgsqlConnection connection, OutboxLayoutSql sql, string suffix, OutboxPartitioning p,
         DateTime processedBefore, DateTime failedBefore, ILogger logger, CancellationToken ct)
     {
         string? result = null;
@@ -602,6 +614,7 @@ public sealed record OutboxPartitioning
             await using var command = new NpgsqlCommand(
                 "SELECT outbox.finish_partition($1::regclass, $2::regclass, $3, $4, $5)", c, tx)
             {
+                CommandTimeout = p.DetachSeconds, // it runs the guard's scan again
                 Parameters =
                 {
                     new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = SchemaPrefix + GuardTable(sql) },
@@ -665,11 +678,12 @@ public sealed record OutboxPartitioning
     /// <summary>
     /// The SqlStates (and the client timeout) a maintenance step skips on: 55P03 lock_not_available, 55000 already pending or
     /// another detach in progress, 42P01 not a partition or already gone, 57014 canceled, 40P01 deadlock (FINALIZE against an
-    /// old REPEATABLE READ reader). Anything else propagates to the cleanup service, which logs it and retries next cycle.
+    /// old REPEATABLE READ reader), 42804 a detached table without a column added to the parent later (it cannot be attached
+    /// again). Anything else propagates to the cleanup service, which logs it and retries next cycle.
     /// </summary>
     internal static string? Tolerated(Exception e, CancellationToken ct) => e switch
     {
-        PostgresException { SqlState: "55P03" or "55000" or "42P01" or "40P01" } pg => pg.SqlState,
+        PostgresException { SqlState: "55P03" or "55000" or "42P01" or "40P01" or "42804" } pg => pg.SqlState,
         PostgresException { SqlState: "57014" } pg when !ct.IsCancellationRequested => pg.SqlState,
         NpgsqlException { InnerException: TimeoutException } when !ct.IsCancellationRequested => "client timeout",
         _ => null,

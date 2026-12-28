@@ -71,7 +71,8 @@ Schema and partitioning:
 - `OutboxSchema.FreshFilter` and `OutboxSchema.ChurnStorageParameters` (public) are the partial-index predicate and the
   autovacuum settings that the EF Core model also uses. [OutboxSchema.cs:ChurnStorageParameters]
 - `OutboxPartitioning` (public record) holds `Interval` (1 day), `Ahead` (7), `MaxPartitions` (48) and `DetachTimeout`
-  (2 minutes). The registrations raise `DetachTimeout` when the dispatch timeouts need more.
+  (2 minutes). `DetachTimeout` also limits each scan of `outbox.partition_guard`, alone or inside `finish_partition`. The
+  registrations raise `DetachTimeout` when the dispatch timeouts need more.
   [OutboxPartitioning.cs:WithDetachTimeout]
 - `OutboxPartitioning.EnableSql(layout, interval, ahead)` (public) returns the script that converts empty outbox tables into
   partitioned ones. [OutboxPartitioning.cs:EnableSql]
@@ -260,7 +261,13 @@ Partitioning:
   state twin is standalone, or when the twin is gone and the upper bound of the records partition is past the cutoff. In
   the second case it is dropped without any guard. [OutboxPartitioning.cs:MaintainAsync]
 - A maintenance step is skipped when another instance holds the advisory lock, on the SQLSTATEs listed in `Tolerated`, or on
-  a client timeout. The next cleanup repeats it. Other errors of a step propagate. [OutboxPartitioning.cs:Tolerated]
+  a client timeout. The guard scan is such a step. A skip leaves only that partition; the cleanup goes on with the others
+  and with the row and inbox purge. The next cleanup repeats it. Other errors of a step propagate.
+  [OutboxPartitioning.cs:Tolerated]
+  [Princz.Outbox.Test/TestCases/OutboxPartitioningTests.cs:GuardScan_LongerThanDetachTimeout_SkipsOnlyItsPartition_AndTheCleanupGoesOn]
+- A column added to a parent does not reach a detached partition. That table then cannot be attached again (42804), so it
+  is skipped in every cleanup, logged at Debug only, and its pending rows are not sent until somebody adds the column to it.
+  [Princz.Outbox.Test/TestCases/OutboxPartitioningTests.cs:Standalone_WithoutAColumnOfTheParent_IsSkipped_AndTheCleanupGoesOn]
 - `OutboxOptions` validation fails when the interval, retention, id age, clock skew and timeouts do not fit the partitioning.
   The exact rules are in `Validate`. [OutboxPartitioning.cs:Validate]
 - `MaxPartitions` is checked at validation from an estimate. At run time, exceeding it only logs an error.
