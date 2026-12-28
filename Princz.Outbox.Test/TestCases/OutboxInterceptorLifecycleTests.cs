@@ -1323,13 +1323,20 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
             await Assert.ThrowsAsync<InvalidOperationException>(() => SaveAsync(context, sync));
         };
 
-        using (var scope = transactionScope ? new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled) : null)
+        try
         {
-            await using var transaction = transactionScope ? null : await context.Database.BeginTransactionAsync();
-            var error = await Assert.ThrowsAsync<InvalidOperationException>(() => SaveAsync(context, sync));
-            Assert.Contains("without an outbox row", error.Message, StringComparison.Ordinal);
-            if (transaction is not null) await transaction.CommitAsync();
-            scope?.Complete();
+            using (var scope = transactionScope ? new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled) : null)
+            {
+                await using var transaction = transactionScope ? null : await context.Database.BeginTransactionAsync();
+                var error = await Assert.ThrowsAsync<InvalidOperationException>(() => SaveAsync(context, sync));
+                Assert.Contains("without an outbox row", error.Message, StringComparison.Ordinal);
+                if (transaction is not null) await transaction.CommitAsync();
+                scope?.Complete();
+            }
+        }
+        // Npgsql 11 reports at the end of the scope that the failed save rolled the transaction back; Npgsql 10 stays silent.
+        catch (System.Transactions.TransactionAbortedException) when (transactionScope)
+        {
         }
 
         using (var check = TestDbContextFactory.CreateDbContext())

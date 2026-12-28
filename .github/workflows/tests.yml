@@ -3,11 +3,11 @@ name: Build, test and pack
 # GitHub Actions twin of .latchkey/workflows/tests.yml and packages.yml. Standard ubuntu-24.04 runners only (a GitHub Pro
 # account has no larger runners); the measurement workflows (benchmarks, gates, micro, counters) stay on Latchkey.
 # A run on a pull request costs about 35 runner minutes: two layouts, the MassTransit floor and the pack. The PostgreSQL 18
-# job adds about 10 (estimated, not measured on a runner).
+# job adds about 10 and the Npgsql 11 job about 15 (estimated, not measured on a runner).
 on:
   pull_request:
     paths: ['**/*.cs', '**/*.csproj', '**/*.props', '**/*.sln', '**/*.sql', '**/xunit.runner.json', 'nuget.config',
-            'ci/pack.sh', 'ci/test-masstransit-floor.sh', '.github/workflows/tests.yml']
+            'ci/pack.sh', 'ci/test-masstransit-floor.sh', 'ci/test-npgsql-11.sh', '.github/workflows/tests.yml']
   push:
     branches: [main]
   workflow_dispatch:
@@ -104,6 +104,23 @@ jobs:
           restore-keys: nuget-${{ runner.os }}-
       - name: Build and test on the MassTransit floor
         run: bash ci/test-masstransit-floor.sh
+  # The packages declare Npgsql 10.0.3 as the lowest version, so an application can take Npgsql 11. This job builds the
+  # library against 10.0.3 and runs the whole suite with Npgsql 11.0.0, as such an application would run the packages.
+  npgsql-11:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', 'Directory.Packages.props') }}
+          restore-keys: nuget-${{ runner.os }}-
+      - name: Library built against Npgsql 10.0.3, tests run with Npgsql 11
+        run: bash ci/test-npgsql-11.sh
   # All fifteen .nupkg files at a per-commit preview version, kept 7 days on the run page. Publishing is publish-nuget.yml.
   pack:
     runs-on: ubuntu-24.04
