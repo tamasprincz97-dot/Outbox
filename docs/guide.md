@@ -515,8 +515,10 @@ System.Transactions transaction it saved in ends without a rollback, also after 
 scope without async flow. If an interceptor registered after the outbox one waits asynchronously in `SavingChangesAsync` in
 a scope without async flow, the rows do not join the scope, and the signal can come late or not at all; polling finds
 them. Use `TransactionScopeAsyncFlowOption.Enabled`. A save that repeats a rolled-back one signals in the same way. When the answer to a commit by EF
-is lost, no signal is sent, and polling finds the rows. A nested save inside a save, in its own scope or none, does not
-change when the outer save's signal comes: it follows the outer save's own transaction. When the transaction a save
+is lost, no signal is sent, and polling finds the rows. A nested save inside a save that ends without writing, in its own
+scope or none, does not change when the outer save's signal comes: it follows the outer save's own transaction, also when
+the nested save threw before EF's own work began, in a later interceptor's `SavingChanges`. A nested save that succeeds
+writes the waiting events itself, and the signal follows its transaction. When the transaction a save
 joined is disposed before the save ends, the save still succeeds and signals at once.
 
 ### Indexes on your own foreign keys
