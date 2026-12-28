@@ -493,6 +493,8 @@ public sealed class RabbitMqPublisherFastPathTests
         internal int Disposed;
         /// <summary>Runs when the connection is disposed, before the count goes up.</summary>
         internal Action? Disposing;
+        /// <summary>What the connection reports as IsOpen; its channels are not affected.</summary>
+        internal volatile bool Open = true;
 
         /// <summary>The event handlers subscribed now, by event name; a test raises them as the client would.</summary>
         internal readonly Dictionary<string, List<Delegate>> Handlers = [];
@@ -502,7 +504,7 @@ public sealed class RabbitMqPublisherFastPathTests
             switch (method!.Name)
             {
                 case nameof(IConnection.CreateChannelAsync): return Task.FromResult(CreateChannel());
-                case "get_" + nameof(IConnection.IsOpen): return true;
+                case "get_" + nameof(IConnection.IsOpen): return Open;
                 case nameof(IAsyncDisposable.DisposeAsync): return Dispose();
             }
             if (!method.IsSpecialName) throw new NotSupportedException(method.Name);
@@ -587,6 +589,14 @@ public sealed class RabbitMqPublisherFastPathTests
         /// <summary>Confirms <paramref name="tag"/> as the broker would, whatever the confirming thread does.</summary>
         internal Task AckAsync(ulong tag, bool multiple = false) => BasicAcksAsync!(this, new BasicAckEventArgs(tag, multiple));
 
+        /// <summary>Nacks <paramref name="tag"/> as the broker would.</summary>
+        internal Task NackAsync(ulong tag) => BasicNacksAsync!(this, new BasicNackEventArgs(tag, multiple: false, requeue: false));
+
+        /// <summary>Returns the message with <paramref name="id"/> as unroutable, as the broker would before its ack.</summary>
+        internal Task ReturnAsync(Guid id) => BasicReturnAsync is { } handler
+            ? handler(this, new BasicReturnEventArgs(312, "NO_ROUTE", "", "well", new BasicProperties { MessageId = id.ToString("D") }, ReadOnlyMemory<byte>.Empty))
+            : Task.CompletedTask;
+
         internal async Task ShutDownAsync(ShutdownEventArgs reason)
         {
             _open = false;
@@ -643,7 +653,7 @@ public sealed class RabbitMqPublisherFastPathTests
 
         public event AsyncEventHandler<BasicAckEventArgs>? BasicAcksAsync;
         public event AsyncEventHandler<BasicNackEventArgs>? BasicNacksAsync;
-        public event AsyncEventHandler<BasicReturnEventArgs>? BasicReturnAsync { add { } remove { } }
+        public event AsyncEventHandler<BasicReturnEventArgs>? BasicReturnAsync;
         public event AsyncEventHandler<CallbackExceptionEventArgs>? CallbackExceptionAsync { add { } remove { } }
         public event AsyncEventHandler<ShutdownEventArgs>? ChannelShutdownAsync;
         public event AsyncEventHandler<FlowControlEventArgs>? FlowControlAsync { add { } remove { } }

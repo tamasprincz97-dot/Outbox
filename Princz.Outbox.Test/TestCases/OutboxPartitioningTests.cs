@@ -226,6 +226,77 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
         }
     }
 
+    /// <summary>
+    /// The overload that takes the whole OutboxPartitioning reaches the stores of both paths with its DetachTimeout. A smaller
+    /// value is still raised to what the dispatch timeouts need.
+    /// </summary>
+    [Fact]
+    public async Task AddOutboxPartitioning_WithTheWholeRecord_SetsItsDetachTimeoutOnTheStoresOfBothPaths()
+    {
+        using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        var partitioning = new OutboxPartitioning { Interval = TimeSpan.FromHours(12), Ahead = 4, DetachTimeout = TimeSpan.FromMinutes(10) };
+
+        var npgsql = new ServiceCollection();
+        npgsql.AddLogging();
+        npgsql.AddSingleton(Serializer);
+        npgsql.AddNpgsqlOutboxServices(source);
+        npgsql.AddOutboxPartitioning(partitioning, runCleanupService: false);
+        Assert.DoesNotContain(npgsql, d => d.ImplementationType == typeof(OutboxCleanupService));
+        await using (var sp = npgsql.BuildServiceProvider())
+        {
+            var store = Assert.IsType<NpgsqlOutboxStore>(sp.GetRequiredService<IOutboxStore>(), exactMatch: false);
+            Assert.Equal(partitioning, store.Partitioning);
+        }
+
+        var ef = new ServiceCollection();
+        ef.AddLogging();
+        ef.AddDbContextFactory<OutboxDbContext>(b => b.UseNpgsql(TestDbContextFactory.ConnectionString));
+        ef.AddOutboxPartitioning(partitioning with { DetachTimeout = TimeSpan.FromSeconds(61) }, runCleanupService: true);
+        ef.AddOutboxServices<OutboxDbContext>();
+        Assert.Contains(ef, d => d.ImplementationType == typeof(OutboxCleanupService));
+        await using (var efSp = ef.BuildServiceProvider())
+        {
+            var efStore = Assert.IsType<NpgsqlOutboxStore>(efSp.GetRequiredService<IOutboxStore>(), exactMatch: false);
+            Assert.Equal(partitioning with { DetachTimeout = TimeSpan.FromMinutes(2) }, efStore.Partitioning);
+        }
+    }
+
+    /// <summary>
+    /// Npgsql arms CancelAfter with the command timeout, so a DetachTimeout above 4,294,967 s made every cleanup throw
+    /// ArgumentOutOfRangeException. Such a value, and one of zero or less, is refused where it is given: by the overload that
+    /// takes it, by the store's Partitioning, and by the validator for the value registration derives.
+    /// </summary>
+    [Fact]
+    public void DetachTimeout_OutsideWhatNpgsqlTakes_IsRefusedWhereItIsGiven()
+    {
+        var largest = TimeSpan.FromSeconds(4_294_967);
+        Assert.Equal(largest, OutboxPartitioning.MaxDetachTimeout);
+        foreach (var bad in new[] { largest + TimeSpan.FromTicks(1), TimeSpan.MaxValue, TimeSpan.Zero, TimeSpan.FromSeconds(-1) })
+        {
+            var p = new OutboxPartitioning { DetachTimeout = bad };
+            Assert.Contains("DetachTimeout", Assert.Throws<ArgumentOutOfRangeException>(() => new ServiceCollection().AddOutboxPartitioning(p, true)).Message);
+            using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+            Assert.Contains("DetachTimeout", Assert.Throws<ArgumentOutOfRangeException>(() => new NpgsqlPooledOutboxStore(source) { Partitioning = p }).Message);
+        }
+        using (var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString))
+        using (var store = new NpgsqlPooledOutboxStore(source) { Partitioning = new OutboxPartitioning { DetachTimeout = largest } })
+            Assert.Equal(largest, store.Partitioning!.DetachTimeout);
+
+        // The derived value: 2 * 25 days + 30 s is above the largest; the validator says so instead of letting cleanup fail.
+        var o = ValidOptions();
+        var p13 = new OutboxPartitioning { Interval = TimeSpan.FromSeconds(15), Ahead = 9, MaxPartitions = 14 };
+        Assert.Null(OutboxPartitioning.Validate((p13 with { DetachTimeout = largest }).WithDetachTimeout(o), o));
+        var derived = p13.WithDetachTimeout(Tweak(o, x => x.PublishBatchTimeout = TimeSpan.FromDays(25)));
+        Assert.Contains("DetachTimeout", OutboxPartitioning.Validate(derived, o));
+
+        // A PublishBatchTimeout too large for TimeSpan arithmetic is a validation failure, not an OverflowException.
+        var services = new ServiceCollection();
+        services.Configure<OutboxOptions>(x => x.PublishBatchTimeout = TimeSpan.MaxValue);
+        services.AddOutboxPartitioning(runCleanupService: false);
+        using var sp = services.BuildServiceProvider();
+        Assert.Throws<OptionsValidationException>(() => sp.GetRequiredService<IOptions<OutboxOptions>>().Value);
+    }
+
     // ------------------------------------------------------------------ database helpers
 
     private sealed record Db(string ConnectionString, OutboxStorageLayout Layout, bool Partitioned, NpgsqlDataSource Source)
@@ -1167,6 +1238,56 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
     }
 
     /// <summary>
+    /// The server's statement_timeout ends a scan before DetachTimeout (57014 with no cancel by the caller). That skip is a
+    /// warning with PostgreSQL's message, which does not say that DetachTimeout was the limit; the other partition is dropped.
+    /// </summary>
+    [Theory]
+    [InlineData(OutboxStorageLayout.SingleTable, "guard")]
+    [InlineData(OutboxStorageLayout.Split, "guard")]
+    [InlineData(OutboxStorageLayout.SingleTable, "finish")]
+    [InlineData(OutboxStorageLayout.Split, "finish")]
+    public async Task Scan_EndedByTheServersStatementTimeout_IsSkippedWithAWarning(OutboxStorageLayout layout, string step)
+    {
+        var db = await CreateDatabaseAsync(layout, partitioned: true, Hour, ahead: 4);
+        var t0 = DateTime.UtcNow;
+        var parts = await PartsAsync(db, db.Guard);
+        var slow = $"{db.Guard}_p{parts[0].LoTime:yyyyMMddHHmmss}";
+        await SlowGuardAsync(db, seconds: 5, only: slow, inFinish: step == "finish");
+        await InboxMarkerAsync(db, t0.AddDays(-60));
+        var logger = new ListLogger();
+        await using var source = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(db.ConnectionString)
+            { Options = "-c statement_timeout=1000" }.ConnectionString);
+        using var store = Store(db with { Source = source }, new ManualClock(t0.AddHours(8)),
+            new OutboxPartitioning { Interval = Hour, Ahead = 4, DetachTimeout = TimeSpan.FromMinutes(2) }, logger);
+
+        var purged = await store.PurgeAsync(parts[1].HiTime, t0.AddDays(-30), t0.AddDays(-30), 1000);
+
+        Assert.Equal(1, purged.PartitionsDropped);
+        Assert.Equal(1, purged.Inbox);
+        var warning = Assert.Single(logger.Entries, x => x.Level == LogLevel.Warning);
+        Assert.Contains($"{step} on {slow}", warning.Message, StringComparison.Ordinal);
+        Assert.Contains("statement timeout", warning.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("longer than DetachTimeout", warning.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>The largest DetachTimeout Npgsql takes works for the scans, the detach and the drop.</summary>
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public async Task LargestDetachTimeout_WorksForEveryMaintenanceCommand(OutboxStorageLayout layout)
+    {
+        var db = await CreateDatabaseAsync(layout, partitioned: true, Hour, ahead: 4);
+        var t0 = DateTime.UtcNow;
+        var oldest = (await PartsAsync(db, db.Guard))[0];
+        using var store = Store(db, new ManualClock(t0.AddHours(8)),
+            new OutboxPartitioning { Interval = Hour, Ahead = 4, DetachTimeout = OutboxPartitioning.MaxDetachTimeout });
+
+        var purged = await store.PurgeAsync(oldest.HiTime, t0.AddDays(-30), t0.AddDays(-30), 1000);
+
+        Assert.Equal(1, purged.PartitionsDropped);
+        foreach (var table in db.Sql.Tables) Assert.DoesNotContain(await PartsAsync(db, table), x => x.Lo == oldest.Lo);
+    }
+
+    /// <summary>
     /// A column added to the parent while a partition is detached does not reach that table, so attaching it again fails with
     /// 42804. That partition is skipped with a warning; the others are dropped and the purge runs.
     /// </summary>
@@ -1200,8 +1321,10 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
     /// On Split the column can be missing in the records twin only. The warning names that table and PostgreSQL's message, and
     /// once the column is added there the next cleanup attaches both twins again.
     /// </summary>
-    [Fact]
-    public async Task Standalone_OnSplitWithoutAColumnOfTheRecordsParent_TheWarningNamesTheRecordsTable()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Standalone_OnSplitWithoutAColumnOfTheRecordsParent_TheWarningNamesTheRecordsTable(bool outboxOnSearchPath)
     {
         var db = await CreateDatabaseAsync(OutboxStorageLayout.Split, partitioned: true, Hour, ahead: 4);
         var t0 = DateTime.UtcNow;
@@ -1214,7 +1337,10 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
         await ExecuteAsync(db.Source, $"ALTER TABLE outbox.{records} ADD COLUMN added_later integer");
         await InboxMarkerAsync(db, t0.AddDays(-60));
         var logger = new ListLogger();
-        using var store = Store(db, new ManualClock(t0.AddHours(8)), new OutboxPartitioning { Interval = Hour, Ahead = 4 }, logger);
+        // With outbox on the search_path PostgreSQL prints the table in the ATTACH statement without its schema.
+        await using var source = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(db.ConnectionString)
+            { SearchPath = outboxOnSearchPath ? "outbox,public" : null }.ConnectionString);
+        using var store = Store(db with { Source = source }, new ManualClock(t0.AddHours(8)), new OutboxPartitioning { Interval = Hour, Ahead = 4 }, logger);
 
         await store.PurgeAsync(parts[1].HiTime, t0.AddDays(-30), t0.AddDays(-30), 1000);
 

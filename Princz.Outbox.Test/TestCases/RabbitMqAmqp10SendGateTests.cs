@@ -423,6 +423,107 @@ public sealed class RabbitMqAmqp10SendGateTests
         AssertStatus(OutboxPublishStatus.Published, await publisher.PublishAsync(Message()));
     }
 
+    /// <summary>
+    /// An open that finishes on a connection a replacement is closing gives a sender of that connection, which the
+    /// replacement never saw. Nothing is sent on it: the publish is an outage, and the stale link is closed.
+    /// </summary>
+    [Fact]
+    public async Task ALinkOpenThatFinishesWhileAReplacementClosesTheConnection_SendsNothingAndIsAnOutage()
+    {
+        var first = new FakeConnection();
+        var second = new FakeConnection();
+        var connections = new Queue<FakeConnection>([first, second]);
+        var sends = 0;
+        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(
+            _ => Task.FromResult(connections.Dequeue().Proxy),
+            new RabbitMqAmqp10OutboxPublisherOptions { RoutingKey = "queue", RoutingKeyForType = _ => "other" },
+            (_, message) =>
+            {
+                Interlocked.Increment(ref sends);
+                return Task.FromResult(Accepted(message));
+            });
+        var building = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var proceed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        first.BeforeBuild = async () =>
+        {
+            building.TrySetResult();
+            await proceed.Task;
+        };
+        var publish = publisher.PublishAsync(Message()).AsTask();
+        await building.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var endedWhileClosing = false;
+        ((LifeCycleProxy)(object)first.Proxy).Closed = () =>
+        {
+            // The replacement has listed the links; the open finishes while the old connection still reports open.
+            proceed.TrySetResult();
+            endedWhileClosing = SpinWait.SpinUntil(() => publish.IsCompleted, TimeSpan.FromSeconds(10));
+        };
+
+        await publisher.ReplaceConnectionAsync(publisher.Connection, alone: false, default);
+
+        Assert.True(endedWhileClosing, "The publish did not end while the connection was closing.");
+        AssertStatus(OutboxPublishStatus.Outage, await publish);
+        Assert.Equal(0, Volatile.Read(ref sends));
+        Assert.Equal(1, first.LinksClosed);
+        AssertStatus(OutboxPublishStatus.Published, await publisher.PublishAsync(Message()));
+        Assert.Equal(1, Volatile.Read(ref sends));
+    }
+
+    /// <summary>An open that finishes on a connection already replaced is made again on the new connection.</summary>
+    [Fact]
+    public async Task ALinkOpenThatFinishesAfterAReplacement_IsMadeAgainOnTheNewConnection()
+    {
+        var first = new FakeConnection();
+        var second = new FakeConnection();
+        var connections = new Queue<FakeConnection>([first, second]);
+        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(
+            _ => Task.FromResult(connections.Dequeue().Proxy),
+            new RabbitMqAmqp10OutboxPublisherOptions { RoutingKey = "queue", RoutingKeyForType = _ => "other" },
+            (_, message) => Task.FromResult(Accepted(message)));
+        var building = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var proceed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        first.BeforeBuild = async () =>
+        {
+            building.TrySetResult();
+            await proceed.Task;
+        };
+        var publish = publisher.PublishAsync(Message()).AsTask();
+        await building.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        await publisher.ReplaceConnectionAsync(publisher.Connection, alone: false, default);
+        proceed.SetResult();
+
+        AssertStatus(OutboxPublishStatus.Published, await publish.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(1, first.LinksClosed);
+        // Only the reopened link: the replacement cleared the default one.
+        Assert.Equal(1, publisher.LinkCount);
+    }
+
+    /// <summary>The broker accepted a message while a replacement was closing its connection: it is published.</summary>
+    [Fact]
+    public async Task ASendInFlight_ThatIsAcceptedWhileAReplacementClosesTheConnection_IsPublished()
+    {
+        var first = new FakeConnection();
+        var second = new FakeConnection();
+        var connections = new Queue<FakeConnection>([first, second]);
+        var held = new TaskCompletionSource<Amqp10.PublishResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(
+            _ => Task.FromResult(connections.Dequeue().Proxy), new RabbitMqAmqp10OutboxPublisherOptions { RoutingKey = "queue" },
+            (_, message) => Interlocked.Increment(ref calls) == 1 ? held.Task : Task.FromResult(Accepted(message)));
+        var publish = publisher.PublishAsync(Message()).AsTask();
+        await WaitUntil(() => Volatile.Read(ref calls) == 1, "the send reaches the client");
+        ((LifeCycleProxy)(object)first.Proxy).Closed = () =>
+        {
+            held.SetResult(Accepted(null!));
+            SpinWait.SpinUntil(() => publish.IsCompleted, TimeSpan.FromSeconds(10));
+        };
+
+        await publisher.ReplaceConnectionAsync(publisher.Connection, alone: false, default);
+
+        AssertStatus(OutboxPublishStatus.Published, await publish);
+    }
+
     /// <summary>A connection that is always open and opens a link that is always open for every publisher asked for.</summary>
     private sealed class FakeConnection
     {
@@ -443,16 +544,25 @@ public sealed class RabbitMqAmqp10SendGateTests
 
         internal int LinksClosed => Volatile.Read(ref _linksClosed);
 
+        // Awaited by every open before it gives its link, when set.
+        internal Func<Task>? BeforeBuild;
+
         private Amqp10.IPublisherBuilder NewBuilder()
         {
             var builder = DispatchProxy.Create<Amqp10.IPublisherBuilder, LifeCycleProxy>();
             ((LifeCycleProxy)(object)builder).Handle = (name, _) => name switch
             {
-                nameof(Amqp10.IPublisherBuilder.BuildAsync) => Task.FromResult(NewLink()),
+                nameof(Amqp10.IPublisherBuilder.BuildAsync) => BuildAsync(),
                 // Queue, Exchange, Key: the address is not looked at.
                 _ => builder,
             };
             return builder;
+        }
+
+        private async Task<Amqp10.IPublisher> BuildAsync()
+        {
+            if (BeforeBuild is { } before) await before();
+            return NewLink();
         }
 
         private Amqp10.IPublisher NewLink()

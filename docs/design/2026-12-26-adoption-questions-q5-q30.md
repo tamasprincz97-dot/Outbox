@@ -593,12 +593,15 @@ whose texts only are corrected (they return in step 3, W3), the limits of the Ra
   lock, so two contexts that save at the same moment give one signal (a probe without the lock gave two in 10 of 200
   transactions). The transaction is read when a save that can store an event begins, on the caller's thread, so a blocking
   wait on `SaveChangesAsync` in a scope without async flow also signals only after the end, and `outbox.commit_duration`
-  records no value for it. After `scope.Complete()` the read finds no transaction (`Transaction.Current` throws there, and
-  only that is caught), so an empty save works, and a save with an event fails on EF's own connection inside EF's save,
-  whose failure path keeps the rows of a save around it (run). The tests fail on the trial, one for each detail: a lost
-  answer gave no signal, two interceptors of one notifier gave two signals, and after an inner `RequiresNew` scope the
-  notifier's connection joined the outer scope, whose commit failed with 55000 (run). 634 tests of the notifier, writer,
-  interceptor and WAL classes passed for each layout (run).
+  records no value for it. A nested save that ends without writing (it fails and is caught, or another interceptor answers it)
+  gives the save around it back its own transaction and commit-time start, at any depth (test); before, that save signalled
+  inside its scope and timed from the nested save. A transaction disposed before the save ends no longer makes a successful
+  save throw; the save signals at once (test). After `scope.Complete()` the read finds no transaction (`Transaction.Current`
+  throws there, and only that is caught), so an empty save works, and a save with an event fails on EF's own connection inside
+  EF's save, whose failure path keeps the rows of a save around it (run). The tests fail on the trial, one for each detail: a lost
+  answer gave no signal, two interceptors of one notifier gave two signals, and after an inner `RequiresNew` scope the notifier's
+  connection joined the outer scope, whose commit failed with 55000 (run). 634 tests of the notifier, writer, interceptor and WAL
+  classes passed for each layout (run).
   Known limit: in a scope without async flow, an interceptor registered after the outbox one that waits asynchronously lets
   EF open the connection on another thread, outside the scope. The rows are then stored at the save even when the scope
   rolls back, and the signal comes late after a commit and not at all after a rollback, so the poll finds them. The guide
@@ -638,8 +641,23 @@ whose texts only are corrected (they return in step 3, W3), the limits of the Ra
     every one of the 1,500 healthy rows spent 3 of its 5 attempts (retry_count 3) and the 500 rows of the queue that hung reached
     3 too (run), so the option must be well above 65 s or unset. The messages of the queue that hangs still spend their attempts
     (retry_count 3 within 50 s in the used channel runs) and are dead letters after about 12.5 minutes, until step 6 pauses them.
+    Also not covered: the counts belong to an exchange and routing key, and the publisher does not know the bindings. Several
+    keys bound to one such queue each start without a timed-out message, so together they can pass 32: 16 past their time
+    limit on one key, a window of 16 on a second, one more on a third. On three RabbitMQ 4.4 nodes three keys with 16 each
+    stopped the connection about 3 s later; the healthy queue got 298 messages, then none until the majority was back (with
+    one key, 41,313 in 30 s) (run, publisher only, without the worker). No small rule closes this without refusing healthy
+    new destinations, so none was built; one routing key per queue through `RoutingKeyForType` avoids it, and step 6 must
+    isolate by queue or by connection.
+  - AMQP 0.9.1: one message that the broker never answered made the confirm tracking of its channel grow with the healthy
+    traffic beside it, from 64 to 8,192 slots after 4,096 healthy sends, and it never shrank (test). **Repaired, not
+    released:** such a message is set aside, the tracking stays at the size of the sends in flight, and a late answer still
+    brings its destination back without settling another message (test). A batch that met such a destination while the
+    connection was down went on sending; it now stops at that outage (test).
   - AMQP 1.0: when the publisher replaced its connection, messages in flight on other links were reported as a missing
     destination and could be charged one attempt. **Repaired, not released:** they are an outage now and are not charged.
+    A link whose open finished during the replacement was used unmarked, with the same fault (test with a held open). Now a
+    replacement marks the old connection as retired before it lists the links; such a link is closed and opened again on the
+    new connection, or the publish is an `Outage` while the old one closes. An accepted message stays published (test).
 - **Partitions:** when the scan of an expired partition took longer than the command timeout, 30 s by default, the whole cleanup
   ended, every time (run with 1 s). Nothing was deleted then, also no inbox marker. Partitions are off by default. **Repaired,
   not released.** The scan now has `DetachTimeout` as its limit, at least 2 minutes, and a larger value set by the application
@@ -647,19 +665,23 @@ whose texts only are corrected (they return in step 3, W3), the limits of the Ra
   partition, and the cleanup goes on with the other partitions and the inbox purge. After a timeout of the first scan the
   partition stays attached, so the row purge deletes its expired rows. After one of the second scan, just before the drop, it
   is already detached and keeps its rows until a later cleanup finishes that scan. When the server answers a cancel so late
-  that Npgsql closes the connection, the cleanup opens it again.
+  that Npgsql closes the connection, the cleanup opens it again. A scan that the server ends (`statement_timeout`) is a warning
+  too, with PostgreSQL's message, and skips only that drop (test). `DetachTimeout` can be set through
+  `AddOutboxPartitioning(OutboxPartitioning, bool)` and must be at most 4,294,967 s, about 49.7 days, the longest command
+  timeout Npgsql takes (test); a larger value made every cleanup fail.
   `storage-layouts.md` said that a new column reaches every partition. It does not reach a detached one
   ([guide, step 3](2026-12-28-steps-3-to-8-guide.md#2-step-3-wire-contract)), and such a table cannot be attached again
   (42804). Before the repair every cleanup then failed. Now, while that partition holds rows that retention keeps, such as
-  pending ones, the cleanup skips it with a warning that names the table lacking the column, also the records twin on Split,
-  and quotes PostgreSQL's message; its pending rows are not sent until the column is added to it;
-  without such rows it is dropped. On PostgreSQL 18 a partition whose detach is not finished then cannot be
+  pending ones, the cleanup skips it with a warning that names the table lacking the column, also the records twin on Split
+  and with `outbox` on the `search_path`, and quotes PostgreSQL's message; its pending rows are not sent until the column is
+  added to it; without such rows it is dropped. On PostgreSQL 18 a partition whose detach is not finished then cannot be
   finalized either, and no other partition of the table can be detached, so none is dropped until then; the row and inbox
   purge still run (run on 17 and 18). The text is corrected. The partition and schema tests also run on PostgreSQL 18 in CI.
 - **NATS headers (repaired, not released):** a type name of a wire format, or a content type, with letters outside ASCII
   arrived with question marks, and the row counted as published (run). The publisher now refuses such a text when it is
   created, unless the header encoding of the connection can hold it (`ArgumentException`). A content type from a serializer of
-  the application is checked for each message, and such a message is `Failed` and not sent. Every consumer needs the same
+  the application is checked for each message, and such a message is `Failed` and not sent. A strict encoding that throws
+  instead of writing a question mark is treated the same way (test). Every consumer needs the same
   encoding, so an ASCII name (`TypeName`) is the safe advice; the guide says so.
 - **README and guide (corrected, not released):** a warning against Wolverine's `AutoPurgeOnStartup()`. A host that sends events
   and has it can delete waiting messages at its start, which count as published (run: 5 of 5 gone without `AutoProvision()`,

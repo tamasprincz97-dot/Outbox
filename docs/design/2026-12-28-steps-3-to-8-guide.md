@@ -483,7 +483,10 @@ A trial with the real dispatcher, an imitated broker, both layouts and two dispa
   its time limit, it refuses further ones there on that channel as plain `Unavailable` at 31 unanswered, or when the channel holds
   16 such messages (run). A pause can rely on that, but not on a new channel, which the first message to the queue holds for 65 s
   (run); with `ChargeUnavailableAfter` below 65 s that hold cost every healthy row 3 of its 5 attempts. A fresh batch made only of
-  refused rows is an outage for the dispatcher, so a pause, not the charge, is what should end it.
+  refused rows is an outage for the dispatcher, so a pause, not the charge, is what should end it. Step 6 must isolate by
+  physical destination (queue) or by connection: the counts per exchange and routing key cannot see that several keys lead
+  to one quorum queue, and on three RabbitMQ 4.4 nodes three such keys with 16 unanswered messages each stopped the shared
+  connection, healthy queue included (run).
 - A batch keeps its transaction open while it waits, so a long hang also holds back vacuum in the whole database.
 - A total outage must not start a pause for each type.
 
@@ -520,7 +523,8 @@ A trial with the real dispatcher, an imitated broker, both layouts and two dispa
 **None of them hangs a single destination on a real broker.** That test is new: for example three RabbitMQ nodes, a quorum queue
 with only two members, and a healthy classic queue on a node that stays up. Stop one of the two members. With two nodes stopped
 every quorum queue with the same three members loses its majority, and only the classic queue on the last node still works (run).
-Run it on both table layouts, with used and with new channels, and with more than 32 unanswered messages.
+Run it on both table layouts, with used and with new channels, with more than 32 unanswered messages, and with several
+routing keys bound to the queue that hangs.
 
 **Test at least, on both layouts:** a first batch that hangs completely; a paused row that spent attempts before; healthy messages
 and normal retries beside the pause; a second dispatcher; a restart during the pause; short total stops of the whole broker; one bad

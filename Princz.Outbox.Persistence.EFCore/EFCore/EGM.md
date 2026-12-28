@@ -196,15 +196,20 @@ changes now. [OutboxSaveChangesInterceptor.cs:AddPendingMessages] [OutboxSaveCha
   none, has no enclosing save. Saves that an earlier interceptor answered while the replaced attempt was open still owe
   their callbacks, so each counts as an enclosing save too. A missing callback can delay the end until another save on
   the same context. [OutboxSaveChangesInterceptor.cs:EnclosingSaves]
+  [Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs:NestedFailureInsideAnAnsweredNestedSave_IsSwallowed_TheOuterSaveWritesEachEvent]
+  [Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs:NestedSavesFailAtEveryLevelAndAreSwallowed_TheOuterSaveStillWritesEachMessageOnce]
 - Each save that may still write the rows keeps its own transaction and commit-time start. The replacement keeps those of
   the save it interrupted (`EnclosingSave`, one object per nested replacement, on the per-context state), and a nested
   failure that uses up an enclosing save puts them back, at any depth. So the save around a nested save that failed, was
   answered or was canceled signals and records for its own transaction: at once when it has none, at the end of its scope
-  when it has one, and not after a rollback. [OutboxSaveChangesInterceptor.cs:EnclosingSave]
+  when it has one, and not after a rollback. A nested save that throws before EF's try reaches no callback and puts
+  nothing back, so the callback of the save that wrote the rows reads the current transaction again and, when it differs
+  from the recorded one, takes the start of the innermost enclosing save with that transaction. Limits: when no
+  transaction is current and every enclosing save has one (a scope without async flow), the recorded one stays, and a
+  save outside any transaction around a nested save in `Suppress` or a completed scope keeps the nested start. [OutboxSaveChangesInterceptor.cs:EnclosingSave]
+  [OutboxSaveChangesInterceptor.cs:ReadOuterOfTheWritingSave]
   [Princz.Outbox.Test/TestCases/EFCoreRetryTests.cs:Interceptor_NestedSaveThatEndsWithoutWriting_TheSaveAroundItSignalsForItsOwnTransaction]
   [Princz.Outbox.Test/TestCases/OutboxWriterPerformanceContractTests.cs:CommitDuration_AfterANestedSaveThatEndsWithoutWriting_IsTheOuterSaves]
-  [Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs:NestedFailureInsideAnAnsweredNestedSave_IsSwallowed_TheOuterSaveWritesEachEvent]
-  [Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs:NestedSavesFailAtEveryLevelAndAreSwallowed_TheOuterSaveStillWritesEachMessageOnce]
 - Pooled context cleanup is lazy. The first bound add or intercepted save with a new `ContextId` discards old bound
   messages and releases outstanding ambient claims. Until then, even on a read-only lease, those claims remain held.
   A new entry point must call `ResetForLease` before using state from a possibly different lease. `DropPendingMessages` does

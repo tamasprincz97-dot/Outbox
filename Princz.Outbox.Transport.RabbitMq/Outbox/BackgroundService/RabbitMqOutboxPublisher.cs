@@ -503,6 +503,8 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                         results.Span[next] = refused;
                         waiters[next] = null;
                         sending = false;
+                        // The connection is down: no message can be sent, as at the other outages below.
+                        if (refused.Status == OutboxPublishStatus.Outage) return (next + 1, RunStop);
                         continue;
                     }
                     sequence++;

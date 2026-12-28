@@ -98,6 +98,12 @@ Links and connection:
 - When the connection leaves the open state, or the publisher replaces it, each sender must be marked `ConnectionLost` before
   it is dropped. Otherwise its sends would be read as link errors, or a release as a missing destination, and not as an
   outage. [RabbitMqAmqp10OutboxPublisher.cs:ConnectionLost]
+- A replacement marks the old connection retired before it lists the links. An open that finishes on a retired connection
+  publishes its sender and then reads the mark, both with full fences, so either the replacement marks that sender or the
+  open sees the mark. Such an open closes its sender and opens once more on the new connection when the replacement has
+  put it in place, and otherwise reports an `Outage` without sending. A send on a sender of a retired connection is
+  classified as an outage, except an accepted message, which stays `Published`.
+  [RabbitMqAmqp10OutboxPublisher.cs:Retired] [RabbitMqAmqp10OutboxPublisher.cs:OpenAsync]
 - The close of a sender must not be awaited in the state-change handler, because the handler runs on the client's thread and
   the close would wait for that thread. [RabbitMqAmqp10OutboxPublisher.cs:OnConnectionStateChanged]
 

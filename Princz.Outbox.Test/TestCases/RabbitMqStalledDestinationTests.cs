@@ -29,6 +29,7 @@ public sealed class RabbitMqStalledDestinationTests
     internal sealed class Setup(FakeConnection connection, ConfirmingChannel channel, RabbitMqOutboxPublisher publisher) : IAsyncDisposable
     {
         internal ConfirmingChannel Channel => channel;
+        internal FakeConnection Connection => connection;
         internal RabbitMqOutboxPublisher Publisher => publisher;
 
         public async ValueTask DisposeAsync()
@@ -158,6 +159,25 @@ public sealed class RabbitMqStalledDestinationTests
         Assert.Equal([OutboxPublishStatus.Unavailable, OutboxPublishStatus.Published, OutboxPublishStatus.Unavailable, OutboxPublishStatus.Published],
             results.Select(each => each.Status));
         Assert.Equal(18, channel.Published);
+    }
+
+    [Fact]
+    public async Task ABatch_StopsAtTheStalledDestination_WhenTheConnectionIsDown()
+    {
+        await using var setup = await CreateAsync();
+        var (channel, publisher) = (setup.Channel, setup.Publisher);
+        await TimeOutAsync(publisher, Sick, 16);
+        var connection = (ConnectionProxy)(object)setup.Connection.Proxy;
+        OutboxStoredMessage[] batch = [Message(Sick), Message(Well)];
+        var results = Enumerable.Repeat(OutboxPublishResult.NotSent, batch.Length).ToArray();
+
+        connection.Open = false;
+        try { await publisher.PublishBatchAsync(batch, results, maxInFlight: 16).AsTask().WaitAsync(TimeSpan.FromSeconds(30)); }
+        finally { connection.Open = true; }
+
+        // No message can be sent: the run ends at the outage, and the rest is read again.
+        Assert.Equal([OutboxPublishStatus.Outage, OutboxPublishStatus.NotSent], results.Select(each => each.Status));
+        Assert.Equal(16, channel.Published);
     }
 }
 
