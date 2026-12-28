@@ -348,18 +348,19 @@ public abstract class OutboxLayoutContractTests(LayoutDatabases databases, Outbo
         await ExecuteAsync(Layout == OutboxStorageLayout.Split
             ? """
               UPDATE outbox.outbox_message_state
-              SET failed_permanently_on_utc = NULL, error = NULL, retry_count = 0
+              SET failed_permanently_on_utc = NULL, error = NULL, retry_count = 0, next_retry_at = clock_timestamp()
               WHERE failed_permanently_on_utc IS NOT NULL AND processed_on_utc IS NULL AND error = 'set aside by hand'
               """
             : """
               UPDATE outbox.outbox_messages
-              SET failed_permanently_on_utc = NULL, error = NULL, retry_count = 0
+              SET failed_permanently_on_utc = NULL, error = NULL, retry_count = 0, next_retry_at = clock_timestamp()
               WHERE failed_permanently_on_utc IS NOT NULL AND processed_on_utc IS NULL AND error = 'set aside by hand'
               """);
 
-        // Everything goes out except the message that had failed for good by itself.
-        Assert.Equal((batchSize, batchSize), Counts(await dispatcher.DispatchAsync()));
-        Assert.Equal((1, 1), Counts(await dispatcher.DispatchAsync()));
+        // They go out through the retry lane, not in front of new messages, except the message that had failed by itself.
+        Assert.Equal((0, 0), Counts(await dispatcher.DispatchAsync()));
+        Assert.Equal((batchSize, batchSize), Counts(await dispatcher.DispatchAsync(OutboxReadLane.Due)));
+        Assert.Equal((1, 1), Counts(await dispatcher.DispatchAsync(OutboxReadLane.Due)));
         Assert.Equal(ids.Where(id => id != dead), publisher.Messages.Select(message => message.Id).Order());
         var left = Assert.Single(await store.GetDeadLettersAsync(1000));
         Assert.Equal((dead, 5, "boom"), (left.Id, left.RetryCount, left.Error));

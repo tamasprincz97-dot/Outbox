@@ -109,12 +109,17 @@ A dispatch batch keeps its transaction open while it publishes, for up to `Publi
 ```sql
 SELECT pid, application_name, state,
        now() - xact_start AS xact_age,
-       age(backend_xmin)  AS xmin_age,
+       greatest(age(backend_xmin), age(backend_xid)) AS xmin_age,
        wait_event_type, wait_event, left(query, 80) AS query
 FROM pg_stat_activity
-WHERE backend_xmin IS NOT NULL
-ORDER BY age(backend_xmin) DESC;
+WHERE backend_xmin IS NOT NULL OR backend_xid IS NOT NULL
+ORDER BY xact_start;
 ```
+
+`backend_xid` finds an idle transaction that has written or locked a row, such as an idle claim: it has a transaction id but
+no `backend_xmin`, and it still holds back VACUUM. This list does not show an idle transaction that has only read. Such a
+transaction does not hold back VACUUM, but it can block a migration. For a statement that waits, `SELECT pg_blocking_pids(<pid>)`
+names the sessions in front of it.
 
 `UseOutboxDispatchSettings` sets `Application Name=outbox-dispatcher` when none is set, so dispatch sessions are easy to find. Keep `idle_in_transaction_session_timeout` above `PublishBatchTimeout` (30 s) plus the 30 s save, or the server ends the transaction and its messages are published again.
 
@@ -327,14 +332,19 @@ retry. Rows written after it need another run. When the cause is gone, bring the
 
 ```sql
 UPDATE outbox.outbox_messages   -- Split: outbox.outbox_message_state
-SET failed_permanently_on_utc = NULL, error = NULL, retry_count = 0
+SET failed_permanently_on_utc = NULL, error = NULL, retry_count = 0, next_retry_at = clock_timestamp()
 WHERE failed_permanently_on_utc IS NOT NULL AND processed_on_utc IS NULL AND error = 'set aside by hand';
 ```
 
-The error text keeps them apart from messages that failed by themselves. `ReplayAsync` does the same for one id. Bring them
-back before `FailedRetentionDuration` (30 days by default) ends, because cleanup deletes dead letters after that. They go
-out later than newer messages, and until then `outbox.dead_letters` counts them. `OutboxLayoutContractTests` runs a copy
-of these statements in both layouts; change both together.
+For many rows, bring back about 1,000 at a time (choose them with `LIMIT 1000 FOR NO KEY UPDATE SKIP LOCKED`), because
+ordinary retries wait behind all rows that came back before them.
+
+The error text keeps them apart from messages that failed by themselves. `ReplayAsync` brings back one id, but in front of
+new messages. Bring them back before `FailedRetentionDuration` (30 days by default) ends, because cleanup deletes dead
+letters after that. They go out through the retry lane, beside new messages. Until you bring them back,
+`outbox.dead_letters` counts them. If the destination is still missing, most of these rows are put off by up to 15 minutes
+each time and do not become dead letters. So look at `outbox.messages_deferred` afterwards. `OutboxLayoutContractTests` runs
+a copy of these statements in both layouts; change both together.
 
 ## 4. Per-statement cost with pg_stat_statements
 
@@ -377,5 +387,5 @@ Bloat comes back if the cause in section 1 is still there.
 ## 8. Things not to do on the outbox tables
 
 - Do not add triggers, incrementally maintained views (pg_ivm) or other trigger-kept counters to `outbox_messages`. Every insert and update pays for them. With pg_ivm, measured insert throughput fell from 4,158 to 275 per second with 16 writers.
-- Do not follow automatic index advisors (dexter, pg_qualstats) for these tables. They suggest full indexes on `processed_on_utc` or `next_retry_at`, columns that every completion or retry writes. Such indexes stop HOT updates and add write cost, and the advisors cannot see the partial indexes the claims rely on.
+- Do not follow automatic index advisors (dexter, pg_qualstats) for these tables. They suggest full indexes on `processed_on_utc` or `next_retry_at`, columns that every completion or retry writes. Such indexes add write cost to every completion and retry, and the advisors cannot see the partial indexes the claims rely on.
 - Do not shard `outbox_messages` with Citus. Keep it local, or co-located with the business tables it is written with. Citus allows `FOR UPDATE` only in single-shard queries.
