@@ -497,6 +497,200 @@ public sealed class EFCoreRetryTests(TestDbInDockerFixture fixture) : IClassFixt
         Assert.Equal(1, await check.Products.CountAsync(x => x.Name == name));
     }
 
+    // Nested saves of the same context, at one or two levels, each in its own scope, with their errors swallowed. Each save
+    // that can still write the rows keeps its own transaction: when a nested save ends without writing, the save around it
+    // signals for its own transaction, at once when it has none, and never after a rollback. A case names the outer save
+    // ("scope" commits, "rollback" does not, "none" has no scope) and then each level (see NestedSaves.Parse). Before and
+    // after: what the notifier read at each signal before the outer scope ends and after it.
+    public static TheoryData<string, bool, bool> NestedSaveCases()
+    {
+        var data = new TheoryData<string, bool, bool>();
+        foreach (var (name, sync, withNotifier) in
+            from name in NestedSaveExpectations.Keys from sync in new[] { false, true } from withNotifier in new[] { true, false }
+            select (name, sync, withNotifier))
+        {
+            data.Add(name, sync, withNotifier);
+        }
+        return data;
+    }
+
+    private static readonly Dictionary<string, (long[] Before, long[] After, int Rows)> NestedSaveExpectations = new()
+    {
+        ["scope/completed"] = ([], [1], 1),
+        ["rollback/completed"] = ([], [], 0),
+        ["none/completed"] = ([1], [1], 1),
+        ["none/fail"] = ([1], [1], 1),
+        ["scope/new-fail"] = ([], [1], 1),
+        ["scope/new-ok"] = ([1], [1], 1),
+        ["scope/new-answered"] = ([], [1], 1),
+        ["scope/new-fail/completed"] = ([], [1], 1),
+        ["rollback/new-fail/completed"] = ([], [], 0),
+        ["scope/new-ok/completed"] = ([1], [1], 1),
+        ["none/new-fail/completed"] = ([1], [1], 1),
+    };
+
+    [Theory]
+    [MemberData(nameof(NestedSaveCases))]
+    public async Task Interceptor_NestedSaveThatEndsWithoutWriting_TheSaveAroundItSignalsForItsOwnTransaction(string name, bool sync,
+        bool withNotifier)
+    {
+        var (before, after, rows) = NestedSaveExpectations[name];
+        var messageId = OutboxMessageIds.New();
+        var connectionString = fixture.TestDbInDocker.TestDbContextFactory.ConnectionString;
+        // Not enlisted, so it reads what is committed, whichever scope is current at the signal.
+        var notifier = new StoredNotifier(new NpgsqlConnectionStringBuilder(connectionString) { Enlist = false }.ConnectionString, messageId);
+        var answering = new AnsweringInterceptor();
+        var nested = new NestedSaves(name, answering);
+        await using var db = fixture.TestDbInDocker.TestDbContextFactory.CreateDbContext(o => o
+            .UseNpgsql(connectionString).AddInterceptors(answering, Interceptor(withNotifier ? notifier : null), nested));
+        var outer = name.Split('/')[0];
+        using (var scope = outer == "none" ? null
+            : new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled))
+        {
+            db.Products.Add(new Product { Name = $"nested-{Guid.NewGuid()}" });
+            OutboxSaveChangesInterceptor.AddPendingMessage(db, Event(messageId));
+            if (sync) db.SaveChanges(); else await db.SaveChangesAsync();
+            nested.AssertEachLevelEnded();
+            Assert.Equal(withNotifier ? before : [], notifier.StoredAtSignal);
+            if (outer == "scope") scope!.Complete();
+        }
+        Assert.Equal(withNotifier ? after : [], notifier.StoredAtSignal);
+        await using var check = fixture.TestDbInDocker.TestDbContextFactory.CreateDbContext();
+        Assert.Equal(rows, await check.OutboxMessages.CountAsync(x => x.Id == messageId));
+    }
+
+    // A transaction that the context was enlisted in and that is disposed before the save ends cannot take the handler. The
+    // save still succeeds, and it signals at once: its rows may be committed, and a needless wake costs one empty poll.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Interceptor_EnlistedTransactionDisposedBeforeTheSaveEnds_SignalsAndTheSaveSucceeds(bool sync)
+    {
+        var messageId = OutboxMessageIds.New();
+        var connectionString = fixture.TestDbInDocker.TestDbContextFactory.ConnectionString;
+        var notifier = new StoredNotifier(connectionString, messageId);
+        var enlisted = new System.Transactions.CommittableTransaction();
+        await using var db = fixture.TestDbInDocker.TestDbContextFactory.CreateDbContext(o => o
+            .UseNpgsql(connectionString).AddInterceptors(new CommitAndDisposeWhenSaved(enlisted), Interceptor(notifier)));
+        await db.Database.OpenConnectionAsync();
+        System.Transactions.TransactionsDatabaseFacadeExtensions.EnlistTransaction(db.Database, enlisted);
+        OutboxSaveChangesInterceptor.AddPendingMessage(db, Event(messageId));
+
+        if (sync) db.SaveChanges(); else await db.SaveChangesAsync();
+
+        Assert.Equal([1L], notifier.StoredAtSignal);
+    }
+
+    // Registered before the outbox interceptor, so its SavedChanges runs first: the transaction has ended and is disposed then.
+    private sealed class CommitAndDisposeWhenSaved(System.Transactions.CommittableTransaction transaction) : SaveChangesInterceptor
+    {
+        public override int SavedChanges(SaveChangesCompletedEventData eventData, int result)
+        {
+            transaction.Commit();
+            transaction.Dispose();
+            return result;
+        }
+
+        public override ValueTask<int> SavedChangesAsync(SaveChangesCompletedEventData eventData, int result,
+            CancellationToken cancellationToken = default) => ValueTask.FromResult(SavedChanges(eventData, result));
+    }
+
+    /// <summary>
+    /// Saves the same context again from SavingChanges, one level per part of the case name after the first, each in its own
+    /// scope, and keeps each level's error. "completed": a Required scope completed before the save, which then cannot enlist.
+    /// "fail": a Required scope, and the save's first command throws. "new-fail", "new-ok", "new-answered": a RequiresNew
+    /// scope whose save fails in its first command, writes, or is answered by the earlier <see cref="AnsweringInterceptor"/>.
+    /// A level whose save ends without an error completes its scope. <paramref name="pause"/> passes before the first nested
+    /// save, inside the outer one.
+    /// </summary>
+    internal sealed class NestedSaves(string name, SaveChangesInterceptor? answering = null, TimeSpan pause = default)
+        : SaveChangesInterceptor, IDbCommandInterceptor
+    {
+        private readonly (System.Transactions.TransactionScopeOption Scope, bool CompleteFirst, bool Fail, bool Answer)[] _levels =
+            [.. name.Split('/').Skip(1).Select(Parse)];
+        private readonly Exception?[] _errors = new Exception?[name.Split('/').Length - 1];
+        private readonly bool[] _ended = new bool[name.Split('/').Length - 1];
+        private int _depth;
+
+        private static (System.Transactions.TransactionScopeOption, bool, bool, bool) Parse(string level) => level switch
+        {
+            "completed" => (System.Transactions.TransactionScopeOption.Required, true, false, false),
+            "fail" => (System.Transactions.TransactionScopeOption.Required, false, true, false),
+            "new-fail" => (System.Transactions.TransactionScopeOption.RequiresNew, false, true, false),
+            "new-ok" => (System.Transactions.TransactionScopeOption.RequiresNew, false, false, false),
+            "new-answered" => (System.Transactions.TransactionScopeOption.RequiresNew, false, false, true),
+            _ => throw new ArgumentOutOfRangeException(nameof(level), level, null),
+        };
+
+        /// <summary>Every level ran, and failed exactly where the case says.</summary>
+        public void AssertEachLevelEnded()
+        {
+            for (var i = 0; i < _levels.Length; i++)
+            {
+                Assert.True(_ended[i], $"Level {i} did not run.");
+                Assert.Equal(_levels[i].CompleteFirst || _levels[i].Fail, _errors[i] is not null);
+            }
+        }
+
+        public override InterceptionResult<int> SavingChanges(DbContextEventData eventData, InterceptionResult<int> result)
+        {
+            if (_depth < _levels.Length) Run(eventData.Context!, async: false).GetAwaiter().GetResult();
+            return result;
+        }
+
+        public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData eventData,
+            InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (_depth < _levels.Length) await Run(eventData.Context!, async: true);
+            return result;
+        }
+
+        // Synchronous throughout when async is false.
+        private async Task Run(DbContext context, bool async)
+        {
+            var level = _depth;
+            var (option, completeFirst, _, answer) = _levels[level];
+            if (level == 0 && pause > TimeSpan.Zero)
+            {
+                if (async) await Task.Delay(pause); else Thread.Sleep(pause);
+            }
+            _depth++;
+            try
+            {
+                using var scope = new System.Transactions.TransactionScope(option, System.Transactions.TransactionScopeAsyncFlowOption.Enabled);
+                if (completeFirst) scope.Complete();
+                if (answer) ((AnsweringInterceptor)answering!).Answers = true;
+                try
+                {
+                    if (async) await context.SaveChangesAsync(); else context.SaveChanges();
+                }
+                catch (Exception e)
+                {
+                    _errors[level] = e;
+                }
+                finally
+                {
+                    if (answer) ((AnsweringInterceptor)answering!).Answers = false;
+                }
+                if (_errors[level] is null && !completeFirst) scope.Complete();
+                _ended[level] = true;
+            }
+            finally
+            {
+                _depth--;
+            }
+        }
+
+        // The commands of a level's own save run while the depth is that level's plus one.
+        public InterceptionResult<DbDataReader> ReaderExecuting(DbCommand command, CommandEventData eventData,
+            InterceptionResult<DbDataReader> result) =>
+            _depth > 0 && _levels[_depth - 1].Fail ? throw new InvalidOperationException("Injected failure of a nested save's command.") : result;
+
+        public ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command, CommandEventData eventData,
+            InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult(ReaderExecuting(command, eventData, result));
+    }
+
     // Once per outer save: completes a scope, saves the same context in it and keeps the error.
     private sealed class NestedSaveInACompletedScope : SaveChangesInterceptor
     {
