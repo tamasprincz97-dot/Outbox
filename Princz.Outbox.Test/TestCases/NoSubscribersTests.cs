@@ -269,9 +269,9 @@ public sealed class NoSubscribersTests : IClassFixture<RabbitMqPublisherFixture>
                 plainFailed += rows[i].TypeId == Plain && !ok ? 1 : 0;
             }
         }
-        // Every message the broker accepted was in the queue when it was deleted; the rest of "published" was released.
+        // The deleted queue's count includes messages that the broker then released, so it is no count of accepted ones.
         _output.WriteLine($"Exempt published {exemptPublished} of 1000; other types published {plainPublished}, not published " +
-                          $"{plainFailed}; {stored} were in the queue, so {exemptPublished + plainPublished - stored} exempt ones were released.");
+                          $"{plainFailed}; the deleted queues held {stored} of 2000.");
         Assert.True(plainPublished <= stored);
     }
 
