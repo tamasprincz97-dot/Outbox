@@ -194,11 +194,13 @@ changes now. [OutboxSaveChangesInterceptor.cs:AddPendingMessages] [OutboxSaveCha
   answered or was canceled signals and records for its own transaction: at once when it has none, at the end of its scope
   when it has one, and not after a rollback. A nested save that throws before EF's try reaches no callback and puts
   nothing back, so the callback of the save that wrote the rows reads the current transaction again and, when it differs
-  from the recorded one, takes the start of the innermost enclosing save with that transaction. Limits: when no
-  transaction is current and every enclosing save has one (a scope without async flow), the recorded one stays, and a
-  save outside any transaction around a nested save in `Suppress` or a completed scope keeps the nested start. [OutboxSaveChangesInterceptor.cs:EnclosingSave]
+  from the recorded one, takes the start of the innermost enclosing save with that transaction. When no transaction is
+  current, a recorded one that is still active stays: a blocking save in a scope without async flow ended on another
+  thread. Limits: when the recorded one has ended and every enclosing save has one, it stays and the signal comes at once,
+  inside the scope, and a save outside any transaction around a nested save in `Suppress` or a completed scope keeps the nested start. [OutboxSaveChangesInterceptor.cs:EnclosingSave]
   [OutboxSaveChangesInterceptor.cs:ReadOuterOfTheWritingSave]
   [Princz.Outbox.Test/TestCases/EFCoreRetryTests.cs:Interceptor_NestedSaveThatEndsWithoutWriting_TheSaveAroundItSignalsForItsOwnTransaction]
+  [Princz.Outbox.Test/TestCases/EFCoreRetryTests.cs:Interceptor_BlockingSaveInAScopeWithoutAsyncFlow_BesideASaveWithoutTransaction_SignalsAfterTheCommitOnly]
   [Princz.Outbox.Test/TestCases/OutboxWriterPerformanceContractTests.cs:CommitDuration_AfterANestedSaveThatEndsWithoutWriting_IsTheOuterSaves]
 - Pooled context cleanup is lazy. The first bound add or intercepted save with a new `ContextId` discards old bound
   messages and releases outstanding ambient claims. Until then, even on a read-only lease, those claims remain held.
