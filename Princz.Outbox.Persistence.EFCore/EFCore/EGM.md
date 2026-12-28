@@ -325,10 +325,20 @@ The rule is Q5 of `docs/design/2026-12-26-adoption-questions-q5-q30.md`. [Outbox
 - A due signal is given at once without a transaction. In a `DbTransaction` it is kept for that object in a process-wide
   table, for every context and interceptor, given at its commit and dropped at a rollback or a new start of the same object.
   In a System.Transactions transaction it uses the `TransactionCompleted` handler of the notifier described below. The
-  transaction is read when the save begins, or at its end when its first row was staged after that.
+  transaction is read when the save begins, or at its end when its first row was staged after that. A nested save that ends
+  gives the save around it its own transaction back. One that throws before EF's own work gets no callback, so the save
+  around it can then signal by the nested save's transaction: too early, or not until the next poll.
   [OutboxSaveChangesInterceptor.Stage.cs:GiveStagedSignal]
 - A save that holds staged rows is refused when `AutoTransactionBehavior` is `Never` and there is no explicit, enlisted or
-  ambient transaction, before EF writes anything. [OutboxSaveChangesInterceptor.Stage.cs:StartStagedSave]
+  ambient transaction, before EF writes anything. Such a save without staged rows is marked, on every context with the
+  interceptor, and `Stage` throws while it runs: a later interceptor cannot add an event that would commit apart. After a
+  save that threw before EF's own work the mark can stay; `Stage` then works again inside a transaction or after the context
+  is replaced. [OutboxSaveChangesInterceptor.Stage.cs:StartStagedSave] [OutboxSaveChangesInterceptor.Stage.cs:Stage]
+- `outbox.commit_duration` gets one value for a save that EF committed itself and that stored a staged row, from the start of
+  the save. A save that also writes `AddPendingMessage` events records only theirs. No value when the context staged its
+  first row while the save ran. [OutboxSaveChangesInterceptor.Stage.cs:LookAtStaged]
+- `outbox.messages_enqueued` counts a staged row when its signal becomes due, so a needless signal counts it too.
+  [OutboxSaveChangesInterceptor.Stage.cs:GiveStagedSignal]
 - What the rule does not see is listed in Q5: a needless wake in eight cases, a late signal in three, and none when the
   transaction belongs to a context without the outbox interceptor. `StageWakeRuleTests` pins all twelve.
 

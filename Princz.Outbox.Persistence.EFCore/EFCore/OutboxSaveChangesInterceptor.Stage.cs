@@ -63,6 +63,8 @@ public sealed partial class OutboxSaveChangesInterceptor
         lock (rows)
         {
             rows.ResetForLease(db.ContextId);
+            // The save's own check ran before this row was there (see StartStagedSave).
+            if (rows.Save is { InPieces: true } && !HasTransaction(db)) ThrowInPieces();
             // Refused before the row is added: EF would throw while adding it, and every later save of the context would fail.
             if (FindStaged(db, eventId) is not null)
                 ThrowHelper.ThrowInvalidOperationException($"This context already holds an event with the id {eventId}.");
@@ -94,20 +96,23 @@ public sealed partial class OutboxSaveChangesInterceptor
     private int LookAtStaged(DbContext? db, bool start, int? saved, bool answered = false)
     {
         if (db is null || !Staged.TryGetValue(db, out var rows)) return 0;
-        object? transaction;
+        StagedSave save;
         int due = 0, added = 0;
         lock (rows)
         {
             rows.ResetForLease(db.ContextId);
-            // Read when the save begins, on the caller's thread (rule 4). A save whose first row was staged after its start, by an
-            // interceptor registered after this one, reads it at its end.
-            if (start || !rows.Started)
+            // The transaction is read when the save begins, on the caller's thread (rule 4). A save whose first row was staged
+            // after its start, by an interceptor registered after this one, reads it at its end. A nested save leaves the save
+            // around it its own transaction: a blocking wait in a scope without async flow could not read it again.
+            if (start)
             {
-                rows.Transaction = (object?)db.Database.CurrentTransaction?.GetDbTransaction() ?? AmbientOrEnlisted(db);
-                rows.Answered = start && answered;
+                rows.Save = save = new StagedSave(TransactionOf(db), answered, OutboxInstrumentation.StartCommit(), rows.Save);
             }
-            rows.Started = start;
-            transaction = rows.Transaction;
+            else
+            {
+                save = rows.Save ?? new StagedSave(TransactionOf(db), answered: false, began: 0, enclosing: null);
+                rows.Save = save.Enclosing;
+            }
             var tracker = db.ChangeTracker;
             var detect = tracker.AutoDetectChangesEnabled;
             tracker.AutoDetectChangesEnabled = false;
@@ -140,7 +145,7 @@ public sealed partial class OutboxSaveChangesInterceptor
                 }
                 // Rule 3: rows still Added after a save that kept them so (SaveChanges(false)). The count alone is no proof, because
                 // an interceptor can answer a save without writing.
-                if (saved is { } count && added > 0 && !rows.Answered && count >= added)
+                if (saved is { } count && added > 0 && !save.Answered && count >= added)
                 {
                     foreach (var item in list)
                     {
@@ -152,8 +157,24 @@ public sealed partial class OutboxSaveChangesInterceptor
             }
             finally { tracker.AutoDetectChangesEnabled = detect; }
         }
-        if (due > 0) GiveStagedSignal(transaction, due);
+        if (due > 0)
+        {
+            // Only a save that EF committed itself, and once: a save that also writes AddPendingMessage events records its own.
+            if (save.Transaction is null && !save.Answered && !HasOpenAttempt(db)) OutboxInstrumentation.RecordCommit(save.Began);
+            GiveStagedSignal(save.Transaction, due);
+        }
         return start ? added : 0;
+    }
+
+    private static object? TransactionOf(DbContext db) =>
+        (object?)db.Database.CurrentTransaction?.GetDbTransaction() ?? AmbientOrEnlisted(db);
+
+    private static bool HasTransaction(DbContext db) => db.Database.CurrentTransaction is not null || AmbientOrEnlisted(db) is not null;
+
+    private static bool HasOpenAttempt(DbContext db)
+    {
+        if (!Contexts.TryGetValue(db, out var state)) return false;
+        lock (state) return state.Attempt is not null;
     }
 
     /// <summary>
@@ -178,16 +199,36 @@ public sealed partial class OutboxSaveChangesInterceptor
         }
     }
 
-    /// <summary>Refuses a save of staged rows that EF would not run in one transaction: each batch would commit by itself.</summary>
+    /// <summary>
+    /// Refuses a save of staged rows that EF would not run in one transaction: each batch would commit by itself. A save that
+    /// holds none yet is marked, so that <see cref="Stage{T}"/> refuses a row that a later interceptor adds while it runs.
+    /// </summary>
     private void StartStagedSave(DbContext? db, bool answered)
     {
-        if (LookAtStaged(db, start: true, saved: null, answered) == 0
-            || db!.Database.AutoTransactionBehavior != AutoTransactionBehavior.Never
-            || db.Database.CurrentTransaction is not null || AmbientOrEnlisted(db) is not null)
-            return;
+        var inPieces = !answered && db is IOutboxDbContext && db.Database.AutoTransactionBehavior == AutoTransactionBehavior.Never
+            && !HasTransaction(db);
+        // The mark needs the list, also on a context that never staged.
+        if (inPieces) Staged.GetValue(db!, static context => new StagedRows(context.ContextId));
+        var added = LookAtStaged(db, start: true, saved: null, answered);
+        if (!inPieces) return;
+        // ! inPieces is true only for a context, and its list was made above.
+        Staged.TryGetValue(db!, out var rows);
+        lock (rows!)
+        {
+            if (added == 0)
+            {
+                rows.Save!.InPieces = true;
+                return;
+            }
+            // This save ends here, without a callback.
+            rows.Save = rows.Save!.Enclosing;
+        }
+        ThrowInPieces();
+    }
+
+    private static void ThrowInPieces() =>
         ThrowHelper.ThrowInvalidOperationException("This save holds staged events, but AutoTransactionBehavior is Never and there is "
             + "no transaction, so its batches could commit apart. Begin a transaction, or keep the default behavior.");
-    }
 
     private static void GiveStagedDue(DbTransaction transaction)
     {
@@ -245,22 +286,35 @@ internal sealed class StagedRows(DbContextId lease)
     public List<StagedRow> Rows { get; } = [];
     /// <summary>The outbox interceptor of the context. Not reset per lease: a pool keeps the options.</summary>
     public OutboxSaveChangesInterceptor? Interceptor { get; set; }
-    /// <summary>The transaction the running save began in: a DbTransaction, a System.Transactions one, or null.</summary>
-    public object? Transaction { get; set; }
-    /// <summary>The running save began with these rows known: <see cref="Transaction"/> and <see cref="Answered"/> are its own.</summary>
-    public bool Started { get; set; }
-    /// <summary>An earlier interceptor answered the running save, so its count proves nothing.</summary>
-    public bool Answered { get; set; }
+    /// <summary>The save that runs now, or null. A save that threw before EF's own work gets no callback and stays here.</summary>
+    public StagedSave? Save { get; set; }
 
     public void ResetForLease(DbContextId lease)
     {
         if (_lease == lease) return;
         _lease = lease;
         Rows.Clear();
-        Started = false;
-        Transaction = null;
-        Answered = false;
+        Save = null;
     }
+}
+
+/// <summary>What one running save began with.</summary>
+internal sealed class StagedSave(object? transaction, bool answered, long began, StagedSave? enclosing)
+{
+    // Saves that threw before EF's own work stay in the chain, so it is cut; no real nesting is this deep.
+    private const int MaxDepth = 16;
+    private readonly int _depth = enclosing is null ? 0 : enclosing._depth + 1;
+
+    /// <summary>The transaction the save began in: a DbTransaction, a System.Transactions one, or null.</summary>
+    public object? Transaction { get; } = transaction;
+    /// <summary>An earlier interceptor answered the save, so its count proves nothing.</summary>
+    public bool Answered { get; } = answered;
+    /// <summary>The start for <c>outbox.commit_duration</c>, or 0.</summary>
+    public long Began { get; } = began;
+    /// <summary>The save around this one, given back when this one ends.</summary>
+    public StagedSave? Enclosing { get; } = enclosing;
+    /// <summary>EF would commit each batch of the save by itself, so no event may join it.</summary>
+    public bool InPieces { get; set; }
 }
 
 /// <summary>A staged row and its one flag: its signal is open.</summary>

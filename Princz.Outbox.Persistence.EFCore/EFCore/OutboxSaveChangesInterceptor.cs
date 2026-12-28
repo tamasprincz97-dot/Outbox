@@ -207,11 +207,11 @@ public sealed partial class OutboxSaveChangesInterceptor(IOutboxSerializer seria
     public override ValueTask<InterceptionResult<int>> SavingChangesAsync(
         DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
     {
-        StartStagedSave(eventData.Context, result.HasResult);
         // A canceled save that brings no event an open attempt does not cover throws at once, so a nested one leaves the open
         // attempt to the save around it. One that brings events goes on: the first token check of AddPendingMessages blocks it.
         if (cancellationToken.IsCancellationRequested && !HasUncoveredEvents(eventData.Context))
             cancellationToken.ThrowIfCancellationRequested();
+        StartStagedSave(eventData.Context, result.HasResult);
         if (result.HasResult && CountSuppressedSave(eventData.Context))
             return ValueTask.FromResult(result);
         // A save with events checks the token before each round of rows and then leaves it to EF, whose cancellation

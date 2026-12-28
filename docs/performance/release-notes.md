@@ -134,7 +134,8 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   registered type, and its runtime type counts. `OutboxWriterOptions.AddType<T>` now accepts any type, not only
   `IOutboxEvent`; `AddPendingMessage` and the units of work are unchanged. The dispatcher is woken once a staged event is
   committed, also in a `TransactionScope`, an enlisted transaction, or a transaction that a second context joined. A save
-  with staged events under `AutoTransactionBehavior.Never` without a transaction throws. `session.GetDbContext<TContext>()`
+  with staged events under `AutoTransactionBehavior.Never` without a transaction throws, also when another interceptor
+  stages the event while the save runs. `session.GetDbContext<TContext>()`
   returns the context of an EF Core inbox session for a handler.
 - Fixed: with `AddOutboxListenNotify`, a save inside a `TransactionScope` could abort the business transaction. The loop that
   sends `NOTIFY` started with the first save, and its connection could join the caller's transaction; the commit then failed

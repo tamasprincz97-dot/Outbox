@@ -997,7 +997,8 @@ injected one: `outbox.For(session.GetDbContext<ShopDbContext>()).Stage(message)`
   aborted. A transaction that only a context without the outbox interceptor commits wakes nobody, and the event waits for
   the next poll.
 - **A save that could commit in pieces is refused.** With `AutoTransactionBehavior.Never` and no explicit, enlisted or
-  ambient transaction, a save that holds staged events throws before it writes anything. `ExecuteUpdate`, `ExecuteDelete`
+  ambient transaction, a save that holds staged events throws before it writes anything, and so does a `Stage` call that
+  another interceptor makes while such a save runs. `ExecuteUpdate`, `ExecuteDelete`
   and raw SQL commit by themselves outside a transaction, so together with an event they need an explicit one.
 - **Work repeated after a failed save.** Clear the tracker and do everything again, loading included. Under
   `EnableRetryOnFailure` with a transaction of your own, call `db.ChangeTracker.Clear()` first inside the strategy's delegate;
