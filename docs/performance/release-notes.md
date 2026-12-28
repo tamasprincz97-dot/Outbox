@@ -313,9 +313,9 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   cleanup service may run in several hosts, `InboxRetentionDuration` needs a margin above `FailedRetentionDuration`, a
   service that only consumes needs a cleanup of its own, a resend count of zero does not prove that every row was queued,
   and the retry lane adds one batch to the publishes in flight. In docs/monitoring.md, the query for long transactions also
-  shows an idle transaction that has only a transaction id; an idle transaction in REPEATABLE READ or SERIALIZABLE keeps
-  its snapshot even when it has only read, appears in that query and holds back VACUUM, and only an idle READ COMMITTED
-  read does neither. Also there: the statement that brings set-aside rows back sends them through
+  shows an idle transaction that has only a transaction id; an idle transaction that has only read appears in that query
+  and holds back VACUUM as long as it keeps a snapshot: in REPEATABLE READ and SERIALIZABLE always, and in READ COMMITTED
+  through Npgsql and EF Core too, until the next statement. Also there: the statement that brings set-aside rows back sends them through
   the retry lane, and completions and retries are never HOT updates.
 
 - Fixed: a unit of work (`IOutboxUnitOfWork`) without an event no longer reports success for an aborted transaction. After
