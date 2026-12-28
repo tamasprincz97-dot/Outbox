@@ -58,7 +58,15 @@ internal sealed class WolverineNativeAdapter(NpgsqlDataSource db, WolverineNativ
             o.PersistMessagesWithPostgresql(storeDb ?? Db, "wolverine");
             o.Durability.Mode = mode is WolverineNativeMode.Confirmed or WolverineNativeMode.Pass ? DurabilityMode.ServerlessWithOutbox : DurabilityMode.Solo;
             // By default a pass leaves rows younger than a minute for the request that may still be sending them. These rows have no such request.
-            if (mode == WolverineNativeMode.Pass) o.Durability.OutboxStaleTime = TimeSpan.Zero;
+            if (mode == WolverineNativeMode.Pass)
+            {
+                o.Durability.OutboxStaleTime = TimeSpan.Zero;
+#if WOLVERINE7
+                // Wolverine 7 (GH-6562) derives an inline send timeout of half the stale time, here zero, and refuses it at start.
+                // This row sends nothing inline, so no timeout is the setting that leaves its work as it was under Wolverine 6.
+                o.Durability.InlineSendTimeout = null;
+#endif
+            }
             o.Durability.DurabilityAgentEnabled = mode == WolverineNativeMode.Flush;
             // There are no handlers to compile, and its runtime compiler is a separate package.
             o.Discovery.DisableConventionalDiscovery(); o.CodeGeneration.TypeLoadMode = TypeLoadMode.Static;

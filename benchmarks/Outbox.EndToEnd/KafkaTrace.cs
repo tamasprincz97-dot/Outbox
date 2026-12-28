@@ -9,24 +9,27 @@ internal static partial class Program
     private sealed class KafkaTrace
     {
         private const int MaxSamples = 512;
-        private readonly Dictionary<Guid, Sample> _samples;
+        // Keyed by row, not by id: a paced run gives an event its id only at admission (--event-ids admitted).
+        private readonly Dictionary<Observation, Sample> _samples;
+        private readonly Workload _workload;
         private readonly int _stride;
 
         public KafkaTrace(Workload workload, int sampleEvery)
         {
             // Spread the bounded sample over the loaded cohort even when the requested interval is small.
             _stride = Math.Max(sampleEvery, (workload.Measured.Length + MaxSamples - 1) / MaxSamples);
-            _samples = new Dictionary<Guid, Sample>(MaxSamples);
+            _workload = workload;
+            _samples = new Dictionary<Observation, Sample>(MaxSamples);
             for (var index = 0; index < workload.Measured.Length; index += _stride)
             {
                 var row = workload.Measured[index];
-                _samples.Add(row.Message.OutboxMessageId, new Sample(row));
+                _samples.Add(row, new Sample(row));
             }
         }
 
         public void Received(Guid id, int partition, long offset)
         {
-            if (_samples.TryGetValue(id, out var sample) && sample.Partition is null)
+            if (_workload.Find(id) is { } row && _samples.TryGetValue(row, out var sample) && sample.Partition is null)
             {
                 sample.Partition = partition;
                 sample.Offset = offset;
@@ -35,7 +38,7 @@ internal static partial class Program
 
         public void Published(Guid id, long startedAt, long completedAt, string boundary)
         {
-            if (_samples.TryGetValue(id, out var sample))
+            if (_workload.Find(id) is { } row && _samples.TryGetValue(row, out var sample))
                 Interlocked.CompareExchange(ref sample.Confirmation, new Confirmation(startedAt, completedAt, boundary), null);
         }
 

@@ -29,6 +29,10 @@ class CounterTests(unittest.TestCase):
         result = subprocess.run(["dotnet", str(DLL), "--check-counters"], timeout=90, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr[-1000:])
 
+    def test_paced_event_ids_carry_the_admission_time(self):
+        result = subprocess.run(["dotnet", str(DLL), "--check-event-ids"], timeout=90, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr[-1000:])
+
 
 class ReportTests(unittest.TestCase):
     @classmethod

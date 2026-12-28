@@ -110,6 +110,9 @@ internal static partial class Program
                         row.ProducerAdmittedAt = offeredAt;
                     }
 
+                    // Admit must stay before TryWrite: a delivery can follow the commit at any time, and its id must be known.
+                    workload.Admit(group);
+
                     // A saturated producer queue drops an offered group. It never stretches the schedule to accept it.
                     if (queue.Writer.TryWrite(group))
                         admitted += group.Length;

@@ -1,0 +1,63 @@
+# The services of benchmarks/quiet-run.sh: its own project, container names, ports and volumes, so it never touches the
+# services of compose.yml or of anybody else on the machine. quiet-run.sh starts and removes them; it sets the variables.
+#   PostgreSQL 17.11 with postgresql.conf, checkpoints by time (QR_CHECKPOINT_TIMEOUT, 5min in a full run), checkpoints logged
+#   RabbitMQ 4.4 as a cluster of three nodes on one machine and one disk, reached through qr-r1 only
+#   Every container carries the session's token (QR_TOKEN), so a second session can tell that the names are taken.
+name: outbox-quiet-run
+
+x-rabbit: &rabbit
+  image: rabbitmq:4.4-alpine
+  labels:
+    outbox-quiet-run.token: "${QR_TOKEN:-}"
+  environment:
+    RABBITMQ_DEFAULT_USER: compare
+    RABBITMQ_DEFAULT_PASS: compare
+    RABBITMQ_ERLANG_COOKIE: outbox-quiet-run
+
+services:
+  pg:
+    image: postgres:17.11-alpine
+    container_name: qr-pg
+    labels:
+      outbox-quiet-run.token: "${QR_TOKEN:-}"
+    ports: ["127.0.0.1:${QR_PG_PORT:-26432}:5432"]
+    environment:
+      POSTGRES_PASSWORD: outbox_compare
+      POSTGRES_DB: outbox_compare
+    volumes:
+      - ./postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - ./postgres-init.sql:/docker-entrypoint-initdb.d/10-extensions.sql:ro
+      - pgdata:/var/lib/postgresql/data
+    command: ["-c", "config_file=/etc/postgresql/postgresql.conf", "-c", "checkpoint_timeout=${QR_CHECKPOINT_TIMEOUT:-5min}",
+      "-c", "track_wal_io_timing=on", "-c", "log_checkpoints=on", "-c", "log_line_prefix=%m [%p] ", "-c", "log_timezone=UTC"]
+    mem_limit: 2560m
+    memswap_limit: 2560m
+
+  r1:
+    <<: *rabbit
+    hostname: r1
+    container_name: qr-r1
+    ports: ["127.0.0.1:${QR_AMQP_PORT:-26672}:5672"]
+    volumes:
+      - ./quiet-run.rabbitmq.conf:/etc/rabbitmq/conf.d/90-quiet-run.conf:ro
+      - r1:/var/lib/rabbitmq
+  r2:
+    <<: *rabbit
+    hostname: r2
+    container_name: qr-r2
+    volumes:
+      - ./quiet-run.rabbitmq.conf:/etc/rabbitmq/conf.d/90-quiet-run.conf:ro
+      - r2:/var/lib/rabbitmq
+  r3:
+    <<: *rabbit
+    hostname: r3
+    container_name: qr-r3
+    volumes:
+      - ./quiet-run.rabbitmq.conf:/etc/rabbitmq/conf.d/90-quiet-run.conf:ro
+      - r3:/var/lib/rabbitmq
+
+volumes:
+  pgdata:
+  r1:
+  r2:
+  r3:
