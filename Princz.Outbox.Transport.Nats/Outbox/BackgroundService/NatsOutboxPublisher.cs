@@ -31,8 +31,9 @@ namespace Princz.Outbox.Transport.Nats;
 /// are <see cref="OutboxPublishStatus.Unavailable"/>, which
 /// the dispatcher charges as that status describes. Other PubAck errors, an unreadable reply
 /// and a reply from a responder that is not JetStream are <see cref="OutboxPublishStatus.Failed"/>. So is an error before the
-/// send, when <see cref="NatsOutboxPublisherOptions.SubjectForType"/> or the serializer's content type throws or the subject is
-/// not usable: it belongs to that message, also on a connection that has not connected yet.
+/// send, when <see cref="NatsOutboxPublisherOptions.SubjectForType"/> or the serializer's content type throws, the subject is
+/// not usable, or the serializer's content type has a letter that the connection's header encoding cannot hold: it belongs
+/// to that message, also on a connection that has not connected yet.
 /// </para>
 /// <para>
 /// A PubAck error belongs to its own message and nothing a message does closes the connection, so this publisher never
@@ -69,6 +70,7 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
     private readonly ConcurrentDictionary<int, string> _subjects = new();
     private readonly string? _contentType;
     private readonly IOutboxSerializer? _serializer;
+    private readonly Encoding _headerEncoding;
     // MaxMsgs, Timeout and ThrowIfNoResponders are set, so the client uses this instance as it is instead of copying it per request.
     private readonly NatsSubOpts _replyOpts;
     // Header sets of finished sends; a set is reused only after the send that held it has completed.
@@ -80,7 +82,10 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
     private bool _disposed;
 
     /// <summary>Creates a publisher over a caller-owned connection. It does not connect; the first publish does, if needed.</summary>
-    /// <exception cref="ArgumentException">The subject is empty or contains whitespace, or the content type is blank.</exception>
+    /// <exception cref="ArgumentException">
+    /// The subject is empty or contains whitespace, the content type is blank, or the content type or a type name or constant
+    /// header of a wire format has a letter that the connection's <c>NatsOpts.HeaderEncoding</c> cannot hold.
+    /// </exception>
     /// <exception cref="ArgumentOutOfRangeException">The ack timeout is not positive, or longer than about 49 days.</exception>
     public NatsOutboxPublisher(INatsConnection connection, NatsOutboxPublisherOptions options)
     {
@@ -104,6 +109,10 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
             ? new(formats, OutboxWireTransport.Nats, static format => new NatsWireFormat(format)) : null;
         _contentType = options.ContentType;
         _serializer = options.Serializer;
+        _headerEncoding = connection.Opts.HeaderEncoding;
+        // The client writes a header text that its encoding cannot hold with '?' and no error, and the row would count as published.
+        var texts = (_wires?.Formats.HeaderTexts(OutboxWireTransport.Nats) ?? []).Append(_contentType).OfType<string>();
+        if (texts.FirstOrDefault(text => !Holds(text)) is { } lossy) ThrowHelper.ThrowArgumentException(nameof(options), Lossy(lossy));
         // Thrown no-responders tell a subject without a stream apart from an ack timeout, whatever RequestReplyMode says.
         _replyOpts = new NatsSubOpts { MaxMsgs = 1, Timeout = options.AckTimeout ?? connection.Opts.RequestTimeout, ThrowIfNoResponders = true };
     }
@@ -322,7 +331,21 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
         };
     }
 
-    private string ContentTypeOf(in OutboxStoredMessage message) => OutboxWireText.ContentType(_contentType, _serializer, message.Format);
+    // The option was checked by the constructor and the known content types are ASCII, so only a serializer's text can fail
+    // here; the throw is this message's own failure (SendAsync). Ascii.IsValid keeps the usual case free of allocations.
+    private string ContentTypeOf(in OutboxStoredMessage message)
+    {
+        var text = OutboxWireText.ContentType(_contentType, _serializer, message.Format);
+        return ReferenceEquals(text, _contentType) || Ascii.IsValid(text) || Holds(text) ? text
+            : ThrowHelper.ThrowInvalidOperationException<string>(Lossy(text));
+    }
+
+    private bool Holds(string text) => _headerEncoding.GetString(_headerEncoding.GetBytes(text)) == text;
+
+    private string Lossy(string text) =>
+        $"'{text}' cannot be sent in a NATS header with the connection's HeaderEncoding ({_headerEncoding.WebName}): the client would " +
+        "send '?' in its place. Use an ASCII name, or set NatsOpts.HeaderEncoding to an encoding that holds it (UTF-8) on this " +
+        "connection and on the connection of every consumer.";
 
     // ! The lambda runs only when _subjectForType is set; the first branch takes null.
     private string SubjectFor(int typeId) => _subjectForType is null ? _subject

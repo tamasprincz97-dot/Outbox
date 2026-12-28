@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Reflection;
+using System.Text;
 using System.Text.Json;
 using DotNet.Testcontainers.Configurations;
 using Microsoft.EntityFrameworkCore;
@@ -681,6 +682,53 @@ public sealed class NatsOutboxPublisherPreparationTests
         Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(NatsTestServer.Message())).Status);
     }
 
+    // The client writes a header text that its encoding cannot hold with '?' and no error, so the row would count as published.
+    private const string German = "Bestellung.Gr\u00f6\u00dfe", Russian = "\u0417\u0430\u043a\u0430\u0437";
+
+    [Theory]
+    [InlineData("ascii", German, null)]
+    [InlineData("ascii", null, "application/vnd." + German)]
+    [InlineData("latin1", Russian, null)]
+    [InlineData("latin1", null, "application/vnd." + Russian)]
+    public void Create_RefusesATypeNameOrContentTypeTheHeaderEncodingCannotHold(string encoding, string? typeName, string? contentType)
+    {
+        var connection = ScriptedNatsConnection.Create();
+        connection.Options = NatsOpts.Default with { HeaderEncoding = encoding == "ascii" ? Encoding.ASCII : Encoding.Latin1 };
+        var formats = typeName is null ? null : new OutboxWireFormats().Wolverine<NatsNativeOrder>(w => w.TypeName(typeName));
+
+        var error = Assert.Throws<ArgumentException>(() => new NatsOutboxPublisher(connection.Connection,
+            new NatsOutboxPublisherOptions { Subject = "orders", WireFormats = formats, ContentType = contentType }));
+
+        Assert.Contains(typeName ?? contentType!, error.Message);
+        Assert.Contains("HeaderEncoding", error.Message);
+    }
+
+    [Theory]
+    [InlineData("ascii", German, OutboxPublishStatus.Failed)]
+    [InlineData("latin1", German, OutboxPublishStatus.Published)]
+    [InlineData("latin1", Russian, OutboxPublishStatus.Failed)]
+    public async Task SerializerContentTypeTheHeaderEncodingCannotHold_IsFailed_AndNotSent(string encoding, string name, OutboxPublishStatus expected)
+    {
+        var sent = 0;
+        var connection = ScriptedNatsConnection.Create();
+        connection.Options = NatsOpts.Default with { HeaderEncoding = encoding == "ascii" ? Encoding.ASCII : Encoding.Latin1 };
+        connection.Reply = _ => { sent++; return Stored(); };
+        await using var publisher = new NatsOutboxPublisher(connection.Connection,
+            new NatsOutboxPublisherOptions { Subject = "orders", Serializer = new NamedContentType("application/vnd." + name) });
+        var custom = new OutboxStoredMessage(OutboxMessageIds.New(), 1, new byte[] { 1 }, 0, (OutboxContentFormat)1000, OutboxContentEncoding.None);
+        var results = NatsTestServer.Unset(1);
+
+        var single = await publisher.PublishAsync(custom);
+        await publisher.PublishBatchAsync([custom], results, maxInFlight: 1);
+
+        Assert.Equal(expected, single.Status);
+        Assert.Equal(expected, results[0].Status);
+        if (expected == OutboxPublishStatus.Failed) Assert.Contains(name, single.Error);
+        Assert.Equal(expected == OutboxPublishStatus.Published ? 2 : 0, sent);
+        // A known format's content type is not the serializer's, so it is sent.
+        Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(NatsTestServer.Message())).Status);
+    }
+
     /// <summary>The connection's state comes first: while it reconnects nothing is prepared, so a bad selector is not charged.</summary>
     [Theory]
     [InlineData(NatsConnectionState.Reconnecting)]
@@ -741,6 +789,17 @@ public sealed class NatsOutboxPublisherPreparationTests
         public object? Deserialize(ReadOnlySpan<byte> data, Type type, OutboxContentFormat format, OutboxContentEncoding encoding) =>
             throw new NotSupportedException();
     }
+
+    private sealed class NamedContentType(string contentType) : IOutboxSerializer
+    {
+        public OutboxContentFormat Format => (OutboxContentFormat)1000;
+        public string GetContentType(OutboxContentFormat format) => contentType;
+        public OutboxSerializedContent Serialize<T>(T outboxMessagePayload) => throw new NotSupportedException();
+        public OutboxContentEncoding Serialize<T>(T outboxMessagePayload, System.Buffers.IBufferWriter<byte> bufferWriter) => throw new NotSupportedException();
+        public OutboxSerializedContent Serialize(object message, Type type) => throw new NotSupportedException();
+        public object? Deserialize(ReadOnlySpan<byte> data, Type type, OutboxContentFormat format, OutboxContentEncoding encoding) =>
+            throw new NotSupportedException();
+    }
 }
 
 /// <summary>A connection with a state the test sets and a PubAck reply the test scripts; it sends nothing.</summary>
@@ -748,6 +807,7 @@ public class ScriptedNatsConnection : DispatchProxy
 {
     public NatsConnectionState State { get; set; } = NatsConnectionState.Open;
     public Func<CancellationToken, ValueTask<NatsMsg<PubAckResponse>>> Reply { get; set; } = _ => throw new InvalidOperationException("No reply scripted.");
+    public NatsOpts Options { get; set; } = NatsOpts.Default;
 
     public static ScriptedNatsConnection Create() => (ScriptedNatsConnection)(object)Create<INatsConnection, ScriptedNatsConnection>();
 
@@ -756,7 +816,7 @@ public class ScriptedNatsConnection : DispatchProxy
     protected override object? Invoke(MethodInfo? method, object?[]? args) => method!.Name switch
     {
         "get_" + nameof(INatsConnection.ConnectionState) => State,
-        "get_" + nameof(INatsConnection.Opts) => NatsOpts.Default,
+        "get_" + nameof(INatsConnection.Opts) => Options,
         nameof(INatsConnection.RequestAsync) when method.ReturnType == typeof(ValueTask<NatsMsg<PubAckResponse>>) => Reply((CancellationToken)args![^1]!),
         _ => throw new NotSupportedException(method.Name),
     };
