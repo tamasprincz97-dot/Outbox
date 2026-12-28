@@ -338,6 +338,91 @@ public sealed class RabbitMqAmqp10SendGateTests
         Assert.Equal(OutboxPublishStatus.Outage, (await publisher.PublishAsync(Message())).Status);
     }
 
+    /// <summary>
+    /// A queue that never answers stops its own link at <see cref="RabbitMqAmqp10OutboxPublisher.MaxAbandonedSends"/>. With
+    /// several destinations that is not an outage: an outage would stop the dispatcher for every destination, while the
+    /// other links still work.
+    /// </summary>
+    [Fact]
+    public async Task ALinkWithTheMostAbandonedSends_WhenThereAreSeveralDestinations_IsUnavailable_AndTheOthersStillPublish()
+    {
+        const int SickType = 1;
+        const int HealthyType = 2;
+        const byte SickMark = 0x51;
+        var connection = new FakeConnection();
+        var held = new System.Collections.Concurrent.ConcurrentQueue<TaskCompletionSource<Amqp10.PublishResult>>();
+        await using var publisher = await CreateAsync(connection, (_, message) =>
+        {
+            if (message.Body() is not (byte[] and [SickMark])) return Task.FromResult(Accepted(message));
+            var send = new TaskCompletionSource<Amqp10.PublishResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            held.Enqueue(send);
+            return send.Task;
+        }, new RabbitMqAmqp10OutboxPublisherOptions
+        {
+            RoutingKey = "queue",
+            RoutingKeyForType = typeId => typeId == SickType ? "sick" : "healthy",
+        });
+        OutboxStoredMessage Sick() => new(Guid.NewGuid(), SickType, new[] { SickMark }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None);
+        OutboxStoredMessage Healthy() => new(Guid.NewGuid(), HealthyType, new byte[] { 0 }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None);
+        try
+        {
+            using var deadline = new CancellationTokenSource();
+            var abandoned = Enumerable.Range(0, RabbitMqAmqp10OutboxPublisher.MaxAbandonedSends)
+                .Select(_ => publisher.PublishAsync(Sick(), deadline.Token).AsTask()).ToArray();
+            await WaitUntil(() => held.Count == abandoned.Length, "every send to the queue that hangs reaches the client");
+            await deadline.CancelAsync();
+            foreach (var publish in abandoned) await Assert.ThrowsAnyAsync<OperationCanceledException>(() => publish);
+
+            var stalled = await publisher.PublishAsync(Sick());
+            var stalledAlone = await publisher.PublishAloneAsync(Sick());
+            var healthy = await publisher.PublishAsync(Healthy());
+
+            AssertStatus(OutboxPublishStatus.Unavailable, stalled);
+            Assert.Contains($"has not answered {RabbitMqAmqp10OutboxPublisher.MaxAbandonedSends} sends", stalled.Error, StringComparison.Ordinal);
+            AssertStatus(OutboxPublishStatus.Unavailable, stalledAlone);
+            AssertStatus(OutboxPublishStatus.Published, healthy);
+            // Neither stalled publish was handed to the client.
+            Assert.Equal(abandoned.Length, held.Count);
+        }
+        finally
+        {
+            foreach (var send in held) send.TrySetResult(Accepted(null!));
+        }
+    }
+
+    /// <summary>
+    /// A replacement closes the old connection, and the client releases what its links still hold before the connection
+    /// reports closed. Those sends met the replacement, not a missing destination, so they are an outage.
+    /// </summary>
+    [Fact]
+    public async Task ASendInFlight_ThatIsReleasedWhileAReplacementClosesTheConnection_IsAnOutage()
+    {
+        var first = new FakeConnection();
+        var second = new FakeConnection();
+        var connections = new Queue<FakeConnection>([first, second]);
+        var held = new TaskCompletionSource<Amqp10.PublishResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(
+            _ => Task.FromResult(connections.Dequeue().Proxy), new RabbitMqAmqp10OutboxPublisherOptions { RoutingKey = "queue" },
+            (_, message) => Interlocked.Increment(ref calls) == 1 ? held.Task : Task.FromResult(Accepted(message)));
+        var publish = publisher.PublishAsync(Message()).AsTask();
+        await WaitUntil(() => Volatile.Read(ref calls) == 1, "the send reaches the client");
+        // The release reaches the send while the old connection still reports open, as in the client.
+        var classifiedWhileOpen = false;
+        ((LifeCycleProxy)(object)first.Proxy).Closed = () =>
+        {
+            held.SetResult(new Amqp10.PublishResult(null!, new Amqp10.PublishOutcome(Amqp10.OutcomeState.Released, null)));
+            classifiedWhileOpen = SpinWait.SpinUntil(() => publish.IsCompleted, TimeSpan.FromSeconds(10));
+        };
+
+        await publisher.ReplaceConnectionAsync(publisher.Connection, alone: false, default);
+
+        Assert.True(classifiedWhileOpen, "The send did not end while the connection was closing.");
+        Assert.Same(second.Proxy, publisher.Connection);
+        AssertStatus(OutboxPublishStatus.Outage, await publish);
+        AssertStatus(OutboxPublishStatus.Published, await publisher.PublishAsync(Message()));
+    }
+
     /// <summary>A connection that is always open and opens a link that is always open for every publisher asked for.</summary>
     private sealed class FakeConnection
     {

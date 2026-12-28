@@ -59,7 +59,9 @@ namespace Princz.Outbox.Transport.RabbitMqAmqp10;
 /// </para>
 /// <para>
 /// A send that passed its deadline stays with the client until the broker answers it. With <c>128</c> of them on a link,
-/// further publishes there are an <see cref="OutboxPublishStatus.Outage"/> and are not handed to the client. The sends in
+/// further publishes there are not handed to the client. They are an <see cref="OutboxPublishStatus.Outage"/> when the
+/// link's target is the publisher's only one, and <see cref="OutboxPublishStatus.Unavailable"/> with
+/// <c>RoutingKeyForType</c> or <c>WireFormats</c>, so batches that also hold other destinations go on. The sends in
 /// flight at that moment can pass their deadline too, so the client can hold 127 plus that many.
 /// </para>
 /// <para>
@@ -138,8 +140,10 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
 
     // Nothing was sent, so a dispatcher still running during host shutdown must not charge the message.
     private static readonly OutboxPublishResult Disposed = OutboxPublishResult.Outage("The publisher is disposed.");
-    private static readonly OutboxPublishResult Stalled = OutboxPublishResult.Outage(
-        $"The broker has not answered {MaxAbandonedSends} sends that passed their deadline; nothing more is sent on this link until it does.");
+    private static readonly string StalledText =
+        $"The broker has not answered {MaxAbandonedSends} sends that passed their deadline; nothing more is sent on this link until it does.";
+    private static readonly OutboxPublishResult Stalled = OutboxPublishResult.Outage(StalledText);
+    private static readonly OutboxPublishResult StalledLink = OutboxPublishResult.Unavailable(StalledText);
 
     private readonly Func<CancellationToken, Task<IConnection>> _connect;
     // Set once the publisher is built, before anything reads it; replaced as a whole. A replacement that could not
@@ -326,7 +330,12 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
             foreach (var link in links)
             {
                 if (Volatile.Read(ref link.Current) is { } sender && sender.Connection == failed)
+                {
+                    // Before the clear, as in OnConnectionStateChanged: the close releases what the link holds, and those
+                    // sends met the replacement, not a missing destination.
+                    sender.ConnectionLost = true;
                     Interlocked.CompareExchange(ref link.Current, null, sender);
+                }
             }
             failed.ChangeState -= OnConnectionStateChanged;
             await CloseQuietlyAsync(failed);
@@ -444,7 +453,9 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
                         return failure.Connection.State == State.Open ? destination.Missing(error) : OutboxPublishResult.Outage(error);
                     }
                 }
-                if (Volatile.Read(ref sender.Abandoned) >= MaxAbandonedSends) return Stalled;
+                // By the configured routes: a publisher that has used only the hanging link so far may have others. A fresh
+                // batch with only rows of that link still counts as an outage, until ChargeUnavailableAfter ends it.
+                if (Volatile.Read(ref sender.Abandoned) >= MaxAbandonedSends) return OnlyTarget ? Stalled : StalledLink;
                 // Read before the send: a send abandoned earlier can end with the link error that this message meets.
                 var abandonedBeside = alone && AbandonedOn(sender.Connection);
                 Task<PublishResult> pending;
