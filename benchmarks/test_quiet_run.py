@@ -563,6 +563,7 @@ if '--check-counters' in args or '--check-event-ids' in args:
     sys.exit(0)
 open(f'{d}/ran', 'a').write(' '.join(args) + '\n')
 if args[0].endswith('Outbox.EndToEnd.dll'):
+    if env.get('STUB_HANG') == 'e2e': hang('e2e')
     now = datetime.now(timezone.utc)
     ms = int(now.timestamp() * 1000)
     rid = lambda at: f'{ms + at:012x}' + '0' * 20
@@ -708,6 +709,15 @@ class Shell(unittest.TestCase):
 
     def test_interrupt_in_the_build(self):
         self.interrupt_while_hanging(STUB_HANG='build')
+
+    def test_the_run_cut_short_is_recorded_and_not_called_missing(self):
+        self.interrupt_while_hanging(STUB_HANG='e2e')
+        results = self.root / 'home' / 'results'
+        pilot = [line.split('\t') for line in (results / 'runs.tsv').read_text().splitlines() if line.startswith('pilot\t')]
+        self.assertEqual([line[4] for line in pilot], ['130'])
+        summary = (results / 'summary.md').read_text()
+        self.assertNotIn('pilot: planned, did not take place', summary)
+        self.assertIn('control-upfront-ids: planned, did not take place', summary)
 
     def test_a_second_ctrl_c_during_the_removal_is_ignored(self):
         proc = self.start(STUB_DOCKER_HANG='down')

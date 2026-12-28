@@ -272,8 +272,9 @@ counters() {
   run_child dotnet "$e2e_dll" --check-counters > "$results/e2e/counters.log" 2>&1 \
     && run_child dotnet "$e2e_dll" --check-event-ids >> "$results/e2e/counters.log" 2>&1
   code=$?
-  stop_if_interrupted
+  # A step cut short by Ctrl+C took place: it is recorded with exit 130, so the summary does not call it missing.
   record counters counters "" "" "$code" "$start" "$(date -u +%FT%TZ)" "" "" "" e2e/counters.log "" "" "" "" "" ""
+  stop_if_interrupted
 }
 
 # One end-to-end run: a CHECKPOINT, then the harness. A failure is recorded and the session goes on. $poll_ms is 5000
@@ -298,9 +299,9 @@ e2e() { # phase name rate seconds events_per_commit queue extra...
     --p99-budget-ms 100 --durable-p99-budget-ms 100 --run-timeout-seconds $((seconds + 600)) --drain-timeout-seconds 120 \
     "$@" --output "$stem.json" > "$stem.log" 2>&1
   code=$?; after=$(head -1 /proc/stat)
-  stop_if_interrupted
-  notes+=$(disturbance after)
+  [ "$interrupted" = 1 ] || notes+=$(disturbance after)
   record "$phase" "$name" "" "" "$code" "$start" "$(date -u +%FT%TZ)" "$before" "$after" "e2e/$name.json" "e2e/$name.log" "" "" "" "" "" "$notes"
+  stop_if_interrupted
   [ "$code" = 0 ] || say "$name failed with exit $code; see e2e/$name.log"
 }
 
@@ -341,10 +342,10 @@ framework() { # round build version lane rows args...
     OUTBOX_COMPARISON_BROKER_PAYLOADS=$fw_payloads OUTBOX_COMPARISON_BROKER_BATCH_SIZES=$fw_batches \
     run_child dotnet "$dll" --samples "$fw_samples" "$@" --output "$results/frameworks/$name" > "$results/frameworks/$name.log" 2>&1
   code=$?; after=$(head -1 /proc/stat)
-  stop_if_interrupted
-  notes+=$(disturbance after)
+  [ "$interrupted" = 1 ] || notes+=$(disturbance after)
   record frameworks "$name" "$build" "$lane" "$code" "$start" "$(date -u +%FT%TZ)" "$before" "$after" "frameworks/$name" \
     "frameworks/$name.log" "$rows" "$version" "$fw_payloads" "$fw_batches" "$fw_samples" "$notes"
+  stop_if_interrupted
   [ "$code" = 0 ] || say "$name failed with exit $code; see frameworks/$name.log"
 }
 
