@@ -20,9 +20,10 @@ namespace Princz.Outbox.Persistence.EFCore;
 /// <param name="notifier">
 /// Signalled once a save that added messages is committed: right after a save that EF commits itself, or when a
 /// transaction started through the context commits. A save that repeats a rolled-back one counts too. An enlisted
-/// <c>DbTransaction</c> committed outside EF gives no signal, nor does a commit whose answer was lost; under a
-/// <c>TransactionScope</c> EF sees no transaction, so the signal comes at save, before the scope commits. In all these
-/// cases the messages wait for the worker's poll.
+/// <c>DbTransaction</c> committed outside EF gives no signal, nor does an EF commit whose answer was lost; then the messages
+/// wait for the worker's poll. In a <c>TransactionScope</c>, or a System.Transactions transaction the context was enlisted
+/// in, the signal comes once, when that transaction has ended with any status but <c>Aborted</c>, so also when the answer
+/// of its commit was lost. The notifier is then called without an ambient transaction.
 /// </param>
 public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, TimeProvider timeProvider, TimeSpan? maxIdClockSkew = null,
     TimeSpan? maxIdAge = null, IOutboxNotifier? notifier = null) : SaveChangesInterceptor, IDbTransactionInterceptor
@@ -31,6 +32,8 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
     // Each entry has shared ownership: consuming it survives AsyncLocal value restoration.
     private static readonly AsyncLocal<PendingMessage?> Pending = new();
     private static readonly ConditionalWeakTable<DbContext, ContextPendingMessages> Contexts = new();
+    // One for each notifier, so that every interceptor of a notifier adds the same handler, and another notifier its own.
+    private static readonly ConditionalWeakTable<IOutboxNotifier, CompletedSignal> CompletedSignals = new();
 
     /// <summary>
     /// How many rounds of rows a save builds at most. Building a row runs application code, which may enqueue another event;
@@ -230,19 +233,54 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         if (saved == 0 || _notifier is null) return;
         // ! EF passes the context to SavedChanges whenever it saved rows.
         var transaction = context!.Database.CurrentTransaction;
+        var outer = transaction is null ? AmbientOrEnlisted(context) : null;
         if (Contexts.TryGetValue(context, out var state))
-            lock (state) state.SavedIn = transaction?.TransactionId ?? (state.RowsStillAdded || !IsCommitted(context) ? Guid.Empty : null);
-        if (transaction is null) Signal();
+            lock (state) state.SavedIn = transaction?.TransactionId ?? (state.RowsStillAdded || outer is not null ? Guid.Empty : null);
+        if (transaction is not null) return;
+        if (outer is null)
+        {
+            Signal(_notifier);
+            return;
+        }
+        // Removed before it is added: one registration, so one signal, for any number of saves, contexts and interceptors of one
+        // notifier in the transaction. The list belongs to the transaction itself, so it also works when Transaction.Current is
+        // another clone. A transaction that ended meanwhile calls the handler at once.
+        System.Transactions.TransactionCompletedEventHandler handler =
+            CompletedSignals.GetValue(_notifier, static notifier => new CompletedSignal(notifier)).OnTransactionCompleted;
+        outer.TransactionCompleted -= handler;
+        outer.TransactionCompleted += handler;
+    }
+
+    /// <summary>Signals at the end of a System.Transactions transaction. It holds the notifier only, not a context.</summary>
+    private sealed class CompletedSignal(IOutboxNotifier notifier)
+    {
+        // Every end but a rollback: a commit whose answer was lost (InDoubt) may have stored the rows.
+        public void OnTransactionCompleted(object? sender, System.Transactions.TransactionEventArgs e)
+        {
+            if (e.Transaction?.TransactionInformation.Status == System.Transactions.TransactionStatus.Aborted) return;
+            // Without an ambient transaction: after an inner RequiresNew scope the outer one is current here, and a connection
+            // that the notifier opens would join it.
+            using (new System.Transactions.TransactionScope(System.Transactions.TransactionScopeOption.Suppress))
+                Signal(notifier);
+        }
     }
 
     /// <summary>
-    /// Whether what the context saves is durable at once: no transaction of EF, no ambient one and none it was enlisted in. The
-    /// enlistment is read without the extension method, which throws for a provider without enlistment.
+    /// Whether what the context saves is durable at once: no transaction of EF, no ambient one and none it was enlisted in.
     /// </summary>
     private static bool IsCommitted(DbContext context) =>
-        context.Database.CurrentTransaction is null && System.Transactions.Transaction.Current is null
-        && context.GetService<Microsoft.EntityFrameworkCore.Storage.IDbContextTransactionManager>()
-            is not Microsoft.EntityFrameworkCore.Storage.ITransactionEnlistmentManager { EnlistedTransaction: not null };
+        context.Database.CurrentTransaction is null && AmbientOrEnlisted(context) is null;
+
+    /// <summary>
+    /// The System.Transactions transaction the context saves in. Read from EF's connection, not from Transaction.Current: a
+    /// connection with <c>Enlist=false</c> does not join the ambient one. Without the extension method, which throws for a
+    /// provider without enlistment.
+    /// </summary>
+    private static System.Transactions.Transaction? AmbientOrEnlisted(DbContext context) =>
+        context.GetService<Microsoft.EntityFrameworkCore.Storage.IDbContextTransactionManager>()
+            is Microsoft.EntityFrameworkCore.Storage.ITransactionEnlistmentManager manager
+            ? manager.EnlistedTransaction ?? manager.CurrentAmbientTransaction
+            : null;
 
     private void SignalIfSavedIn(TransactionEndEventData eventData)
     {
@@ -252,16 +290,15 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
             if (state.SavedIn != eventData.TransactionId) return;
             state.SavedIn = state.RowsStillAdded ? Guid.Empty : null;
         }
-        Signal();
+        Signal(_notifier);
     }
 
-    private void Signal()
+    private static void Signal(IOutboxNotifier notifier)
     {
-        // The rows are committed, so a notifier that throws must not fail the save.
+        // The rows are committed, so a notifier that throws must not fail the save or the end of the transaction.
         try
         {
-            // ! Both callers checked the notifier.
-            _notifier!.SignalNewMessages();
+            notifier.SignalNewMessages();
         }
         catch (Exception) { /* the poll still finds the rows */ }
     }
