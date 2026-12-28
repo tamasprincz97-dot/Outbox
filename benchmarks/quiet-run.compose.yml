@@ -2,10 +2,13 @@
 # services of compose.yml or of anybody else on the machine. quiet-run.sh starts and removes them; it sets the variables.
 #   PostgreSQL 17.11 with postgresql.conf, checkpoints by time (QR_CHECKPOINT_TIMEOUT, 5min in a full run), checkpoints logged
 #   RabbitMQ 4.4 as a cluster of three nodes on one machine and one disk, reached through qr-r1 only
+#   Every container carries the session's token (QR_TOKEN), so a second session can tell that the names are taken.
 name: outbox-quiet-run
 
 x-rabbit: &rabbit
   image: rabbitmq:4.4-alpine
+  labels:
+    outbox-quiet-run.token: "${QR_TOKEN:-}"
   environment:
     RABBITMQ_DEFAULT_USER: compare
     RABBITMQ_DEFAULT_PASS: compare
@@ -15,6 +18,8 @@ services:
   pg:
     image: postgres:17.11-alpine
     container_name: qr-pg
+    labels:
+      outbox-quiet-run.token: "${QR_TOKEN:-}"
     ports: ["127.0.0.1:${QR_PG_PORT:-26432}:5432"]
     environment:
       POSTGRES_PASSWORD: outbox_compare

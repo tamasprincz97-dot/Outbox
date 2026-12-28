@@ -3,6 +3,8 @@
     python3 benchmarks/quiet_run.py summary <results folder>
     python3 benchmarks/quiet_run.py fsync-line <pg_test_fsync output> <wal_sync_method>
 
+summary exits with 3 when it was written but a run that ended with exit 0 left a missing or damaged file.
+
 Every judgement of the session is in this file, so test_quiet_run.py can show that each one turns red. The rules are the
 ones of Q21 and Q22 (docs/design/2026-12-26-adoption-questions-q5-q30.md): commit to handler p99 below 100 ms, wait before
 the commit p99 at most 100 ms, no dropped event; both limits also for each half of a run except in the sparse cell.
@@ -86,14 +88,66 @@ def steal_percent(before, after):
     return None if total <= 0 else 100.0 * (b[7] - a[7]) / total
 
 
-def steal_text(before, after):
-    """The steal share for the table. On WSL2 the counter has never moved since boot, so a 0 there means nothing."""
+def steal_text(before, after, wsl):
+    """The steal share for the table. On WSL2 the counter often never moves since boot, so a 0 there means nothing;
+    on other Linux a 0 is a measured 0."""
     try:
-        if int(after.split()[8]) == 0:
+        if wsl and int(after.split()[8]) == 0:
             return 'not measurable here'
     except (ValueError, AttributeError, IndexError):
         return 'none'
-    return f'{fmt(steal_percent(before, after), 2)}%'
+    share = steal_percent(before, after)
+    return 'none' if share is None else f'{fmt(share, 2)}%'
+
+
+def read_stat_samples(folder):
+    """The sampler's lines of stat-samples.tsv: (time, cpu line). A damaged line is skipped."""
+    path = folder / 'stat-samples.tsv'
+    found = []
+    for line in path.read_text(encoding='utf-8', errors='replace').splitlines() if path.is_file() else []:
+        at, _, cpu = line.partition('\t')
+        try:
+            found.append((parse_time(at), cpu))
+        except ValueError:
+            continue
+    return found
+
+
+def peak_steal(samples, started, ended):
+    """The highest steal of one 10 s interval of the sampler inside [started, ended], as (percent, interval start), or None."""
+    try:
+        low, high = parse_time(started), parse_time(ended)
+    except (ValueError, AttributeError):
+        return None
+    inside = [s for s in samples if low <= s[0] <= high]
+    shares = [(steal_percent(a[1], b[1]), a[0]) for a, b in zip(inside, inside[1:])]
+    shares = [s for s in shares if s[0] is not None]
+    return max(shares, key=lambda s: s[0]) if shares else None
+
+
+def host_reasons(run, samples, wsl):
+    """Why the host disturbed one run: steal over the run or in one 10 s interval, and what the script noted around it
+    (containers of others, build processes, a failed CHECKPOINT). Empty when nothing did."""
+    reasons = []
+    if steal_text(run.get('stat_before'), run.get('stat_after'), wsl) != 'not measurable here':
+        steal = steal_percent(run.get('stat_before'), run.get('stat_after'))
+        if steal is not None and steal >= STEAL_LIMIT_PERCENT:
+            reasons.append(f'steal {steal:.2f}%')
+        peak = peak_steal(samples, run.get('started'), run.get('ended'))
+        if peak and peak[0] >= STEAL_LIMIT_PERCENT:
+            reasons.append(f'steal {peak[0]:.2f}% in the 10 s from {peak[1]:%H:%M:%S}')
+    notes = (run.get('notes') or '').strip().rstrip(';')
+    if notes:
+        reasons.append(notes.replace(';', ','))
+    return reasons
+
+
+def read_json(path):
+    """The document at path, or None when it is missing or damaged: a killed process can leave half a file."""
+    try:
+        return json.loads(Path(path).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
 
 
 def id_time_ms(message_id):
@@ -102,27 +156,37 @@ def id_time_ms(message_id):
 
 
 def load_report(path):
-    with open(path, encoding='utf-8') as stream:
-        document = json.load(stream)
-    return document['report'], document['results']
+    """The report and results of an end-to-end run, or None when the file is missing or damaged."""
+    document = read_json(path)
+    try:
+        return document['report'], document['results']
+    except (TypeError, KeyError):
+        return None
 
 
-def judge_run(report, results, sparse):
-    """The limits of one end-to-end run. Halves split the measurement window in two, the first leg by schedule and the
-    second by producer commit, as the harness splits them. Returns the figures and the list of limits that failed."""
+# Only these cells judge each half; an empty half there means the run cannot show that the limits held.
+HALVES_REQUIRED = ('steady', 'capacity', 'pilot')
+
+
+def judge_run(report, results, phase):
+    """The limits of one end-to-end run. Halves split the measurement window in two half-open intervals, the first leg by
+    schedule and the second by producer commit, as the harness's CountWindow does; a commit after the window belongs to
+    no half but stays in the whole-run figures. Returns the figures and the list of limits that failed."""
     window_ms = (report.get('measurementWindowSeconds') or 0) * 1000
     middle = window_ms / 2
+    halves = ((0, middle), (middle, window_ms))
     wait = [r['scheduledToProducerCommitMs'] for r in results if r.get('scheduledToProducerCommitMs') is not None]
     entry = [r['producerCommitToFirstHandlerMs'] for r in results]
     figures = dict(
         admitted=report.get('admittedMessages'), dropped=report.get('droppedBeforeCommit'),
         entryP99=percentile(entry, .99), waitP99=percentile(wait, .99),
         entryP99Halves=[percentile([r['producerCommitToFirstHandlerMs'] for r in results
-                                    if (r['producerCommitAtMs'] < middle) == first], .99) for first in (True, False)],
+                                    if low <= r['producerCommitAtMs'] < high], .99) for low, high in halves],
         waitP99Halves=[percentile([r['scheduledToProducerCommitMs'] for r in results
-                                   if r.get('scheduledAtMs') is not None and (r['scheduledAtMs'] < middle) == first], .99)
-                       for first in (True, False)],
+                                   if r.get('scheduledAtMs') is not None and low <= r['scheduledAtMs'] < high], .99)
+                       for low, high in halves],
         screenReasons=list(report.get('sustainableScreenReasons') or []) + list(report.get('durableScreenReasons') or []))
+    sparse = phase == 'sparse'
     failed = []
     # Q22: delay and backlog must not grow, in every cell. The harness names a growing backlog in sustainableScreenReasons.
     growth = [r for r in report.get('sustainableScreenReasons') or [] if r.startswith('backlogSlope')]
@@ -134,6 +198,10 @@ def judge_run(report, results, sparse):
         failed.append(f"commit to handler p99 {fmt(figures['entryP99'])} ms")
     if figures['waitP99'] is None or figures['waitP99'] > LIMIT_MS:
         failed.append(f"wait before commit p99 {fmt(figures['waitP99'])} ms")
+    if phase in HALVES_REQUIRED:
+        for name, entry_p99, wait_p99 in zip(('first', 'second'), figures['entryP99Halves'], figures['waitP99Halves']):
+            if entry_p99 is None or wait_p99 is None:
+                failed.append(f'the {name} half has no commit or no scheduled event, so its limits are not shown')
     if not sparse:
         for name, value in zip(('first', 'second'), figures['entryP99Halves']):
             if value is not None and value >= LIMIT_MS:
@@ -176,10 +244,12 @@ def windows(report, results, all_checkpoints, size_s=WINDOW_S):
         wait = [r['scheduledToProducerCommitMs'] for r in results
                 if r.get('scheduledAtMs') is not None and low <= r['scheduledAtMs'] < high]
         w_start, w_end = start_s + index * size_s, min(end_s, start_s + (index + 1) * size_s)
+        in_window = [t for t in timeline or [] if low <= t['second'] * 1000 < high]
         rows.append(dict(index=index, seconds=w_end - w_start, events=len(entry), entryP99=percentile(entry, .99),
                          waitP99=percentile(wait, .99),
-                         dropped=None if timeline is None else sum(t.get('dropped') or 0 for t in timeline
-                                                                   if low <= t['second'] * 1000 < high),
+                         # Offered events stand for scheduled ones where the timeline has them; dropped ones were scheduled too.
+                         scheduled=(sum(t.get('offered') or 0 for t in in_window) if timeline is not None else len(wait)),
+                         dropped=None if timeline is None else sum(t.get('dropped') or 0 for t in in_window),
                          checkpoint=any(normal(c) and overlaps(c, w_start, w_end) for c in all_checkpoints)))
     return rows
 
@@ -194,12 +264,13 @@ def pilot_verdict(report, results, all_checkpoints):
     if not whole:
         return 'undecided', 'No whole checkpoint started and ended inside the measured window, so the pilot decides nothing.', rows
     dropped = report.get('droppedBeforeCommit') or 0
-    if dropped and any(w['dropped'] is None for w in rows):
-        return 'undecided', f'The pilot dropped {dropped} events and its report has no stall.timeline to place them in windows.', rows
+    placed = sum(w['dropped'] or 0 for w in rows)
 
     def bad(w):
-        return ((w['entryP99'] is not None and w['entryP99'] >= LIMIT_MS) or (w['waitP99'] is not None and w['waitP99'] > LIMIT_MS)
-                or (w['dropped'] or 0) > 0)
+        # A window that had scheduled events but no commit or no p99 cannot show that it kept the limits.
+        missing = w['scheduled'] > 0 and (w['entryP99'] is None or w['waitP99'] is None)
+        return (missing or (w['entryP99'] is not None and w['entryP99'] >= LIMIT_MS)
+                or (w['waitP99'] is not None and w['waitP99'] > LIMIT_MS) or (w['dropped'] or 0) > 0)
     names = lambda ws: ', '.join(str(w['index']) for w in ws)
     with_cp = [w for w in rows if w['checkpoint'] and bad(w)]
     without = [w for w in rows if not w['checkpoint'] and bad(w)]
@@ -210,6 +281,10 @@ def pilot_verdict(report, results, all_checkpoints):
     if with_cp:
         return 'breaks', (f'A normal checkpoint broke a 100 ms limit or dropped events (windows {names(with_cp)}). '
                           'Q22 says: stop and ask the owner again about C8.'), rows
+    if placed != dropped:
+        # Drops outside every window (a late scheduler, or no timeline) could have come from the checkpoint.
+        return 'undecided', (f'The pilot dropped {dropped} events and its windows place {placed} of them, so it cannot hold.'
+                             + ('' if rows[0]['dropped'] is not None else ' Its report has no stall.timeline.')), rows
     text = 'A normal checkpoint ran inside the window and no window it touched broke a 100 ms limit or dropped an event.'
     if without:
         text += f' Windows without a checkpoint ({names(without)}) did; that is not the checkpoint\'s doing.'
@@ -251,54 +326,78 @@ def short_version(text):
     return (text or '').split('+')[0]
 
 
-def frameworks(folder, runs):
-    """Per lane, row and cell: each build's per-process median by round, the processes or cells that failed, and the
-    versions each build really loaded. A process whose loaded Wolverine is not the one it was built for is left out."""
-    cells, failed, versions = {}, [], {}
+# This library's broker row cannot run in the Wolverine 7 build until the Npgsql 11 repair; it is listed, not counted.
+KNOWN_FAILURES = {('w7', 'broker-control')}
+
+
+def known(run):
+    return (run['build'], run['lane']) in KNOWN_FAILURES
+
+
+def frameworks(folder, runs, stat_samples=(), wsl=False):
+    """Per lane, row and cell: each build's per-process median by round, the processes that failed, the versions each
+    build really loaded, and the processes the host disturbed. Only a process with exit 0, the requested Wolverine loaded
+    and every sample it was asked for enters the medians; the rest stays in its raw files and is listed."""
+    cells, failed, versions, disturbed = {}, [], {}, []
     for run in (r for r in runs if r['phase'] == 'frameworks'):
-        build, lane = run['build'], lane_of(run)
+        build, lane, name = run['build'], lane_of(run), run['name']
         out = folder / run['report']
-        round_ = int(re.match(r'r(\d+)-', run['name'])[1]) if re.match(r'r(\d+)-', run['name']) else 0
-        expected = [name for name in run.get('rows', '').split(',') if name]
-        reason = failure_reason(folder, run) if run['exit'] != '0' else None
-        samples = json.loads((out / 'samples.json').read_text(encoding='utf-8')) if (out / 'samples.json').is_file() else []
-        if (out / 'environment.json').is_file():
-            environment = json.loads((out / 'environment.json').read_text(encoding='utf-8'))
+        round_ = int(re.match(r'r(\d+)-', name)[1]) if re.match(r'r(\d+)-', name) else 0
+        expected = [row for row in run.get('rows', '').split(',') if row]
+        problems = [failure_reason(folder, run)] if run['exit'] != '0' else []
+        samples = read_json(out / 'samples.json')
+        count = {}
+        try:
+            for sample in samples or []:
+                key = (sample['Library'], sample['PayloadBytes'], sample['BatchSize'])
+                count[key] = count.get(key, 0) + 1
+                if not {'MessagesPerSecond', 'MeanMilliseconds'} <= sample.keys():
+                    raise KeyError('MessagesPerSecond')
+        except (TypeError, KeyError):
+            samples = None
+        if samples is None:
+            if (out / 'samples.json').is_file():
+                problems.append('samples.json is damaged')
+            elif run['exit'] == '0':
+                problems.append('it wrote no samples.json')
+            samples, count = [], {}
+        environment = read_json(out / 'environment.json')
+        if isinstance(environment, dict):
             loaded = environment.get('loadedFrameworks') or environment.get('packages') or {}
             for package in ('Wolverine', 'Npgsql'):
                 if loaded.get(package):
                     versions.setdefault(build, {}).setdefault(package, set()).add(short_version(loaded[package]))
-            if run.get('version') and short_version(loaded.get('Wolverine')) != run['version']:
-                failed.append(f"{run['name']}: loaded Wolverine {short_version(loaded.get('Wolverine')) or 'none'}, not the "
-                              f"requested {run['version']}; its figures are left out")
-                continue
+            if short_version(loaded.get('Wolverine')) != run.get('version'):
+                problems.append(f"loaded Wolverine {short_version(loaded.get('Wolverine')) or 'none'}, not the requested "
+                                f"{run.get('version')}")
         elif run['exit'] == '0':
-            failed.append(f"{run['name']}: no environment.json, so the loaded version is unknown; its figures are left out")
-            continue
+            problems.append('environment.json is missing or damaged, so the loaded version is unknown')
         payloads = [int(x) for x in (run.get('payloads') or '').split(',') if x]
         batches = [int(x) for x in (run.get('batches') or '').split(',') if x]
         wanted = int(run['samples']) if run.get('samples') else 1
-        count = {}
-        for sample in samples:
-            count[(sample['Library'], sample['PayloadBytes'], sample['BatchSize'])] = count.get(
-                (sample['Library'], sample['PayloadBytes'], sample['BatchSize']), 0) + 1
-        for name in expected:
-            if not any(key[0] == name for key in count):
-                failed.append(f"{run['name']}: row {name} has no sample ({reason or 'not in samples.json'})")
+        for row in expected:
+            if not any(key[0] == row for key in count):
+                problems.append(f'row {row} has no sample')
                 continue
-            short = [f'{p} B x {b} has {count.get((name, p, b), 0)} of {wanted} samples'
-                     for p in payloads for b in batches if count.get((name, p, b), 0) < wanted]
+            short = [f'{p} B x {b} has {count.get((row, p, b), 0)} of {wanted} samples'
+                     for p in payloads for b in batches if count.get((row, p, b), 0) < wanted]
             if short:
-                failed.append(f"{run['name']}: row {name}, " + ', '.join(short) + f" ({reason or 'not in samples.json'})")
-        if reason and all(name in {key[0] for key in count} for name in expected):
-            failed.append(f"{run['name']}: {reason}")
+                problems.append(f'row {row}, ' + ', '.join(short))
+        if problems:
+            failed.append(f"{name}: {'; '.join(problems)}; its figures are left out"
+                          + (' (known failure until the Npgsql 11 repair)' if known(run) else ''))
+            continue
+        reasons = host_reasons(run, stat_samples, wsl)
+        if reasons:
+            disturbed.append(f"{name}: disturbed, {', '.join(reasons)}; left out of the ratios")
+            continue
         per_cell = {}
         for sample in samples:
             per_cell.setdefault((lane, sample['Library'], sample['PayloadBytes'], sample['BatchSize']), []).append(sample)
         for key, group in per_cell.items():
             cells.setdefault(key, {}).setdefault(build, {})[round_] = (
                 statistics.median(x['MessagesPerSecond'] for x in group), statistics.median(x['MeanMilliseconds'] for x in group))
-    return cells, failed, versions
+    return cells, failed, versions, disturbed
 
 
 CONTROL_ROWS = {'producer': 'PrinczArray', 'broker': 'PrinczDispatcher-p16'}
@@ -306,8 +405,13 @@ CONTROL_ROWS = {'producer': 'PrinczArray', 'broker': 'PrinczDispatcher-p16'}
 SUBSTITUTE_ROWS = {'broker': 'MassTransit'}
 
 
+def paired_rounds(builds):
+    """The rounds in which both builds have a figure: a ratio compares only those, so a lost round cannot tilt it."""
+    return sorted(set(builds.get('w6', {})) & set(builds.get('w7', {})))
+
+
 def build_median(builds, build, index=0):
-    return median_or_none([x[index] for x in builds.get(build, {}).values()])
+    return median_or_none([builds[build][r][index] for r in paired_rounds(builds)])
 
 
 def control_drift(cells, library, lane):
@@ -324,7 +428,17 @@ def control_drift(cells, library, lane):
 def summary(folder):
     folder = Path(folder)
     runs = read_runs(folder)
-    meta = json.loads((folder / 'session.json').read_text(encoding='utf-8')) if (folder / 'session.json').is_file() else {}
+    disturbed_list = []
+    # Runs that ended with exit 0 but left a missing or damaged file; the shell does not see them, so main reports them.
+    unexpected = 0
+    meta = read_json(folder / 'session.json')
+    if not isinstance(meta, dict):
+        if (folder / 'session.json').is_file():
+            disturbed_list.append('session.json is damaged, so the facts of the session are unknown')
+            unexpected += 1
+        meta = {}
+    wsl = 'WSL2' in meta.get('machine', '')
+    stat_samples = read_stat_samples(folder)
     log_text = (folder / 'pg.log').read_text(encoding='utf-8', errors='replace') if (folder / 'pg.log').is_file() else ''
     all_checkpoints = checkpoints(log_text)
     out = [f"# Quiet run {meta.get('started', '')} ({meta.get('mode', 'unknown')} mode)", '']
@@ -332,7 +446,8 @@ def summary(folder):
     planned = planned_path.read_text(encoding='utf-8').split() if planned_path.is_file() else []
     done = {r['name'] for r in runs}
     missing = [name for name in planned if name not in done]
-    unfinished = meta.get('interrupted') or meta.get('exitCode') not in (0, None)
+    # Exit 6 means that the session ran to its end and some runs failed; they are listed below.
+    unfinished = meta.get('interrupted') or meta.get('exitCode') not in (0, 6, None)
     if unfinished:
         what = 'it was interrupted' if meta.get('interrupted') else f"it ended with exit {meta.get('exitCode')}"
         out += [f"This session did not finish: {what}" + (f", after: {meta['lastMessage']}" if meta.get('lastMessage') else '')
@@ -359,36 +474,49 @@ def summary(folder):
     for r in runs:
         if r['phase'] == 'counters':
             out += [f"Counter check (--check-counters and --check-event-ids): {'passed' if r['exit'] == '0' else 'FAILED, ' + failure_reason(folder, r)}.", '']
-    disturbed_list = []
+            if r['exit'] != '0':
+                disturbed_list.append(f"counters: failed, {failure_reason(folder, r)}")
     steal_unmeasurable = False
     out += ['## End-to-end runs', '',
             'A run is a lead, not a verdict: there is no direct arm without an outbox yet (step 4), so the promise of at most '
             '30 ms extra is not measured here. These rows say whether the two 100 ms limits and zero drops held in a run.', '',
+            'Every run used --separate-connection 1: the consumers have a connection of their own, as in a real application, '
+            'because the broker blocks a whole connection. Figures from before 2026-12-28 used one shared connection, so they '
+            'are not comparable. The sparse-poll1 runs poll every 1 s (Q21), all other runs every 5 s.', '',
             '| Run | Status | Commit to handler p99 (halves) | Wait before commit p99 (halves) | Dropped | Ids older than 10 s | Checkpoints | Steal | Limits |',
             '|---|---|---|---|---|---|---|---|---|']
     pilot = None
     for run in e2e:
-        steal = steal_percent(run.get('stat_before'), run.get('stat_after'))
+        steal_cell = steal_text(run.get('stat_before'), run.get('stat_after'), wsl)
+        steal_unmeasurable = steal_unmeasurable or steal_cell == 'not measurable here'
         report_path = folder / run['report'] if run.get('report') else None
-        if run['exit'] != '0' or not report_path or not report_path.is_file():
+        loaded = load_report(report_path) if run['exit'] == '0' and report_path else None
+        try:
+            if loaded:
+                report, results = loaded
+                figures, failed = judge_run(report, results, phase=run['phase'])
+                share = old_ids(report, results)
+                start_s, end_s = run_span(report)
+        except (TypeError, KeyError, ValueError, AttributeError):
+            loaded = None
+        if not loaded:
             reason = failure_reason(folder, run)
+            if run['exit'] == '0':
+                reason += ', but its report is ' + ('damaged' if report_path and report_path.is_file() else 'missing')
+                unexpected += 1
             incomplete = Path(str(report_path) + '.incomplete.json') if report_path else None
             if incomplete and incomplete.is_file():
-                reason += '; ' + str(json.loads(incomplete.read_text(encoding='utf-8'))['report'].get('incompleteReason'))
-            out.append(f"| {run['name']} | failed: {reason} | | | | | | {steal_text(run.get('stat_before'), run.get('stat_after'))} | |")
+                document = read_json(incomplete)
+                try:
+                    reason += '; ' + str(document['report'].get('incompleteReason'))
+                except (TypeError, KeyError, AttributeError):
+                    reason += '; its .incomplete.json is damaged'
+            out.append(f"| {run['name']} | failed: {reason} | | | | | | {steal_cell} | |")
             disturbed_list.append(f"{run['name']}: failed, {reason}")
             continue
-        report, results = load_report(report_path)
-        figures, failed = judge_run(report, results, sparse=run['phase'] == 'sparse')
-        share = old_ids(report, results)
-        start_s, end_s = run_span(report)
         inside = [c for c in all_checkpoints if overlaps(c, start_s, end_s)]
         disk = report.get('postgresDisk') or {}
-        reasons = []
-        if steal_text(run.get('stat_before'), run.get('stat_after')) == 'not measurable here':
-            steal_unmeasurable = True
-        elif steal is not None and steal >= STEAL_LIMIT_PERCENT:
-            reasons.append(f'steal {steal:.2f}%')
+        reasons = host_reasons(run, stat_samples, wsl)
         if disk.get('otherClients'):
             reasons.append(f"{disk['otherClients']} other client(s)")
         if disk.get('otherDatabaseWrites'):
@@ -400,12 +528,14 @@ def summary(folder):
                    f"{fmt(figures['waitP99'])} ({halves(figures['waitP99Halves'])}) | {figures['dropped']} | "
                    f"{fmt(None if share is None else 100 * share)}% ({report.get('eventIds')}) | "
                    f"{len([c for c in inside if normal(c)])} normal, {len(inside) - len([c for c in inside if normal(c)])} forced | "
-                   f"{steal_text(run.get('stat_before'), run.get('stat_after'))} | "
+                   f"{steal_cell} | "
                    f"{'held' if not failed else 'missed: ' + '; '.join(failed)}"
                    f"{' (screens: ' + '; '.join(figures['screenReasons']) + ')' if figures['screenReasons'] else ''} |")
         if run['phase'] == 'pilot':
             pilot = (run, report, results, reasons)
-    out += ['', 'The halves count for the steady and the capacity cells, and not for the sparse cell (Q22). Checkpoints are '
+    out += ['', 'The halves count for the steady, the capacity and the pilot cells, and not for the sparse cell (Q22); a half '
+            'is a half-open interval of the window, as in the harness, and a commit after the window belongs to no half. An '
+            'empty half fails those cells. Checkpoints are '
             'counted apart and do not void a run. A growing backlog (the harness\'s backlogSlope screens) fails every cell; a growing delay in the sparse cell shows in its halves but is not judged by a rule. The screens of the harness are quoted in the Limits column. Forced checkpoints are the script\'s own CHECKPOINT before each run. The '
             'column of old ids shows the share of events whose id was more than 10 s old at their commit; a run with '
             '`upfront` ids is the control of the old behaviour and is expected to show a large share in a long run.', '']
@@ -427,7 +557,9 @@ def summary(folder):
                 for c in all_checkpoints if overlaps(c, start_s, end_s)] or ['- none']
         out += ['']
 
-    cells, failed_rows, versions = frameworks(folder, runs)
+    cells, failed_rows, versions, disturbed_rows = frameworks(folder, runs, stat_samples, wsl)
+    zero_exit = {r['name'] for r in runs if r['phase'] == 'frameworks' and r['exit'] == '0'}
+    unexpected += sum(1 for item in failed_rows if item.split(':')[0] in zero_exit)
     if cells or failed_rows or any(r['phase'] == 'frameworks' for r in runs):
         out += ['## Frameworks (a lead, not the verdict of step 7)', '',
                 'benchmarks/Outbox.Comparisons runs producer and consumer in one process and does not measure equal work, so '
@@ -456,19 +588,21 @@ def summary(folder):
             out.append(f"- This library has no control in the {lane} lane: {CONTROL_ROWS[lane]} has no figures in both builds. "
                        + (f"{substitute}, which ran in both builds, stands in (w7 / w6: {', '.join(f'{x:.3f}' for x in drift)}); "
                           "it is not this library's code, so it is a weaker control." if drift else 'No row stands in for it.'))
-        out += ['', '| Lane | Row | Bytes | Batch | Rounds w6 / w7 | w6 msg/s | w7 msg/s | w7 / w6 | w7 / w6 by round | w6 mean ms | w7 mean ms |',
+        out += ['', 'Only processes with exit 0, the requested Wolverine loaded, every sample and an undisturbed host enter '
+                'the table; the medians and ratios use only the rounds that both builds have (the column "both").', '',
+                '| Lane | Row | Bytes | Batch | Rounds w6 / w7 / both | w6 msg/s | w7 msg/s | w7 / w6 | w7 / w6 by round | w6 mean ms | w7 mean ms |',
                 '|---|---|---|---|---|---|---|---|---|---|---|']
         for key in sorted(cells):
             builds = cells[key]
             w6, w7 = build_median(builds, 'w6'), build_median(builds, 'w7')
-            by_round = [builds['w7'][r] [0] / builds['w6'][r][0] for r in sorted(set(builds.get('w6', {})) & set(builds.get('w7', {})))
-                        if builds['w6'][r][0]]
-            out.append(f"| {key[0]} | {key[1]} | {key[2]} | {key[3]} | {len(builds.get('w6', {}))} / {len(builds.get('w7', {}))} | "
+            by_round = [builds['w7'][r][0] / builds['w6'][r][0] for r in paired_rounds(builds) if builds['w6'][r][0]]
+            out.append(f"| {key[0]} | {key[1]} | {key[2]} | {key[3]} | {len(builds.get('w6', {}))} / {len(builds.get('w7', {}))} / "
+                       f"{len(paired_rounds(builds))} | "
                        f"{fmt(w6, 0)} | {fmt(w7, 0)} | {fmt(w7 / w6 if w6 and w7 else None, 3)} | "
                        f"{', '.join(f'{x:.2f}' for x in by_round) or 'none'} | {fmt(build_median(builds, 'w6', 1), 3)} | "
                        f"{fmt(build_median(builds, 'w7', 1), 3)} |")
         out += ['', 'CAP has a producer row only: the broker lane has no CAP row.', '']
-        disturbed_list += failed_rows
+        disturbed_list += failed_rows + disturbed_rows
 
     out += ['## Failed or disturbed', '']
     if unfinished:
@@ -486,13 +620,14 @@ def summary(folder):
             '- The capacity runs show whether 3,000 events per second with 5 per commit kept both limits here. They do not block a release (C9).',
             '- The framework rows are a lead for step 7, not its verdict.', '']
     (folder / 'summary.md').write_text('\n'.join(out), encoding='utf-8')
-    return folder / 'summary.md'
+    return folder / 'summary.md', unexpected
 
 
 def main(argv):
     if len(argv) == 3 and argv[1] == 'summary':
-        print(summary(argv[2]))
-        return 0
+        path, unexpected = summary(argv[2])
+        print(path)
+        return 3 if unexpected else 0
     if len(argv) == 4 and argv[1] == 'fsync-line':
         print(fsync_line(Path(argv[2]).read_text(encoding='utf-8', errors='replace'), argv[3]) or '')
         return 0

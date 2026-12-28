@@ -9,15 +9,31 @@
 # the rest goes on, and an interruption keeps what is finished. summary.md is written at the end, also after an error or
 # Ctrl+C, and its path is printed. The script starts its own PostgreSQL 17.11 and a RabbitMQ 4.4 cluster of three nodes
 # (benchmarks/quiet-run.compose.yml, project outbox-quiet-run, containers qr-*, ports 26432 and 26672) and removes only
-# those at the end. It never stops anything it did not start. Only one session runs at a time (a lock in ~/.cache).
+# those at the end. It never stops anything it did not start.
+#
+# Only one session runs at a time on a Docker daemon, whatever the user, home or WSL distro: a lock file in ~/.cache keeps
+# out a second session of the same home, and a container qr-lock, created and never started, holds the names on the
+# daemon. qr-lock and the services carry the session's random token as label outbox-quiet-run.token, and the lock file
+# keeps the token too. Containers with these names and another token belong to somebody else: the script refuses to start
+# and touches nothing. Those with the token of the lock file are an earlier session of this home that did not finish, and go.
 #
 # On WSL2, turn off sleep on the Windows side, keep the terminal open and close heavy Windows programs before you leave it:
 # the script cannot hold Windows awake, and its quiet check sees only the load inside WSL.
 #
-# Phases: 1 facts and pg_test_fsync, 2 counter checks, 3 checkpoint pilot (Q22), 4 sparse and steady cells (Q21) with a
-# short classic-queue pair and one control run with the old event ids, 5 capacity at 3,000/s, 6 frameworks
-# (benchmarks/Outbox.Comparisons built against Wolverine 6.59.1 and 7.4.3). The analysis is in benchmarks/quiet_run.py.
-# Steps 4 and 7 of the plan add their arms here later.
+# Phases: 1 facts and pg_test_fsync, 2 counter checks, 3 checkpoint pilot (Q22), 4 first one control run with the old
+# event ids, then the sparse and steady cells (Q21) in turns, with two sparse runs that poll every 1 s, then a short
+# classic-queue pair, 5 capacity at 3,000/s, 6 frameworks (benchmarks/Outbox.Comparisons built against Wolverine 6.59.1
+# and 7.4.3). The analysis is in benchmarks/quiet_run.py. Steps 4 and 7 of the plan add their arms here later.
+#
+# Exit codes:
+#   0    everything planned ran and passed (the known failure of this library's broker row in the Wolverine 7 build is
+#        listed but does not count)
+#   2    wrong arguments, a missing tool, Docker does not answer, or RESULTS already holds files
+#   3    another session holds the lock or the names on the Docker daemon, or the machine is not quiet (full run)
+#   4    the services did not start or were not ready in time
+#   5    the build of Outbox.EndToEnd failed
+#   6    the session ran to its end, but a run, the counter check, the summary or the removal of the services failed
+#   130  interrupted
 set -uo pipefail
 
 mode=full
@@ -40,12 +56,14 @@ amqp_port=${QR_AMQP_PORT:-26672}
 export QR_PG_PORT=$pg_port QR_AMQP_PORT=$amqp_port
 artifacts=${QR_ARTIFACTS:-$HOME/.cache/outbox-quiet-run}
 max_busy=${QR_MAX_BUSY_PERCENT:-5}
+token_label=outbox-quiet-run.token
+lock_image=postgres:17.11-alpine # the session pulls it anyway
 
 # Sizes. A full run follows Q21 and Q22; a smoke run only proves that each phase works.
 if [ "$mode" = smoke ]; then
   checkpoint_timeout=30s; warmup=200; fsync_seconds=1; quiet_seconds=5
   pilot_rate=50; pilot_seconds=75
-  sparse_runs=1; sparse_seconds=10; steady_runs=2; steady_rate=100; steady_seconds=10
+  sparse_runs=1; poll1_runs=1; sparse_seconds=10; steady_runs=2; steady_rate=100; steady_seconds=10
   classic_sparse_seconds=10; classic_steady_seconds=10; control_rate=10; control_seconds=15
   capacity_runs=1; capacity_seconds=5
   fw_rounds=2; fw_samples=1; fw_producer_iterations=2; fw_broker_iterations=2; fw_payloads=512; fw_batches=1
@@ -54,7 +72,8 @@ else
   # The pilot must hold one whole checkpoint: after the CHECKPOINT before the run the next one starts at 5 min and, with a
   # completion target of 0.9, ends at about 9.5 min.
   pilot_rate=500; pilot_seconds=720
-  sparse_runs=5; sparse_seconds=300; steady_runs=5; steady_rate=500; steady_seconds=120
+  # Q21 asks for the poll of 1 s too, in the sparse cell only: two runs of the same length, in turns with the sparse runs.
+  sparse_runs=5; poll1_runs=2; sparse_seconds=300; steady_runs=5; steady_rate=500; steady_seconds=120
   classic_sparse_seconds=300; classic_steady_seconds=120; control_rate=500; control_seconds=120
   capacity_runs=3; capacity_seconds=60
   # Six rounds, so each build goes first three times; five samples a cell (benchmark-rules.md).
@@ -81,8 +100,8 @@ fw_process_seconds() { # lane rows iterations
   echo $((5 + $2 * per_row / 1000000))
 }
 count_rows() { tr ',' '\n' <<< "$1" | wc -l; }
-e2e_runs=$((1 + 1 + sparse_runs + steady_runs + 2 + capacity_runs))
-e2e_seconds=$((pilot_seconds + control_seconds + sparse_runs * sparse_seconds + steady_runs * steady_seconds
+e2e_runs=$((1 + 1 + sparse_runs + poll1_runs + steady_runs + 2 + capacity_runs))
+e2e_seconds=$((pilot_seconds + control_seconds + (sparse_runs + poll1_runs) * sparse_seconds + steady_runs * steady_seconds
   + classic_sparse_seconds + classic_steady_seconds + capacity_runs * capacity_seconds + 60 * e2e_runs))
 fw_round_seconds=$(( $(fw_process_seconds producer "$(count_rows "$fw_producer_rows")" "$fw_producer_iterations")
   + $(fw_process_seconds broker "$(count_rows "$fw_control_rows")" "$fw_broker_iterations")
@@ -99,15 +118,21 @@ Services: PostgreSQL 17.11 (postgresql.conf, checkpoint_timeout $checkpoint_time
 1 facts: commit, CPU, memory, kernel, WSL, clock source, Docker, file systems, PostgreSQL settings; pg_test_fsync -s $fsync_seconds
 2 counters: Outbox.EndToEnd --check-counters and --check-event-ids
 3 pilot: ${pilot_rate}/s, 1 event per commit, 8 KB, quorum queue, poll 5 s, ${pilot_seconds} s, warm-up $warmup; 60 s windows
-4 cells: sparse 10/s for ${sparse_seconds} s x $sparse_runs, steady ${steady_rate}/s for ${steady_seconds} s x $steady_runs, in turns;
-  classic queue: one sparse (${classic_sparse_seconds} s) and one steady (${classic_steady_seconds} s);
-  control with the old ids (--event-ids upfront): ${control_rate}/s for ${control_seconds} s
+4 cells: first the control with the old ids (--event-ids upfront): ${control_rate}/s for ${control_seconds} s;
+  then in turns sparse 10/s for ${sparse_seconds} s x $sparse_runs (poll 5 s), sparse-poll1 the same with poll 1 s x $poll1_runs,
+  and steady ${steady_rate}/s for ${steady_seconds} s x $steady_runs (poll 5 s);
+  last the classic queue: one sparse (${classic_sparse_seconds} s) and one steady (${classic_steady_seconds} s)
 5 capacity: ${capacity_rate}/s, 5 events per commit, ${capacity_seconds} s x $capacity_runs
 6 frameworks: $fw_rounds round(s), each build in turns (w6 = Wolverine 6.59.1, w7 = 7.4.3, order alternating), separate
   processes for the producer lane ($fw_producer_rows), this library's broker row ($fw_control_rows)
   and the other broker rows ($fw_broker_rows); payloads $fw_payloads, batches $fw_batches,
   $fw_samples sample(s) of $fw_producer_iterations (producer) and $fw_broker_iterations (broker) iterations
-End-to-end runs: $e2e_runs. A CHECKPOINT and a steal reading come before each run, a steal reading after it.
+End-to-end runs: $e2e_runs. A CHECKPOINT and a steal reading come before each run, a steal reading after it, and a look
+  for containers of others and build processes before and after it. Every end-to-end run uses --separate-connection 1:
+  the consumers of a real application do not share the publisher's connection, and the broker blocks a whole connection.
+  Figures from before 2026-12-28 used one shared connection.
+A sampler writes the cpu line of /proc/stat every 10 s to stat-samples.tsv; a 10 s interval with steal of 1% or more
+  marks the run in it as disturbed. A full run stops when the load stays above ${max_busy}% for ten minutes after the build.
 Calculated duration: about $((total / 60)) minutes (setup $((setup_seconds / 60)), end to end $((e2e_seconds / 60)), frameworks $((fw_seconds / 60)),
   of which one round of both builds about $((2 * fw_round_seconds / 60))).
 On WSL2: turn off sleep on the Windows side, keep the terminal open and close heavy Windows programs. The script cannot hold
@@ -117,14 +142,37 @@ EOF
 
 if [ "$mode" = plan ]; then print_plan; exit 0; fi
 
-# One session at a time. With the lock held, a qr-* container is a leftover of an earlier session and may go.
+# One session of this home at a time. Opened for reading and writing, so the token of the last session stays in it.
 mkdir -p "$HOME/.cache"
 lock="$HOME/.cache/outbox-quiet-run.lock"
-exec 9> "$lock"
+exec 9<> "$lock"
 flock -n 9 || { echo "Another quiet run is active (it holds $lock). Nothing was touched." >&2; exit 3; }
+old_token=$(head -1 "$lock")
 exec 8>&1 # the terminal; messages go there also while a step's output goes to its log
 
-for tool in docker dotnet python3 git flock setsid; do command -v "$tool" > /dev/null || { echo "$tool is missing" >&2; exit 2; }; done
+for tool in docker dotnet python3 git flock timeout; do command -v "$tool" > /dev/null || { echo "$tool is missing" >&2; exit 2; }; done
+if ! timeout 60 docker info > /dev/null 2>&1; then
+  echo "Docker does not answer (docker info failed or took more than 60 s). Start Docker and try again. Nothing was touched." >&2
+  exit 2
+fi
+
+# Containers with the names of this script, with their tokens. Names belong to the daemon, not to this home.
+name_owners() {
+  timeout 60 docker ps -a --format "{{.Names}}\t{{.Label \"$token_label\"}}" | awk -F'\t' '$1 ~ /^qr-(lock|pg|r1|r2|r3)$/'
+}
+owners=$(name_owners) || { echo "docker ps failed, so the names of the services cannot be checked. Nothing was touched." >&2; exit 2; }
+if [ -n "$owners" ]; then
+  names=$(cut -f1 <<< "$owners" | tr '\n' ' ')
+  if [ -z "$old_token" ] || awk -F'\t' -v t="$old_token" '$2 != t { found = 1 } END { exit !found }' <<< "$owners"; then
+    printf 'Containers with the names of this script belong to another session (another user, home or WSL distro on this\n' >&2
+    printf 'Docker daemon, or an older version of this script): %s\nNothing was touched. If that session is gone, remove them with:\n' "$names" >&2
+    printf '  docker rm -f %s&& docker compose -p %s -f %s down -v --remove-orphans\n' "$names" "$project" "$bench/quiet-run.compose.yml" >&2
+    exit 3
+  fi
+  # shellcheck disable=SC2086 # one name a word
+  timeout 120 docker rm -f $names > /dev/null || { echo "The leftovers of an earlier session of this home ($names) could not be removed." >&2; exit 3; }
+fi
+
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 results=$(realpath -m "${RESULTS:-$HOME/results/quiet-$stamp}")
 if [ -e "$results" ] && [ -n "$(ls -A "$results" 2> /dev/null)" ]; then
@@ -139,7 +187,8 @@ say() {
   return 0
 }
 warnings=()
-started_services=0
+owns_daemon=0
+unexpected=0
 commit=$(git -C "$repo" rev-parse HEAD)
 dirty=$([ -n "$(git -C "$repo" status --porcelain)" ] && echo true || echo false)
 
@@ -153,8 +202,14 @@ busy_percent() {
   echo $(( total > 0 ? 100 * (total - idle) / total : 0 ))
 }
 
-foreign_containers() { docker ps --format '{{.Names}}' | grep -Ev '^qr-(pg|r1|r2|r3)$' || true; }
+foreign_containers() { timeout 60 docker ps --format '{{.Names}}' | grep -Ev '^qr-(pg|r1|r2|r3)$' || true; }
 build_processes() { pgrep -af 'dotnet' | grep -E ' (build|test|msbuild)( |$)|MSBuild\.dll|testhost|vstest|VBCSCompiler' | grep -v "^$$ " || true; }
+# What else ran on the machine around a run ($1: before or after), for the notes of that run.
+disturbance() {
+  local found
+  found=$(foreign_containers); [ -z "$found" ] || printf 'containers of others %s: %s;' "$1" "$(tr '\n' ' ' <<< "$found")"
+  found=$(build_processes); [ -z "$found" ] || printf '%s build processes %s;' "$(wc -l <<< "$found")" "$1"
+}
 
 # Runs before the results folder is filled, so a refused start leaves nothing behind.
 quiet_check() {
@@ -188,12 +243,20 @@ say "mode $mode, results in $results"
 say "$quiet_note"
 for w in "${warnings[@]+"${warnings[@]}"}"; do say "warning: $w"; done
 runs="$results/runs.tsv"
-printf 'phase\tname\tbuild\tlane\texit\tstarted\tended\tstat_before\tstat_after\treport\tlog\trows\tversion\tpayloads\tbatches\tsamples\n' > "$runs"
+printf 'phase\tname\tbuild\tlane\texit\tstarted\tended\tstat_before\tstat_after\treport\tlog\trows\tversion\tpayloads\tbatches\tsamples\tnotes\n' > "$runs"
 last_message=""
 fail() { last_message=$2; say "$2"; exit "$1"; }
 
-record() { # phase name build lane exit started ended stat_before stat_after report log rows version payloads batches samples
-  local IFS=$'\t'; echo "$*" >> "$runs"
+# The time and the cpu line of /proc/stat every 10 s, for the steal of each 10 s interval. It ends with the session, also
+# when the session is killed.
+( while kill -0 $$ 2> /dev/null; do printf '%s\t%s\n' "$(date -u +%FT%TZ)" "$(head -1 /proc/stat)"; sleep 10; done ) \
+  >> "$results/stat-samples.tsv" 2> /dev/null < /dev/null 8>&- 9>&- &
+sampler=$!
+
+record() { # phase name build lane exit started ended stat_before stat_after report log rows version payloads batches samples notes
+  local IFS=$'\t' values=("${@//$'\t'/ }"); echo "${values[*]}" >> "$runs"
+  # The known failure: this library's broker row in the Wolverine 7 build, until the Npgsql 11 repair.
+  [ "$5" = 0 ] || [ "$1/$3/$4" = frameworks/w7/broker-control ] || unexpected=1
 }
 
 # Phases 2 to 6 run twice: first with planning=1, which only writes the name of each run to planned.txt, so the summary of
@@ -209,60 +272,80 @@ counters() {
   run_child dotnet "$e2e_dll" --check-counters > "$results/e2e/counters.log" 2>&1 \
     && run_child dotnet "$e2e_dll" --check-event-ids >> "$results/e2e/counters.log" 2>&1
   code=$?
-  record counters counters "" "" "$code" "$start" "$(date -u +%FT%TZ)" "" "" "" e2e/counters.log "" "" "" "" ""
   stop_if_interrupted
+  record counters counters "" "" "$code" "$start" "$(date -u +%FT%TZ)" "" "" "" e2e/counters.log "" "" "" "" "" ""
 }
 
-# One end-to-end run: a CHECKPOINT, then the harness. A failure is recorded and the session goes on.
+# One end-to-end run: a CHECKPOINT, then the harness. A failure is recorded and the session goes on. $poll_ms is 5000
+# unless the caller sets it.
 e2e() { # phase name rate seconds events_per_commit queue extra...
   local phase=$1 name=$2 rate=$3 seconds=$4 batch=$5 queue=$6; shift 6
   planned "$name" && return 0
   stop_if_interrupted
-  local stem="$results/e2e/$name" before after code start
+  local stem="$results/e2e/$name" before after code start notes
   local shape=(--producers 8 --consumers 8 --inbox-batch 1)
   [ "$batch" -gt 1 ] && shape=(--producers 8 --consumers 8 --inbox-batch 4 --concurrent-batches 4)
-  pg_sql CHECKPOINT > /dev/null || say "warning: CHECKPOINT before $name failed"
-  say "$phase: $name, ${rate}/s for ${seconds} s, $batch per commit, $queue queue"
+  notes=$(disturbance before)
+  if ! run_child pg_sql CHECKPOINT > /dev/null; then
+    stop_if_interrupted
+    notes+="CHECKPOINT before the run failed;"; say "warning: CHECKPOINT before $name failed, so the run counts as disturbed"
+  fi
+  say "$phase: $name, ${rate}/s for ${seconds} s, $batch per commit, $queue queue, poll ${poll_ms:-5000} ms"
   before=$(head -1 /proc/stat); start=$(date -u +%FT%TZ)
-  OUTBOX_COMPARISON_CONNECTION=$e2e_connection run_child dotnet "$e2e_dll" --broker rabbitmq --rabbit-queue "$queue" --codec json \
-    --bytes 8192 --inbox npgsql --poll-ms 5000 --offered-rate "$rate" --messages $((rate * seconds)) --warmup "$warmup" \
-    --producer-batch "$batch" "${shape[@]}" --producer-queue 256 --p99-budget-ms 100 --durable-p99-budget-ms 100 \
-    --run-timeout-seconds $((seconds + 600)) --drain-timeout-seconds 120 "$@" --output "$stem.json" > "$stem.log" 2>&1
+  OUTBOX_COMPARISON_CONNECTION=$e2e_connection run_child dotnet "$e2e_dll" --broker rabbitmq --rabbit-queue "$queue" \
+    --separate-connection 1 --codec json --bytes 8192 --inbox npgsql --poll-ms "${poll_ms:-5000}" --offered-rate "$rate" \
+    --messages $((rate * seconds)) --warmup "$warmup" --producer-batch "$batch" "${shape[@]}" --producer-queue 256 \
+    --p99-budget-ms 100 --durable-p99-budget-ms 100 --run-timeout-seconds $((seconds + 600)) --drain-timeout-seconds 120 \
+    "$@" --output "$stem.json" > "$stem.log" 2>&1
   code=$?; after=$(head -1 /proc/stat)
-  record "$phase" "$name" "" "" "$code" "$start" "$(date -u +%FT%TZ)" "$before" "$after" "e2e/$name.json" "e2e/$name.log" "" "" "" "" ""
-  [ "$code" = 0 ] || say "$name failed with exit $code; see e2e/$name.log"
   stop_if_interrupted
+  notes+=$(disturbance after)
+  record "$phase" "$name" "" "" "$code" "$start" "$(date -u +%FT%TZ)" "$before" "$after" "e2e/$name.json" "e2e/$name.log" "" "" "" "" "" "$notes"
+  [ "$code" = 0 ] || say "$name failed with exit $code; see e2e/$name.log"
 }
 
+rabbit() { timeout -k 5 120 docker exec qr-r1 rabbitmqctl -q "$@"; }
+# Every step must succeed, or the next build would meet the schema, statistics or queues of the one before.
 reset_comparison() {
-  pg_sql 'DROP DATABASE IF EXISTS outbox_compare WITH (FORCE)' > /dev/null && pg_sql 'CREATE DATABASE outbox_compare' > /dev/null
-  docker exec qr-r1 sh -c 'rabbitmqctl -q delete_vhost / ; rabbitmqctl -q add_vhost / && rabbitmqctl -q set_permissions -p / compare ".*" ".*" ".*"' > /dev/null 2>&1
+  pg_sql 'DROP DATABASE IF EXISTS outbox_compare WITH (FORCE)' > /dev/null || return 1
+  pg_sql 'CREATE DATABASE outbox_compare' > /dev/null || return 1
+  # A missing vhost is fine: it is deleted only when it is there.
+  if rabbit -s list_vhosts | grep -qx /; then rabbit delete_vhost / > /dev/null || return 1; fi
+  rabbit add_vhost / > /dev/null && rabbit set_permissions -p / compare ".*" ".*" ".*" > /dev/null
 }
 framework() { # round build version lane rows args...
   local round=$1 build=$2 version=$3 lane=$4 rows=$5; shift 5
   local name="r$round-$build-$lane" dll="$artifacts/cmp-$version/bin/Outbox.Comparisons/release/Outbox.Comparisons.dll"
   planned "$name" && return 0
   stop_if_interrupted
-  local before after code start
+  local before after code start notes
   if [[ " $failed_builds " == *" $build "* ]]; then
     # Never the DLL of an earlier build: the figures would come from old code under the new commit.
     record frameworks "$name" "$build" "$lane" build-failed "" "" "" "" "frameworks/$name" "build/comparisons-$build.log" \
-      "$rows" "$version" "$fw_payloads" "$fw_batches" "$fw_samples"
+      "$rows" "$version" "$fw_payloads" "$fw_batches" "$fw_samples" ""
     say "$name not run: its build failed"
     return 0
   fi
-  reset_comparison || say "warning: resetting the comparison database or vhost failed before $name"
+  if ! run_child reset_comparison > "$results/frameworks/$name.reset.log" 2>&1; then
+    stop_if_interrupted
+    record frameworks "$name" "$build" "$lane" reset-failed "" "" "" "" "frameworks/$name" "frameworks/$name.reset.log" \
+      "$rows" "$version" "$fw_payloads" "$fw_batches" "$fw_samples" ""
+    say "$name not run: resetting the comparison database or vhost failed; see frameworks/$name.reset.log"
+    return 0
+  fi
   say "frameworks: $name"
+  notes=$(disturbance before)
   before=$(head -1 /proc/stat); start=$(date -u +%FT%TZ)
   OUTBOX_COMPARISON_CONNECTION=$cmp_connection OUTBOX_COMPARISON_LIBRARIES=$rows \
     OUTBOX_COMPARISON_PRODUCER_PAYLOADS=$fw_payloads OUTBOX_COMPARISON_PRODUCER_BATCH_SIZES=$fw_batches \
     OUTBOX_COMPARISON_BROKER_PAYLOADS=$fw_payloads OUTBOX_COMPARISON_BROKER_BATCH_SIZES=$fw_batches \
     run_child dotnet "$dll" --samples "$fw_samples" "$@" --output "$results/frameworks/$name" > "$results/frameworks/$name.log" 2>&1
   code=$?; after=$(head -1 /proc/stat)
-  record frameworks "$name" "$build" "$lane" "$code" "$start" "$(date -u +%FT%TZ)" "$before" "$after" "frameworks/$name" \
-    "frameworks/$name.log" "$rows" "$version" "$fw_payloads" "$fw_batches" "$fw_samples"
-  [ "$code" = 0 ] || say "$name failed with exit $code; see frameworks/$name.log"
   stop_if_interrupted
+  notes+=$(disturbance after)
+  record frameworks "$name" "$build" "$lane" "$code" "$start" "$(date -u +%FT%TZ)" "$before" "$after" "frameworks/$name" \
+    "frameworks/$name.log" "$rows" "$version" "$fw_payloads" "$fw_batches" "$fw_samples" "$notes"
+  [ "$code" = 0 ] || say "$name failed with exit $code; see frameworks/$name.log"
 }
 
 run_phases() {
@@ -272,12 +355,13 @@ run_phases() {
   phase "phase 3: checkpoint pilot"
   e2e pilot pilot "$pilot_rate" "$pilot_seconds" 1 quorum
 
-  # Cells in turns, then the classic pair and the control with the old ids.
+  # The control with the old ids first, then the cells in turns, then the classic pair.
   phase "phase 4: sparse and steady cells"
   e2e control control-upfront-ids "$control_rate" "$control_seconds" 1 quorum --event-ids upfront
   local i round entry order b v
   for i in $(seq 1 $((sparse_runs > steady_runs ? sparse_runs : steady_runs))); do
     [ "$i" -le "$sparse_runs" ] && e2e sparse "sparse-$i" 10 "$sparse_seconds" 1 quorum
+    [ "$i" -le "$poll1_runs" ] && poll_ms=1000 e2e sparse "sparse-poll1-$i" 10 "$sparse_seconds" 1 quorum
     [ "$i" -le "$steady_runs" ] && e2e steady "steady-$i" "$steady_rate" "$steady_seconds" 1 quorum
   done
   e2e sparse sparse-classic 10 "$classic_sparse_seconds" 1 classic
@@ -327,26 +411,30 @@ machine_line() {
   echo "${cpu:-unknown CPU}, $(nproc) CPUs, $mem, kernel $kernel, $wsl, $(hostname)"
 }
 
-pg_sql() { docker exec qr-pg psql -U postgres -d postgres -Atq -c "$1" 2> /dev/null; }
-pg_show() { pg_sql "SHOW $1" || true; }
+pg_sql() { timeout -k 5 "${2:-600}" docker exec qr-pg psql -U postgres -d postgres -Atq -c "$1" 2> /dev/null; } # sql [seconds]
+pg_show() { pg_sql "SHOW $1" 30 || true; }
 
-# A signal ends the running step at once: the step runs in the background, so the trap runs while the script waits for it.
-# The step gets SIGTERM, and SIGKILL if it is still there after 10 s. The step is recorded, then the session stops.
+# A signal ends the running step at once: the step runs in the background in a process group of its own, so the trap runs
+# while the script waits for it, and the whole group (dotnet and its children) gets SIGTERM, then SIGKILL after 10 s.
 interrupted=0
 child=0
 on_signal() {
   interrupted=1
   say "interrupted; ending the current step, then writing the summary and removing the services"
-  if [ "$child" != 0 ]; then kill -TERM "$child" 2> /dev/null; fi
+  if [ "$child" != 0 ]; then kill -TERM -- "-$child" 2> /dev/null; fi
 }
 run_child() {
-  "$@" 8>&- 9>&- &
+  [ "$interrupted" = 0 ] || return 130
+  # Job control gives the background job a process group of its own; it also works for shell functions.
+  set -m
+  "$@" < /dev/null 8>&- 9>&- &
   child=$!
+  set +m
   local code _
   wait "$child"; code=$?
   if [ "$interrupted" = 1 ]; then
-    for _ in $(seq 1 20); do kill -0 "$child" 2> /dev/null || break; sleep 0.5; done
-    if kill -KILL "$child" 2> /dev/null; then say "the step did not end on SIGTERM and was killed"; fi
+    for _ in $(seq 1 20); do kill -0 -- "-$child" 2> /dev/null || break; sleep 0.5; done
+    if kill -KILL -- "-$child" 2> /dev/null; then say "the step did not end on SIGTERM and was killed"; fi
     wait "$child" 2> /dev/null
     code=130
   fi
@@ -356,55 +444,88 @@ run_child() {
 stop_if_interrupted() { [ "$interrupted" = 0 ] || exit 130; }
 
 finish() {
-  local status=$?
-  # A second Ctrl+C must not cut the removal of the services short.
+  local status=$? rc
+  # A second Ctrl+C must not cut the removal of the services short; every step below has a time limit instead.
   trap '' INT TERM HUP
   trap - EXIT
-  [ "$interrupted" = 1 ] && [ "$status" = 0 ] && status=130
-  if [ "$started_services" = 1 ]; then
-    docker logs qr-pg > "$results/pg.log" 2>&1 || true
-    for node in r1 r2 r3; do docker logs "qr-$node" > "$results/rabbit-$node.log" 2>&1 || true; done
+  [ "$interrupted" = 1 ] && status=130
+  [ "$status" = 0 ] && [ "$unexpected" = 1 ] && status=6
+  if [ "$owns_daemon" = 1 ]; then
+    timeout 60 docker logs qr-pg > "$results/pg.log" 2>&1 || true
+    for node in r1 r2 r3; do timeout 60 docker logs "qr-$node" > "$results/rabbit-$node.log" 2>&1 || true; done
   fi
   write_session "$status" 2> /dev/null || true
-  python3 "$bench/quiet_run.py" summary "$results" > /dev/null 2>> "$results/session.log" \
-    || echo "The summary could not be written; see session.log." >&2
-  if [ "$started_services" = 1 ]; then
+  python3 "$bench/quiet_run.py" summary "$results" > /dev/null 2>> "$results/session.log"
+  rc=$?
+  if [ "$rc" = 3 ]; then
+    say "some runs ended with exit 0 but left a missing or damaged file; summary.md lists them"
+  elif [ "$rc" != 0 ]; then
+    say "the summary could not be written; see session.log"
+  fi
+  [ "$rc" = 0 ] || [ "$status" != 0 ] || status=6
+  # Only a session that holds qr-lock may remove the services: the names could belong to another session.
+  if [ "$owns_daemon" = 1 ]; then
     say "removing the services of project $project"
-    # In a session of its own, so that a Ctrl+C on the terminal does not reach it.
-    if ! setsid -w "${compose[@]}" down -v --remove-orphans > "$results/compose-down.log" 2>&1; then
+    # timeout runs the command in a process group of its own, so a Ctrl+C on the terminal does not reach it.
+    if timeout -k 10 300 "${compose[@]}" down -v --remove-orphans > "$results/compose-down.log" 2>&1 \
+        && timeout -k 10 60 docker rm -f qr-lock >> "$results/compose-down.log" 2>&1; then
+      :
+    else
       say "removing the services failed (see compose-down.log). Remove the rest with:"
-      say "  docker compose -p $project -f $bench/quiet-run.compose.yml down -v --remove-orphans"
+      say "  docker compose -p $project -f $bench/quiet-run.compose.yml down -v --remove-orphans && docker rm -f qr-lock"
+      [ "$status" != 0 ] || status=6
     fi
   fi
+  kill "$sampler" 2> /dev/null
+  say "exit $status"
   echo "Summary: $results/summary.md" >&8
   exit "$status"
 }
 trap finish EXIT
 trap on_signal INT TERM HUP
 
-# Services of this project only. With the lock held, a leftover is of an earlier session of this script and goes first.
-"${compose[@]}" down -v --remove-orphans > /dev/null 2>&1 || true
+# Take the names on the Docker daemon. docker create fails when the name is taken, so of two sessions only one gets it.
+token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+printf '%s\n' "$token" > "$lock"
+export QR_TOKEN=$token
+if ! run_child docker create --name qr-lock --label "$token_label=$token" "$lock_image" > "$results/lock.log" 2>&1; then
+  stop_if_interrupted
+  fail 3 "the Docker lock qr-lock could not be created: $(tail -1 "$results/lock.log"). Another session may have just started; nothing was touched"
+fi
+owns_daemon=1
+stop_if_interrupted
+# With qr-lock held the project is ours: a leftover volume of an earlier session goes.
+run_child "${compose[@]}" down -v --remove-orphans > /dev/null 2>&1
 stop_if_interrupted
 say "starting PostgreSQL and the three RabbitMQ nodes"
-started_services=1
-if ! QR_CHECKPOINT_TIMEOUT=$checkpoint_timeout "${compose[@]}" up -d > "$results/compose-up.log" 2>&1; then
+export QR_CHECKPOINT_TIMEOUT=$checkpoint_timeout
+if ! run_child "${compose[@]}" up -d > "$results/compose-up.log" 2>&1; then
+  stop_if_interrupted
   fail 4 "the services did not start: $(grep -v '^[[:space:]]*$' "$results/compose-up.log" | tail -1). Other ports can be chosen with QR_PG_PORT and QR_AMQP_PORT; see compose-up.log"
 fi
-for _ in $(seq 1 90); do pg_sql 'SELECT 1' > /dev/null && break; stop_if_interrupted; sleep 2; done
+ready=0
+for _ in $(seq 1 90); do run_child pg_sql 'SELECT 1' 30 > /dev/null && { ready=1; break; }; stop_if_interrupted; sleep 2; done
+stop_if_interrupted
+[ "$ready" = 1 ] || fail 4 "PostgreSQL did not answer within 3 minutes; see compose-up.log and pg.log"
 cluster_nodes() {
-  docker exec qr-r1 rabbitmqctl -q cluster_status --formatter json 2> /dev/null \
+  timeout 60 docker exec qr-r1 rabbitmqctl -q cluster_status --formatter json 2> /dev/null \
     | python3 -c 'import json, sys; print(len(json.load(sys.stdin).get("running_nodes", [])))' 2> /dev/null || echo 0
 }
 for _ in $(seq 1 90); do [ "$(cluster_nodes)" = 3 ] && break; stop_if_interrupted; sleep 2; done
+stop_if_interrupted
 if [ "$(cluster_nodes)" != 3 ]; then
   # Peer discovery can leave a node alone when all start at once; join it by hand.
   for node in r2 r3; do
-    docker exec "qr-$node" sh -c 'rabbitmqctl -q stop_app && rabbitmqctl -q reset && rabbitmqctl -q join_cluster rabbit@r1 && rabbitmqctl -q start_app' \
-      >> "$results/compose-up.log" 2>&1 || true
+    run_child docker exec "qr-$node" sh -c 'rabbitmqctl -q stop_app && rabbitmqctl -q reset && rabbitmqctl -q join_cluster rabbit@r1 && rabbitmqctl -q start_app' \
+      >> "$results/compose-up.log" 2>&1
+    stop_if_interrupted
   done
 fi
 [ "$(cluster_nodes)" = 3 ] || fail 4 "RabbitMQ did not form a cluster of three nodes; see compose-up.log"
-for _ in $(seq 1 60); do docker exec qr-r1 rabbitmqctl -q authenticate_user compare compare > /dev/null 2>&1 && break; sleep 2; done
+ready=0
+for _ in $(seq 1 60); do run_child rabbit authenticate_user compare compare > /dev/null 2>&1 && { ready=1; break; }; stop_if_interrupted; sleep 2; done
+stop_if_interrupted
+[ "$ready" = 1 ] || fail 4 "the RabbitMQ user compare could not log in within 2 minutes; see rabbit-r1.log"
 export OUTBOX_COMPARISON_AMQP="amqp://compare:compare@127.0.0.1:$amqp_port/"
 export OUTBOX_COMPARISON_RABBITMQ="rabbitmq://127.0.0.1:$amqp_port/"
 export OUTBOX_BENCHMARK_SOURCE_COMMIT=$commit
@@ -430,17 +551,22 @@ for entry in "${builds[@]}"; do
   if ! build "comparisons-${entry%%:*}" "$bench/Outbox.Comparisons" -p:WolverineVersion="${entry#*:}" \
       --artifacts-path "$artifacts/cmp-${entry#*:}"; then
     failed_builds+=" ${entry%%:*}"
+    unexpected=1
     warnings+=("the comparisons build ${entry%%:*} failed, so its rows are recorded as failed and not run")
   fi
 done
-# Up to 10 minutes in a full run; a smoke run does not wait.
+# Up to 10 minutes in a full run, which stops when the machine stays busy; a smoke run does not wait.
 for _ in $(seq 1 "$([ "$mode" = smoke ] && echo 1 || echo 60)"); do
   stop_if_interrupted
   busy=$(busy_percent 10)
+  stop_if_interrupted
   [ "$busy" -le "$max_busy" ] && break
   say "waiting for the load to fall: ${busy}% busy"
 done
-[ "$busy" -le "$max_busy" ] || warnings+=("the load stayed at ${busy}% after the build")
+if [ "$busy" -gt "$max_busy" ]; then
+  [ "$mode" = full ] && fail 3 "the load stayed at ${busy}% (limit ${max_busy}%) for ten minutes after the build, so the full run stops"
+  warnings+=("the load stayed at ${busy}% after the build")
+fi
 
 # ---- 1. facts. preflight.txt is the name benchmark-rules.md asks to keep with the results.
 stop_if_interrupted
@@ -450,19 +576,19 @@ say "phase 1: facts and pg_test_fsync"
   echo "== machine"; machine_line; lscpu; echo; free -b; echo; uname -a; cat /proc/version
   echo "WSL_DISTRO_NAME=${WSL_DISTRO_NAME:-}"; echo "clock source: $(cat /sys/devices/system/clocksource/clocksource0/current_clocksource 2> /dev/null)"
   echo "/proc/pressure:"; for f in cpu io memory; do echo "$f: $(head -1 /proc/pressure/$f 2> /dev/null)"; done
-  echo; echo "== docker"; docker version; docker info 2> /dev/null | grep -E 'Storage Driver|Docker Root Dir|Cgroup|Kernel Version|Operating System|CPUs|Total Memory'
+  echo; echo "== docker"; timeout 60 docker version; timeout 60 docker info 2> /dev/null | grep -E 'Storage Driver|Docker Root Dir|Cgroup|Kernel Version|Operating System|CPUs|Total Memory'
   echo; echo "== file systems"
   echo "results: $(findmnt -n -o SOURCE,FSTYPE,OPTIONS -T "$results")"
   echo "repository: $(findmnt -n -o SOURCE,FSTYPE,OPTIONS -T "$repo")"
-  root=$(docker info -f '{{.DockerRootDir}}' 2> /dev/null); echo "docker root $root: $(findmnt -n -o SOURCE,FSTYPE,OPTIONS -T "$root" 2> /dev/null)"
-  echo "PostgreSQL data volume: $(docker volume inspect -f '{{.Mountpoint}}' "${project}_pgdata" 2> /dev/null)"
-  docker exec qr-pg sh -c 'stat -c "device %d: %n" "$PGDATA" "$PGDATA/pg_wal"; df -hT "$PGDATA/pg_wal"'
+  root=$(timeout 60 docker info -f '{{.DockerRootDir}}' 2> /dev/null); echo "docker root $root: $(findmnt -n -o SOURCE,FSTYPE,OPTIONS -T "$root" 2> /dev/null)"
+  echo "PostgreSQL data volume: $(timeout 60 docker volume inspect -f '{{.Mountpoint}}' "${project}_pgdata" 2> /dev/null)"
+  timeout 60 docker exec qr-pg sh -c 'stat -c "device %d: %n" "$PGDATA" "$PGDATA/pg_wal"; df -hT "$PGDATA/pg_wal"'
   echo; echo "== dotnet"; dotnet --info | head -20
-  echo; echo "== RabbitMQ"; docker exec qr-r1 rabbitmqctl -q version; docker exec qr-r1 rabbitmqctl -q cluster_status
+  echo; echo "== RabbitMQ"; rabbit version; rabbit cluster_status
 } > "$results/preflight.txt" 2>&1
 pg_sql "SELECT name || ' = ' || setting || coalesce(' ' || unit, '') FROM pg_settings WHERE name IN ('server_version', 'wal_sync_method',
   'max_wal_size', 'min_wal_size', 'checkpoint_timeout', 'checkpoint_completion_target', 'shared_buffers', 'synchronous_commit',
-  'fsync', 'full_page_writes', 'wal_compression', 'log_checkpoints', 'track_wal_io_timing', 'wal_buffers') ORDER BY name" \
+  'fsync', 'full_page_writes', 'wal_compression', 'log_checkpoints', 'track_wal_io_timing', 'wal_buffers') ORDER BY name" 60 \
   > "$results/facts/postgres-settings.txt"
 # The test file lies in the data directory, on the same device as pg_wal (preflight.txt shows both device numbers).
 run_child docker exec -u postgres qr-pg sh -c "pg_test_fsync -s $fsync_seconds -f \"\$PGDATA/qr-fsync.tmp\"; status=\$?; rm -f \"\$PGDATA/qr-fsync.tmp\"; exit \$status" \
