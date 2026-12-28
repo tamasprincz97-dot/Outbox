@@ -181,11 +181,13 @@ public sealed class RabbitMqStalledDestinationDispatchTests(TestDbInDockerFixtur
             await db.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate);
             var now = DateTimeOffset.UtcNow;
             for (var i = 0; i < 20; i++)
+            {
                 db.OutboxMessages.Add(new OutboxMessageEntity
                 {
                     Id = OutboxMessageIds.New(now.AddSeconds(i)), TypeId = 1 + i % 2,
                     ContentFormat = OutboxContentFormat.Raw, ContentEncoding = OutboxContentEncoding.None, Content = [1]
                 });
+            }
             await db.SaveChangesAsync();
             var due = await db.OutboxMessages.OrderBy(m => m.Id).Select(m => m.Id).Take(10).ToArrayAsync();
             await db.Database.ExecuteSqlRawAsync(
