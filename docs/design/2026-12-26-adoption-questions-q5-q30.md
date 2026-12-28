@@ -569,9 +569,10 @@ and C21 (gain of a migration). The other decisions were not asked again. No new 
 
 ### Open faults in released code and texts
 
-These were found by the checks. They are not part of the design. The released 0.2.0 still has all of them (W22). Branch
-`fix/repairs-before-0.3.0` holds the repairs: **repaired, not released** marks what it repairs, and the text after it gives the
-behaviour as it is there now. Each repair in the code came with a test that failed first. Still open: the foreign key indexes,
+These were found by the checks. They are not part of the design. The released 0.2.0 still has them, except where an entry
+says otherwise (W22). Branch `fix/repairs-before-0.3.0` holds the repairs: **repaired, not released** marks what it repairs,
+and the text after it gives the behaviour as it is there now. Each repair in the code came with a test that failed first,
+except the lock for two contexts that save at the same moment (probe only). Still open: the foreign key indexes,
 whose texts only are corrected (they return in step 3, W3), the limits of the RabbitMQ repairs named below, and Npgsql 11 (W26).
 **Decided (W1 to W3, W22, W24):** one change with these repairs, then the next steps. No version is released between.
 
@@ -590,7 +591,8 @@ whose texts only are corrected (they return in step 3, W3), the limits of the Ra
   transaction has ended without a rollback, also when the answer of its commit was lost (`InDoubt`), and none after a rollback.
   One handler of each notifier serves every save and every context of one transaction; it is removed and added again under a
   lock, so two contexts that save at the same moment give one signal (a probe without the lock gave two in 10 of 200
-  transactions). The transaction is read when the save begins, on the caller's thread, so a blocking wait on
+  transactions). The transaction is read when a save that can store an event begins (`Transaction.Current` throws after
+  `scope.Complete()`, and an empty save there must not fail), on the caller's thread, so a blocking wait on
   `SaveChangesAsync` in a scope without async flow also signals only after the end, and `outbox.commit_duration` records no
   value for it. The tests fail on the trial, one for each detail: a lost answer gave no signal, two interceptors of one
   notifier gave two signals, and after an inner `RequiresNew` scope the notifier's connection joined the outer scope, whose
@@ -615,7 +617,7 @@ whose texts only are corrected (they return in step 3, W3), the limits of the Ra
     destinations go on: in a run all 1,500 were sent. With one target it stays an outage. Still open: a fresh batch with only
     rows of the hanging queue publishes nothing, counts as an outage and is read again, until `ChargeUnavailableAfter` ends
     that stall or the queue answers. Because the result is plain `Unavailable`, the retry lane spends no attempts when no
-    destination answers.
+    destination answers, as long as this process also reads fresh rows.
   - AMQP 0.9.1: with 33 or more unanswered messages on one channel the whole connection stood still after about 400 messages. With
     31 nothing happened. In a run with the worker 1,008 of 1,500 healthy messages were sent. With `ChargeUnavailableAfter` the
     healthy ones that waited were charged too. **Repaired, not released, after a trial on three nodes (W2).** Each channel counts
@@ -639,12 +641,15 @@ whose texts only are corrected (they return in step 3, W3), the limits of the Ra
   ended, every time (run with 1 s). Nothing was deleted then, also no inbox marker. Partitions are off by default. **Repaired,
   not released.** The scan now has `DetachTimeout` as its limit, at least 2 minutes, and a larger value set by the application
   is kept. A scan that takes longer is a warning that names the partition and the limit, and it skips only the drop of that
-  partition: it stays attached, so the row purge deletes its expired rows, and the cleanup goes on with the other partitions
-  and the inbox purge. When the server answers a cancel so late that Npgsql closes the connection, the cleanup opens it again.
+  partition, and the cleanup goes on with the other partitions and the inbox purge. After a timeout of the first scan the
+  partition stays attached, so the row purge deletes its expired rows. After one of the second scan, just before the drop, it
+  is already detached and keeps its rows until a later cleanup finishes that scan. When the server answers a cancel so late
+  that Npgsql closes the connection, the cleanup opens it again.
   `storage-layouts.md` said that a new column reaches every partition. It does not reach a detached one
   ([guide, step 3](2026-12-28-steps-3-to-8-guide.md#2-step-3-wire-contract)), and such a table cannot be attached again
-  (42804). Before the repair every cleanup then failed. Now the cleanup skips that partition with a warning, and its pending
-  rows are not sent until the column is added to it. On PostgreSQL 18 a partition whose detach is not finished then cannot be
+  (42804). Before the repair every cleanup then failed. Now, while that partition holds rows that retention keeps, such as
+  pending ones, the cleanup skips it with a warning, and its pending rows are not sent until the column is added to it;
+  without such rows it is dropped. On PostgreSQL 18 a partition whose detach is not finished then cannot be
   finalized either, and no other partition of the table can be detached, so none is dropped until then; the row and inbox
   purge still run (run on 17 and 18). The text is corrected. The partition and schema tests also run on PostgreSQL 18 in CI.
 - **NATS headers (repaired, not released):** a type name of a wire format, or a content type, with letters outside ASCII
@@ -3210,8 +3215,8 @@ guide](2026-12-28-steps-3-to-8-guide.md#8-what-the-owner-needs-to-supply-by-date
   two databases in one transaction. The candidate for step 6 ran only with an imitated broker. The checkpoint intervals and disk
   sizes in Q22 and Q27 are calculated. A consumer that uses MassTransit's Newtonsoft serializer was not tested.
 - The checks of the two reviews of all documents tested copies too: the wake rule with a copy of `Stage`, the repairs with a
-  private copy of the library. The runs of the worker with RabbitMQ used only `SingleTable` and one dispatcher, and the library's
-  tests were not run with the repair for AMQP 1.0. That the worker on AMQP 0.9.1 stopped because of the limit of 32 is inferred from
+  private copy of the library. The runs of the worker with RabbitMQ used only `SingleTable` and one dispatcher.
+  That the worker on AMQP 0.9.1 stopped because of the limit of 32 is inferred from
   the counts. The SQL block for the new column was not run inside a migration of EF Core. The candidate for step 6 still has only an
   imitated broker, and exactly 32 unanswered messages on AMQP 0.9.1 were not tried. No rolling deployment with old and new versions
   was run.

@@ -144,7 +144,8 @@ Outcomes:
   stops reading the whole connection past 32 unanswered messages for one quorum queue on one channel
   (`quorum_commands_soft_limit`). A refused message is not sent and takes no sequence number. It is plain `Unavailable`,
   also with `RoutingKeyForType` or wire formats, and a batch goes on with its other messages. So when no destination
-  answers, the dispatcher sees an outage and the retry lane spends no attempts. The cost: a fresh batch with only refused
+  answers, the dispatcher sees an outage, and the retry lane spends no attempts as long as this process also reads fresh
+  rows. The cost: a fresh batch with only refused
   rows is an outage too, and the fresh lane waits on them until `ChargeUnavailableAfter` ends it. A
   destination without such a message is never refused, however many are in flight. A late answer lowers the counts and
   the destination comes back. A new channel starts at zero. [RabbitMqConfirmedChannel.cs:MaxUnanswered]

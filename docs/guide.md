@@ -448,8 +448,9 @@ quorum queue on one channel. So once a message to a destination has passed its t
 while the channel holds 16 such messages. A refused message is not sent. Other destinations go on, and
 the destination comes back with the broker's late answer. The refusal is plain `Unavailable`, also with
 `RoutingKeyForType` or wire formats, the same as on AMQP 1.0. So when no destination answers, for
-example with two of three nodes down, the dispatcher sees an outage and the retry lane spends no
-attempts: in a run with two of three nodes stopped for 90 s, 100 rows that had failed once kept
+example with two of three nodes down, the dispatcher sees an outage, and the retry lane spends no
+attempts while the fresh lane of the same process meets it too (first limit above): in a run with
+two of three nodes stopped for 90 s, 100 rows that had failed once kept
 retry_count 1, and all 2,000 rows went out once the nodes were back. The cost: when the rows of the
 queue that hangs fill a whole fresh batch, that batch publishes nothing and counts as an outage too. The
 fresh lane then reads the same rows again and waits until `ChargeUnavailableAfter` ends the stall, or,
@@ -555,7 +556,7 @@ while double rows exist, so look for them first:
 SELECT order_id, count(*) FROM invoices WHERE order_id IS NOT NULL GROUP BY order_id HAVING count(*) > 1;
 ```
 
-The code stays as it is in this release. A later release brings these indexes back in a migration.
+A migration that brings these indexes back is planned.
 
 ### Retrying with EF Core
 
@@ -2393,7 +2394,9 @@ publisher sent a message. A message with a delivery delay also carries the heade
   1,500 healthy messages went out, where before the worker stopped after 684. A fresh batch with only rows of the hanging
   queue still publishes nothing and counts as an outage, so the fresh lane waits on those rows until
   `ChargeUnavailableAfter` ends the stall, or until the queue answers. Because the result is plain `Unavailable`, the retry
-  lane spends no attempts when no destination answers. The sends already with the client at that moment stay there, so a
+  lane spends no attempts when no destination answers, while the fresh lane of the same process meets the outage too
+  (the first limit in [durable processing](#durable-processing)). The sends already with the client at that moment stay
+  there, so a
   broker alarm holds up to 127 messages plus the sends in flight when the limit is reached, per link, and can deliver as
   many duplicates when it ends.
 - A link open that the broker never answered leaves a publisher object registered in the connection until the publisher

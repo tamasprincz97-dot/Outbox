@@ -229,10 +229,14 @@ changes now. [OutboxSaveChangesInterceptor.cs:AddPendingMessages] [OutboxSaveCha
   and two contexts that save at the same moment, add it once, and another notifier gets its own signal. It holds no context. The notifier is called inside a `Suppress` scope, because after an
   inner `RequiresNew` scope the outer one is current in the handler and a connection opened there would join it. The
   transaction is read from EF (`EnlistedTransaction`, else `CurrentAmbientTransaction`), not from `Transaction.Current`: a
-  connection with `Enlist=false` stores its rows at the save, so it signals at the save. It is read when the save begins,
-  on the caller's thread, and kept on the context's state (`Outer`) until the save ends: a blocking wait on
-  `SaveChangesAsync` in a `TransactionScope` without async flow ends the save on another thread, where no transaction is
-  current. A new save reads it again, and a new lease clears it.
+  connection with `Enlist=false` stores its rows at the save, so it signals at the save. It is read when a save begins that
+  can store an event or repeats a saved row, on the caller's thread, and kept on the context's state (`Outer`) until the
+  save ends: a blocking wait on `SaveChangesAsync` in a `TransactionScope` without async flow ends the save on another
+  thread, where no transaction is current. A new save reads it again, and a new lease clears it. Any other save does not
+  read it: `Transaction.Current` throws after `scope.Complete()` while the scope is still open, so an empty save there
+  returns 0. A save with an event there throws `InvalidOperationException` before anything is written, as EF's own
+  connection would, and its events stay pending for the context's next save.
+  [Princz.Outbox.Test/TestCases/EFCoreRetryTests.cs:Interceptor_SaveAfterTheScopeIsComplete_ThrowsOnlyWithAnEvent]
   [OutboxSaveChangesInterceptor.cs:CompletedSignal] [OutboxSaveChangesInterceptor.cs:AmbientOrEnlisted]
   [OutboxSaveChangesInterceptor.cs:Outer]
   [Princz.Outbox.Test/TestCases/EFCoreRetryTests.cs:Interceptor_InASystemTransaction_SignalsOnceAfterItsCommit]

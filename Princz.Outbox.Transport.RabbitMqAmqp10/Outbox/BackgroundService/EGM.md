@@ -112,7 +112,7 @@ Sending, isolation and disposal:
   the configured routes and not the links used so far: a publisher that has used only the hanging link may have others. A
   fresh batch with only rows of the hanging queue still publishes nothing, so the dispatcher counts it as an outage and reads
   the same rows again; `ChargeUnavailableAfter` ends that stall. Plain `Unavailable` also spares the retry lane when no
-  destination answers. AMQP 0.9.1 uses the same rule for its refusals.
+  destination answers, as long as this process also reads fresh rows. AMQP 0.9.1 uses the same rule for its refusals.
   [RabbitMqAmqp10OutboxPublisher.cs:MaxAbandonedSends]
 - `PublishAloneAsync` is exclusive for the whole publisher and not only for one link.
   [RabbitMqAmqp10OutboxPublisher.cs:IsolateAsync]

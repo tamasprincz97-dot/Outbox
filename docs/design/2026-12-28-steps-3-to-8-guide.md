@@ -86,7 +86,7 @@ send the wire id instead:
 
 | Place today | What changes |
 |---|---|
-| `outbox.sql`, `outbox-split.sql`, `OutboxMessageEntity` | The new column. With `SingleTable` it is in `outbox_messages`, with `Split` in `outbox_message_records`. One SQL block adds it, in the library's migration and in that of an application. It sets the time limits, locks the table, refuses while a partition waits for the end of its detach, adds the column to detached partitions, and then to the table. An `ADD COLUMN` on the table alone misses such partitions (run). Since the repair of the open faults (not released) every cleanup skips such a partition with a warning and goes on, but its pending rows are not sent. On PostgreSQL 18 a half detached partition cannot even be finished afterwards, and then no other partition is detached either (run). The block takes the name of the schema as a value (W11). The column gets no lz4 setting (decided, W18), so `OutboxSchema.PostCreateSql` and `OutboxSchema.PayloadCompressionSql` do not change. |
+| `outbox.sql`, `outbox-split.sql`, `OutboxMessageEntity` | The new column. With `SingleTable` it is in `outbox_messages`, with `Split` in `outbox_message_records`. One SQL block adds it, in the library's migration and in that of an application. It sets the time limits, locks the table, refuses while a partition waits for the end of its detach, adds the column to detached partitions, and then to the table. An `ADD COLUMN` on the table alone misses such partitions (run). Since the repair of the open faults (not released) every cleanup skips such a partition with a warning while it holds rows that retention keeps, and goes on, but its pending rows are not sent. On PostgreSQL 18 a half detached partition cannot even be finished afterwards, and then no other partition is detached either (run). The block takes the name of the schema as a value (W11). The column gets no lz4 setting (decided, W18), so `OutboxSchema.PostCreateSql` and `OutboxSchema.PayloadCompressionSql` do not change. |
 | The read, insert and COPY statements of both layouts, and every writer (Npgsql writer, units of work, EF Core) | All of them carry the new column. A forgotten writer loses the outside id without an error. |
 | The check of the tables at the start | It looks for the new column too. Today it looks only for the tables, so a dispatcher that starts before the migration fails at every read instead of at the start. A host with only `AddOutboxWriter()` has no such check. There the first event fails with SQL state 42703 and its transaction rolls back, so nothing is lost silently. |
 | `OutboxDispatcher` | `metadata` starts with a version number. A row with a higher number than this version knows waits like a row of an unknown type and spends no retry (decided, W8). The names at the top level belong to the library, and the application's headers stand under one of them (proposed). When the number rises, and which one a writer stores, stands in [Q15](2026-12-26-adoption-questions-q5-q30.md#q15-headers-routing-and-serialization). A row whose `metadata` is not valid JSON becomes a dead letter at once (proposed). The other rows of the batch go on in both cases. |
@@ -178,7 +178,9 @@ producers. The release notes must say this and the following:
   (run, 4 million rows). So the release notes tell the user to add a second, empty migration and to move the `CreateIndex` calls
   (and their `DropIndex` calls) into it by hand. For large tables the index is written in the model with
   `HasIndex(...).IsCreatedConcurrently()`. For a one-to-one relation, look for double rows first, or the unique index cannot be
-  built.
+  built. Step 3 also corrects the three texts that call this migration planned: the section "Indexes on your own foreign keys"
+  of the guide, the paragraph of the same name in the README, and the first point under "Missing until now" in the release
+  notes.
 - **The way back.** First stop everything that fills `metadata` (outside ids, headers and the native MassTransit content), and wait
   until the open transactions of the producers have ended. Roll back the dispatchers only when no row with `metadata` waits to be
   sent. Rows that wait for a retry count too, dead letters do not. The new column stays. An old dispatcher sends such rows without
@@ -528,9 +530,9 @@ paused row, and count second copies for each destination.
 **Both kinds of installation count** (W23): one broker cluster for each service database, and a shared one, where partial outages
 are more likely. The reference broker is a cluster with quorum queues (W5), so the test with a lost majority is required. The
 repairs of the open faults (W2, not released) only end the stops of the RabbitMQ publishers after many unanswered messages; the
-trial on AMQP 0.9.1 succeeded (run). On both transports a refusal is plain `Unavailable`, so a full outage spends no retries, but
-a fresh batch made only of the hanging queue's rows waits until `ChargeUnavailableAfter`. They do not end the full stop described
-above, and they do not pause a destination.
+trial on AMQP 0.9.1 succeeded (run). On both transports a refusal is plain `Unavailable`, so a full outage spends no retries as long
+as the process also reads fresh rows, but a fresh batch made only of the hanging queue's rows waits until
+`ChargeUnavailableAfter`. They do not end the full stop described above, and they do not pause a destination.
 
 **Done when** one destination hangs for ten minutes and messages to the others still meet the 100 ms limit (proposed), no event is
 lost, and the number of second copies is counted and documented. The speed without a fault must not drop beyond the noise of

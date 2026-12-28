@@ -131,26 +131,30 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   with `TransactionAbortedException` and stored nothing. The loops of `NOTIFY`, `LISTEN` and the WAL watcher now start
   without the caller's context. Under a `TransactionScope` or an enlisted transaction the wake signal now comes once, after
   the commit, and not at the save, where the worker found nothing yet and the event waited for the poll. The EF interceptor
-  reads the System.Transactions transaction when a save begins. A blocking wait on `SaveChangesAsync` in a `TransactionScope`
-  without async flow no longer signals before the scope ends, and no longer records `outbox.commit_duration`. Two contexts
-  that save at the same moment in one transaction give one signal, not two.
+  reads the System.Transactions transaction when a save that can store an event begins, so an empty save after
+  `scope.Complete()` does not throw. A blocking wait on `SaveChangesAsync` in a `TransactionScope` without async flow no
+  longer signals before the scope ends, and no longer records `outbox.commit_duration`. Two contexts that save at the same
+  moment in one transaction give one signal, not two.
 
 - Fixed: AMQP 1.0 with `RoutingKeyForType` or wire formats: a queue that does not answer, such as a quorum queue without a
   majority, no longer stops the other destinations. After 128 unanswered sends its link reports `Unavailable` instead of an
   outage, so the dispatcher goes on with the other types. With one target it stays an outage. Messages in flight when the
   publisher replaces its connection are an outage now, not a missing destination, so they are not charged an attempt.
   A fresh batch with only rows of the hanging queue still counts as an outage and waits until `ChargeUnavailableAfter` ends
-  it; because the result is plain `Unavailable`, the retry lane spends no attempts when no destination answers.
+  it; because the result is plain `Unavailable`, the retry lane spends no attempts when no destination answers,
+  as long as this process also reads fresh rows.
 
 - Fixed (partitioned tables): when the scan of an expired partition took longer than the command timeout (30 s by default),
   the whole cleanup ended, every time: no partition was dropped and no row or inbox marker purged. The scan now has
   `DetachTimeout` as its limit (at least 2 minutes; a larger value set by the application is now kept). A scan that takes
-  longer is a warning and skips only the drop of its own partition, whose expired rows the row purge then deletes. A
-  detached partition that lacks a column added to the table later (SQLSTATE 42804) is skipped the same way, with a
-  warning, instead of stopping the cleanup; its pending rows are not sent until the column is added to it. On PostgreSQL
-  18 such a partition with an unfinished detach also stops the detach of all others until then. When the server answers
-  a cancel late and Npgsql closes the connection, the cleanup opens it again. No database change. The partition and
-  schema tests now also run on PostgreSQL 18 in CI.
+  longer is a warning and skips only the drop of its own partition. After a timeout of the first scan the partition stays
+  attached and the row purge deletes its expired rows; after a timeout of the second scan, just before the drop, it is
+  already detached and keeps its rows until a later cleanup finishes that scan. A detached partition that lacks a column
+  added to the table later (SQLSTATE 42804) is skipped the same way, with a warning, instead of stopping the cleanup,
+  while it holds rows that retention keeps; its pending rows are not sent until the column is added to it. Without such
+  rows it is dropped. On PostgreSQL 18 such a partition with an unfinished detach also stops the detach of all others
+  until then. When the server answers a cancel late and Npgsql closes the connection, the cleanup opens it again. No
+  database change. The partition and schema tests now also run on PostgreSQL 18 in CI.
 
 - Fixed: NATS: a wire format type name, a constant header or `ContentType` with a letter that the connection's
   `NatsOpts.HeaderEncoding` cannot hold is refused when the publisher is created. The client sent `?` in its place, the row
@@ -241,8 +245,8 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   - A context that derives from `OutboxDbContext`, or calls `AddOutboxConventions()`, gets no automatic index on any foreign
     key, also not on the application's own tables. For a one-to-one relation the database then accepts a second row for
     the same parent. Write the indexes with `HasIndex(...)`, and `HasIndex(...).IsUnique()` for a one-to-one relation
-    ([Indexes on your own foreign keys](../guide.md#indexes-on-your-own-foreign-keys)). A later release brings them back in
-    a migration.
+    ([Indexes on your own foreign keys](../guide.md#indexes-on-your-own-foreign-keys)). A migration that brings these
+    indexes back is planned.
   - Kafka groups (`ProcessBatchAsync`): set `EnableAutoOffsetStore = false`, store the offsets after the commit, and `Seek`
     back after a failed group. With the client's defaults 16 of 32 messages were lost.
   - A NATS PubAck does not mean that a consumer will get the message. A stream with interest retention drops it when no

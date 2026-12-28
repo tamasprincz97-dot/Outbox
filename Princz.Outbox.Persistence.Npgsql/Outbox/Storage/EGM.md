@@ -271,10 +271,13 @@ Partitioning:
   [Princz.Outbox.Test/TestCases/OutboxPartitioningTests.cs:GuardScan_LongerThanDetachTimeout_SkipsOnlyItsPartition_AndTheCleanupGoesOn]
   [Princz.Outbox.Test/TestCases/OutboxPartitioningTests.cs:FinishScan_LongerThanDetachTimeout_IsSkippedWithAWarning]
 - When a client timeout closes the connection (the server answers the cancel later than Npgsql waits for it), the cleanup
-  opens it again before the next partition and before the row purge. [OutboxPartitioning.cs:ReopenAsync]
+  opens it again after the ensure step, before each partition, before the last step of a partition, and before the row
+  purge. [OutboxPartitioning.cs:ReopenAsync]
+  [Princz.Outbox.Test/TestCases/OutboxPartitioningTests.cs:LateCancel_InTheEnsureStepOrARecordsDetach_TheCleanupGoesOn]
 - A column added to a parent does not reach a detached partition, nor one whose detach is not finished. That table then
-  cannot be attached again (42804). It is skipped in every cleanup with a warning that names it, and its pending rows are not
-  sent until somebody adds the column to it. On PostgreSQL 17 the FINALIZE of a pending detach works and the attach fails.
+  cannot be attached again (42804). While it holds rows that retention keeps, such as pending
+  ones, it is skipped in every cleanup with a warning that names it, and its pending rows are not sent until somebody adds
+  the column to it; without such rows it is dropped. On PostgreSQL 17 the FINALIZE of a pending detach works and the attach fails.
   On PostgreSQL 18 the FINALIZE fails too, the partition stays pending, and no other partition of that parent can be
   detached (55000): no partition is dropped until the column is added. The row and inbox purge still run.
   [Princz.Outbox.Test/TestCases/OutboxPartitioningTests.cs:Standalone_WithoutAColumnOfTheParent_IsSkipped_AndTheCleanupGoesOn]
