@@ -86,7 +86,7 @@ send the wire id instead:
 
 | Place today | What changes |
 |---|---|
-| `outbox.sql`, `outbox-split.sql`, `OutboxMessageEntity` | The new column. With `SingleTable` it is in `outbox_messages`, with `Split` in `outbox_message_records`. One SQL block adds it, in the library's migration and in that of an application. It sets the time limits, locks the table, refuses while a partition waits for the end of its detach, adds the column to detached partitions, and then to the table. An `ADD COLUMN` on the table alone misses such partitions, and then every cleanup fails (run). On PostgreSQL 18 a half detached partition cannot even be finished afterwards (run). The block takes the name of the schema as a value (W11). The column gets no lz4 setting (decided, W18), so `OutboxSchema.PostCreateSql` and `OutboxSchema.PayloadCompressionSql` do not change. |
+| `outbox.sql`, `outbox-split.sql`, `OutboxMessageEntity` | The new column. With `SingleTable` it is in `outbox_messages`, with `Split` in `outbox_message_records`. One SQL block adds it, in the library's migration and in that of an application. It sets the time limits, locks the table, refuses while a partition waits for the end of its detach, adds the column to detached partitions, and then to the table. An `ADD COLUMN` on the table alone misses such partitions (run). Since the repair of the open faults (not released) every cleanup skips such a partition with a warning and goes on, but its pending rows are not sent. On PostgreSQL 18 a half detached partition cannot even be finished afterwards, and then no other partition is detached either (run). The block takes the name of the schema as a value (W11). The column gets no lz4 setting (decided, W18), so `OutboxSchema.PostCreateSql` and `OutboxSchema.PayloadCompressionSql` do not change. |
 | The read, insert and COPY statements of both layouts, and every writer (Npgsql writer, units of work, EF Core) | All of them carry the new column. A forgotten writer loses the outside id without an error. |
 | The check of the tables at the start | It looks for the new column too. Today it looks only for the tables, so a dispatcher that starts before the migration fails at every read instead of at the start. A host with only `AddOutboxWriter()` has no such check. There the first event fails with SQL state 42703 and its transaction rolls back, so nothing is lost silently. |
 | `OutboxDispatcher` | `metadata` starts with a version number. A row with a higher number than this version knows waits like a row of an unknown type and spends no retry (decided, W8). The names at the top level belong to the library, and the application's headers stand under one of them (proposed). When the number rises, and which one a writer stores, stands in [Q15](2026-12-26-adoption-questions-q5-q30.md#q15-headers-routing-and-serialization). A row whose `metadata` is not valid JSON becomes a dead letter at once (proposed). The other rows of the batch go on in both cases. |
@@ -422,9 +422,11 @@ stands below.
 destination hangs, a lane moves about 3 messages per second (calculated). **The worst case is a full stop.** When as many hanging
 messages as `PublishParallelism` (16) stand first, nothing in the batch succeeds. The library takes that for an outage of the broker
 and reads the same rows again (run, one lane: none of 980 healthy messages was sent in 18 s). `ChargeUnavailableAfter` ends this
-stop, but it is off by default and spends retries. It does not end the stops of the two RabbitMQ publishers after many unanswered
-messages (run, see the open faults). The messages of the hanging destination spend their retries too, whenever others in their batch
-succeed. With the default settings they are dead letters after about 15 minutes (calculated).
+stop, but it is off by default and spends retries. It did not end the stops of the two RabbitMQ publishers after many unanswered
+messages (run). Since the repairs of the open faults (not released) they refuse further messages to such a destination as
+`Unavailable`, so batches that also hold others go on, and a fresh batch of only refused rows is this full stop. The messages
+of the hanging destination spend their retries too, whenever others in their batch succeed. With the default settings they are
+dead letters after about 15 minutes (calculated).
 
 **Two ways, which are probably needed together:**
 
@@ -475,7 +477,11 @@ A trial with the real dispatcher, an imitated broker, both layouts and two dispa
   connection stood still after about 400 messages, without a sign from the broker (run). So a pause must start well before 32 for
   each channel. The candidate also adds one unanswered message with each failed early claim, about one per minute. A long pause then
   reaches the limit too: after about 17 minutes with one channel, after about 2 hours with the default of 4 (calculated). The design
-  must limit this number.
+  must limit this number. Since the repair (not released) the publisher limits it itself: once a message to a destination passed
+  its time limit, it refuses further ones there on that channel as plain `Unavailable` at 31 unanswered, or when the channel holds
+  16 such messages (run). A pause can rely on that, but not on a new channel, which the first message to the queue holds for 65 s
+  (run); with `ChargeUnavailableAfter` below 65 s that hold cost every healthy row 3 of its 5 attempts. A fresh batch made only of
+  refused rows is an outage for the dispatcher, so a pause, not the charge, is what should end it.
 - A batch keeps its transaction open while it waits, so a long hang also holds back vacuum in the whole database.
 - A total outage must not start a pause for each type.
 
@@ -502,8 +508,9 @@ A trial with the real dispatcher, an imitated broker, both layouts and two dispa
   need a count and an age of their own, and an alert.
 - What is the key? Today the type decides the destination. If step 3 stores a destination for each message, the key must contain it.
 - Does it hold for all transports? With default settings NATS gives up after about 5 s and Kafka after about 20 s (read). The
-  optional batch paths have one time limit for the whole batch. On AMQP 1.0 a destination with 128 unanswered sends is reported as
-  an outage of the broker, and the worker then sends nothing more to any destination
+  optional batch paths have one time limit for the whole batch. On AMQP 1.0 a destination with 128 unanswered sends was reported
+  as an outage of the broker, and the worker then sent nothing more to any destination. Since the repair (not released) that holds
+  only for a publisher with one target; with `RoutingKeyForType` or wire formats it is `Unavailable`
   ([open faults](2026-12-26-adoption-questions-q5-q30.md#open-faults-in-released-code-and-texts)).
 
 **Material that exists:** the experiments `benchmarks/Experiments/e2-broker-stall` and the stall arm in
@@ -520,8 +527,10 @@ paused row, and count second copies for each destination.
 
 **Both kinds of installation count** (W23): one broker cluster for each service database, and a shared one, where partial outages
 are more likely. The reference broker is a cluster with quorum queues (W5), so the test with a lost majority is required. The
-repairs of the open faults (W2) only end the stops of the RabbitMQ publishers after many unanswered messages, on AMQP 0.9.1 only if
-the trial succeeds. They do not end the full stop described above, and they do not pause a destination.
+repairs of the open faults (W2, not released) only end the stops of the RabbitMQ publishers after many unanswered messages; the
+trial on AMQP 0.9.1 succeeded (run). On both transports a refusal is plain `Unavailable`, so a full outage spends no retries, but
+a fresh batch made only of the hanging queue's rows waits until `ChargeUnavailableAfter`. They do not end the full stop described
+above, and they do not pause a destination.
 
 **Done when** one destination hangs for ten minutes and messages to the others still meet the 100 ms limit (proposed), no event is
 lost, and the number of second copies is counted and documented. The speed without a fault must not drop beyond the noise of

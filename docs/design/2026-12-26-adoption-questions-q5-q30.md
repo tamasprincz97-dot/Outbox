@@ -108,8 +108,8 @@ event reported success and stored nothing. It now fails (C1). And `AddPendingMes
 
 **What is left for the owner:** a machine and a time window for the measured runs, and whether step 8 is still wanted after step 7.
 [Section 12](#12-what-only-the-owner-can-decide) lists it. Step 1 of the [order of work](#11-proposed-order-of-work) is built with
-tests. The repairs of the [open faults](#open-faults-in-released-code-and-texts) (W1) come next, and then
-everything that needs no measured run (W24).
+tests. The repairs of the [open faults](#open-faults-in-released-code-and-texts) (W1, W2) are built with tests too and not
+released; the repair for Npgsql 11 (W26) is still open. Then comes everything that needs no measured run (W24).
 
 **The names of the calls are decided** (2026-12-27,
 [design of step 2](2026-12-27-step-2-publishing-calls.md#6-decided-by-the-owner)): `factory` in this document is the service
@@ -569,84 +569,123 @@ and C21 (gain of a migration). The other decisions were not asked again. No new 
 
 ### Open faults in released code and texts
 
-These were found by the checks. They are not part of the design, wait for a change of their own and are **not repaired yet**.
-**Decided (W1 to W3, W22, W24):** one change with these repairs, then the next steps. No version is released between. For the
-foreign key indexes that change corrects only the texts. The stop on AMQP 0.9.1 needs a trial first.
+These were found by the checks. They are not part of the design. The released 0.2.0 still has all of them (W22). Branch
+`fix/repairs-before-0.3.0` holds the repairs: **repaired, not released** marks what it repairs, and the text after it gives the
+behaviour as it is there now. Each repair in the code came with a test that failed first. Still open: the foreign key indexes,
+whose texts only are corrected (they return in step 3, W3), the limits of the RabbitMQ repairs named below, and Npgsql 11 (W26).
+**Decided (W1 to W3, W22, W24):** one change with these repairs, then the next steps. No version is released between.
 
-- **`LISTEN/NOTIFY` can abort a business transaction** (run, both layouts, also in 0.2.0). It needs `AddOutboxListenNotify` and an
-  application that saves inside a `TransactionScope`. The first event save of a process starts the loop that sends the signals. Its
-  connection can join the caller's transaction, and then the commit fails with `TransactionAbortedException` and stores nothing. The
-  caller sees the error, and a second attempt works. In one test 0 of 10 commits succeeded when 20 ms or more passed between the
-  save and the end of the scope. The loop also keeps the trace and the `AsyncLocal` values of the first request for the life of the
-  process. Repair: start all three loops (`NOTIFY`, `LISTEN` and the WAL watcher) without the caller's context, and give the signal
-  after the commit (next point). The last two start with the dispatcher, so only an application that calls `WaitAsync` or starts the
-  host inside a scope meets the fault there. Its commit then fails too, and `LISTEN` hears nothing afterwards, without a log line
-  (run). Until the repair: a data source of its own for the notifier, with `Enlist=false`.
-- **The wake inside a `TransactionScope` or an enlisted transaction comes before the commit** (run). The dispatcher finds
-  nothing, and the event waits for the poll. The guide documents the delay, but not the abort above. Repair: rule 4 of
-  [Q5](#q5-what-a-successful-publish-call-means), with its three details. A trial of both repairs gave the wanted signals in 60 of
-  60 cases, where the released code gave them in 14. The trial signalled only for the status `Committed`, so a commit with a lost
-  answer gave no signal, and it did not contain the third detail. Rule 4 with a lost answer was not run. 863 present and new tests
-  for each layout passed (run). The full suite was not run.
+- **`LISTEN/NOTIFY` could abort a business transaction** (run, both layouts, also in 0.2.0). **Repaired, not released.** It
+  needed `AddOutboxListenNotify` and an application that saves inside a `TransactionScope`. The first event save of a process
+  started the loop that sends the signals. Its connection could join the caller's transaction, and then the commit failed with
+  `TransactionAbortedException` and stored nothing. In one test 0 of 10 commits succeeded when 20 ms or more passed between the
+  save and the end of the scope. The loop also kept the trace and the `AsyncLocal` values of the first request for the life of the
+  process. The `LISTEN` loop and the WAL watcher start with the dispatcher, so only an application that called `WaitAsync` or
+  started the host inside a scope met the fault there; `LISTEN` then heard nothing afterwards, without a log line (run). Now all
+  three loops (`NOTIFY`, `LISTEN` and the WAL watcher) start without the caller's context, so they never join its
+  `TransactionScope`, and the signal comes after the commit (next point).
+- **The wake inside a `TransactionScope` or an enlisted transaction came before the commit** (run). The dispatcher found
+  nothing, and the event waited for the poll. **Repaired, not released,** by rule 4 of
+  [Q5](#q5-what-a-successful-publish-call-means) with its three details. The EF Core interceptor now signals once, when that
+  transaction has ended without a rollback, also when the answer of its commit was lost (`InDoubt`), and none after a rollback.
+  One handler of each notifier serves every save and every context of one transaction; it is removed and added again under a
+  lock, so two contexts that save at the same moment give one signal (a probe without the lock gave two in 10 of 200
+  transactions). The transaction is read when the save begins, on the caller's thread, so a blocking wait on
+  `SaveChangesAsync` in a scope without async flow also signals only after the end, and `outbox.commit_duration` records no
+  value for it. The tests fail on the trial, one for each detail: a lost answer gave no signal, two interceptors of one
+  notifier gave two signals, and after an inner `RequiresNew` scope the notifier's connection joined the outer scope, whose
+  commit failed with 55000 (run). 634 tests of the notifier, writer, interceptor and WAL classes passed for each layout (run).
+  Known limit: in a scope without async flow, an interceptor registered after the outbox one that really yields lets EF open
+  the connection on another thread, outside the scope. The rows are then stored at the save even when the scope rolls back,
+  and no signal comes, so the event waits for the poll (probe).
 - **Foreign key indexes:** a context that derives from `OutboxDbContext`, or calls `AddOutboxConventions()`, gets no automatic
   index on any foreign key, also not on the application's own tables. The next migration of an existing application then contains
-  `DropIndex` (run). This was decided on 2026-11-09, but the README and the guide do not say it. For a one-to-one relation the lost
-  index is the unique one, so the database then accepts a second row for the same parent (run). A way out exists: override
-  `ConfigureConventions` and do not call the base method, or write the index in the model, with `IsUnique()` for a one-to-one
-  relation (run). The indexes return in the release with the `metadata` column (W3).
-- **RabbitMQ, one queue without a majority stops all others** (run, RabbitMQ 4.4.1, three nodes). No event is lost in either case. A
-  single broker without quorum queues cannot lose a majority, but on AMQP 1.0 a queue that hangs for another reason would do the
-  same (read). On AMQP 0.9.1 only a quorum queue was tried.
-  - AMQP 1.0: 128 unanswered sends to one queue count as an outage of the broker, and the worker stops for every destination. 684
-    of 1,500 healthy messages were sent, and `ChargeUnavailableAfter` did not help. Repair: report `Unavailable` when the publisher
-    has more than one destination. In a trial all 1,500 were sent.
+  `DropIndex` (run). This was decided on 2026-11-09. For a one-to-one relation the lost index is the unique one, so the database
+  then accepts a second row for the same parent (run). A way out exists: override `ConfigureConventions` and do not call the base
+  method, leave out `AddOutboxConventions()` in a context of one's own, or write the index in the model, with `IsUnique()` for a
+  one-to-one relation (run). **Texts corrected, not released:** the README, the guide, the release notes, the XML comment of
+  `AddOutboxConventions` and the EGM of the model now describe the loss and say that the call is optional. **The code stays
+  open:** the indexes return in step 3, in a migration of their own (W3).
+- **RabbitMQ, one queue without a majority stopped all others** (run, RabbitMQ 4.4.1, three nodes). No event was lost in either
+  case. A single broker without quorum queues cannot lose a majority, but on AMQP 1.0 a queue that hangs for another reason would
+  do the same (read). On AMQP 0.9.1 only a quorum queue was tried.
+  - AMQP 1.0: 128 unanswered sends to one queue counted as an outage of the broker, and the worker stopped for every destination.
+    684 of 1,500 healthy messages were sent, and `ChargeUnavailableAfter` did not help. **Repaired, not released.** With
+    `RoutingKeyForType` or wire formats the link then reports plain `Unavailable`, so batches that also hold rows of other
+    destinations go on: in a run all 1,500 were sent. With one target it stays an outage. Still open: a fresh batch with only
+    rows of the hanging queue publishes nothing, counts as an outage and is read again, until `ChargeUnavailableAfter` ends
+    that stall or the queue answers. Because the result is plain `Unavailable`, the retry lane spends no attempts when no
+    destination answers.
   - AMQP 0.9.1: with 33 or more unanswered messages on one channel the whole connection stood still after about 400 messages. With
     31 nothing happened. In a run with the worker 1,008 of 1,500 healthy messages were sent. With `ChargeUnavailableAfter` the
-    healthy ones that waited were charged too. A repair is not tried yet. The idea: count the messages that got no answer within the
-    time limit, for each channel and queue. At 16 send no more to that queue on that channel, and report further ones as
-    `Unavailable`. The trial runs on three nodes and decides whether it is taken over (W2). The messages of the queue that hangs
-    then spend their attempts and are dead letters after about 12.5 minutes, until step 6 pauses them.
-  - AMQP 1.0: when the publisher replaces its connection, messages in flight on other links are reported as a missing destination
-    and can be charged one attempt. The repair is one line (run).
-- **Partitions:** when the scan of an expired partition takes longer than the command timeout, 30 s by default, the whole cleanup
-  ends, every time (run with 1 s). Nothing is deleted then, also no inbox marker. Repair: give the scan the longer limit that the
-  detach has, and go on with the other partitions. Partitions are off by default. `storage-layouts.md` says that a new column
-  reaches every partition. It does not reach a detached one
-  ([guide, step 3](2026-12-28-steps-3-to-8-guide.md#2-step-3-wire-contract)).
-- **NATS headers:** a type name of a wire format, or a content type, with letters outside ASCII arrives with question marks, and the
-  row counts as published (run). The publisher should refuse such a text when it is created, unless the header encoding of the
-  connection can hold it. A content type from a serializer of the application must be checked for each message, and such a message
-  then fails (tried in a copy). Every consumer needs the same encoding, so an ASCII name (`TypeName`) is the safe advice.
-- **README and guide:** a warning against Wolverine's `AutoPurgeOnStartup()`. A host that sends events and has it can delete waiting
-  messages at its start, which count as published (run: 5 of 5 gone without `AutoProvision()`, none with it). The Wolverine
-  listener example has no rule for a database that is away: 20 of 20 messages went to the dead letter queue (run). With
-  `PauseThenRequeue` all were handled after its return (run). The recipe for groups does not say, as the recipe for single messages
-  does, that a Kafka consumer needs `EnableAutoOffsetStore = false` and a `Seek` after a failure. Without them messages are lost
-  (run: 16 of 32, and 8 of 32 without the `Seek`).
-- **Guide, a failed save in an outer transaction:** the guide does not warn against committing it
-  ([Q7](#q7-publishing-without-business-data)). Its text for inbox handlers says that without EF Core's savepoint the transaction
+    healthy ones that waited were charged too. **Repaired, not released, after a trial on three nodes (W2).** Each channel counts
+    the unanswered messages for each exchange and routing key. Once one of them has passed its time limit, further ones to that
+    destination on that channel are refused as plain `Unavailable` while it has 31 unanswered, or while the channel holds 16 that
+    passed their time limit. A late answer brings the destination back. With the worker and used channels, 1,500 of 1,500
+    healthy rows went out in under 30 s and none was charged, in seven runs (one or four batches, per message or `BatchPublish`,
+    with and without `ChargeUnavailableAfter`). All 500 rows of the queue that hung went out after the majority returned, and
+    every row counted as sent was in its queue (run). With two of three nodes stopped, 100 rows with retry_count 1 kept it for
+    the whole 90 s and all 2,000 rows went out afterwards (run). **Known limits, still open:** plain `Unavailable` costs this: a
+    fresh batch made only of rows of the queue that hangs is an outage and waits until `ChargeUnavailableAfter` ends it. Not
+    covered: more than 32 messages sent at once to such a queue before any passed its time limit, and a new channel. There the
+    first message to the queue holds every confirm of that channel for 65 s until the broker rejects it. Without
+    `ChargeUnavailableAfter` the healthy rows only waited (all sent by 197 s, none charged). With `ChargeUnavailableAfter` 5 s
+    every one of the 1,500 healthy rows spent 3 of its 5 attempts (retry_count 3) and the 500 rows of the queue that hung reached
+    3 too (run), so the option must be well above 65 s or unset. The messages of the queue that hangs still spend their attempts
+    (retry_count 3 within 50 s in the used channel runs) and are dead letters after about 12.5 minutes, until step 6 pauses them.
+  - AMQP 1.0: when the publisher replaced its connection, messages in flight on other links were reported as a missing
+    destination and could be charged one attempt. **Repaired, not released:** they are an outage now and are not charged.
+- **Partitions:** when the scan of an expired partition took longer than the command timeout, 30 s by default, the whole cleanup
+  ended, every time (run with 1 s). Nothing was deleted then, also no inbox marker. Partitions are off by default. **Repaired,
+  not released.** The scan now has `DetachTimeout` as its limit, at least 2 minutes, and a larger value set by the application
+  is kept. A scan that takes longer is a warning that names the partition and the limit, and it skips only the drop of that
+  partition: it stays attached, so the row purge deletes its expired rows, and the cleanup goes on with the other partitions
+  and the inbox purge. When the server answers a cancel so late that Npgsql closes the connection, the cleanup opens it again.
+  `storage-layouts.md` said that a new column reaches every partition. It does not reach a detached one
+  ([guide, step 3](2026-12-28-steps-3-to-8-guide.md#2-step-3-wire-contract)), and such a table cannot be attached again
+  (42804). Before the repair every cleanup then failed. Now the cleanup skips that partition with a warning, and its pending
+  rows are not sent until the column is added to it. On PostgreSQL 18 a partition whose detach is not finished then cannot be
+  finalized either, and no other partition of the table can be detached, so none is dropped until then; the row and inbox
+  purge still run (run on 17 and 18). The text is corrected. The partition and schema tests also run on PostgreSQL 18 in CI.
+- **NATS headers (repaired, not released):** a type name of a wire format, or a content type, with letters outside ASCII
+  arrived with question marks, and the row counted as published (run). The publisher now refuses such a text when it is
+  created, unless the header encoding of the connection can hold it (`ArgumentException`). A content type from a serializer of
+  the application is checked for each message, and such a message is `Failed` and not sent. Every consumer needs the same
+  encoding, so an ASCII name (`TypeName`) is the safe advice; the guide says so.
+- **README and guide (corrected, not released):** a warning against Wolverine's `AutoPurgeOnStartup()`. A host that sends events
+  and has it can delete waiting messages at its start, which count as published (run: 5 of 5 gone without `AutoProvision()`,
+  none with it). The Wolverine listener example had no rule for a database that is away: 20 of 20 messages went to the dead
+  letter queue (run). With `PauseThenRequeue` all were handled after its return (run). The rule now also looks inside the
+  `DbUpdateException` of a failed save, two levels down; with WolverineFx 6.59.1 it matches a query, a save and a save under
+  `EnableRetryOnFailure`, and not a duplicate key (run of its match object). The recipe for groups now says, as the recipe for
+  single messages does, that a Kafka consumer needs `EnableAutoOffsetStore = false` and a `Seek` after a failure. Without them
+  messages are lost (run: 16 of 32, and 8 of 32 without the `Seek`).
+- **Guide, a failed save in an outer transaction (corrected, not released):** the guide did not warn against committing it
+  ([Q7](#q7-publishing-without-business-data)). Now rule 7 of the EF Core save rules does: roll back, then do everything again
+  with a new context in a new transaction. Its text for inbox handlers said that without EF Core's savepoint the transaction
   stays aborted after a failed save. After a conflict it does not, and it can hold a part of the save (run with a plain
   transaction).
-- **Monitoring guide:** the query for long transactions can miss a transaction that holds only a transaction id, such as an idle
-  claim (run with a plain session; the real dispatcher was listed in all 23 samples), and the text on HOT updates is wrong, also in
-  `storage-layouts.md`: a completed row never gets one (run, both layouts). The statement that brings set-aside rows back puts them
-  in front of every new event (run). With `next_retry_at = clock_timestamp()` they go through the retry lane, beside new events.
-  With `retry_count = 0` (decided, W10) a row whose destination is still missing on the publisher's own exchange is then put off
-  again and again and does not become a dead letter (run), so the text must name `outbox.messages_deferred`. This statement is newer
-  than 0.2.0.
-- **Guide:** four warnings are missing. A JetStream stream with interest retention confirms a message and drops it when no consumer
-  exists for its subject, and the row counts as published (run). A stream with limits deletes the oldest messages when a limit is
-  reached, also unread ones (run: 3 confirmed, 1 left). So the limits must lie above the longest outage of a consumer, or the stream
-  uses `discard: new`. On a new RabbitMQ channel or link, one message to a quorum queue without a majority also held back the
-  confirmations of healthy queues for more than a minute (run, RabbitMQ 4.4). `InboxFilter<T>` beside MassTransit's own
+- **Monitoring guide (corrected, not released):** the query for long transactions could miss a transaction that holds only a
+  transaction id, such as an idle claim (run with a plain session; the real dispatcher was listed in all 23 samples), and the
+  text on HOT updates was wrong, also in `storage-layouts.md`: a completed row never gets one (run, both layouts). The statement
+  that brings set-aside rows back put them in front of every new event (run). With `next_retry_at = clock_timestamp()` they go
+  through the retry lane, beside new events. With `retry_count = 0` (decided, W10) a row whose destination is still missing on
+  the publisher's own exchange is then put off again and again and does not become a dead letter (run), so the text names
+  `outbox.messages_deferred`. This statement is newer than 0.2.0.
+- **Guide (corrected, not released):** four warnings were missing. A JetStream stream with interest retention confirms a message
+  and drops it when no consumer exists for its subject, and the row counts as published (run). A stream with limits deletes the
+  oldest messages when a limit is reached, also unread ones (run: 3 confirmed, 1 left). So the limits must lie above the
+  longest outage of a consumer; `discard: new` makes the stream refuse a message at a count or size limit, but `max_age` still
+  deletes unread messages (run). On a new RabbitMQ channel or link, one message to a quorum queue without a majority also held
+  back the confirmations of healthy queues for more than a minute (run, RabbitMQ 4.4). `InboxFilter<T>` beside MassTransit's own
   `UseEntityFrameworkOutbox` on the same context fails at every delivery (run).
-- **Release notes:** the upgrade part does not say that a store must accept a `RetryCount` of -1.
-- **`UseOutboxDispatchSettings` fails with Npgsql 11** (run, W26). Npgsql 11 has no `Multiplexing` setting any more. The library is
-  built against 10.0.3 and sets it, so an application with Npgsql 11 gets a `MissingMethodException` when it builds the data source
-  of the dispatcher. The packages accept Npgsql 11, because they name 10.0.3 only as the lowest version. Wolverine 7.4.3 brings
-  Npgsql 11.0.0 with it. EF Core's provider 10.0.3 has no upper limit for Npgsql either (read).
-  - Repair: set `Multiplexing` to false only where `ContainsKey("Multiplexing")` is true. It is true on 10.0.3 and false on 11.0.0
-    (run). Setting it by name without that question throws on 11.0.0 (run).
+- **Release notes (corrected, not released):** the upgrade part now says that a store must accept a `RetryCount` of -1.
+- **`UseOutboxDispatchSettings` fails with Npgsql 11** (run, W26). **Not repaired.** Npgsql 11 has no `Multiplexing` setting any
+  more. The library is built against 10.0.3 and sets it, so an application with Npgsql 11 gets a `MissingMethodException` when it
+  builds the data source of the dispatcher. The packages accept Npgsql 11, because they name 10.0.3 only as the lowest version.
+  Wolverine 7.4.3 brings Npgsql 11.0.0 with it. EF Core's provider 10.0.3 has no upper limit for Npgsql either (read).
+  - The planned repair: set `Multiplexing` to false only where `ContainsKey("Multiplexing")` is true. It is true on 10.0.3 and
+    false on 11.0.0 (run). Setting it by name without that question throws on 11.0.0 (run).
   - It is the only place where the library does not compile against 11.0.0 (run). Without that line, the library built against
     10.0.3 ran on 11.0.0 with 1,640 PostgreSQL tests for each layout: 1,638 passed. The tests of the brokers were not run.
   - The two others are one test in its two forms. A `TransactionScope` is completed after a save in it failed and the application
@@ -1137,9 +1176,12 @@ context for something else, so the migration note must name it.
      - Subscribe once for each transaction, by removing the handler before adding it. The handler belongs to one object that all
        interceptors share: with a handler in each interceptor, two interceptors gave two signals (run). A `ConditionalWeakTable`
        with the `Transaction` as its key does not work, because it compares objects, and clones of one transaction are different
-       objects (run). The handler does not hold the context.
+       objects (run). The handler does not hold the context. Remove and add run under one lock: two contexts that saved at the
+       same moment gave two signals in 10 of 200 transactions without it, and one in all 200 with it (run).
      - Ask EF Core for the transaction (`EnlistedTransaction`, else `CurrentAmbientTransaction`), not `Transaction.Current`. With
-       `Enlist=false` in the connection string the save commits at once, although a scope is open (run).
+       `Enlist=false` in the connection string the save commits at once, although a scope is open (run). Ask when the save
+       begins, on the caller's thread: a blocking wait on `SaveChangesAsync` in a scope without async flow ends the save on
+       another thread, where no ambient transaction is current, and the signal came before the commit (run).
      - Call the notifier without an ambient transaction. After an inner scope with `RequiresNew` the outer one is current in the
        handler, and a connection that is opened there joins it (run).
 
@@ -2907,9 +2949,10 @@ A failure of a single message is retried for about 12 minutes 35 seconds, plus u
 - **Database outage:** nothing is accepted without a commit.
 - **Not promised:** one hanging destination beside healthy ones (D4). It needs a time limit per message and a pause per type. A
   limit alone does not end the full stop (run with an imitated broker). In the worst case nothing moves at all
-  ([guide, step 6](2026-12-28-steps-3-to-8-guide.md#5-step-6-isolation)). On RabbitMQ a queue without a majority can also stop the
-  whole connection ([open faults](#open-faults-in-released-code-and-texts)). Vacuum is held back too, for up to
-  one batch at a time. There is no way around this inside one database: a schema of its own (W11) separates the tables, but not this
+  ([guide, step 6](2026-12-28-steps-3-to-8-guide.md#5-step-6-isolation)). On RabbitMQ a queue without a majority could also stop the
+  whole connection. The repairs, not released, refuse further sends to it before that, with the limits named under
+  [open faults](#open-faults-in-released-code-and-texts). Vacuum is held back too, for up to one batch at a time. There is no
+  way around this inside one database: a schema of its own (W11) separates the tables, but not this
   effect, and an outbox in another database would not commit with the business data. Only services with their own database are
   separated. A lower `PublishBatchTimeout` is only a stopgap: with 5 to 10 s instead of 30 s a lane still moves about 10 to 20
   messages per second instead of 3 (calculated), and a slow but healthy send can be cut off and sent twice.
@@ -3074,7 +3117,7 @@ and the check of the bus publishers joined step 3.
 | Step | Content | Needs |
 |---|---|---|
 | 0 | **Dropped** (W23). The disk of the test machine is measured at the start of step 4. | nothing |
-| 1 | **Safety. Built with tests, not released.** D1 for inbox sessions and for units of work, with the gap of an interceptor that answers the save (C1). D2, D5 and D6, with the Wolverine check of row 6 and tests that restart a broker (C12). `OutboxRetry.NextRetryCount`. The two context-free `AddPendingMessage` overloads are obsolete (C2). Worker pause of at most 5 s. Schema scripts in the package, and an error at the start that names a missing table, or a critical log entry when the database was away at the start. The points of the [review of step 1](#the-review-of-step-1). Unknown encodings refused. WolverineFx below 7.0, tried with a real restore. Inbox markers for 32 days (row 7). A guide example and a sample of an EF Core inbox handler that changes data and publishes an event (Q6.3). Wrong advice in the guide and the README corrected, see below. The README and the release notes reordered (row 8), with "Upgrading from 0.2.0". `ci/pack-release.sh` stops while the README still says that it describes `main`. **After it:** the repairs of W1 and W2, as a change of their own, then the repair for Npgsql 11 (W26). **Left for the release, after all steps (W22):** remove that notice, set the Status row of the README to the new version, change every "from the version after 0.2.0" there, give the release notes their heading, and set the version. The script checks the README, not the release notes (run). | nothing |
+| 1 | **Safety. Built with tests, not released.** D1 for inbox sessions and for units of work, with the gap of an interceptor that answers the save (C1). D2, D5 and D6, with the Wolverine check of row 6 and tests that restart a broker (C12). `OutboxRetry.NextRetryCount`. The two context-free `AddPendingMessage` overloads are obsolete (C2). Worker pause of at most 5 s. Schema scripts in the package, and an error at the start that names a missing table, or a critical log entry when the database was away at the start. The points of the [review of step 1](#the-review-of-step-1). Unknown encodings refused. WolverineFx below 7.0, tried with a real restore. Inbox markers for 32 days (row 7). A guide example and a sample of an EF Core inbox handler that changes data and publishes an event (Q6.3). Wrong advice in the guide and the README corrected, see below. The README and the release notes reordered (row 8), with "Upgrading from 0.2.0". `ci/pack-release.sh` stops while the README still says that it describes `main`. **After it:** the repairs of W1 and W2, as a change of their own, built with tests and not released ([open faults](#open-faults-in-released-code-and-texts)). Then the repair for Npgsql 11 (W26), still open. **Left for the release, after all steps (W22):** remove that notice, set the Status row of the README to the new version, change every "from the version after 0.2.0" there, give the release notes their heading, and set the version. The script checks the README, not the release notes (run). | nothing |
 | 2 | **Explicit publishing.** The factory with `For(db)`, `For(connection, transaction)` and `For(session)`, `factory.CommitAsync`, `NotifyCommitted` for a commit that the library does not see (Q8), `session.GetDbContext`, an inbox registration that shares the scope's context, a sample for layered code, ordinary messages, wake for tracked rows and for a context that joined a transaction, `For(batch)`, which runs the caller's statements and the insert in one round trip (decided on 2026-12-27), the "unknown" exception, refusal of a save that could commit in pieces, the one-line call with its registrations for Npgsql and EF Core and an optional event id (C5), and one tested sample of a scheduled job with a run row (C4). Not in this step: `CreateAsync`, and a helper for repeated jobs. | Rules 1 and 2 of Q13 |
 | 3 | **Wire contract.** First the capture of the native producer and the consumer that is built once (A9). This part can run beside step 2. Then the `metadata` column, outside ids, return matching, native JSON style, headers, optional topology step. `AllowNoSubscribers` together with the check of the bus publishers: a missing queue on MassTransit with RabbitMQ, a missing exchange on Wolverine (C10, C11). At the end: ordinary messages in `InboxFilter<T>`, `InboxConsumer<T>` and `InboxBatchConsumer<T>`, with MassTransit's original message id as the key (A13). | Q13, Q15, Q16, Q17 |
 | 4 | **Proof.** Unchanged consumer. Event ids made at admission, then the checkpoint pilot (both Q22). Wake metrics and the startup entry (Q25, Q28), because the runs need them. Direct arm, allocation counter with its control, pass rule, then the paired runs, the capacity test and the soak, with quorum queues on three nodes and a short run with classic queues (W6). The inbox once on disk with MassTransit's own ids (Q13). A broker outage of 1 hour (C17). | Q12, Q21 to Q23, Q25, Q27 |
