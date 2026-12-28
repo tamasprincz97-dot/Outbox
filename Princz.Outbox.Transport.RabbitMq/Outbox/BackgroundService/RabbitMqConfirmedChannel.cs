@@ -28,9 +28,14 @@ internal sealed class RabbitMqConfirmedChannel
     private readonly System.Threading.Lock _gate = new();
     internal const int InitialPendingSlots = 64;
     // Unconfirmed sends by the low bits of their sequence number, which are consecutive on a channel. A slot holding another
-    // number is not this one's: every lookup checks the waiter's own number, and Arm grows the ring when a slot is taken.
+    // number is not this one's: every lookup checks the waiter's own number. Arm grows the ring when a slot is taken by a
+    // send still waited for, and moves a send whose sender stopped waiting to _late, so the ring is bounded by the sends
+    // in flight and not by how far the numbers went on past one that is never answered.
     // ponytail: the ring only grows, to the largest window seen; it never shrinks.
     private ConfirmWaiter?[] _pending = new ConfirmWaiter?[InitialPendingSlots];
+    // Abandoned sends that Arm met in the ring, by sequence number, until the broker answers them or the channel shuts down.
+    // Made when first needed; while it is empty, a lookup that misses the ring costs one more check.
+    private Dictionary<ulong, ConfirmWaiter>? _late;
     private readonly Stack<ConfirmWaiter> _free = new();
     // Reading the next sequence number and sending must not interleave with another send on this channel.
     // ponytail: one send at a time per channel; the client serializes frame writes per connection anyway.
@@ -73,6 +78,9 @@ internal sealed class RabbitMqConfirmedChannel
     /// publishes from 1 again, and this object's confirm state belongs to the old numbering. The publisher replaces it.
     /// </summary>
     internal bool IsOpen => Volatile.Read(ref _closed) is null && Channel.IsOpen;
+
+    /// <summary>For tests: the size of the ring of unconfirmed sends.</summary>
+    internal int PendingSlots => Volatile.Read(ref _pending).Length;
 
     internal static CreateChannelOptions Options => new(publisherConfirmationsEnabled: true, publisherConfirmationTrackingEnabled: false);
 
@@ -225,9 +233,23 @@ internal sealed class RabbitMqConfirmedChannel
             waiter.Target = target;
             waiter.Abandoned = false;
             target.Unanswered++;
-            while (_pending[sequence & (ulong)(_pending.Length - 1)] is not null) _pending = Grown(_pending);
-            _pending[sequence & (ulong)(_pending.Length - 1)] = waiter;
-            return waiter;
+            while (true)
+            {
+                ref var slot = ref _pending[sequence & (ulong)(_pending.Length - 1)];
+                if (slot is null)
+                {
+                    slot = waiter;
+                    return waiter;
+                }
+                // Nobody waits for it, and the broker may still answer it: set aside, so the ring does not grow for it.
+                if (slot.Abandoned)
+                {
+                    (_late ??= []).Add(slot.Sequence, slot);
+                    slot = waiter;
+                    return waiter;
+                }
+                _pending = Grown(_pending);
+            }
         }
     }
 
@@ -245,12 +267,12 @@ internal sealed class RabbitMqConfirmedChannel
     {
         ref var slot = ref _pending[sequence & (ulong)(_pending.Length - 1)];
         waiter = slot;
-        if (waiter is null || waiter.Sequence != sequence)
+        if (waiter is not null && waiter.Sequence == sequence) slot = null;
+        else if (_late is not { Count: > 0 } || !_late.Remove(sequence, out waiter))
         {
             waiter = null;
             return false;
         }
-        slot = null;
         if (waiter.Target is { } target)
         {
             target.Unanswered--;
@@ -329,11 +351,32 @@ internal sealed class RabbitMqConfirmedChannel
 
             // Confirms arrive in order, so a multiple-ack covers every pending sequence number up to its tag. Each number is
             // visited by one multiple-ack at most; numbers already settled singly or disarmed are simply absent.
-            for (var sequence = _settledThrough + 1; sequence <= tag; sequence++)
+            if (tag <= _settledThrough) return;
+            if (tag - _settledThrough <= (ulong)_pending.Length)
             {
-                if (TryRemove(sequence, out var waiter)) Finish(waiter, nack);
+                for (var sequence = _settledThrough + 1; sequence <= tag; sequence++)
+                {
+                    if (TryRemove(sequence, out var waiter)) Finish(waiter, nack);
+                }
             }
-            if (tag > _settledThrough) _settledThrough = tag;
+            else
+            {
+                // A long range, past a send answered late: the waiters are fewer than the numbers.
+                foreach (var waiter in _pending)
+                {
+                    if (waiter is not null && waiter.Sequence > _settledThrough && waiter.Sequence <= tag && TryRemove(waiter.Sequence, out var settled))
+                        Finish(settled, nack);
+                }
+                if (_late is { Count: > 0 })
+                {
+                    // Removing while enumerating is allowed for a Dictionary.
+                    foreach (var sequence in _late.Keys)
+                    {
+                        if (sequence > _settledThrough && sequence <= tag && TryRemove(sequence, out var settled)) Finish(settled, nack);
+                    }
+                }
+            }
+            _settledThrough = tag;
         }
     }
 
@@ -349,9 +392,9 @@ internal sealed class RabbitMqConfirmedChannel
         if (!Guid.TryParse(returned.BasicProperties.MessageId, out var id)) return Task.CompletedTask;
         lock (_gate)
         {
-            foreach (var waiter in _pending)
+            foreach (var waiter in Unsettled())
             {
-                if (waiter is null || waiter.Id != id) continue;
+                if (waiter.Id != id) continue;
                 // The exchange and routing key go into the text, which the row stores: they name the missing binding.
                 waiter.Returned = new PublishReturnException(waiter.Sequence,
                     $"The broker returned an unroutable mandatory message (exchange '{returned.Exchange}', routing key '{returned.RoutingKey}').",
@@ -372,24 +415,34 @@ internal sealed class RabbitMqConfirmedChannel
             int inFlight = 0, formatted = 0;
             if (reason.ReplyCode == Constants.NotFound)
             {
-                foreach (var waiter in _pending)
+                foreach (var waiter in Unsettled())
                 {
-                    if (waiter is null) continue;
                     inFlight++;
                     // A queue goes through the default exchange, which cannot be missing.
                     if (waiter.Wire?.ExchangeName is { Length: > 0 }) formatted++;
                 }
             }
             _closedByFormat = formatted > 0;
-            foreach (var waiter in _pending)
+            foreach (var waiter in Unsettled())
             {
-                if (waiter is null) continue;
                 waiter.TrySet(_closedByFormat ? new RabbitMqFormatDestinationException(reason, ownMessage: inFlight == 1) : new OperationInterruptedException(reason));
                 waiter.Release();
             }
             Array.Clear(_pending);
+            _late?.Clear();
         }
         return Task.CompletedTask;
+    }
+
+    /// <summary>Every waiter the broker has not answered, in the ring and set aside. Under <see cref="_gate"/>.</summary>
+    private IEnumerable<ConfirmWaiter> Unsettled()
+    {
+        foreach (var waiter in _pending)
+        {
+            if (waiter is not null) yield return waiter;
+        }
+        if (_late is null) yield break;
+        foreach (var waiter in _late.Values) yield return waiter;
     }
 
     /// <summary>One exchange and routing key of this channel, with its counts under <see cref="_gate"/>.</summary>
