@@ -118,7 +118,14 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
     /// <see cref="PurgeAsync(DateTime, DateTime, DateTime, int, CancellationToken)"/> creates and drops partitions. Set once,
     /// when the store is built; it must match the schema, or PurgeAsync throws.
     /// </summary>
-    public OutboxPartitioning? Partitioning { get => _partitioning; init => _partitioning = value; }
+    /// <exception cref="ArgumentOutOfRangeException">Its DetachTimeout is not positive or exceeds what Npgsql takes as a command timeout.</exception>
+    public OutboxPartitioning? Partitioning
+    {
+        get => _partitioning;
+        init => _partitioning = value is not null && OutboxPartitioning.DetachTimeoutProblem(value.DetachTimeout) is { } problem
+            ? ThrowHelper.ThrowArgumentOutOfRangeException<OutboxPartitioning>(nameof(Partitioning), value, problem)
+            : value;
+    }
 
     /// <summary>The clock partition maintenance creates partitions by, and the fresh claim's lower id bound runs on. Default
     /// <see cref="TimeProvider.System"/>.</summary>
