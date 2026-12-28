@@ -138,6 +138,20 @@ Outcomes:
   then its publishes wait for the dispatcher's deadline. [RabbitMqOutboxPublisher.cs:_onBlocked]
 - A channel that cannot be replaced gives `Outage` with "A RabbitMQ channel could not be opened. " and the type and message
   of the error that prevented it. [RabbitMqOutboxPublisher.cs:OpenFailure]
+- Each channel counts, for each exchange and routing key, the messages the broker has not answered yet, and among them those
+  whose sender stopped waiting (its token ended). Once a destination has such a message, a new send to it on that channel is
+  refused while it has 31 unanswered messages or while the channel holds 16 such messages over all destinations. RabbitMQ
+  stops reading the whole connection past 32 unanswered messages for one quorum queue on one channel
+  (`quorum_commands_soft_limit`). A refused message is not sent and takes no sequence number. It is `Unavailable`, with
+  `DestinationMissing` when `RoutingKeyForType` or wire formats are set, and a batch goes on with its other messages. A
+  destination without such a message is never refused, however many are in flight. A late answer lowers the counts and
+  the destination comes back. A new channel starts at zero. [RabbitMqConfirmedChannel.cs:MaxUnanswered]
+  [RabbitMqConfirmedChannel.cs:MaxAbandoned]
+- The counts only see messages that passed their deadline, so they do not hold back the first ones. More than 32 sent at
+  once to a queue that hangs, before any has passed its deadline, still stop the connection. Two routing keys to one queue
+  each have their own limit of 31; the limit of 16 for the channel is shared. On a new channel the first message to a quorum
+  queue without a majority holds back all confirms of that channel for about 65 s, until the broker rejects it; the counts
+  do not prevent that. [RabbitMqConfirmedChannel.cs:_destinations]
 
 Batches:
 - `results` must be at least as long as `messages`, and `maxInFlight` must be positive. Violations throw, and so does a token
@@ -175,6 +189,9 @@ Confirm tracking:
 - A waiter is reused only when the sender, the channel and any running completion have all released their share. Otherwise a
   late confirm could reach a new message. [RabbitMqConfirmedChannel.cs:WaiterAndChannel]
 - A waiter's result is decided once, and the first caller wins. [RabbitMqConfirmedChannel.cs:TrySet]
+- A waiter counts as abandoned only when its cancellation decided its result while the channel still holds it. Taking it out
+  of the pending ring (ack, nack or a failed send) lowers its destination's counts; a closed channel keeps stale counts,
+  because nothing is sent on it again. [RabbitMqConfirmedChannel.cs:Abandon] [RabbitMqConfirmedChannel.cs:TryRemove]
 - A channel that has shut down never counts as open again, even when connection recovery reopens it, because its sequence
   numbers then restart from 1. [RabbitMqConfirmedChannel.cs:IsOpen]
 - A multiple ack or nack settles every pending sequence number up to its tag. [RabbitMqConfirmedChannel.cs:Settle]
@@ -208,6 +225,8 @@ Message shape and memory:
   [RabbitMqConfirmedChannel.cs:_gate]
 - Each channel keeps its waiters, with their properties and envelope buffers, for reuse. The pending ring and the envelope
   buffers grow and never shrink. [RabbitMqConfirmedChannel.cs:_free]
+- Each channel keeps one entry with counts for every exchange and routing key it has sent to, for its lifetime.
+  [RabbitMqConfirmedChannel.cs:_destinations]
 - A batch rents its waiter array from the shared array pool and returns it cleared. [RabbitMqOutboxPublisher.cs:ArrayPool]
 - With `RoutingKeyForType` set, the publisher caches one routing key per type id for its lifetime.
   [RabbitMqOutboxPublisher.cs:_routingKeys]
@@ -223,7 +242,7 @@ Message shape and memory:
 The library has one test project, and it needs Docker (Testcontainers). Run from the repository root:
 - Run: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release`
 - Publisher tests only:
-  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~RabbitMqOutboxPublisherTests|FullyQualifiedName~RabbitMqBatchPublishTests|FullyQualifiedName~RabbitMqPublisherFastPathTests|FullyQualifiedName~SharedChannelDispatchTests|FullyQualifiedName~BrokerOutageTests"`
+  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~RabbitMqOutboxPublisherTests|FullyQualifiedName~RabbitMqBatchPublishTests|FullyQualifiedName~RabbitMqPublisherFastPathTests|FullyQualifiedName~SharedChannelDispatchTests|FullyQualifiedName~BrokerOutageTests|FullyQualifiedName~RabbitMqStalledDestinationTests"`
 - Connecting on the first publish only:
   `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~RabbitMqConnectOnFirstUse"`
 - Wire format and zero-copy tests only:

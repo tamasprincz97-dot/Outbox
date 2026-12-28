@@ -486,9 +486,24 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                     }
                     sending = true;
                     sendingWire = wire;
-                    var waiter = channel.Arm(sequence++, message, ContentTypeOf(message, wire), OutboxContentTypes.ContentEncoding(message.Encoding),
-                        TypeOf(wire, message.TypeId), wire);
-                    try { await channel.PublishAsync(ExchangeOf(wire), RoutingKeyOf(wire, message.TypeId), waiter, message, ct); }
+                    var exchange = ExchangeOf(wire);
+                    var routingKey = RoutingKeyOf(wire, message.TypeId);
+                    RabbitMqConfirmedChannel.ConfirmWaiter waiter;
+                    try
+                    {
+                        waiter = channel.Arm(sequence, exchange, routingKey, message, ContentTypeOf(message, wire),
+                            OutboxContentTypes.ContentEncoding(message.Encoding), TypeOf(wire, message.TypeId), wire);
+                    }
+                    // Like a message its format keeps back: not sent, no sequence number, and the run goes on.
+                    catch (RabbitMqDestinationStalledException stalled) when (TryClassify(stalled, wire, out var refused))
+                    {
+                        results.Span[next] = refused;
+                        waiters[next] = null;
+                        sending = false;
+                        continue;
+                    }
+                    sequence++;
+                    try { await channel.PublishAsync(exchange, routingKey, waiter, message, ct); }
                     catch
                     {
                         channel.Disarm(waiter);
@@ -759,6 +774,11 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                 result = _routingKeyForType is null && _wire is null ? OutboxPublishResult.Unavailable(text) : OutboxPublishResult.MissingDestination(text);
                 return true;
             }
+            // The broker has not answered this destination's earlier messages on the channel: nothing was sent. As for a return,
+            // with one fixed destination nothing else could be sent either.
+            case RabbitMqDestinationStalledException:
+                result = _routingKeyForType is null && _wire is null ? OutboxPublishResult.Unavailable(ex.Message) : OutboxPublishResult.MissingDestination(ex.Message);
+                return true;
             // A broker nack belongs to this message.
             case PublishException:
                 result = OutboxPublishResult.Failed(OutboxErrorText.Describe(ex));
