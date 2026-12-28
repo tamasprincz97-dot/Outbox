@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable>
+    <WolverineVersion Condition="'$(WolverineVersion)' == ''">6.59.1</WolverineVersion>
     <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally><RunAnalyzers>false</RunAnalyzers><NuGetAudit>false</NuGetAudit>
   </PropertyGroup>
   <PropertyGroup Condition="'$(CommandPoolFeed)' != ''">
@@ -13,8 +14,8 @@
     <Content Include="erickson-schema.sql" CopyToOutputDirectory="PreserveNewest" />
     <PackageReference Include="EricksonLopez.Outbox.Storage.PostgreSql" Version="3.0.0" />
     <PackageReference Include="SlimMessageBus.Host.Outbox.PostgreSql" Version="3.5.0" />
-    <PackageReference Include="WolverineFx.Postgresql" Version="6.59.1" />
-    <PackageReference Include="WolverineFx.RabbitMQ" Version="6.59.1" />
+    <PackageReference Include="WolverineFx.Postgresql" Version="$(WolverineVersion)" />
+    <PackageReference Include="WolverineFx.RabbitMQ" Version="$(WolverineVersion)" />
     <PackageReference Include="MassTransit.EntityFrameworkCore" Version="8.5.12" />
     <PackageReference Include="MassTransit.RabbitMQ" Version="8.5.12" />
     <PackageReference Include="DotNetCore.CAP" Version="10.0.2" />
