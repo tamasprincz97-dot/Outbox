@@ -1284,6 +1284,7 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
     [InlineData("scope", true)]
     [InlineData("enlist", false)]
     [InlineData("enlist", true)]
+    [InlineData("blocking-scope", false)]
     public async Task CommitDuration_IsNotRecorded_ForAnInterceptorSaveInsideAnApplicationTransaction(string transaction, bool sync)
     {
         await ResetAsync();
@@ -1292,7 +1293,7 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
 
         await InCommitScope(async () =>
         {
-            await using var context = TestDbContextFactory.CreateDbContext(o => o.AddInterceptors(interceptor));
+            await using var context = TestDbContextFactory.CreateDbContext(o => o.AddInterceptors(interceptor, new EFCoreRetryTests.YieldAfterCommand()));
             async Task SaveAsync()
             {
                 OutboxSaveChangesInterceptor.AddPendingMessage(context, Message(1));
@@ -1314,6 +1315,16 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
                         await SaveAsync();
                         scope.Complete();
                     }
+                    break;
+                case "blocking-scope":
+                    // Without async flow the scope is current only on this thread, and the save ends on another one.
+                    await Task.Run(() =>
+                    {
+                        using var scope = new System.Transactions.TransactionScope();
+                        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message(1));
+                        context.SaveChangesAsync().GetAwaiter().GetResult();
+                        scope.Complete();
+                    });
                     break;
                 default:
                     using (var enlisted = new System.Transactions.CommittableTransaction())

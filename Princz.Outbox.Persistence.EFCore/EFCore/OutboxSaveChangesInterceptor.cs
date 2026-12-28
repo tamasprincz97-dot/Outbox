@@ -230,25 +230,36 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
     /// <summary>Signals now when EF committed the save itself; inside a transaction, when that transaction commits.</summary>
     private void SignalOrDefer(DbContext? context, int saved)
     {
-        if (saved == 0 || _notifier is null) return;
-        // ! EF passes the context to SavedChanges whenever it saved rows.
-        var transaction = context!.Database.CurrentTransaction;
-        var outer = transaction is null ? AmbientOrEnlisted(context) : null;
-        if (Contexts.TryGetValue(context, out var state))
-            lock (state) state.SavedIn = transaction?.TransactionId ?? (state.RowsStillAdded || outer is not null ? Guid.Empty : null);
+        // A save that saved messages always has a state.
+        if (context is null || !Contexts.TryGetValue(context, out var state)) return;
+        Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction? transaction;
+        System.Transactions.Transaction? outer;
+        lock (state)
+        {
+            outer = state.Outer;
+            // Kept while an attempt is open: a save around this one may still write it.
+            if (saved > 0 || state.Attempt is null) state.Outer = null;
+            if (saved == 0 || _notifier is null) return;
+            transaction = context.Database.CurrentTransaction;
+            state.SavedIn = transaction?.TransactionId ?? (state.RowsStillAdded || outer is not null ? Guid.Empty : null);
+        }
         if (transaction is not null) return;
         if (outer is null)
         {
             Signal(_notifier);
             return;
         }
-        // Removed before it is added: one registration, so one signal, for any number of saves, contexts and interceptors of one
-        // notifier in the transaction. The list belongs to the transaction itself, so it also works when Transaction.Current is
-        // another clone. A transaction that ended meanwhile calls the handler at once.
-        System.Transactions.TransactionCompletedEventHandler handler =
-            CompletedSignals.GetValue(_notifier, static notifier => new CompletedSignal(notifier)).OnTransactionCompleted;
-        outer.TransactionCompleted -= handler;
-        outer.TransactionCompleted += handler;
+        // Removed before it is added, under one lock, so two contexts that save at the same moment do not both add it: one
+        // registration, so one signal, for any number of saves, contexts and interceptors of one notifier in the transaction.
+        // The list belongs to the transaction itself, so it also works when Transaction.Current is another clone. A
+        // transaction that ended meanwhile calls the handler at once.
+        var signal = CompletedSignals.GetValue(_notifier, static notifier => new CompletedSignal(notifier));
+        System.Transactions.TransactionCompletedEventHandler handler = signal.OnTransactionCompleted;
+        lock (signal)
+        {
+            outer.TransactionCompleted -= handler;
+            outer.TransactionCompleted += handler;
+        }
     }
 
     /// <summary>Signals at the end of a System.Transactions transaction. It holds the notifier only, not a context.</summary>
@@ -264,12 +275,6 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
                 Signal(notifier);
         }
     }
-
-    /// <summary>
-    /// Whether what the context saves is durable at once: no transaction of EF, no ambient one and none it was enlisted in.
-    /// </summary>
-    private static bool IsCommitted(DbContext context) =>
-        context.Database.CurrentTransaction is null && AmbientOrEnlisted(context) is null;
 
     /// <summary>
     /// The System.Transactions transaction the context saves in. Read from EF's connection, not from Transaction.Current: a
@@ -394,6 +399,7 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
             state.ResetForLease(dbContext.ContextId);
             // Asked again for every save, because the caller may have given up a repeat that failed.
             state.RepeatsSavedRow = false;
+            state.Outer = AmbientOrEnlisted(dbContext);
             if (state.SavedIn is { } savedIn && savedIn != dbContext.Database.CurrentTransaction?.TransactionId)
             {
                 state.RepeatsSavedRow = TracksAddedRow(dbContext);
@@ -571,6 +577,8 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         {
             if (!ReferenceEquals(state.Attempt, attempt))
                 return;
+            // No save is left that writes the rows, so none reads the transaction it began in.
+            state.Outer = null;
             if (!attempt.Blocked)
             {
                 attempt.BlockedBy = cause ?? NoCause;
@@ -781,7 +789,8 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
                 // Saved, not necessarily committed: an enclosing transaction may still roll back.
                 OutboxInstrumentation.MessagesEnqueued.Add(attempt.Messages.Count);
                 // A commit time only for a save that EF committed itself: inside a transaction the rows are not durable yet.
-                if (started != 0 && IsCommitted(dbContext)) OutboxInstrumentation.RecordCommit(started);
+                if (started != 0 && dbContext.Database.CurrentTransaction is null && state.Outer is null)
+                    OutboxInstrumentation.RecordCommit(started);
                 state.Pending.RemoveRange(0, attempt.BoundCount);
             }
         }
@@ -828,6 +837,12 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         /// </summary>
         public Guid? SavedIn { get; set; }
         /// <summary>
+        /// The System.Transactions transaction the running save joined, read when it began, on the caller's thread: a blocking
+        /// wait on SaveChangesAsync in a <c>TransactionScope</c> without async flow ends the save on another thread, where
+        /// none is current. Null when there is none, and once the save has ended.
+        /// </summary>
+        public System.Transactions.Transaction? Outer { get; set; }
+        /// <summary>
         /// The save that runs inserts outbox rows of an earlier one again: the transaction <see cref="SavedIn"/> ended without a
         /// commit, and rows are still Added (acceptAllChangesOnSuccess false) or the application made them Added again. A repeat
         /// without a new message has no attempt, so the next SavedChanges that reports saved rows signals for it. No row is
@@ -867,6 +882,7 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
             AttemptEntry = null;
             SaveStarted = 0;
             SavedIn = null;
+            Outer = null;
             RepeatsSavedRow = false;
             RowsStillAdded = false;
         }

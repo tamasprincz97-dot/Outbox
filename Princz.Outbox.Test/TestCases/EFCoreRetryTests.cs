@@ -427,6 +427,45 @@ public sealed class EFCoreRetryTests(TestDbInDockerFixture fixture) : IClassFixt
         Assert.Equal([1L], notifier.StoredAtSignal);
     }
 
+    // A scope without async flow is current only on its thread, and a blocking wait on SaveChangesAsync ends the save on
+    // another one. The save still signals after the scope, and the same context saved later outside it signals at once.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Interceptor_BlockingAsyncSaveInADefaultScope_SignalsOnlyAfterItsEnd(bool commit)
+    {
+        var messageId = OutboxMessageIds.New();
+        var notifier = new StoredNotifier(fixture.TestDbInDocker.TestDbContextFactory.ConnectionString, messageId);
+        await using var db = fixture.TestDbInDocker.TestDbContextFactory.CreateDbContext(o => o
+            .UseNpgsql(fixture.TestDbInDocker.TestDbContextFactory.ConnectionString)
+            .AddInterceptors(Interceptor(notifier), new YieldAfterCommand()));
+        await Task.Run(() =>
+        {
+            using var scope = new System.Transactions.TransactionScope();
+            OutboxSaveChangesInterceptor.AddPendingMessage(db, Event(messageId));
+            db.SaveChangesAsync().GetAwaiter().GetResult();
+            Assert.Empty(notifier.StoredAtSignal);
+            if (commit) scope.Complete();
+        });
+        Assert.Equal(commit ? [1L] : [], notifier.StoredAtSignal);
+
+        OutboxSaveChangesInterceptor.AddPendingMessage(db, Event(OutboxMessageIds.New()));
+        await db.SaveChangesAsync();
+
+        Assert.Equal(commit ? [1L, 1L] : [0L], notifier.StoredAtSignal);
+    }
+
+    // Lets the rest of the save run on another thread: the blocked caller cannot take the continuation.
+    internal sealed class YieldAfterCommand : DbCommandInterceptor
+    {
+        public override async ValueTask<DbDataReader> ReaderExecutedAsync(DbCommand command, CommandExecutedEventData eventData,
+            DbDataReader result, CancellationToken cancellationToken = default)
+        {
+            await Task.Yield();
+            return result;
+        }
+    }
+
     // A long-lived context must not hold the content of rows that the application no longer tracks, committed or rolled back.
     [Theory]
     [InlineData(false, false)]
