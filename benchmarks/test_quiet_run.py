@@ -241,6 +241,23 @@ class Pilot(unittest.TestCase):
         self.assertEqual(verdict, 'breaks')
         self.assertIn('7', text)
 
+    def test_a_bad_window_right_after_a_checkpoint_leaves_the_pilot_undecided(self):
+        # The checkpoint ends 0.1 s before the border of window 9, whose first 5 s are slow: that window counts as one
+        # without a checkpoint, but the checkpoint's tail may be the cause.
+        report, results = run(seconds=720, slow=(540_000, 545_000, 400.0, 300.0))
+        log = q.checkpoints(server_log((START + timedelta(seconds=300), START + timedelta(seconds=539.9), 'time')))
+        verdict, text, rows = q.pilot_verdict(report, results, log)
+        self.assertFalse(rows[9]['checkpoint'])
+        self.assertEqual(verdict, 'undecided')
+        self.assertIn('9', text)
+        self.assertNotIn("checkpoint's doing", text)
+
+    def test_holds_never_names_a_cause_for_other_windows(self):
+        report, results = run(seconds=600, slow=(30_000, 50_000, 250.0, 2.0))
+        verdict, text, _ = q.pilot_verdict(report, results, q.checkpoints(CHECKPOINT_300_570))
+        self.assertEqual(verdict, 'holds')
+        self.assertNotIn("doing", text)
+
     def test_slow_everywhere_is_not_blamed_on_the_checkpoint(self):
         report, results = run(seconds=720, entry=150.0)
         log = q.checkpoints(server_log((START + timedelta(seconds=280), START + timedelta(seconds=550), 'time')))
@@ -344,6 +361,22 @@ class Frameworks(unittest.TestCase):
                                        [('PrinczArray', 512, 1, mps)], batches='1'))
         cells, _, _, _ = q.frameworks(self.folder, runs_of(lines))
         self.assertEqual(q.control_drift(cells, 'PrinczArray', 'producer'), [1.1])
+
+    def test_only_the_real_known_failure_is_marked_known(self):
+        f = self.folder
+        lines = [framework_run(f, 'r1-w7-broker-control', 'w7', '7.4.3', 'broker-control', 'PrinczDispatcher-p16', [],
+                               exit_code=134, batches='1', environment=False)]
+        logs = {'r2-w7-broker-control': ('reset-failed', 'Error: vhost'), 'r3-w7-broker-control': ('build-failed', 'error CS0246'),
+                'r4-w7-broker-control': ('1', 'Unhandled exception. Npgsql.NpgsqlException: Failed to connect'),
+                'r5-w7-broker-control': ('134', 'Unhandled exception. System.InvalidOperationException: boom'),
+                'r6-w7-broker-control': ('124', '')}
+        for name, (code, text) in logs.items():
+            (f / 'frameworks' / f'{name}.log').write_text(text + '\n')
+            lines.append(row(phase='frameworks', name=name, build='w7', lane='broker-control', exit=code,
+                             report=f'frameworks/{name}', log=f'frameworks/{name}.log', rows='PrinczDispatcher-p16', version='7.4.3'))
+        _, failed, _, _ = q.frameworks(f, runs_of(lines))
+        self.assertEqual(len(failed), 6)
+        self.assertEqual([item.split(':')[0] for item in failed if 'known failure' in item], ['r1-w7-broker-control'])
 
     def test_steal_or_foreign_load_in_a_framework_process_leaves_it_out_visibly(self):
         lines = [framework_run(self.folder, 'r1-w6-producer', 'w6', '6.59.1', 'producer', 'PrinczArray',
@@ -490,6 +523,50 @@ class Summary(unittest.TestCase):
         self.assertIn('steady-1: disturbed', part)
         self.assertIn('2.00% in the 10 s from 12:00:40', part)
 
+    def test_steal_in_the_interval_that_holds_the_start_of_a_run_marks_it_disturbed(self):
+        # Samples at -14, -4, 6, ... s; 9% steal from -4 to 6 s, 50% before the run (not counted), none later.
+        lines, user, idle, st = [], 0, 0, 0
+        for i in range(15):
+            at = START + timedelta(seconds=-14 + 10 * i)
+            lines.append(f'{at:%Y-%m-%dT%H:%M:%SZ}\t{stat(user, idle, st)}')
+            steal = 50 if i == 0 else 9 if i == 1 else 0
+            user, idle, st = user + 10, idle + 90 - steal, st + steal
+        (self.folder / 'stat-samples.tsv').write_text('\n'.join(lines) + '\n')
+        samples = q.read_stat_samples(self.folder)
+        started, ended = f'{START:%Y-%m-%dT%H:%M:%SZ}', f'{START + timedelta(seconds=120):%Y-%m-%dT%H:%M:%SZ}'
+        self.assertAlmostEqual(q.peak_steal(samples, started, ended)[0], 9.0)
+        write_summary_folder(self.folder, [self.e2e_row('steady-1', started=started, ended=ended)])
+        self.assertIn('steady-1: disturbed, steal 9.00% in the 10 s from 11:59:56', self.failed_part(q.summary(self.folder)[0].read_text()))
+
+    def test_a_run_without_a_sampler_interval_says_so(self):
+        write_summary_folder(self.folder, [self.e2e_row('steady-1', started=f'{START:%Y-%m-%dT%H:%M:%SZ}',
+                                                         ended=f'{START + timedelta(seconds=100):%Y-%m-%dT%H:%M:%SZ}')])
+        self.assertIn('No 10 s interval of the sampler (stat-samples.tsv) covers steady-1', q.summary(self.folder)[0].read_text())
+
+    def test_failed_facts_are_listed_under_failed(self):
+        (self.folder / 'facts').mkdir()
+        (self.folder / 'facts' / 'pg_test_fsync.txt').write_text('')
+        write_summary_folder(self.folder, [row(phase='facts', name='pg_test_fsync', exit=1, log='facts/pg_test_fsync.txt'),
+                                           row(phase='facts', name='postgres-settings', exit=0, log='facts/postgres-settings.txt')])
+        part = self.failed_part(q.summary(self.folder)[0].read_text())
+        self.assertIn('pg_test_fsync: failed, exit 1', part)
+        self.assertNotIn('postgres-settings', part)
+
+    def test_the_framework_table_names_the_rounds_and_an_unequal_build_order(self):
+        f = self.folder
+        lines = [framework_run(f, f'r{r}-{b}-producer', b, v, 'producer', 'PrinczArray', [('PrinczArray', 512, 1, m)], batches='1')
+                 for r, b, v, m in ((1, 'w6', '6.59.1', 100.0), (1, 'w7', '7.4.3', 110.0), (2, 'w6', '6.59.1', 100.0),
+                                    (3, 'w6', '6.59.1', 100.0), (3, 'w7', '7.4.3', 110.0))]
+        write_summary_folder(f, lines)
+        text = q.summary(f)[0].read_text()
+        self.assertIn('| r1 1.10, r3 1.10 |', text)
+        self.assertIn('In 1 of 1 cells the paired rounds do not hold each build order equally often', text)
+        lines.append(framework_run(f, 'r2-w7-producer', 'w7', '7.4.3', 'producer', 'PrinczArray', [('PrinczArray', 512, 1, 110.0)], batches='1'))
+        lines.append(framework_run(f, 'r4-w6-producer', 'w6', '6.59.1', 'producer', 'PrinczArray', [('PrinczArray', 512, 1, 100.0)], batches='1'))
+        lines.append(framework_run(f, 'r4-w7-producer', 'w7', '7.4.3', 'producer', 'PrinczArray', [('PrinczArray', 512, 1, 110.0)], batches='1'))
+        write_summary_folder(f, lines)
+        self.assertNotIn('equally often', q.summary(f)[0].read_text())
+
     def test_damaged_files_mark_runs_failed_and_never_stop_the_summary(self):
         f = self.folder
         (f / 'e2e' / 'steady-1.json').write_text('{"report": {"startedAt')
@@ -521,19 +598,24 @@ hang() { echo "$1" > "$d/hanging"; /bin/sleep 300 & echo $! > "$d/child.pid"; wa
 IFS=, read -ra fails <<< "${STUB_DOCKER_FAIL:-}"
 case "$1" in
   info) exit "${STUB_DOCKER_INFO:-0}" ;;
-  ps) if [ "${2:-}" = -a ]; then cat "$state"; else grep -v '^qr-lock' "$state" | cut -f1; [ -z "${STUB_FOREIGN:-}" ] || echo "$STUB_FOREIGN"; fi ;;
+  ps) if [ "${2:-}" = -a ]; then cat "$state"
+      else [ -z "${STUB_PS_FAIL:-}" ] || exit 1; grep -v '^qr-lock' "$state" | cut -f1; [ -z "${STUB_FOREIGN:-}" ] || echo "$STUB_FOREIGN"; fi ;;
   create) shift; name=; label=
     while [ $# -gt 0 ]; do case "$1" in --name) name=$2; shift ;; --label) label=${2#*=}; shift ;; esac; shift; done
     if cut -f1 "$state" | grep -qx "$name"; then echo "Conflict. The container name /$name is already in use" >&2; exit 125; fi
-    printf '%s\t%s\n' "$name" "$label" >> "$state" ;;
-  rm) shift; for n in "$@"; do [ "$n" = -f ] && continue; grep -v "^$n	" "$state" > "$state.t"; mv "$state.t" "$state"; done ;;
+    printf '%s\t%s\n' "$name" "$label" >> "$state"
+    [ "${STUB_DOCKER_HANG:-}" = create ] && hang create ;;
+  rm) shift; for n in "$@"; do case "$n" in -f|-v) continue ;; esac; grep -v "^$n	" "$state" > "$state.t"; mv "$state.t" "$state"; done ;;
   compose) case " $* " in
     *" up "*) [ "${STUB_DOCKER_HANG:-}" = up ] && hang up
       for n in qr-pg qr-r1 qr-r2 qr-r3; do printf '%s\t%s\n' "$n" "${QR_TOKEN:-}" >> "$state"; done ;;
     *" down "*) if [ "${STUB_DOCKER_HANG:-}" = down ] && [ -s "$d/ran" ]; then echo down > "$d/hanging"; /bin/sleep 2; fi
       grep -v '^qr-\(pg\|r[123]\)	' "$state" > "$state.t"; mv "$state.t" "$state"; echo down-done >> "$d/calls" ;;
   esac ;;
-  exec) for f in "${fails[@]}"; do case "$*" in *"$f"*) exit 1 ;; esac; done
+  exec) if [ -n "${STUB_EXEC_HANG:-}" ]; then case "$*" in *"$STUB_EXEC_HANG"*) hang exec ;; esac; fi
+    for f in "${fails[@]}"; do case "$*" in *"$f"*) exit 1 ;; esac; done
+    # STUB_RESET_FAIL_AT=n: the n-th reset of the comparison database fails.
+    case "$*" in *"DROP DATABASE"*) echo x >> "$d/drops"; [ "$(wc -l < "$d/drops")" = "${STUB_RESET_FAIL_AT:-0}" ] && exit 1 ;; esac
     case "$*" in
       *cluster_status*) echo '{"running_nodes": ["r1", "r2", "r3"]}' ;;
       *list_vhosts*) echo / ;;
@@ -556,7 +638,7 @@ def value(name):
     return args[args.index(name) + 1]
 if args[:1] == ['build']:
     if env.get('STUB_HANG') == 'build': hang('build')
-    sys.exit(0)
+    sys.exit(1 if env.get('STUB_BUILD_FAIL') and any(env['STUB_BUILD_FAIL'] in a for a in args) else 0)
 if not args or args[0] == '--info': sys.exit(0)
 if '--check-counters' in args or '--check-event-ids' in args:
     if env.get('STUB_HANG') == 'counters': hang('counters')
@@ -572,16 +654,21 @@ if args[0].endswith('Outbox.EndToEnd.dll'):
     report = dict(startedAtUtc=now.isoformat(), measurementWindowSeconds=2, admittedMessages=2, droppedBeforeCommit=0,
                   eventIds='admitted', stall=dict(timeline=[dict(second=0, offered=1, dropped=0), dict(second=1, offered=1, dropped=0)]))
     json.dump(dict(report=report, results=results), open(value('--output'), 'w'))
+    if env.get('STUB_E2E_DAMAGED'): open(value('--output'), 'w').write('{"rep')
     sys.exit(int(env.get('STUB_E2E_EXIT', '0')))
 version = re.search(r'cmp-([0-9.]+)/', args[0])[1]
 broker = '--broker' in args
 rows = env['OUTBOX_COMPARISON_LIBRARIES'].split(',')
+out = value('--output')
+if env.get('STUB_HANG', '').startswith('r') and out.endswith('/' + env['STUB_HANG']): hang('framework')
 if version.startswith('7') and rows == ['PrinczDispatcher-p16']:
+    if env.get('STUB_W7_ERROR'):
+        print('Unhandled exception. Npgsql.NpgsqlException: Failed to connect to 127.0.0.1:26432'); sys.exit(1)
     print('Unhandled exception. System.MissingMethodException: Npgsql'); sys.exit(134)
 lane = 'BROKER' if broker else 'PRODUCER'
 payloads = env[f'OUTBOX_COMPARISON_{lane}_PAYLOADS'].split(',')
 batches = env[f'OUTBOX_COMPARISON_{lane}_BATCH_SIZES'].split(',')
-out = value('--output'); os.makedirs(out, exist_ok=True)
+os.makedirs(out, exist_ok=True)
 samples = [dict(Library=r, PayloadBytes=int(p), BatchSize=int(b), MessagesPerSecond=100.0, MeanMilliseconds=1.0)
            for r in rows for p in payloads for b in batches for _ in range(int(value('--samples')))]
 json.dump(samples, open(f'{out}/samples.json', 'w'))
@@ -677,8 +764,13 @@ class Shell(unittest.TestCase):
         (self.stubs / 'state').write_text('qr-lock\told-token\nqr-pg\told-token\n')
         code, text = self.finish(self.start())
         self.assertEqual(code, 0, text)
-        self.assertIn('rm -f qr-lock qr-pg', self.read('calls'))
+        # -v: the image of qr-lock declares a volume, which docker rm keeps without it.
+        calls = self.read('calls').splitlines()
+        self.assertIn('rm -f -v qr-lock qr-pg', calls)
+        self.assertIn('rm -f -v qr-lock', calls)
+        self.assertFalse([c for c in calls if c.startswith('rm ') and ' -v ' not in c], calls)
         self.assertEqual(self.read('state'), '')
+        self.assertEqual(json.loads((home / 'results' / 'session.json').read_text())['exitCode'], 0)
         ran = self.read('ran')
         e2e = [line for line in ran.splitlines() if 'Outbox.EndToEnd.dll' in line]
         self.assertTrue(e2e and all('--separate-connection 1' in line for line in e2e))
@@ -694,7 +786,7 @@ class Shell(unittest.TestCase):
         self.assertIn('qr-lock', state)
         code, text = self.finish(self.start(home='two'))
         self.assertEqual(code, 3, text)
-        self.assertIn('docker rm -f qr-lock', text)
+        self.assertIn('docker rm -f -v qr-lock', text)
         self.assertEqual(self.read('state'), state)
         self.assertNotIn('down', self.read('calls').split('ps -a')[-1])
         child = int(self.read('child.pid'))
@@ -709,6 +801,78 @@ class Shell(unittest.TestCase):
 
     def test_interrupt_in_the_build(self):
         self.interrupt_while_hanging(STUB_HANG='build')
+
+    def test_interrupt_after_docker_create_made_the_lock_leaves_no_lock(self):
+        self.interrupt_while_hanging(STUB_DOCKER_HANG='create')
+
+    def test_interrupt_during_a_step_under_timeout_ends_its_command(self):
+        # GNU timeout without --foreground leaves the group of the step, so the docker child would live on.
+        self.interrupt_while_hanging(STUB_EXEC_HANG='CHECKPOINT')
+
+    def test_interrupt_during_a_framework_process_ends_it_and_its_children(self):
+        self.interrupt_while_hanging(STUB_HANG='r1-w6-broker')
+
+    def test_a_framework_process_that_hangs_is_ended_with_124_and_the_session_goes_on(self):
+        code, text = self.finish(self.start(STUB_HANG='r1-w6-producer', QR_FW_LIMIT_SECONDS='2'))
+        self.assertEqual(code, 6, text)
+        runs = {r['name']: r for r in csv.DictReader((self.root / 'home' / 'results' / 'runs.tsv').read_text().splitlines(), delimiter='\t')}
+        self.assertEqual(runs['r1-w6-producer']['exit'], '124')
+        self.assertEqual(runs['r2-w6-producer']['exit'], '0')
+        self.assertFalse(alive(int(self.read('child.pid'))), 'a child of the ended process still runs')
+
+    def test_a_hanging_postgres_stops_with_4_within_the_wait(self):
+        started = time.time()
+        code, text = self.finish(self.start(STUB_EXEC_HANG='SELECT 1', QR_WAIT_SECONDS='3'))
+        self.assertEqual(code, 4, text)
+        self.assertLess(time.time() - started, 40)
+        self.assertEqual(self.read('state'), '')
+
+    def test_a_failing_docker_ps_is_a_problem_of_the_quiet_check_and_a_note_on_each_run(self):
+        code, text = self.finish(self.start(home='full', mode='', STUB_PS_FAIL='1'))
+        self.assertEqual(code, 3, text)
+        self.assertIn('docker ps failed', text)
+        code, text = self.finish(self.start(STUB_PS_FAIL='1'))
+        self.assertEqual(code, 0, text)
+        runs = list(csv.DictReader((self.root / 'home' / 'results' / 'runs.tsv').read_text().splitlines(), delimiter='\t'))
+        measured = [r for r in runs if r['phase'] not in ('counters', 'facts') and r['exit'] == '0']
+        self.assertTrue(measured and all('docker ps failed before' in r['notes'] for r in measured))
+
+    def test_a_leftover_harness_process_stops_a_full_run_and_is_named(self):
+        leftover = subprocess.Popen(['bash', '-c', 'exec -a "dotnet /x/Outbox.EndToEnd.dll" /bin/sleep 60'])
+        try:
+            time.sleep(0.3)
+            code, text = self.finish(self.start(mode=''))
+            self.assertEqual(code, 3, text)
+            self.assertRegex(text, rf'process ids [0-9 ]*\b{leftover.pid}\b')
+        finally:
+            leftover.kill()
+            leftover.wait()
+
+    def test_only_the_real_known_failure_is_excused(self):
+        # A failed reset, another exception and a failed build of that row are failures of the session.
+        for name, env in (('reset', dict(STUB_RESET_FAIL_AT='5')), ('other', dict(STUB_W7_ERROR='1')),
+                          ('build', dict(STUB_BUILD_FAIL='7.4.3'))):
+            (self.stubs / 'drops').unlink(missing_ok=True)
+            code, text = self.finish(self.start(home=name, **env))
+            self.assertEqual(code, 6, f'{name}: {text}')
+            results = self.root / name / 'results'
+            runs = {r['name']: r for r in csv.DictReader((results / 'runs.tsv').read_text().splitlines(), delimiter='\t')}
+            self.assertEqual(runs['r1-w7-broker-control']['exit'], dict(reset='reset-failed', other='1', build='build-failed')[name])
+            line = next(x for x in (results / 'summary.md').read_text().splitlines() if x.startswith('- r1-w7-broker-control:'))
+            self.assertNotIn('known failure', line, name)
+
+    def test_failed_facts_count(self):
+        code, text = self.finish(self.start(STUB_DOCKER_FAIL='pg_test_fsync,pg_settings'))
+        self.assertEqual(code, 6, text)
+        part = (self.root / 'home' / 'results' / 'summary.md').read_text().split('## Failed or disturbed')[1]
+        self.assertIn('pg_test_fsync: failed', part)
+        self.assertIn('postgres-settings: failed', part)
+
+    def test_session_json_keeps_the_final_exit_code(self):
+        # Every report is damaged: only the summary finds it, after session.json was first written.
+        code, text = self.finish(self.start(STUB_E2E_DAMAGED='1'))
+        self.assertEqual(code, 6, text)
+        self.assertEqual(json.loads((self.root / 'home' / 'results' / 'session.json').read_text())['exitCode'], 6)
 
     def test_the_run_cut_short_is_recorded_and_not_called_missing(self):
         self.interrupt_while_hanging(STUB_HANG='e2e')
@@ -735,7 +899,7 @@ class Shell(unittest.TestCase):
 
     def test_postgres_or_the_rabbitmq_login_not_ready_stops_with_4(self):
         for fail in ('SELECT 1', 'authenticate_user'):
-            code, text = self.finish(self.start(home=fail.replace(' ', ''), STUB_DOCKER_FAIL=fail))
+            code, text = self.finish(self.start(home=fail.replace(' ', ''), STUB_DOCKER_FAIL=fail, QR_WAIT_SECONDS='2'))
             self.assertEqual(code, 4, text)
             self.assertEqual(self.read('state'), '')
 
@@ -745,7 +909,16 @@ class Shell(unittest.TestCase):
         runs = list(csv.DictReader((self.root / 'home' / 'results' / 'runs.tsv').read_text().splitlines(), delimiter='\t'))
         frameworks = [r for r in runs if r['phase'] == 'frameworks']
         self.assertTrue(frameworks and all(r['exit'] == 'reset-failed' for r in frameworks))
-        self.assertTrue(all('CHECKPOINT' in r['notes'] for r in runs if r['phase'] not in ('frameworks', 'counters')))
+        self.assertTrue(all('CHECKPOINT' in r['notes'] for r in runs if r['phase'] not in ('frameworks', 'counters', 'facts')))
+        self.assertNotIn('Comparisons.dll', self.read('ran'))
+
+    def test_a_failed_list_of_vhosts_is_a_failed_reset(self):
+        # add_vhost on the old vhost succeeds and keeps its queues, so the list must not read as "no vhost".
+        code, text = self.finish(self.start(STUB_DOCKER_FAIL='list_vhosts'))
+        self.assertEqual(code, 6, text)
+        runs = list(csv.DictReader((self.root / 'home' / 'results' / 'runs.tsv').read_text().splitlines(), delimiter='\t'))
+        frameworks = [r for r in runs if r['phase'] == 'frameworks']
+        self.assertTrue(frameworks and all(r['exit'] == 'reset-failed' for r in frameworks))
         self.assertNotIn('Comparisons.dll', self.read('ran'))
 
     def test_a_failed_run_ends_the_session_with_6(self):

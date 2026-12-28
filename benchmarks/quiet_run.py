@@ -23,6 +23,8 @@ STEAL_LIMIT_PERCENT = 1.0
 # The dispatcher's shortcut covers ids up to about 10 s old (Q7). An id older than that at commit is not the normal case.
 ID_AGE_LIMIT_MS = 10_000
 WINDOW_S = 60
+# A bad window that begins this soon after a normal checkpoint ended leaves the pilot undecided.
+AFTER_CHECKPOINT_S = 30
 
 
 def percentile(values, p):
@@ -113,14 +115,19 @@ def read_stat_samples(folder):
     return found
 
 
-def peak_steal(samples, started, ended):
-    """The highest steal of one 10 s interval of the sampler inside [started, ended], as (percent, interval start), or None."""
+def intervals(samples, started, ended):
+    """Every 10 s interval of the sampler, a pair of neighbouring lines, that overlaps [started, ended]. The first and the
+    last can reach a little outside the run, which is the safe direction. Empty without times."""
     try:
         low, high = parse_time(started), parse_time(ended)
     except (ValueError, AttributeError):
-        return None
-    inside = [s for s in samples if low <= s[0] <= high]
-    shares = [(steal_percent(a[1], b[1]), a[0]) for a, b in zip(inside, inside[1:])]
+        return []
+    return [(a, b) for a, b in zip(samples, samples[1:]) if a[0] < high and b[0] > low]
+
+
+def peak_steal(samples, started, ended):
+    """The highest steal of one sampler interval that overlaps [started, ended], as (percent, interval start), or None."""
+    shares = [(steal_percent(a[1], b[1]), a[0]) for a, b in intervals(samples, started, ended)]
     shares = [s for s in shares if s[0] is not None]
     return max(shares, key=lambda s: s[0]) if shares else None
 
@@ -245,7 +252,7 @@ def windows(report, results, all_checkpoints, size_s=WINDOW_S):
                 if r.get('scheduledAtMs') is not None and low <= r['scheduledAtMs'] < high]
         w_start, w_end = start_s + index * size_s, min(end_s, start_s + (index + 1) * size_s)
         in_window = [t for t in timeline or [] if low <= t['second'] * 1000 < high]
-        rows.append(dict(index=index, seconds=w_end - w_start, events=len(entry), entryP99=percentile(entry, .99),
+        rows.append(dict(index=index, start=w_start, seconds=w_end - w_start, events=len(entry), entryP99=percentile(entry, .99),
                          waitP99=percentile(wait, .99),
                          # Offered events stand for scheduled ones where the timeline has them; dropped ones were scheduled too.
                          scheduled=(sum(t.get('offered') or 0 for t in in_window) if timeline is not None else len(wait)),
@@ -285,9 +292,17 @@ def pilot_verdict(report, results, all_checkpoints):
         # Drops outside every window (a late scheduler, or no timeline) could have come from the checkpoint.
         return 'undecided', (f'The pilot dropped {dropped} events and its windows place {placed} of them, so it cannot hold.'
                              + ('' if rows[0]['dropped'] is not None else ' Its report has no stall.timeline.')), rows
+    # A checkpoint that ends just before a window border can leave its slow tail in the next window, which then counts as
+    # one without a checkpoint.
+    after = [w for w in without if any(normal(c) and c['end'] and 0 <= w['start'] - c['end'].timestamp() <= AFTER_CHECKPOINT_S
+                                       for c in all_checkpoints)]
+    if after:
+        return 'undecided', (f'Windows {names(after)} began within {AFTER_CHECKPOINT_S} s after a normal checkpoint ended and broke '
+                             'a 100 ms limit or dropped events. The checkpoint may have caused it or not; the pilot cannot '
+                             'tell, so it cannot hold.'), rows
     text = 'A normal checkpoint ran inside the window and no window it touched broke a 100 ms limit or dropped an event.'
     if without:
-        text += f' Windows without a checkpoint ({names(without)}) did; that is not the checkpoint\'s doing.'
+        text += f' Windows without a checkpoint ({names(without)}) did; the pilot does not show why.'
     return 'holds', text, rows
 
 
@@ -330,8 +345,13 @@ def short_version(text):
 KNOWN_FAILURES = {('w7', 'broker-control')}
 
 
-def known(run):
-    return (run['build'], run['lane']) in KNOWN_FAILURES
+def known(folder, run):
+    """Only a process of that row that ran and died of it: exit 134 and MissingMethodException in its log. A failed reset or
+    build, a time-out or another exception is not the known failure. quiet-run.sh known_failure asks the same."""
+    if (run['build'], run['lane']) not in KNOWN_FAILURES or run['exit'] != '134' or not run.get('log'):
+        return False
+    log = folder / run['log']
+    return log.is_file() and 'MissingMethodException' in log.read_text(encoding='utf-8', errors='replace')
 
 
 def frameworks(folder, runs, stat_samples=(), wsl=False):
@@ -385,7 +405,7 @@ def frameworks(folder, runs, stat_samples=(), wsl=False):
                 problems.append(f'row {row}, ' + ', '.join(short))
         if problems:
             failed.append(f"{name}: {'; '.join(problems)}; its figures are left out"
-                          + (' (known failure until the Npgsql 11 repair)' if known(run) else ''))
+                          + (' (known failure until the Npgsql 11 repair)' if known(folder, run) else ''))
             continue
         reasons = host_reasons(run, stat_samples, wsl)
         if reasons:
@@ -406,7 +426,9 @@ SUBSTITUTE_ROWS = {'broker': 'MassTransit'}
 
 
 def paired_rounds(builds):
-    """The rounds in which both builds have a figure: a ratio compares only those, so a lost round cannot tilt it."""
+    """The rounds in which both builds have a figure; a ratio compares only those. The order of the builds alternates by
+    round (w6 first in odd rounds), so when rounds are lost the rest can hold one order more often and the order can tilt a
+    ratio. The table shows the rounds and says when that happened."""
     return sorted(set(builds.get('w6', {})) & set(builds.get('w7', {})))
 
 
@@ -476,6 +498,8 @@ def summary(folder):
             out += [f"Counter check (--check-counters and --check-event-ids): {'passed' if r['exit'] == '0' else 'FAILED, ' + failure_reason(folder, r)}.", '']
             if r['exit'] != '0':
                 disturbed_list.append(f"counters: failed, {failure_reason(folder, r)}")
+        elif r['phase'] == 'facts' and r['exit'] != '0':
+            disturbed_list.append(f"{r['name']}: failed, {failure_reason(folder, r)}")
     steal_unmeasurable = False
     out += ['## End-to-end runs', '',
             'A run is a lead, not a verdict: there is no direct arm without an outbox yet (step 4), so the promise of at most '
@@ -592,15 +616,23 @@ def summary(folder):
                 'the table; the medians and ratios use only the rounds that both builds have (the column "both").', '',
                 '| Lane | Row | Bytes | Batch | Rounds w6 / w7 / both | w6 msg/s | w7 msg/s | w7 / w6 | w7 / w6 by round | w6 mean ms | w7 mean ms |',
                 '|---|---|---|---|---|---|---|---|---|---|---|']
+        tilted = 0
         for key in sorted(cells):
             builds = cells[key]
             w6, w7 = build_median(builds, 'w6'), build_median(builds, 'w7')
-            by_round = [builds['w7'][r][0] / builds['w6'][r][0] for r in paired_rounds(builds) if builds['w6'][r][0]]
+            paired = paired_rounds(builds)
+            by_round = [(r, builds['w7'][r][0] / builds['w6'][r][0]) for r in paired if builds['w6'][r][0]]
+            w6_first = sum(r % 2 for r in paired)
+            tilted += w6_first * 2 != len(paired)
             out.append(f"| {key[0]} | {key[1]} | {key[2]} | {key[3]} | {len(builds.get('w6', {}))} / {len(builds.get('w7', {}))} / "
-                       f"{len(paired_rounds(builds))} | "
+                       f"{len(paired)} | "
                        f"{fmt(w6, 0)} | {fmt(w7, 0)} | {fmt(w7 / w6 if w6 and w7 else None, 3)} | "
-                       f"{', '.join(f'{x:.2f}' for x in by_round) or 'none'} | {fmt(build_median(builds, 'w6', 1), 3)} | "
+                       f"{', '.join(f'r{r} {x:.2f}' for r, x in by_round) or 'none'} | {fmt(build_median(builds, 'w6', 1), 3)} | "
                        f"{fmt(build_median(builds, 'w7', 1), 3)} |")
+        if tilted:
+            out += ['', f'In {tilted} of {len(cells)} cells the paired rounds do not hold each build order equally often (w6 runs '
+                    'first in odd rounds, w7 in even ones), so the order of the builds can tilt their ratios; the column '
+                    '"w7 / w6 by round" names the rounds.']
         if not cells:
             out += ['', 'No process entered the table; each one is listed with its reasons under Failed or disturbed.']
         out += ['', 'CAP has a producer row only: the broker lane has no CAP row.', '']
@@ -611,11 +643,16 @@ def summary(folder):
         disturbed_list.insert(0, f"session: {what}" + (f", after: {meta['lastMessage']}" if meta.get('lastMessage') else ''))
     disturbed_list += [f'{name}: planned, did not take place' for name in missing]
     out += [f'- {item}' for item in disturbed_list] or ['- none']
+    # Missing evidence must not read as a quiet host.
+    uncovered = [r['name'] for r in runs if r['phase'] not in ('counters', 'facts') and r.get('started') and r.get('ended')
+                 and not intervals(stat_samples, r['started'], r['ended'])]
     out += ['', '## What these figures may decide', '',
             '- Allocation and counts (drops, duplicates) are results on any host. Times and rates are leads unless the host is '
             'quiet Linux with steal below 1% for the whole run, as benchmark-rules.md says; keep preflight.txt and facts/ '
             'with any figure.',
             *(['- The steal counter of /proc/stat never moved on this host (WSL2), so steal is not measurable here.'] if steal_unmeasurable else []),
+            *([f"- No 10 s interval of the sampler (stat-samples.tsv) covers {', '.join(uncovered)}, so the steal of each "
+               '10 s of these runs was not checked.'] if uncovered else []),
             '- The quiet check and the steal column see only this Linux machine. Load on a Windows host under WSL2 is not detected.',
             '- No figure here measures "at most 30 ms extra": that needs the direct arm and the ten pairs of step 4.',
             '- The pilot decides only whether a normal checkpoint breaks a 100 ms limit on this machine.',
