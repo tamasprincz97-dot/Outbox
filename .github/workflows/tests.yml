@@ -105,7 +105,8 @@ jobs:
       - name: Build and test on the MassTransit floor
         run: bash ci/test-masstransit-floor.sh
   # The packages declare Npgsql 10.0.3 as the lowest version, so an application can take Npgsql 11. This job builds the
-  # library against 10.0.3 and runs the whole suite with Npgsql 11.0.0, as such an application would run the packages.
+  # library against 10.0.3 and runs the suite with Npgsql 11.0.0, as such an application would run the packages. Without
+  # WolverineInboxClaimTests, whose WolverineFx.Postgresql 6.59.1 does not run on Npgsql 11. This job runs on GitHub only.
   npgsql-11:
     runs-on: ubuntu-24.04
     timeout-minutes: 30

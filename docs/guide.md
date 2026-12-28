@@ -1865,7 +1865,7 @@ services.Configure<OutboxOptions>(o => o.ConcurrentBatches = 4); // the same num
 more for dead-letter reads, replays and the oldest-pending gauge), sets `No Reset On Close=true`, since the dispatcher leaves no session
 state behind, `Enlist=false`, since dispatch never joins a `TransactionScope`, keeps
 multiplexing off (the dispatcher prepares statements per connection; Npgsql 11 has no multiplexing and
-refuses `Multiplexing=true` in a connection string), sends a keepalive every
+refuses the keyword `Multiplexing` in a connection string, also with the value false), sends a keepalive every
 30 s to the idle warm connections, and names the sessions `outbox-dispatcher` unless you set
 an application name. Pass the
 same value as `ConcurrentBatches` and the same `connections` mode as the registration, and use

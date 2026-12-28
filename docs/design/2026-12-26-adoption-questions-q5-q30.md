@@ -704,14 +704,18 @@ whose texts only are corrected (they return in step 3, W3), and the limits of th
     ignored the error. On 11.0.0 the end of the scope throws `TransactionAbortedException`, on 10.0.3 it was silent. The test
     must accept both and still check that nothing is stored. The run stopped before that check. The guide names the difference.
   - Proof: a failing test first, on Npgsql 11, then a job on GitHub that runs the PostgreSQL tests with Npgsql 11 beside those
-    with 10.0.3 (proposed). The lowest version stays 10.0.3. The guide says that `Multiplexing=true` in a connection string is
-    refused by Npgsql 11 itself.
+    with 10.0.3 (proposed). The lowest version stays 10.0.3. The guide says that Npgsql 11 itself refuses the
+    keyword `Multiplexing` in a connection string.
   - Four benchmark programs set `Multiplexing` too. They change only when they move to Npgsql 11.
   - The repair: the setting is set by name where `ContainsKey("Multiplexing")` is true, as planned. The two tests fail on 11.0.0
     before it (run): 7 tests of the dispatcher settings per layout class with `MissingMethodException`, and the scope test in
     its two forms with `TransactionAbortedException`. After it, both classes pass on 10.0.3 and 11.0.0 in both layouts (run).
     On 10.0.3 a caller's `Multiplexing=true` becomes false (run). `ci/test-npgsql-11.sh` and the job `npgsql-11` run the
-    whole suite with 11.0.0 against the library built on 10.0.3. The job has not run on GitHub yet.
+    suite with 11.0.0 against the library built on 10.0.3: 2,770 tests pass on each layout (run). `WolverineInboxClaimTests` (4)
+    stay out, because WolverineFx.Postgresql 6.59.1 reads the removed setting itself (run).
+  - EF Core's providers 10.0.3 and 10.0.4 use the removed setting too when they create or delete a database. With Npgsql 11,
+    `MigrateAsync` or `EnsureCreatedAsync` on a missing database and `EnsureDeletedAsync` throw `MissingMethodException`;
+    migrations on an existing database work (run). The library cannot repair that; the release notes say it.
 
 ## 4. Defects found
 

@@ -60,12 +60,19 @@ PgBouncer in transaction mode with `max_prepared_statements` at 0. The dispatche
 that limit already needed prepared statements.
 
 **Npgsql 11.** The packages still need Npgsql 10.0.3 or later and now also run with Npgsql 11.0.0, where
-`UseOutboxDispatchSettings` of 0.2.0 threw `MissingMethodException`. Npgsql 11 has no multiplexing and refuses
-`Multiplexing=true` in a connection string. It also brings `Microsoft.Extensions.Logging.Abstractions` and
+`UseOutboxDispatchSettings` of 0.2.0 threw `MissingMethodException`. Npgsql 11 has no multiplexing and refuses the keywords
+`Multiplexing`, also with the value false, and `Write Coalescing Buffer Threshold Bytes` in a connection string: remove
+them. It also brings `Microsoft.Extensions.Logging.Abstractions` and
 `Microsoft.Extensions.DependencyInjection.Abstractions` 11.0.0. Keep the EF Core provider
-`Npgsql.EntityFrameworkCore.PostgreSQL` at 10: version 11.0.0 needs .NET 11 and EF Core 11, and 10.0.3 accepts Npgsql 11.
-With Npgsql 11 a `TransactionScope` that the application completes after a failed save throws
-`TransactionAbortedException` when it ends; with Npgsql 10 it ended without an error. Nothing is stored in either case.
+`Npgsql.EntityFrameworkCore.PostgreSQL` at 10: version 11.0.0 needs .NET 11 and EF Core 11.
+But the providers 10.0.3 and 10.0.4 use the removed setting themselves when they create or delete a database. With
+Npgsql 11, `MigrateAsync` and `EnsureCreatedAsync` on a missing database and `EnsureDeletedAsync` therefore throw
+`MissingMethodException`. Create the database first, or stay on Npgsql 10; migrations on an existing database work.
+WolverineFx.Postgresql 6.59.1, Wolverine's own message storage, does not run with Npgsql 11 either.
+With Npgsql 11 a `TransactionScope` that the application completes after an SQL error it ignored throws
+`TransactionAbortedException` when it ends; with Npgsql 10 it ended without an error. PostgreSQL stores nothing in either
+case. The pool metrics of the dispatcher carry the name `outbox-dispatcher` with Npgsql 11 and no longer the connection
+string; set `NpgsqlDataSourceBuilder.Name` to tell several apart.
 
 **Timing and storage.**
 
@@ -136,7 +143,7 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
 
 - Fixed: `UseOutboxDispatchSettings` threw `MissingMethodException` with Npgsql 11, which removed the `Multiplexing`
   setting. It now turns multiplexing off by name, only where Npgsql knows the setting. A CI job runs the tests with
-  Npgsql 11 against the library built with Npgsql 10.0.3.
+  Npgsql 11 against the library built with Npgsql 10.0.3, without the tests that need WolverineFx.Postgresql 6.
 - Fixed: with `AddOutboxListenNotify`, a save inside a `TransactionScope` could abort the business transaction. The loop that
   sends `NOTIFY` started with the first save, and its connection could join the caller's transaction; the commit then failed
   with `TransactionAbortedException` and stored nothing. The loops of `NOTIFY`, `LISTEN` and the WAL watcher now start

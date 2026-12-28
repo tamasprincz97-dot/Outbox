@@ -1323,6 +1323,7 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
             await Assert.ThrowsAsync<InvalidOperationException>(() => SaveAsync(context, sync));
         };
 
+        var aborted = false;
         try
         {
             using (var scope = transactionScope ? new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled) : null)
@@ -1335,9 +1336,11 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
             }
         }
         // Npgsql 11 reports at the end of the scope that the failed save rolled the transaction back; Npgsql 10 stays silent.
-        catch (System.Transactions.TransactionAbortedException) when (transactionScope)
+        catch (System.Transactions.TransactionAbortedException)
         {
+            aborted = true;
         }
+        Assert.Equal(transactionScope && typeof(Npgsql.NpgsqlConnection).Assembly.GetName().Version!.Major >= 11, aborted);
 
         using (var check = TestDbContextFactory.CreateDbContext())
             Assert.False(await check.Products.AnyAsync(product => product.Id == 97));

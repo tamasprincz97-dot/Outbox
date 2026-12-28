@@ -164,9 +164,9 @@ Store lifetime:
   a maximum pool size of `concurrentBatches` + 3. Use it only for a data source that the dispatcher owns.
   [NpgsqlOutboxDataSourceExtensions.cs:NoResetOnClose]
 - It also sets the minimum pool size (`concurrentBatches` + 1 for Pooled, 0 for Lanes), turns pooling on and
-  multiplexing off, and sets a keepalive of 30 seconds. Multiplexing is set by name and only where the connection string
-  builder knows it: Npgsql 11 has no such setting, and the property compiled against 10.0.3 is missing there. These overwrite existing values. The application name
-  `outbox-dispatcher` is set only when none is set. [NpgsqlOutboxDataSourceExtensions.cs:MinPoolSize]
+  multiplexing off, and sets a keepalive of 30 seconds. These overwrite existing values. Multiplexing is set by
+  name and only where the connection string builder knows it: Npgsql 11 has no such setting, and the property compiled
+  against 10.0.3 is missing there. The application name `outbox-dispatcher` is set only when none is set. [NpgsqlOutboxDataSourceExtensions.cs:MinPoolSize]
 
 SQL text and schema:
 
