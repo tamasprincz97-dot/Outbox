@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The native producer, the recorder, and the sender of what Princz.Outbox sends today. See ../README.md. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="MassTransit.RabbitMQ" />
+    <PackageReference Include="MassTransit.Newtonsoft" />
+    <PackageReference Include="RabbitMQ.Client" />
+    <ProjectReference Include="..\Contracts\Interop.Contracts.csproj" />
+    <ProjectReference Include="..\..\..\Princz.Outbox.Transport.RabbitMq\Princz.Outbox.Transport.RabbitMq.csproj" />
+  </ItemGroup>
+</Project>

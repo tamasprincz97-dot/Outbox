@@ -1,0 +1,1014 @@
+# Native MassTransit 8.5.12 producer, serializer stj, virtual host interop
+
+## publish-concrete: on the wire
+
+exchange: Interop.Contracts:OrderPlaced
+routing key: ""
+redelivered: False
+properties:
+  content-type: application/vnd.masstransit+json
+  delivery-mode: 2 (Persistent)
+  correlation-id: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee
+  message-id: <id-1>
+headers (name, AMQP field type, value):
+  x-dotnet-pub-seq-no (long): 1
+body, exactly as sent:
+{
+  "messageId": "<id-1>",
+  "requestId": null,
+  "correlationId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+  "conversationId": "<id-2>",
+  "initiatorId": null,
+  "sourceAddress": "rabbitmq://<broker>/interop/<machine>_InteropCapture_bus_<random>?temporary=true",
+  "destinationAddress": "rabbitmq://<broker>/interop/Interop.Contracts:OrderPlaced",
+  "responseAddress": null,
+  "faultAddress": null,
+  "messageType": [
+    "urn:message:Interop.Contracts:OrderPlaced",
+    "urn:message:Interop.Contracts:IOrderPlaced",
+    "urn:message:Interop.Contracts:IIntegrationEvent"
+  ],
+  "message": {
+    "correlationId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    "orderId": "11111111-2222-3333-4444-555555555555",
+    "number": "publish-concrete",
+    "total": "1234.50",
+    "count": 3,
+    "sequence": 9007199254740993,
+    "weight": 2.75,
+    "ratio": 0.1,
+    "express": true,
+    "coupon": null,
+    "priority": 2,
+    "status": 2,
+    "placedAt": "2020-01-02T03:04:05.1234567Z",
+    "promisedAt": "2020-01-03T10:00:00+02:00",
+    "deliveryDate": "2020-01-04",
+    "window": "01:30:00",
+    "tags": [
+      "gift",
+      "fragile"
+    ],
+    "taxes": {
+      "vat": "270.00",
+      "eco": "0.5"
+    },
+    "customer": {
+      "name": "Anna Kovács",
+      "loyaltyLevel": null
+    },
+    "shippingAddress": {
+      "city": "Budapest",
+      "street": "Fő utca 1"
+    },
+    "lines": [
+      {
+        "sku": "A-1",
+        "quantity": 2,
+        "price": "10.10"
+      },
+      {
+        "sku": "B-2",
+        "quantity": 1,
+        "price": "0.99"
+      }
+    ]
+  },
+  "expirationTime": null,
+  "sentTime": "<now>",
+  "headers": {},
+  "host": {
+    "machineName": "<machine>",
+    "processName": "Interop.Capture",
+    "processId": <pid>,
+    "assembly": "Interop.Capture",
+    "assemblyVersion": "1.0.0.0",
+    "frameworkVersion": "<runtime>",
+    "massTransitVersion": "8.5.12.0",
+    "operatingSystemVersion": "<os>"
+  }
+}
+body, indented:
+{
+  "messageId": "<id-1>",
+  "requestId": null,
+  "correlationId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+  "conversationId": "<id-2>",
+  "initiatorId": null,
+  "sourceAddress": "rabbitmq://<broker>/interop/<machine>_InteropCapture_bus_<random>?temporary=true",
+  "destinationAddress": "rabbitmq://<broker>/interop/Interop.Contracts:OrderPlaced",
+  "responseAddress": null,
+  "faultAddress": null,
+  "messageType": [
+    "urn:message:Interop.Contracts:OrderPlaced",
+    "urn:message:Interop.Contracts:IOrderPlaced",
+    "urn:message:Interop.Contracts:IIntegrationEvent"
+  ],
+  "message": {
+    "correlationId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    "orderId": "11111111-2222-3333-4444-555555555555",
+    "number": "publish-concrete",
+    "total": "1234.50",
+    "count": 3,
+    "sequence": 9007199254740993,
+    "weight": 2.75,
+    "ratio": 0.1,
+    "express": true,
+    "coupon": null,
+    "priority": 2,
+    "status": 2,
+    "placedAt": "2020-01-02T03:04:05.1234567Z",
+    "promisedAt": "2020-01-03T10:00:00+02:00",
+    "deliveryDate": "2020-01-04",
+    "window": "01:30:00",
+    "tags": [
+      "gift",
+      "fragile"
+    ],
+    "taxes": {
+      "vat": "270.00",
+      "eco": "0.5"
+    },
+    "customer": {
+      "name": "Anna Kovács",
+      "loyaltyLevel": null
+    },
+    "shippingAddress": {
+      "city": "Budapest",
+      "street": "Fő utca 1"
+    },
+    "lines": [
+      {
+        "sku": "A-1",
+        "quantity": 2,
+        "price": "10.10"
+      },
+      {
+        "sku": "B-2",
+        "quantity": 1,
+        "price": "0.99"
+      }
+    ]
+  },
+  "expirationTime": null,
+  "sentTime": "<now>",
+  "headers": {},
+  "host": {
+    "machineName": "<machine>",
+    "processName": "Interop.Capture",
+    "processId": <pid>,
+    "assembly": "Interop.Capture",
+    "assemblyVersion": "1.0.0.0",
+    "frameworkVersion": "<runtime>",
+    "massTransitVersion": "8.5.12.0",
+    "operatingSystemVersion": "<os>"
+  }
+}
+
+## publish-interface: on the wire
+
+exchange: Interop.Contracts:IOrderPlaced
+routing key: ""
+redelivered: False
+properties:
+  content-type: application/vnd.masstransit+json
+  delivery-mode: 2 (Persistent)
+  correlation-id: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee
+  message-id: <id-3>
+headers (name, AMQP field type, value):
+  x-dotnet-pub-seq-no (long): 2
+body, exactly as sent:
+{
+  "messageId": "<id-3>",
+  "requestId": null,
+  "correlationId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+  "conversationId": "<id-4>",
+  "initiatorId": null,
+  "sourceAddress": "rabbitmq://<broker>/interop/<machine>_InteropCapture_bus_<random>?temporary=true",
+  "destinationAddress": "rabbitmq://<broker>/interop/Interop.Contracts:IOrderPlaced",
+  "responseAddress": null,
+  "faultAddress": null,
+  "messageType": [
+    "urn:message:Interop.Contracts:IOrderPlaced",
+    "urn:message:Interop.Contracts:IIntegrationEvent"
+  ],
+  "message": {
+    "correlationId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    "orderId": "11111111-2222-3333-4444-555555555555",
+    "number": "publish-interface",
+    "total": "1234.50",
+    "count": 3,
+    "sequence": 9007199254740993,
+    "weight": 2.75,
+    "ratio": 0.1,
+    "express": true,
+    "coupon": null,
+    "priority": 2,
+    "status": 2,
+    "placedAt": "2020-01-02T03:04:05.1234567Z",
+    "promisedAt": "2020-01-03T10:00:00+02:00",
+    "deliveryDate": "2020-01-04",
+    "window": "01:30:00",
+    "tags": [
+      "gift",
+      "fragile"
+    ],
+    "taxes": {
+      "vat": "270.00",
+      "eco": "0.5"
+    },
+    "customer": {
+      "name": "Anna Kovács",
+      "loyaltyLevel": null
+    },
+    "shippingAddress": {
+      "city": "Budapest",
+      "street": "Fő utca 1"
+    },
+    "lines": [
+      {
+        "sku": "A-1",
+        "quantity": 2,
+        "price": "10.10"
+      },
+      {
+        "sku": "B-2",
+        "quantity": 1,
+        "price": "0.99"
+      }
+    ]
+  },
+  "expirationTime": null,
+  "sentTime": "<now>",
+  "headers": {},
+  "host": {
+    "machineName": "<machine>",
+    "processName": "Interop.Capture",
+    "processId": <pid>,
+    "assembly": "Interop.Capture",
+    "assemblyVersion": "1.0.0.0",
+    "frameworkVersion": "<runtime>",
+    "massTransitVersion": "8.5.12.0",
+    "operatingSystemVersion": "<os>"
+  }
+}
+body, indented:
+{
+  "messageId": "<id-3>",
+  "requestId": null,
+  "correlationId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+  "conversationId": "<id-4>",
+  "initiatorId": null,
+  "sourceAddress": "rabbitmq://<broker>/interop/<machine>_InteropCapture_bus_<random>?temporary=true",
+  "destinationAddress": "rabbitmq://<broker>/interop/Interop.Contracts:IOrderPlaced",
+  "responseAddress": null,
+  "faultAddress": null,
+  "messageType": [
+    "urn:message:Interop.Contracts:IOrderPlaced",
+    "urn:message:Interop.Contracts:IIntegrationEvent"
+  ],
+  "message": {
+    "correlationId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    "orderId": "11111111-2222-3333-4444-555555555555",
+    "number": "publish-interface",
+    "total": "1234.50",
+    "count": 3,
+    "sequence": 9007199254740993,
+    "weight": 2.75,
+    "ratio": 0.1,
+    "express": true,
+    "coupon": null,
+    "priority": 2,
+    "status": 2,
+    "placedAt": "2020-01-02T03:04:05.1234567Z",
+    "promisedAt": "2020-01-03T10:00:00+02:00",
+    "deliveryDate": "2020-01-04",
+    "window": "01:30:00",
+    "tags": [
+      "gift",
+      "fragile"
+    ],
+    "taxes": {
+      "vat": "270.00",
+      "eco": "0.5"
+    },
+    "customer": {
+      "name": "Anna Kovács",
+      "loyaltyLevel": null
+    },
+    "shippingAddress": {
+      "city": "Budapest",
+      "street": "Fő utca 1"
+    },
+    "lines": [
+      {
+        "sku": "A-1",
+        "quantity": 2,
+        "price": "10.10"
+      },
+      {
+        "sku": "B-2",
+        "quantity": 1,
+        "price": "0.99"
+      }
+    ]
+  },
+  "expirationTime": null,
+  "sentTime": "<now>",
+  "headers": {},
+  "host": {
+    "machineName": "<machine>",
+    "processName": "Interop.Capture",
+    "processId": <pid>,
+    "assembly": "Interop.Capture",
+    "assemblyVersion": "1.0.0.0",
+    "frameworkVersion": "<runtime>",
+    "massTransitVersion": "8.5.12.0",
+    "operatingSystemVersion": "<os>"
+  }
+}
+
+## publish-headers: on the wire
+
+exchange: Interop.Contracts:OrderPlaced
+routing key: ""
+redelivered: False
+properties:
+  content-type: application/vnd.masstransit+json
+  delivery-mode: 2 (Persistent)
+  correlation-id: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee
+  message-id: <id-5>
+headers (name, AMQP field type, value):
+  x-bool (longstr): "True"
+  x-dotnet-pub-seq-no (long): 3
+  x-double (double): 1.5
+  x-guid (longstr): "99999999-8888-7777-6666-555555555555"
+  x-long (long): 42
+  x-text (longstr): "text with ü"
+  x-time (timestamp): 1577927045
+body, exactly as sent:
+{
+  "messageId": "<id-5>",
+  "requestId": null,
+  "correlationId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+  "conversationId": "<id-6>",
+  "initiatorId": null,
+  "sourceAddress": "rabbitmq://<broker>/interop/<machine>_InteropCapture_bus_<random>?temporary=true",
+  "destinationAddress": "rabbitmq://<broker>/interop/Interop.Contracts:OrderPlaced",
+  "responseAddress": null,
+  "faultAddress": null,
+  "messageType": [
+    "urn:message:Interop.Contracts:OrderPlaced",
+    "urn:message:Interop.Contracts:IOrderPlaced",
+    "urn:message:Interop.Contracts:IIntegrationEvent"
+  ],
+  "message": {
+    "correlationId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    "orderId": "11111111-2222-3333-4444-555555555555",
+    "number": "publish-headers",
+    "total": "1234.50",
+    "count": 3,
+    "sequence": 9007199254740993,
+    "weight": 2.75,
+    "ratio": 0.1,
+    "express": true,
+    "coupon": null,
+    "priority": 2,
+    "status": 2,
+    "placedAt": "2020-01-02T03:04:05.1234567Z",
+    "promisedAt": "2020-01-03T10:00:00+02:00",
+    "deliveryDate": "2020-01-04",
+    "window": "01:30:00",
+    "tags": [
+      "gift",
+      "fragile"
+    ],
+    "taxes": {
+      "vat": "270.00",
+      "eco": "0.5"
+    },
+    "customer": {
+      "name": "Anna Kovács",
+      "loyaltyLevel": null
+    },
+    "shippingAddress": {
+      "city": "Budapest",
+      "street": "Fő utca 1"
+    },
+    "lines": [
+      {
+        "sku": "A-1",
+        "quantity": 2,
+        "price": "10.10"
+      },
+      {
+        "sku": "B-2",
+        "quantity": 1,
+        "price": "0.99"
+      }
+    ]
+  },
+  "expirationTime": null,
+  "sentTime": "<now>",
+  "headers": {
+    "x-text": "text with ü",
+    "x-long": 42,
+    "x-double": 1.5,
+    "x-bool": true,
+    "x-guid": "99999999-8888-7777-6666-555555555555",
+    "x-time": "2020-01-02T03:04:05.678+02:00"
+  },
+  "host": {
+    "machineName": "<machine>",
+    "processName": "Interop.Capture",
+    "processId": <pid>,
+    "assembly": "Interop.Capture",
+    "assemblyVersion": "1.0.0.0",
+    "frameworkVersion": "<runtime>",
+    "massTransitVersion": "8.5.12.0",
+    "operatingSystemVersion": "<os>"
+  }
+}
+body, indented:
+{
+  "messageId": "<id-5>",
+  "requestId": null,
+  "correlationId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+  "conversationId": "<id-6>",
+  "initiatorId": null,
+  "sourceAddress": "rabbitmq://<broker>/interop/<machine>_InteropCapture_bus_<random>?temporary=true",
+  "destinationAddress": "rabbitmq://<broker>/interop/Interop.Contracts:OrderPlaced",
+  "responseAddress": null,
+  "faultAddress": null,
+  "messageType": [
+    "urn:message:Interop.Contracts:OrderPlaced",
+    "urn:message:Interop.Contracts:IOrderPlaced",
+    "urn:message:Interop.Contracts:IIntegrationEvent"
+  ],
+  "message": {
+    "correlationId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    "orderId": "11111111-2222-3333-4444-555555555555",
+    "number": "publish-headers",
+    "total": "1234.50",
+    "count": 3,
+    "sequence": 9007199254740993,
+    "weight": 2.75,
+    "ratio": 0.1,
+    "express": true,
+    "coupon": null,
+    "priority": 2,
+    "status": 2,
+    "placedAt": "2020-01-02T03:04:05.1234567Z",
+    "promisedAt": "2020-01-03T10:00:00+02:00",
+    "deliveryDate": "2020-01-04",
+    "window": "01:30:00",
+    "tags": [
+      "gift",
+      "fragile"
+    ],
+    "taxes": {
+      "vat": "270.00",
+      "eco": "0.5"
+    },
+    "customer": {
+      "name": "Anna Kovács",
+      "loyaltyLevel": null
+    },
+    "shippingAddress": {
+      "city": "Budapest",
+      "street": "Fő utca 1"
+    },
+    "lines": [
+      {
+        "sku": "A-1",
+        "quantity": 2,
+        "price": "10.10"
+      },
+      {
+        "sku": "B-2",
+        "quantity": 1,
+        "price": "0.99"
+      }
+    ]
+  },
+  "expirationTime": null,
+  "sentTime": "<now>",
+  "headers": {
+    "x-text": "text with ü",
+    "x-long": 42,
+    "x-double": 1.5,
+    "x-bool": true,
+    "x-guid": "99999999-8888-7777-6666-555555555555",
+    "x-time": "2020-01-02T03:04:05.678+02:00"
+  },
+  "host": {
+    "machineName": "<machine>",
+    "processName": "Interop.Capture",
+    "processId": <pid>,
+    "assembly": "Interop.Capture",
+    "assemblyVersion": "1.0.0.0",
+    "frameworkVersion": "<runtime>",
+    "massTransitVersion": "8.5.12.0",
+    "operatingSystemVersion": "<os>"
+  }
+}
+
+## What the kept consumer received (7 deliveries)
+
+{
+  "endpoint": "interop-order-placed",
+  "number": "publish-concrete",
+  "messageId": "<id-1>",
+  "requestId": null,
+  "correlationId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+  "conversationId": "<id-2>",
+  "initiatorId": null,
+  "sourceAddress": "rabbitmq://<broker>/interop/<machine>_InteropCapture_bus_<random>?temporary=true",
+  "destinationAddress": "rabbitmq://<broker>/interop/Interop.Contracts:OrderPlaced",
+  "responseAddress": null,
+  "faultAddress": null,
+  "sentTime": "<now>",
+  "expirationTime": null,
+  "supportedMessageTypes": [
+    "urn:message:Interop.Contracts:OrderPlaced",
+    "urn:message:Interop.Contracts:IOrderPlaced",
+    "urn:message:Interop.Contracts:IIntegrationEvent"
+  ],
+  "host": {
+    "MachineName": "<machine>",
+    "ProcessName": "Interop.Capture",
+    "ProcessId": <pid>,
+    "Assembly": "Interop.Capture",
+    "AssemblyVersion": "1.0.0.0",
+    "FrameworkVersion": "<runtime>",
+    "MassTransitVersion": "8.5.12.0",
+    "OperatingSystemVersion": "<os>"
+  },
+  "headers": [],
+  "message": {
+    "CorrelationId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    "OrderId": "11111111-2222-3333-4444-555555555555",
+    "Number": "publish-concrete",
+    "Total": 1234.50,
+    "Count": 3,
+    "Sequence": 9007199254740993,
+    "Weight": 2.75,
+    "Ratio": 0.1,
+    "Express": true,
+    "Coupon": null,
+    "Priority": 2,
+    "Status": 2,
+    "PlacedAt": "2020-01-02T03:04:05.1234567Z",
+    "PromisedAt": "2020-01-03T10:00:00+02:00",
+    "DeliveryDate": "2020-01-04",
+    "Window": "01:30:00",
+    "Tags": [
+      "gift",
+      "fragile"
+    ],
+    "Taxes": {
+      "vat": 270.00,
+      "eco": 0.5
+    },
+    "Customer": {
+      "Name": "Anna Kovács",
+      "LoyaltyLevel": null
+    },
+    "ShippingAddress": {
+      "City": "Budapest"
+    },
+    "Lines": [
+      {
+        "Sku": "A-1"
+      },
+      {
+        "Sku": "B-2"
+      }
+    ]
+  }
+}
+
+{
+  "endpoint": "interop-order-placed-inbox",
+  "number": "publish-concrete",
+  "messageId": "<id-1>",
+  "requestId": null,
+  "correlationId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+  "conversationId": "<id-2>",
+  "initiatorId": null,
+  "sourceAddress": "rabbitmq://<broker>/interop/<machine>_InteropCapture_bus_<random>?temporary=true",
+  "destinationAddress": "rabbitmq://<broker>/interop/Interop.Contracts:OrderPlaced",
+  "responseAddress": null,
+  "faultAddress": null,
+  "sentTime": "<now>",
+  "expirationTime": null,
+  "supportedMessageTypes": [
+    "urn:message:Interop.Contracts:OrderPlaced",
+    "urn:message:Interop.Contracts:IOrderPlaced",
+    "urn:message:Interop.Contracts:IIntegrationEvent"
+  ],
+  "host": {
+    "MachineName": "<machine>",
+    "ProcessName": "Interop.Capture",
+    "ProcessId": <pid>,
+    "Assembly": "Interop.Capture",
+    "AssemblyVersion": "1.0.0.0",
+    "FrameworkVersion": "<runtime>",
+    "MassTransitVersion": "8.5.12.0",
+    "OperatingSystemVersion": "<os>"
+  },
+  "headers": [],
+  "message": {
+    "CorrelationId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    "OrderId": "11111111-2222-3333-4444-555555555555",
+    "Number": "publish-concrete",
+    "Total": 1234.50,
+    "Count": 3,
+    "Sequence": 9007199254740993,
+    "Weight": 2.75,
+    "Ratio": 0.1,
+    "Express": true,
+    "Coupon": null,
+    "Priority": 2,
+    "Status": 2,
+    "PlacedAt": "2020-01-02T03:04:05.1234567Z",
+    "PromisedAt": "2020-01-03T10:00:00+02:00",
+    "DeliveryDate": "2020-01-04",
+    "Window": "01:30:00",
+    "Tags": [
+      "gift",
+      "fragile"
+    ],
+    "Taxes": {
+      "vat": 270.00,
+      "eco": 0.5
+    },
+    "Customer": {
+      "Name": "Anna Kovács",
+      "LoyaltyLevel": null
+    },
+    "ShippingAddress": {
+      "City": "Budapest"
+    },
+    "Lines": [
+      {
+        "Sku": "A-1"
+      },
+      {
+        "Sku": "B-2"
+      }
+    ]
+  }
+}
+
+{
+  "endpoint": "interop-order-placed-interface",
+  "number": "publish-concrete",
+  "messageId": "<id-1>",
+  "requestId": null,
+  "correlationId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+  "conversationId": "<id-2>",
+  "initiatorId": null,
+  "sourceAddress": "rabbitmq://<broker>/interop/<machine>_InteropCapture_bus_<random>?temporary=true",
+  "destinationAddress": "rabbitmq://<broker>/interop/Interop.Contracts:OrderPlaced",
+  "responseAddress": null,
+  "faultAddress": null,
+  "sentTime": "<now>",
+  "expirationTime": null,
+  "supportedMessageTypes": [
+    "urn:message:Interop.Contracts:OrderPlaced",
+    "urn:message:Interop.Contracts:IOrderPlaced",
+    "urn:message:Interop.Contracts:IIntegrationEvent"
+  ],
+  "host": {
+    "MachineName": "<machine>",
+    "ProcessName": "Interop.Capture",
+    "ProcessId": <pid>,
+    "Assembly": "Interop.Capture",
+    "AssemblyVersion": "1.0.0.0",
+    "FrameworkVersion": "<runtime>",
+    "MassTransitVersion": "8.5.12.0",
+    "OperatingSystemVersion": "<os>"
+  },
+  "headers": [],
+  "message": {
+    "OrderId": "11111111-2222-3333-4444-555555555555",
+    "Number": "publish-concrete",
+    "Total": 1234.50,
+    "CorrelationId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+  }
+}
+
+{
+  "endpoint": "interop-order-placed-interface",
+  "number": "publish-interface",
+  "messageId": "<id-3>",
+  "requestId": null,
+  "correlationId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+  "conversationId": "<id-4>",
+  "initiatorId": null,
+  "sourceAddress": "rabbitmq://<broker>/interop/<machine>_InteropCapture_bus_<random>?temporary=true",
+  "destinationAddress": "rabbitmq://<broker>/interop/Interop.Contracts:IOrderPlaced",
+  "responseAddress": null,
+  "faultAddress": null,
+  "sentTime": "<now>",
+  "expirationTime": null,
+  "supportedMessageTypes": [
+    "urn:message:Interop.Contracts:IOrderPlaced",
+    "urn:message:Interop.Contracts:IIntegrationEvent"
+  ],
+  "host": {
+    "MachineName": "<machine>",
+    "ProcessName": "Interop.Capture",
+    "ProcessId": <pid>,
+    "Assembly": "Interop.Capture",
+    "AssemblyVersion": "1.0.0.0",
+    "FrameworkVersion": "<runtime>",
+    "MassTransitVersion": "8.5.12.0",
+    "OperatingSystemVersion": "<os>"
+  },
+  "headers": [],
+  "message": {
+    "OrderId": "11111111-2222-3333-4444-555555555555",
+    "Number": "publish-interface",
+    "Total": 1234.50,
+    "CorrelationId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+  }
+}
+
+{
+  "endpoint": "interop-order-placed",
+  "number": "publish-headers",
+  "messageId": "<id-5>",
+  "requestId": null,
+  "correlationId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+  "conversationId": "<id-6>",
+  "initiatorId": null,
+  "sourceAddress": "rabbitmq://<broker>/interop/<machine>_InteropCapture_bus_<random>?temporary=true",
+  "destinationAddress": "rabbitmq://<broker>/interop/Interop.Contracts:OrderPlaced",
+  "responseAddress": null,
+  "faultAddress": null,
+  "sentTime": "<now>",
+  "expirationTime": null,
+  "supportedMessageTypes": [
+    "urn:message:Interop.Contracts:OrderPlaced",
+    "urn:message:Interop.Contracts:IOrderPlaced",
+    "urn:message:Interop.Contracts:IIntegrationEvent"
+  ],
+  "host": {
+    "MachineName": "<machine>",
+    "ProcessName": "Interop.Capture",
+    "ProcessId": <pid>,
+    "Assembly": "Interop.Capture",
+    "AssemblyVersion": "1.0.0.0",
+    "FrameworkVersion": "<runtime>",
+    "MassTransitVersion": "8.5.12.0",
+    "OperatingSystemVersion": "<os>"
+  },
+  "headers": [
+    {
+      "name": "x-text",
+      "type": "String",
+      "value": "text with ü"
+    },
+    {
+      "name": "x-long",
+      "type": "Int64",
+      "value": "42"
+    },
+    {
+      "name": "x-double",
+      "type": "Double",
+      "value": "1.5"
+    },
+    {
+      "name": "x-bool",
+      "type": "Boolean",
+      "value": "True"
+    },
+    {
+      "name": "x-guid",
+      "type": "String",
+      "value": "99999999-8888-7777-6666-555555555555"
+    },
+    {
+      "name": "x-time",
+      "type": "String",
+      "value": "2020-01-02T03:04:05.678+02:00"
+    }
+  ],
+  "message": {
+    "CorrelationId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    "OrderId": "11111111-2222-3333-4444-555555555555",
+    "Number": "publish-headers",
+    "Total": 1234.50,
+    "Count": 3,
+    "Sequence": 9007199254740993,
+    "Weight": 2.75,
+    "Ratio": 0.1,
+    "Express": true,
+    "Coupon": null,
+    "Priority": 2,
+    "Status": 2,
+    "PlacedAt": "2020-01-02T03:04:05.1234567Z",
+    "PromisedAt": "2020-01-03T10:00:00+02:00",
+    "DeliveryDate": "2020-01-04",
+    "Window": "01:30:00",
+    "Tags": [
+      "gift",
+      "fragile"
+    ],
+    "Taxes": {
+      "vat": 270.00,
+      "eco": 0.5
+    },
+    "Customer": {
+      "Name": "Anna Kovács",
+      "LoyaltyLevel": null
+    },
+    "ShippingAddress": {
+      "City": "Budapest"
+    },
+    "Lines": [
+      {
+        "Sku": "A-1"
+      },
+      {
+        "Sku": "B-2"
+      }
+    ]
+  }
+}
+
+{
+  "endpoint": "interop-order-placed-inbox",
+  "number": "publish-headers",
+  "messageId": "<id-5>",
+  "requestId": null,
+  "correlationId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+  "conversationId": "<id-6>",
+  "initiatorId": null,
+  "sourceAddress": "rabbitmq://<broker>/interop/<machine>_InteropCapture_bus_<random>?temporary=true",
+  "destinationAddress": "rabbitmq://<broker>/interop/Interop.Contracts:OrderPlaced",
+  "responseAddress": null,
+  "faultAddress": null,
+  "sentTime": "<now>",
+  "expirationTime": null,
+  "supportedMessageTypes": [
+    "urn:message:Interop.Contracts:OrderPlaced",
+    "urn:message:Interop.Contracts:IOrderPlaced",
+    "urn:message:Interop.Contracts:IIntegrationEvent"
+  ],
+  "host": {
+    "MachineName": "<machine>",
+    "ProcessName": "Interop.Capture",
+    "ProcessId": <pid>,
+    "Assembly": "Interop.Capture",
+    "AssemblyVersion": "1.0.0.0",
+    "FrameworkVersion": "<runtime>",
+    "MassTransitVersion": "8.5.12.0",
+    "OperatingSystemVersion": "<os>"
+  },
+  "headers": [
+    {
+      "name": "x-text",
+      "type": "String",
+      "value": "text with ü"
+    },
+    {
+      "name": "x-long",
+      "type": "Int64",
+      "value": "42"
+    },
+    {
+      "name": "x-double",
+      "type": "Double",
+      "value": "1.5"
+    },
+    {
+      "name": "x-bool",
+      "type": "Boolean",
+      "value": "True"
+    },
+    {
+      "name": "x-guid",
+      "type": "String",
+      "value": "99999999-8888-7777-6666-555555555555"
+    },
+    {
+      "name": "x-time",
+      "type": "String",
+      "value": "2020-01-02T03:04:05.678+02:00"
+    }
+  ],
+  "message": {
+    "CorrelationId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    "OrderId": "11111111-2222-3333-4444-555555555555",
+    "Number": "publish-headers",
+    "Total": 1234.50,
+    "Count": 3,
+    "Sequence": 9007199254740993,
+    "Weight": 2.75,
+    "Ratio": 0.1,
+    "Express": true,
+    "Coupon": null,
+    "Priority": 2,
+    "Status": 2,
+    "PlacedAt": "2020-01-02T03:04:05.1234567Z",
+    "PromisedAt": "2020-01-03T10:00:00+02:00",
+    "DeliveryDate": "2020-01-04",
+    "Window": "01:30:00",
+    "Tags": [
+      "gift",
+      "fragile"
+    ],
+    "Taxes": {
+      "vat": 270.00,
+      "eco": 0.5
+    },
+    "Customer": {
+      "Name": "Anna Kovács",
+      "LoyaltyLevel": null
+    },
+    "ShippingAddress": {
+      "City": "Budapest"
+    },
+    "Lines": [
+      {
+        "Sku": "A-1"
+      },
+      {
+        "Sku": "B-2"
+      }
+    ]
+  }
+}
+
+{
+  "endpoint": "interop-order-placed-interface",
+  "number": "publish-headers",
+  "messageId": "<id-5>",
+  "requestId": null,
+  "correlationId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+  "conversationId": "<id-6>",
+  "initiatorId": null,
+  "sourceAddress": "rabbitmq://<broker>/interop/<machine>_InteropCapture_bus_<random>?temporary=true",
+  "destinationAddress": "rabbitmq://<broker>/interop/Interop.Contracts:OrderPlaced",
+  "responseAddress": null,
+  "faultAddress": null,
+  "sentTime": "<now>",
+  "expirationTime": null,
+  "supportedMessageTypes": [
+    "urn:message:Interop.Contracts:OrderPlaced",
+    "urn:message:Interop.Contracts:IOrderPlaced",
+    "urn:message:Interop.Contracts:IIntegrationEvent"
+  ],
+  "host": {
+    "MachineName": "<machine>",
+    "ProcessName": "Interop.Capture",
+    "ProcessId": <pid>,
+    "Assembly": "Interop.Capture",
+    "AssemblyVersion": "1.0.0.0",
+    "FrameworkVersion": "<runtime>",
+    "MassTransitVersion": "8.5.12.0",
+    "OperatingSystemVersion": "<os>"
+  },
+  "headers": [
+    {
+      "name": "x-text",
+      "type": "String",
+      "value": "text with ü"
+    },
+    {
+      "name": "x-long",
+      "type": "Int64",
+      "value": "42"
+    },
+    {
+      "name": "x-double",
+      "type": "Double",
+      "value": "1.5"
+    },
+    {
+      "name": "x-bool",
+      "type": "Boolean",
+      "value": "True"
+    },
+    {
+      "name": "x-guid",
+      "type": "String",
+      "value": "99999999-8888-7777-6666-555555555555"
+    },
+    {
+      "name": "x-time",
+      "type": "String",
+      "value": "2020-01-02T03:04:05.678+02:00"
+    }
+  ],
+  "message": {
+    "OrderId": "11111111-2222-3333-4444-555555555555",
+    "Number": "publish-headers",
+    "Total": 1234.50,
+    "CorrelationId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+  }
+}

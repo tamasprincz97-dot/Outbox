@@ -1,0 +1,3 @@
+binding Interop.Contracts:OrderPlaced -> exchange Interop.Contracts:IOrderPlaced routing_key="" arguments=[]
+exchange Interop.Contracts:IOrderPlaced type=fanout durable=true auto_delete=false internal=false arguments=[]
+exchange Interop.Contracts:OrderPlaced type=fanout durable=true auto_delete=false internal=false arguments=[]
