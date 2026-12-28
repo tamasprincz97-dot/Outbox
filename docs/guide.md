@@ -1354,8 +1354,14 @@ await InboxProcessor.ProcessBatchAsync(inbox, ids, InboxConsumerId.Of(typeof(Shi
         };
         await insert.ExecuteNonQueryAsync(ct);
     }, deliveries, ct);
-// Acknowledge every delivery of the group here, after the commit (ack each, or store the last offset of each partition).
+// Acknowledge every delivery of the group here, after the commit. Kafka: see the note below.
 ```
+
+On Kafka, set `EnableAutoOffsetStore = false` and leave `EnableAutoCommit` on. After the commit, call `StoreOffset` with the last
+message of each partition. When the group fails, `Seek` each partition back to its first message of the group before you read on,
+or a later group skips the failed one. After a rebalance `StoreOffset` can throw a `KafkaException`. Then go on: the new owner gets
+the messages again, and the inbox skips them. With the client's defaults, 16 of 32 messages were lost when the process stopped
+after a failed group, and 8 of 32 when the loop went on without `Seek` (Confluent.Kafka 2.16.0).
 
 `session.NewMessageIds` holds the ids the group claimed. The handler does not run when none is new. The group is atomic:
 when the handler or the commit throws, every marker and write rolls back, so acknowledge nothing and either let the
