@@ -2142,11 +2142,9 @@ reads the confirmations together; a message that closes that channel then interr
 publishes each batch has in flight on either path; with `ConcurrentBatches` above one, the batches add up. 16 is about 2x faster than 4 (confirm p99 0.85 -> 1.21 ms on localhost), but a broker
 stall charges a retry only to the messages still in flight in a fresh batch that had a confirmed publish,
 so up to 16 messages per stalled batch rather than 4. See [the measurements](performance/experiments-2026-11-08.md#e3-publish-parallelism). Mandatory returns and nacks fail only
-their own publish, except that a fresh batch where nothing was confirmed and messages came back returned
-(a missing binding) counts as an outage and spends no retries; on the retry lane such
-messages are charged unless the fresh lane is in an outage. With `RoutingKeyForType` or wire formats, a returned
-message is a missing destination instead: charged beside a confirmed one, otherwise deferred when such rows fill half of
-a full read, so one type without a binding does not stop the others. A closed channel fails everything in flight on it (a batch shares one channel, so up to `PublishParallelism` of its messages): those messages
+their own publish: a message that the broker returned because no queue took it is `Failed`, charged and a dead letter after
+its last retry, in every batch and on both lanes, unless its type has `AllowNoSubscribers()`
+([Events that nobody reads yet](#events-that-nobody-reads-yet)). A closed channel fails everything in flight on it (a batch shares one channel, so up to `PublishParallelism` of its messages): those messages
 are republished one at a time, which can produce duplicates, and only a message that
 closes a channel while alone spends a retry. A closed connection, or a missing or
 forbidden exchange, counts as an outage and pauses dispatch until it is fixed, even if
@@ -2158,6 +2156,24 @@ progress when the alarm starts still holds its transaction until `PublishBatchTi
 then count as `Outage` too and spend no retry. A connection that was already blocked before the publisher was
 created is noticed only at the broker's next notice. It sends stored bytes without deserializing and serializing again. The
 application owns topology declarations/bindings and supplies a valid routing key.
+
+#### Events that nobody reads yet
+
+A RabbitMQ message that reaches its exchange but no queue is `Failed`: it is charged, retried, and a dead letter after the
+last retry (about 12.5 minutes with the default `RetryIntervals`). This holds for both direct RabbitMQ publishers, on their own
+exchange and on one that a wire format names, and for `MassTransitOutboxPublisher` on RabbitMQ, which sets `Mandatory` for
+this. For an event type that may have no subscriber yet, say so once at startup, in every process that dispatches:
+
+```csharp
+MessageTypeHelper.AllowNoSubscribers<OrderArchived>();
+```
+
+Such a message then counts as published when no queue takes it. The exception covers only "the exchange exists and nothing is
+bound": a missing exchange stays a failure. A destination that names a queue (an empty `Exchange`, or `SendToQueue` in a wire
+format) is refused when the publisher is created, because RabbitMQ confirms a message to a queue that does not exist when the
+`mandatory` flag is off. The rule sees only "no queue at all": when one of several subscribers is missing, nobody notices. On
+AMQP 1.0 a link whose exchange was deleted releases one message before it fails, and for such a type that message counts as
+published. Kafka, NATS, the other MassTransit transports and the Wolverine bus publisher do not change.
 Broker-closed channels are recreated on the next attempt, so a repaired exchange or
 binding can recover through the same publisher instance.
 
@@ -2252,12 +2268,13 @@ remove them.
 An envelope mapper of your own may throw any exception; the send is then reported as failed. Without the library's wrapper
 Wolverine ignores a `NotSupportedException` on an endpoint with telemetry, and sends nothing.
 
-Neither this publisher nor `MassTransitOutboxPublisher` reports a missing destination
-(`OutboxPublishResult.DestinationMissing`). Wolverine reports a missing exchange as an error, which this publisher returns as
-`Unavailable`. It gives no sign of a missing queue or binding. A registered type without an endpoint and without a default route is
-`UnknownType` on this publisher, so its rows are released or deferred like those of a type no version knows. When no queue is
-bound, MassTransit's publish succeeds, and Wolverine without `mandatory` gets a confirm, so the row is completed and the
-message is gone.
+Wolverine reports a missing exchange as an error with reply code 404, which this publisher returns as a missing destination
+(`Unavailable` with `OutboxPublishResult.DestinationMissing`). In some runs RabbitMQ closed Wolverine's whole connection over
+it; the sends then fail without the code for about 5 seconds and stay plain `Unavailable`. Wolverine gives no sign of a missing
+queue or binding: without `mandatory` it gets a confirm, so the row is completed and the message is gone. A registered type
+without an endpoint and without a default route is `UnknownType` on this publisher, so its rows are released or deferred like
+those of a type no version knows. `MassTransitOutboxPublisher` on RabbitMQ reports a message that no queue takes as `Failed`
+([Events that nobody reads yet](#events-that-nobody-reads-yet)); on other MassTransit transports the publish succeeds.
 
 ### MassTransit and Wolverine consumers
 
@@ -2394,7 +2411,8 @@ a password.
 
 **What it gives.**
 
-- The broker's reason on every refusal. An unroutable message is released (`Unavailable`, as a `basic.return` is on 0.9.1). A full
+- The broker's reason on every refusal. An unroutable message is released (`Failed`, as a `basic.return` is on 0.9.1; `Published` for a type with
+  `AllowNoSubscribers()`). A full
   queue (overflow `reject-publish`) refuses with its name, stored as the row's error: `Queue 'orders' is full (maxlen).`
   `QueueFullRetryDelay` gives such a row its own retry delay.
 - One sender link per routing key (`RoutingKeyForType`), so a target that grants no credit does not hold back the others.
@@ -2440,11 +2458,10 @@ publisher sent a message. A message with a delivery delay also carries the heade
 - When the connection goes down, the publisher closes its links and publishes are an outage. The client recovers the connection,
   and the next send on each link opens a new one.
 - A target that is deleted under the publisher (the exchange, or the queue of an empty exchange) is an outage while it is
-  missing; a deleted exchange releases one message first (`Unavailable`). The publisher drops the dead link and opens a new one
+  missing; a deleted exchange releases one message first (`Failed`). The publisher drops the dead link and opens a new one
   when the target exists again, so nothing is charged and no restart is needed. With `RoutingKeyForType`, a missing target of one
   type is a missing destination instead: its rows are charged while other types publish, otherwise deferred once they fill half
-  of a full read, and do not block them. With `RoutingKeyForType` or wire formats, a release on an open link (no queue bound)
-  is a missing destination too.
+  of a full read, and do not block them.
 - A link that cannot be opened is tried again after one second, not for every waiting message.
 - A send that passes its deadline stays with the client, which has no way to withdraw it, and may still be delivered later. The
   publisher hands a link no further send once 128 of its sends are like that. Publishes there are then an outage until the

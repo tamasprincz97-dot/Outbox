@@ -394,7 +394,7 @@ flowchart LR
 | Dispatcher needs | RabbitMQ.Client only | A MassTransit bus | A Wolverine host |
 | Per message | Sends the stored bytes | Deserialize, reserialize | Sends the stored JSON |
 | Who routes | You name the queue or exchange per type | MassTransit's publish topology | Wolverine's endpoint routing |
-| Unroutable message | `Failed`, retried, then dead-lettered | `Published`: a publish with no subscriber succeeds silently | Confirmed unless the endpoint sets `mandatory` |
+| Unroutable message | `Failed`, retried, then dead-lettered | On RabbitMQ `Failed`, retried, then dead-lettered; on other transports `Published` silently | Confirmed unless the endpoint sets `mandatory`; a missing exchange is a missing destination |
 | One dispatcher, both frameworks | Yes | No | No |
 
 Route 1 is the default. Take route 2 or 3 when the dispatcher already runs that bus and you want its routing.

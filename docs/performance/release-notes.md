@@ -61,6 +61,19 @@ Npgsql unit of work that commits without an event, therefore no longer work with
 PgBouncer in transaction mode with `max_prepared_statements` at 0. The dispatcher, the Npgsql writers and an inbox without
 that limit already needed prepared statements.
 
+**RabbitMQ: an event that no queue takes now fails.** A message that reaches its exchange but no queue is `Failed`: charged,
+retried, and a dead letter after the last retry, about 12.5 minutes with the default `RetryIntervals`. Before, the direct
+RabbitMQ publishers paused, put such rows off or charged them depending on the rest of the batch, and
+`MassTransitOutboxPublisher` counted them as published and lost them. If you publish event types that nobody reads yet, call
+`MessageTypeHelper.AllowNoSubscribers<T>()` for each of them at startup in every process that dispatches, before you deploy.
+
+- `MassTransitOutboxPublisher` on RabbitMQ sets `Mandatory` on every publish. It needs publisher confirms, which MassTransit
+  turns on by default. Other MassTransit transports do not change.
+- A RabbitMQ publisher whose destination is a queue (an empty `Exchange`, or `SendToQueue` in a wire format) refuses to start
+  while a type it sends there has `AllowNoSubscribers()`.
+- The Wolverine bus publisher reports a missing exchange (reply code 404) as a missing destination instead of `Unavailable`
+  or `Failed`.
+
 **Timing and storage.**
 
 - A message whose transaction commits more than 10 s after its id was made can go out up to about 5 s later than before.
@@ -128,6 +141,21 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
 
 ## Changes since 0.2.0
 
+- Changed: a RabbitMQ message that reaches its exchange but no queue is `Failed` in every publisher (W7): in both direct
+  publishers, on their own exchange and on one that a wire format names, and in `MassTransitOutboxPublisher`, which now
+  sets `Mandatory` on RabbitMQ and reports MassTransit's `MessageReturnedException` as `Failed`. Before, the direct
+  publishers reported it as `Unavailable` (with `DestinationMissing` under `RoutingKeyForType` or wire formats), so one such
+  event alone was never charged and paused the dispatcher, a full batch of them was put off again and again, and only one
+  beside a sent event was charged. `MassTransitOutboxPublisher` completed the row. Now all three end in the same way.
+- Added: `MessageTypeHelper.AllowNoSubscribers<T>()` and `AllowNoSubscribers(Type)`. Such a type counts as published when no
+  queue takes it: AMQP 0.9.1 sends it without the `mandatory` flag, AMQP 1.0 counts a released message on an open link as
+  published, and MassTransit publishes it without `Mandatory`. Only for a named exchange: a missing exchange stays a failure,
+  and a publisher that sends such a type to a queue refuses to start. On AMQP 1.0 a link whose exchange was deleted releases
+  one message before it fails, and for such a type that message counts as published. Kafka and NATS do not change
+  ([Events that nobody reads yet](../guide.md#events-that-nobody-reads-yet)).
+- Changed: the Wolverine bus publisher reports a send that failed with reply code 404 (a missing exchange) as `Unavailable`
+  with `DestinationMissing`, also when Wolverine reports the endpoint as disconnected after it. When RabbitMQ closes the
+  whole connection over it, the sends fail without the code for a few seconds and stay `Unavailable`.
 - Added: `outbox.For(db).Stage(message)` stages an event on an EF Core context as a tracked row, and the context's normal
   save stores it with the business changes
   ([Staging an event on an EF Core context](../guide.md#staging-an-event-on-an-ef-core-context)). `IOutbox` is the injected service; `AddOutboxWriter` and `AddNpgsqlOutboxServices` register it. The message can be any
