@@ -1,4 +1,5 @@
 using System.Text;
+using NATS.Client.Core;
 using Princz.Outbox.Transport.Nats;
 using Xunit;
 
@@ -83,6 +84,22 @@ public sealed class NatsWireFormatTests(NatsPublisherFixture fixture) : IClassFi
         Assert.Equal(OutboxPublishStatus.Rejected, (await publisher.PublishAsync(Row(LateType, OutboxContentFormat.Raw))).Status);
         Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(Row(LateType))).Status);
         Assert.Equal(1, await NatsTestServer.CountAsync(stream));
+    }
+
+    [Fact]
+    public async Task Latin1TypeNameAndContentType_ArriveUnchanged_WhenBothSidesUseLatin1Headers()
+    {
+        const string name = "Bestellung.Gr\u00f6\u00dfe", contentType = "application/vnd.gr\u00f6\u00dfe+json";
+        await using var connection = new NatsConnection(new NatsOpts { Url = fixture.Url, HeaderEncoding = Encoding.Latin1 });
+        var (stream, subject) = await NatsTestServer.CreateStreamAsync(connection);
+        var formats = new OutboxWireFormats().Wolverine<NatsNativeOrder>(w => w.ToSubject(subject).TypeName(name));
+        await using var publisher = new NatsOutboxPublisher(connection, new() { Subject = subject, WireFormats = formats, ContentType = contentType });
+
+        Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(Row(NativeType))).Status);
+        var received = Assert.Single(await NatsTestServer.ReadAllAsync(stream));
+        Assert.Equal(name, NatsTestServer.Header(received, NatsOutboxHeaders.Type));
+        Assert.Equal(name, NatsTestServer.Header(received, "message-type"));
+        Assert.Equal(contentType, NatsTestServer.Header(received, NatsOutboxHeaders.ContentType));
     }
 
     [Fact]
