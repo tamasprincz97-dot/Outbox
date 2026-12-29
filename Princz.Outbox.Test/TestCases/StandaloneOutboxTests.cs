@@ -163,7 +163,13 @@ public sealed class StandaloneOutboxTests(LayoutDatabases databases) : IClassFix
         Assert.Contains("the content differs", content.Message);
         Assert.Contains("the type differs", type.Message);
         Assert.Contains("the format differs", format.Message);
-        Assert.All([content, type, format], ex => Assert.Contains(id.ToString(), ex.Message));
+        Assert.All([content, type, format], ex =>
+        {
+            Assert.Contains(id.ToString(), ex.Message);
+            // "Use a new id" alone would make a caller send the event twice.
+            Assert.Contains("the same message serialized to other bytes", ex.Message);
+            Assert.Contains("a new id stores a second message", ex.Message);
+        });
         Assert.Equal((1, 0), (host.Woken, messagePack.Woken));
         // Nothing was changed: the first message is still the one that compares equal.
         Assert.Equal(OutboxStoreResult.AlreadyStored, (await host.Outbox.PublishInNewTransactionAsync(new InvoiceIssued("A-1"), id)).Result);
@@ -349,7 +355,9 @@ public sealed class StandaloneOutboxTests(LayoutDatabases databases) : IClassFix
     [MemberData(nameof(Cases))]
     public async Task ACancellation_BeforeTheInsertIsSent_StoresNothing(OutboxStorageLayout layout, Via via)
     {
-        await using var host = Start(layout, via, PoolSessions.Named(Cs(layout), out var name, maxPoolSize: 1));
+        // 0: the library's own time limit runs beside the token.
+        var cs = new NpgsqlConnectionStringBuilder(PoolSessions.Named(Cs(layout), out var name, maxPoolSize: 1)) { CommandTimeout = 0 };
+        await using var host = Start(layout, via, cs.ConnectionString);
         await using var source = NpgsqlDataSource.Create(Cs(layout));
         await using var locker = await source.OpenConnectionAsync();
         var id = OutboxMessageIds.New();
@@ -361,10 +369,12 @@ public sealed class StandaloneOutboxTests(LayoutDatabases databases) : IClassFix
             var call = host.Outbox.PublishInNewTransactionAsync(new RefreshSearchIndex(Guid.Empty), id, cancel.Token);
             await WaitAsync(source, "application_name = $1 AND wait_event_type = 'Lock' AND query LIKE '%ON CONFLICT%'", name);
             await cancel.CancelAsync();
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call);
+            var ex = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call);
+            Assert.Equal(cancel.Token, ex.CancellationToken);
         }
 
         Assert.Equal((0L, 0), (await CountAsync(layout, id), host.Woken));
+        Assert.Equal(OutboxStoreResult.Stored, (await host.Outbox.PublishInNewTransactionAsync(new RefreshSearchIndex(Guid.Empty), id)).Result);
     }
 
     // Command Timeout=0 would wait for ever; the call uses 30 s, as the commit of outbox.CommitAsync does.
@@ -386,6 +396,61 @@ public sealed class StandaloneOutboxTests(LayoutDatabases databases) : IClassFix
 
         Assert.Single((await Assert.ThrowsAsync<OutboxCommitUnknownException>(() => call)).EventIds);
         Assert.InRange(clock.Elapsed, TimeSpan.FromSeconds(29), TimeSpan.FromSeconds(40));
+    }
+
+    // The statement is new on this connection, and the server goes silent while it is prepared: the insert was never sent.
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public async Task ASilentServer_WhileTheInsertIsPrepared_FailsAfter30Seconds_AndStoresNothing(OutboxStorageLayout layout)
+    {
+        await using var proxy = Proxy(layout);
+        await using var host = Start(layout, Via.DataSource, Through(layout, proxy, out _, commandTimeout: 0));
+        var source = host.Services.GetRequiredService<NpgsqlDataSource>();
+        await ScalarAsync<int>(source, "SELECT 1");
+        proxy.Pause();
+        proxy.RefuseNewConnections(TimeSpan.FromMinutes(1));
+        await ScalarAsync<int>(source, "SELECT 1");
+        var id = OutboxMessageIds.New();
+
+        var ex = await FailsAfter30SecondsAsync(host.Outbox.PublishInNewTransactionAsync(new RefreshSearchIndex(Guid.Empty), id));
+
+        Assert.True(ex.IsTransient);
+        Assert.Contains("not sent", ex.Message);
+        proxy.Resume();
+        proxy.RefuseNewConnections(TimeSpan.Zero);
+        Assert.Equal((0L, 0), (await CountAsync(layout, id), host.Woken));
+        // The pool has one connection, and it is not a broken one.
+        Assert.Equal(OutboxStoreResult.Stored, (await host.Outbox.PublishInNewTransactionAsync(new RefreshSearchIndex(Guid.Empty), id)).Result);
+    }
+
+    // The insert finds the row, and the server goes silent before the comparison: this call stored nothing, and says nothing else.
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public async Task ASilentServer_DuringTheComparison_FailsAfter30Seconds(OutboxStorageLayout layout)
+    {
+        await using var proxy = Proxy(layout);
+        await using var host = Start(layout, Via.DataSource, Through(layout, proxy, out _, commandTimeout: 0));
+        var message = new RefreshSearchIndex(Guid.CreateVersion7());
+        var id = (await host.Outbox.PublishInNewTransactionAsync(message)).EventId;
+        await host.Outbox.PublishInNewTransactionAsync(message, id);
+        proxy.Pause();
+        proxy.RefuseNewConnections(TimeSpan.FromMinutes(1));
+
+        Assert.True((await FailsAfter30SecondsAsync(host.Outbox.PublishInNewTransactionAsync(message, id))).IsTransient);
+
+        proxy.Resume();
+        proxy.RefuseNewConnections(TimeSpan.Zero);
+        Assert.Equal(OutboxStoreResult.AlreadyStored, (await host.Outbox.PublishInNewTransactionAsync(message, id)).Result);
+    }
+
+    private static async Task<NpgsqlException> FailsAfter30SecondsAsync(Task call)
+    {
+        var clock = Stopwatch.StartNew();
+        Assert.Same(call, await Task.WhenAny(call, Task.Delay(TimeSpan.FromSeconds(50))));
+        var ex = await Assert.ThrowsAsync<NpgsqlException>(() => call);
+        Assert.IsType<TimeoutException>(ex.InnerException);
+        Assert.InRange(clock.Elapsed, TimeSpan.FromSeconds(29), TimeSpan.FromSeconds(40));
+        return ex;
     }
 
     // The insert finds the row, and the row is gone before the comparison: only a second insert can answer.

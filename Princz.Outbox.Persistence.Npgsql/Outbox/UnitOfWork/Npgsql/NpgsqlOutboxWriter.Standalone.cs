@@ -35,7 +35,7 @@ public sealed partial class NpgsqlOutboxWriter
         var insert = row.BindInsertIfAbsent(connection);
         // Set on every use: the command is pooled. Without a limit a silent server would hold the call for ever.
         var timeout = insert.CommandTimeout = NpgsqlOutboxCommit.TimeoutSeconds(connection);
-        await insert.EnsurePreparedAsync(ct);
+        await PrepareWithinAsync(connection, insert, timeout, ct);
         var repeated = false;
         for (var attempt = 0; attempt < MaxStandaloneInserts; attempt++)
         {
@@ -69,6 +69,32 @@ public sealed partial class NpgsqlOutboxWriter
     }
 
     /// <summary>
+    /// Prepares the insert. The preparation follows the command timeout of the connection and not that of the command, so without
+    /// one (0) it gets the limit here. The insert was not sent, so the end of the limit is an ordinary transient error.
+    /// </summary>
+    private static async Task PrepareWithinAsync(NpgsqlConnection connection, NpgsqlCommand insert, int seconds, CancellationToken ct)
+    {
+        if (connection.CommandTimeout > 0)
+        {
+            await insert.EnsurePreparedAsync(ct);
+            return;
+        }
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(TimeSpan.FromSeconds(seconds));
+        try
+        {
+            await insert.EnsurePreparedAsync(limit.Token);
+        }
+        catch (OperationCanceledException ex) when (limit.IsCancellationRequested)
+        {
+            if (ct.IsCancellationRequested)
+                throw new OperationCanceledException(ex.Message, ex, ct);
+            throw new NpgsqlException("The insert was not sent: preparing it exceeded the time limit.",
+                new TimeoutException($"Preparing the insert took longer than {seconds} s.", ex));
+        }
+    }
+
+    /// <summary>
     /// Whether the message of <paramref name="row"/> is stored under <paramref name="id"/>; false when no such row exists. This is
     /// the only place that says what counts as the same message: the type, the format and the content before compression.
     /// </summary>
@@ -87,7 +113,8 @@ public sealed partial class NpgsqlOutboxWriter
             : !SameContent(await reader.GetFieldValueAsync<byte[]>(3, ct), (OutboxContentEncoding)reader.GetInt16(2), content, encoding, id) ? "content"
             : null;
         return differs is null || ThrowHelper.ThrowInvalidOperationException<bool>(
-            $"The event id {id} is stored with another message: the {differs} differs. Nothing was stored. Use a new id for a new message.");
+            $"The event id {id} is already stored, and the {differs} differs. This call stored nothing. Either another message has this id, "
+            + "or the same message serialized to other bytes this time. A call with a new id stores a second message, which is sent too.");
     }
 
     // The same bytes in the same encoding are the same content. Otherwise the compression can be what differs.

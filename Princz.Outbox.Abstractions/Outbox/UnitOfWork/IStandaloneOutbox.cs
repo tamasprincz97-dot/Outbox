@@ -38,10 +38,13 @@ public interface IStandaloneOutbox
     /// Make the id with <see cref="OutboxMessageIds.New()"/> once, just before the first attempt, never from a planned time.
     /// </summary>
     /// <remarks>
-    /// While the first message with this id is stored, a second call compares its type, its format and its content before
+    /// <para>While the first message with this id is stored, a second call compares its type, its format and its content before
     /// compression. The same message gives <see cref="OutboxStoreResult.AlreadyStored"/>, another one an error that says what
     /// differs. The trace and the correlation id are not compared. After the first message was deleted, by the dispatcher or by
-    /// the cleanup, the call stores the message again under the same id, and only the inbox of a consumer still drops the copy.
+    /// the cleanup, the call stores the message again under the same id, and only the inbox of a consumer still drops the copy.</para>
+    /// <para>The message must serialize to the same bytes at every attempt. A value that is computed while it is serialized (a time, a
+    /// random number), a <c>HashSet</c> that was built again, and other options or another version of the serializer can change them.
+    /// The call then fails as for another message. Do not answer that error with a new id: it would store a second message.</para>
     /// </remarks>
     /// <param name="message">The message. A message with <see cref="IOutboxEvent"/> must carry the same id.</param>
     /// <param name="eventId">The event id: time-ordered and not empty.</param>
