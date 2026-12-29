@@ -107,6 +107,18 @@ public sealed class OutboxSerializers : IOutboxSerializer, IOutboxSerializerSele
         }
     }
 
+    /// <summary>Asks each serializer: a type that moved from one to another still has rows of the older one.</summary>
+    public bool TryDecompress(ReadOnlyMemory<byte> data, OutboxContentEncoding encoding, out ReadOnlyMemory<byte> plain)
+    {
+        foreach (var reader in _readers)
+        {
+            try { if (reader.TryDecompress(data, encoding, out plain)) return true; }
+            catch (InvalidDataException) { }
+        }
+        plain = default;
+        return false;
+    }
+
     private IOutboxSerializer Plain(Type type)
     {
         if (_overrides.ContainsKey(type))

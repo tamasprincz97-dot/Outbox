@@ -164,6 +164,25 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   after them in one round trip, and `ExecuteAndInsertManyAsync` does so for several messages. `outbox.For(session, batch)`
   does the same in an Npgsql inbox handler and sets the connection and the transaction of the session on the batch for the
   call. Nothing is committed. Every call runs the commands again, so a second call on one batch runs them twice.
+- Added: `IStandaloneOutbox.PublishInNewTransactionAsync(message)` stores one message without business data in a transaction
+  of its own and wakes the dispatcher
+  ([One message without business data](../guide.md#one-message-without-business-data)). Register it with
+  `AddStandaloneOutbox(dataSource)` or `AddStandaloneOutbox<TContext>()`. With an event id a repeated call returns
+  `AlreadyStored` after a comparison with the stored message, and fails when that is another message. A lost answer throws
+  `OutboxCommitUnknownException` with the event id. It refuses to run inside a `TransactionScope`.
+- Added: `IOutboxSerializer.TryDecompress`, which that comparison uses. It has a default that knows only uncompressed content,
+  so a serializer of your own still compiles; override it when that serializer compresses.
+- Added: `AddInboxServicesOnSharedContext<TContext>()` runs the EF Core inbox on the context of the scope, for any
+  `IOutboxDbContext`, so that what injected repositories write and stage commits with the marker
+  ([The inbox on the context of the scope](../guide.md#the-inbox-on-the-context-of-the-scope)). The new call
+  refuses a transient context, and a context that already tracks entities or holds events before the claim.
+  `AddInboxServices()` shares `OutboxDbContext` without these checks and is unchanged. `AddInboxServices<TContext>()` keeps a
+  context of its own.
+- Documentation: the guide has tested samples for a transaction under a retrying strategy, for
+  [a scheduled job that can run twice](../guide.md#a-scheduled-job-that-can-run-twice), for
+  [layered applications](../guide.md#layered-applications) and for
+  [tests of code that publishes](../guide.md#testing-code-that-publishes). The EF Core handler sample now uses
+  `session.GetDbContext` and `Stage`.
 - Changed: a commit with an unknown outcome throws the new `OutboxCommitUnknownException` (package
   Princz.Outbox.Abstractions), with the original error as its `InnerException`. It is not transient. This holds for
   `outbox.CommitAsync` and for the commits of the Npgsql units of work (`AddNpgsqlOutboxServices`, every writer mode, with

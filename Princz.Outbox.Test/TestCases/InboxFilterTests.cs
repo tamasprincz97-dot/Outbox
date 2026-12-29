@@ -303,9 +303,11 @@ public sealed class InboxFilterTests(TestDbInDockerFixture fixture) : IClassFixt
         services.AddDbContext<FirstMicroserviceDbContext>(options => options
             .UseNpgsql(connectionString, npgsql => { if (retrying) npgsql.EnableRetryOnFailure(); })
             .ConfigureWarnings(x => x.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning)));
-        // AddInboxServices() resolves OutboxDbContext from the scope: the consumers' context, so they share it.
+        // Both registrations share the scope's context with the consumers. The test with two consumers uses AddInboxServices(),
+        // which finds the context as OutboxDbContext.
         services.AddScoped<OutboxDbContext>(sp => sp.GetRequiredService<FirstMicroserviceDbContext>());
-        services.AddInboxServices();
+        if (both) services.AddInboxServices();
+        else services.AddInboxServicesOnSharedContext<FirstMicroserviceDbContext>();
         services.AddMassTransitTestHarness(cfg =>
         {
             // One endpoint for both consumers, so a delivery finishes only when both consumer pipes have.

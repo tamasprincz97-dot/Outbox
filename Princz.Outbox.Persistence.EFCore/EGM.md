@@ -26,7 +26,7 @@ messages, `AddOutboxServices<T>` to dispatch them, and `AddInboxServices<T>` to 
   with `AddOutboxWriter` and `UseOutbox`.
   [Princz.Outbox.Persistence.EFCore/EFCore/OutboxSaveChangesInterceptor.cs:OutboxSaveChangesInterceptor]
 - Subdirectory: [Inbox](./Inbox/EGM.md) contains the public inbox claim on the caller's transaction, the
-  `AddInboxServices` registrations and the marker entity.
+  `AddInboxServices` and `AddInboxServicesOnSharedContext` registrations and the marker entity.
   [Princz.Outbox.Persistence.EFCore/Inbox/EFCoreInbox.cs:EFCoreInbox]
 - Subdirectory: [Migrations](./Migrations/EGM.md) contains the migration sets of the single-table and split layouts.
   [Princz.Outbox.Persistence.EFCore/Migrations/20261109204411_OutboxInitialSchema.cs:OutboxInitialSchema]

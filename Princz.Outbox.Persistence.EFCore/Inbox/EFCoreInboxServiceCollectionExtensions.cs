@@ -9,8 +9,8 @@ public static class EFCoreInboxServiceCollectionExtensions
 {
     /// <summary>
     /// Registers durable inbox processing with a scoped <see cref="OutboxDbContext"/>.
-    /// A context that implements <see cref="IOutboxDbContext"/> without deriving from
-    /// <see cref="OutboxDbContext"/> must use <see cref="AddInboxServices{TDbContext}(IServiceCollection)"/>.
+    /// For a context that is registered under its own type, use
+    /// <see cref="AddInboxServicesOnSharedContext{TContext}(IServiceCollection, TimeSpan?)"/>.
     /// The repository shares the scope's context, so a failed attempt clears that context's change tracker and drops the
     /// events added to it, including entities the caller tracked and events the caller added before; use
     /// <see cref="AddInboxServices{TDbContext}(IServiceCollection)"/> for a dedicated context.
@@ -38,7 +38,7 @@ public static class EFCoreInboxServiceCollectionExtensions
     /// <para>
     /// With either factory only writes through the session join the marker's transaction. A plain MassTransit consumer behind
     /// <c>InboxFilter&lt;T&gt;</c> that saves through its own injected context commits separately and can write twice after a
-    /// redelivery; use <see cref="AddInboxServices(IServiceCollection)"/> for it. See "Pooled EF inbox context" in
+    /// redelivery; use <see cref="AddInboxServicesOnSharedContext{TContext}(IServiceCollection, TimeSpan?)"/> for it. See "Pooled EF inbox context" in
     /// docs/performance/options.md.
     /// </para>
     /// </remarks>
@@ -56,6 +56,47 @@ public static class EFCoreInboxServiceCollectionExtensions
             {
                 var factory = sp.GetRequiredService<IDbContextFactory<TDbContext>>();
                 return new EFCoreInboxRepository<TDbContext>(factory.CreateDbContext(), lockWaitMilliseconds: milliseconds);
+            }));
+    }
+
+    /// <summary>
+    /// Registers durable inbox processing on the <typeparamref name="TContext"/> of the scope, so that what a handler's injected
+    /// services write and stage on that context commits with the inbox marker.
+    /// <see cref="AddInboxServices{TDbContext}(IServiceCollection)"/> gives the inbox a context of its own instead.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Register the context as scoped, as <c>AddDbContext</c> does; resolving the inbox throws for a transient one. Use one scope for
+    /// each delivery, and load, change and stage nothing on the context before the claim. The inbox saves and commits; the handler
+    /// must not commit, and must not call <c>ChangeTracker.Clear()</c>, which drops the work of the other services while the marker
+    /// still commits.
+    /// </para>
+    /// <para>
+    /// A failed attempt clears the whole change tracker, and a retrying execution strategy (<c>EnableRetryOnFailure</c>) then runs the
+    /// handler again in the same scope. A change to an entity of an earlier attempt is not saved, but its event is. So a delivery
+    /// always throws <see cref="InvalidOperationException"/> before the claim when the context already tracks entities or holds
+    /// events, also without such a strategy. No injected service may keep an entity in a field either, and nothing checks that. When
+    /// one does, use a retry of the endpoint or a redelivery, with a new scope for each attempt, instead of <c>EnableRetryOnFailure</c>.
+    /// </para>
+    /// </remarks>
+    /// <param name="services">The service collection.</param>
+    /// <param name="lockWaitTimeout">How long a claim waits for another delivery of the same message; null sets no limit.</param>
+    /// <exception cref="InvalidOperationException">Another inbox repository is already registered.</exception>
+    public static IServiceCollection AddInboxServicesOnSharedContext<TContext>(this IServiceCollection services,
+        TimeSpan? lockWaitTimeout = null) where TContext : DbContext, IOutboxDbContext
+    {
+        var milliseconds = NpgsqlInboxInsert.ValidateLockWaitTimeout(lockWaitTimeout);
+        // The context type is the key beside the provider: a second call for another context is a conflict.
+        return InboxRepositoryRegistration.Add(services, typeof(EFCoreInboxServiceCollectionExtensions), typeof(TContext), milliseconds,
+            ServiceDescriptor.Scoped<IInboxRepository>(sp =>
+            {
+                var context = sp.GetRequiredService<TContext>();
+                if (!ReferenceEquals(context, sp.GetRequiredService<TContext>()))
+                {
+                    throw new InvalidOperationException($"{typeof(TContext).Name} is registered as transient, so the inbox and the "
+                        + "handler would get different objects, and the handler's work would be lost. Register it as scoped.");
+                }
+                return new EFCoreInboxRepository<TContext>(context, ownsContext: false, milliseconds, refuseUsedContext: true);
             }));
     }
 }

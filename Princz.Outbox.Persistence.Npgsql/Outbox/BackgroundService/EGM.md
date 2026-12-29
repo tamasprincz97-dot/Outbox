@@ -45,6 +45,9 @@ shorten the delay. The dispatcher keeps polling, so a lost signal delays a messa
   [NpgsqlWalOutboxNotifier.cs:NpgsqlWalOutboxNotifier]
 - On both notifiers `DisposeAsync` waits until the connections are released, while `Dispose` only requests the stop. A
   `DisposeAsync` that follows an earlier `Dispose` returns without waiting. [NpgsqlWalOutboxNotifier.cs:DisposeAsync]
+- `AddStandaloneOutbox(dataSource)` registers `IStandaloneOutbox` as a singleton with a writer of its own, and an
+  `OutboxRegistration` for the start check. A second registration, also of the EF Core one, throws
+  `InvalidOperationException`. [NpgsqlOutboxServiceCollectionExtensions.cs:AddStandaloneOutbox]
 
 ## Invariants
 
