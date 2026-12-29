@@ -159,10 +159,14 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
 - Changed: both retry loops of [Retrying with the Npgsql writer](../guide.md#retrying-with-the-npgsql-writer), the business
   key and the transaction status, now catch `OutboxCommitUnknownException` beside a transient `NpgsqlException` and repeat
   after it, or ask how the transaction ended. A loop copied from an earlier version of the guide lets a lost answer to the
-  `COMMIT` through to its caller: add the exception to its filter.
-- Changed: the Npgsql units of work send their separate `COMMIT` without the caller's token, which they look at just before
-  it, and with a time limit of its own: the command timeout of the connection, or 30 s when that is 0. With
-  `Command Timeout=0` a commit to a silent server waited without end. The commit also checks, in the same round trip, that
+  `COMMIT` through to its caller: add the exception to its filter. Both loops now also keep that exception until a later
+  attempt or check has settled the outcome, and throw it again when a cancellation or another error comes first. Before,
+  a token canceled while a loop waited or checked turned the unknown outcome into a plain cancellation, which says that
+  nothing was stored.
+- Changed: the Npgsql units of work send their separate `COMMIT` without the caller's token, and with a time limit of its
+  own: the command timeout of the connection, or 30 s when that is 0. The token still cancels what comes before, also the
+  preparation of the commit statements on a new physical connection, which has the same time limit and stores nothing
+  when it fails. With `Command Timeout=0` a commit to a silent server waited without end. The commit also checks, in the same round trip, that
   PostgreSQL has not aborted the transaction. With `CommitWithInsert` the token still goes with the batch.
 - Fixed: with `AddOutboxListenNotify`, a save inside a `TransactionScope` could abort the business transaction. The loop that
   sends `NOTIFY` started with the first save, and its connection could join the caller's transaction; the commit then failed

@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using Npgsql;
 using Princz.Outbox.Persistence.Npgsql;
 using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
@@ -88,6 +89,44 @@ public abstract class NpgsqlRetryTests(LayoutDatabases databases, OutboxStorageL
             await CountAsync($"SELECT count(*) FROM {Tables.State} WHERE id = $1", stockMessageId)));
     }
 
+    // The first attempt ended with OutboxCommitUnknownException, and the token is canceled while the recipe retries or checks.
+    // The caller must get the unknown outcome, not a cancellation, which would say that nothing is stored (Q10).
+    [Theory]
+    [InlineData("array")]
+    [InlineData("batch")]
+    public async Task CanceledAfterAnUnknownAttempt_ThrowsTheUnknownOutcome(string writer)
+    {
+        using var placeCancel = new CancellationTokenSource();
+        var (orderId, orderMessageId) = (Guid.CreateVersion7(), OutboxMessageIds.New());
+        var place = await LoseTheFirstConnectionAsync(writer, Outcome.CommitsLater, "wait_event = 'transactionid'",
+            (_, provider) => PlaceOrderAsync(provider, orderId, "retry", orderMessageId, placeCancel.Token),
+            afterRetry: placeCancel.Cancel);
+        await Assert.ThrowsAsync<OutboxCommitUnknownException>(() => place);
+
+        using var takeCancel = new CancellationTokenSource();
+        var (product, stockMessageId) = (await StockAsync(), OutboxMessageIds.New());
+        var take = await LoseTheFirstConnectionAsync(writer, Outcome.CommitsLater, "query LIKE '%pg_xact_status%'",
+            (source, provider) => TakeFromStockAsync(source, provider, product, 1, stockMessageId, takeCancel.Token),
+            afterRetry: takeCancel.Cancel);
+        await Assert.ThrowsAsync<OutboxCommitUnknownException>(() => take);
+
+        // Both first attempts commit once the lock is released, which can be after the recipes have thrown.
+        Assert.Equal((1L, 1L), (await WaitForCountAsync($"SELECT count(*) FROM {Tables.State} WHERE id = $1", orderMessageId),
+            await WaitForCountAsync($"SELECT count(*) FROM {Tables.State} WHERE id = $1", stockMessageId)));
+        Assert.Equal((1L, 9L), (await CountAsync("SELECT count(*) FROM orders WHERE id = $1", orderId),
+            await CountAsync("SELECT quantity FROM stock WHERE product = $1", product)));
+    }
+
+    private async Task<long> WaitForCountAsync(string sql, Guid key)
+    {
+        for (var attempt = 0; attempt < 100; attempt++)
+        {
+            if (await CountAsync(sql, key) == 1) return 1;
+            await Task.Delay(50);
+        }
+        return await CountAsync(sql, key);
+    }
+
     // An UPDATE that matches no row must not commit an event.
     [Fact]
     public async Task TransactionStatus_UnknownProduct_ThrowsAndStoresNoEvent()
@@ -124,10 +163,14 @@ public abstract class NpgsqlRetryTests(LayoutDatabases databases, OutboxStorageL
     private static async Task PlaceOrderAsync(IOutboxUnitOfWorkProvider provider, Guid orderId, string customer,
         Guid messageId, CancellationToken ct)
     {
+        OutboxCommitUnknownException? unknown = null;
         for (var attempt = 1; ; attempt++)
         {
             try
             {
+                // A restart or a failover takes a while; the next attempt is the check.
+                if (attempt > 1)
+                    await Task.Delay(TimeSpan.FromSeconds(attempt - 1), ct);
                 await using var unit = (INpgsqlOutboxUnitOfWork)await provider.CreateUnitOfWorkAsync(ct);
                 await using var insert = new NpgsqlCommand(
                     "INSERT INTO orders (id, customer) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING",
@@ -138,15 +181,18 @@ public abstract class NpgsqlRetryTests(LayoutDatabases databases, OutboxStorageL
                 // waits for it.
                 if (await insert.ExecuteNonQueryAsync(ct) == 0)
                     return;
+                unknown = null; // A row: no earlier attempt saved anything.
                 unit.AddOutboxMessage(Event(messageId, customer));
                 await unit.CommitAsync(ct);
                 return;
             }
             // A lost answer to the library's own COMMIT arrives as OutboxCommitUnknownException (A6).
-            catch (Exception e) when (e is OutboxCommitUnknownException or NpgsqlException { IsTransient: true } && attempt < 3)
+            catch (OutboxCommitUnknownException e) when (attempt < 3) { unknown = e; }
+            catch (NpgsqlException e) when (e.IsTransient && attempt < 3) { }
+            // A later cancellation or error must not hide that an earlier attempt may have saved the order.
+            catch (Exception e) when (unknown is not null && e is not OutboxCommitUnknownException)
             {
-                // A restart or a failover takes a while; the next attempt is the check.
-                await Task.Delay(TimeSpan.FromSeconds(attempt), ct);
+                ExceptionDispatchInfo.Throw(unknown);
             }
         }
     }
@@ -155,34 +201,47 @@ public abstract class NpgsqlRetryTests(LayoutDatabases databases, OutboxStorageL
     private static async Task TakeFromStockAsync(NpgsqlDataSource dataSource, IOutboxUnitOfWorkProvider provider,
         string product, int quantity, Guid messageId, CancellationToken ct)
     {
-        for (var attempt = 1; ; attempt++)
+        OutboxCommitUnknownException? unknown = null;
+        try
         {
-            string? transactionId = null;
-            try
+            for (var attempt = 1; ; attempt++)
             {
-                await using var unit = (INpgsqlOutboxUnitOfWork)await provider.CreateUnitOfWorkAsync(ct);
-                // RETURNING reads the transaction id in the business statement's round trip.
-                await using var take = new NpgsqlCommand(
-                    "UPDATE stock SET quantity = quantity - $2 WHERE product = $1 RETURNING pg_current_xact_id()::text",
-                    unit.Connection, unit.Transaction);
-                take.Parameters.AddWithValue(product);
-                take.Parameters.AddWithValue(quantity);
-                // No row: nothing was taken, so no event either.
-                transactionId = (string?)await take.ExecuteScalarAsync(ct)
-                    ?? throw new InvalidOperationException($"No stock row for {product}.");
-                unit.AddOutboxMessage(Event(messageId, product));
-                await unit.CommitAsync(ct);
-                return;
-            }
-            catch (Exception e) when (e is OutboxCommitUnknownException or NpgsqlException { IsTransient: true })
-            {
-                // Asked after the last attempt too: its COMMIT may have reached the server.
-                if (await CommittedAsync(dataSource, transactionId, ct))
+                string? transactionId = null;
+                try
+                {
+                    // A restart or a failover takes a while.
+                    if (attempt > 1)
+                        await Task.Delay(TimeSpan.FromSeconds(attempt - 1), ct);
+                    await using var unit = (INpgsqlOutboxUnitOfWork)await provider.CreateUnitOfWorkAsync(ct);
+                    // RETURNING reads the transaction id in the business statement's round trip.
+                    await using var take = new NpgsqlCommand(
+                        "UPDATE stock SET quantity = quantity - $2 WHERE product = $1 RETURNING pg_current_xact_id()::text",
+                        unit.Connection, unit.Transaction);
+                    take.Parameters.AddWithValue(product);
+                    take.Parameters.AddWithValue(quantity);
+                    // No row: nothing was taken, so no event either.
+                    transactionId = (string?)await take.ExecuteScalarAsync(ct)
+                        ?? throw new InvalidOperationException($"No stock row for {product}.");
+                    unit.AddOutboxMessage(Event(messageId, product));
+                    await unit.CommitAsync(ct);
                     return;
-                if (attempt == 3)
-                    throw;
-                await Task.Delay(TimeSpan.FromSeconds(attempt), ct);
+                }
+                catch (Exception e) when (e is OutboxCommitUnknownException or NpgsqlException { IsTransient: true })
+                {
+                    unknown = e as OutboxCommitUnknownException;
+                    // Asked after the last attempt too: its COMMIT may have reached the server.
+                    if (await CommittedAsync(dataSource, transactionId, ct))
+                        return;
+                    unknown = null; // "aborted", or the attempt failed before its COMMIT: it stored nothing.
+                    if (attempt == 3)
+                        throw;
+                }
             }
+        }
+        // A cancellation or an error of the check must not hide that the attempt may have stored the event.
+        catch (Exception e) when (unknown is not null && e != unknown)
+        {
+            ExceptionDispatchInfo.Throw(unknown);
         }
     }
 
@@ -245,10 +304,10 @@ public abstract class NpgsqlRetryTests(LayoutDatabases databases, OutboxStorageL
     /// <summary>
     /// Runs <paramref name="recipe"/> through a proxy and cuts its first connection while the outbox insert waits for a
     /// table lock. Once a session matches <paramref name="retryWaits"/>, the first transaction is let commit or is
-    /// rolled back. Returns the recipe's task.
+    /// rolled back. <paramref name="afterRetry"/> runs once the session matched. Returns the recipe's task.
     /// </summary>
     private async Task<Task> LoseTheFirstConnectionAsync(string writer, Outcome outcome, string retryWaits,
-        Func<NpgsqlDataSource, IOutboxUnitOfWorkProvider, Task> recipe, TimeSpan refuseFor = default)
+        Func<NpgsqlDataSource, IOutboxUnitOfWorkProvider, Task> recipe, TimeSpan refuseFor = default, Action? afterRetry = null)
     {
         var server = new NpgsqlConnectionStringBuilder(TestDbContextFactory.ConnectionString);
         await using var proxy = PausableTcpProxy.Start(server.Host!, server.Port);
@@ -279,6 +338,7 @@ public abstract class NpgsqlRetryTests(LayoutDatabases databases, OutboxStorageL
         var first = await WaitForSessionAsync(source, run, "wait_event_type = 'Lock' AND wait_event = 'relation'");
         proxy.Cut(refuseFor);
         await WaitForSessionAsync(source, run, retryWaits);
+        afterRetry?.Invoke();
         if (outcome == Outcome.RolledBack)
         {
             await using var terminate = source.CreateCommand($"SELECT pg_terminate_backend({first}, 5000)");
