@@ -1658,9 +1658,10 @@ The invoice, the event and the marker commit together, or none of them. A repeat
 
 - **One scope for each delivery, and a scoped context.** A context that is registered as transient is refused when the inbox is
   resolved, because the handler would write on another object.
-- **Load, change and stage nothing on this context before the claim.** A failed attempt clears the whole change tracker. With
-  `EnableRetryOnFailure()` the delivery throws `InvalidOperationException` when the context already tracks an entity or holds an
-  event, because a second attempt would lose it. That includes a second message in the same scope. MassTransit gives each
+- **Load, change and stage nothing on this context before the claim.** The delivery throws
+  `InvalidOperationException` when the context already tracks an entity or holds an event: it can be out of date, and a failed
+  attempt clears the whole change tracker. That includes a second message in the same scope, and middleware that loads something
+  on this context first: give that a context of its own, or read with `AsNoTracking()`. MassTransit gives each
   delivery and each group a scope of its own.
 - **With `EnableRetryOnFailure()` no injected service may keep an entity.** A retry runs the handler again in the same scope. A
   repository that keeps a loaded entity in a field gives the second attempt an object that the context no longer tracks: its

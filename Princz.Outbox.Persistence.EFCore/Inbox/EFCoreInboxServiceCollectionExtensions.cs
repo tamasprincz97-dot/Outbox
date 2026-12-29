@@ -74,9 +74,9 @@ public static class EFCoreInboxServiceCollectionExtensions
     /// <para>
     /// A failed attempt clears the whole change tracker, and a retrying execution strategy (<c>EnableRetryOnFailure</c>) then runs the
     /// handler again in the same scope. A change to an entity of an earlier attempt is not saved, but its event is. So a delivery
-    /// throws <see cref="InvalidOperationException"/> before the claim when the strategy retries and the context already tracks
-    /// entities or holds events. No injected service may keep an entity in a field either, and nothing checks that. When one does, use
-    /// a retry of the endpoint or a redelivery, with a new scope for each attempt, instead of <c>EnableRetryOnFailure</c>.
+    /// always throws <see cref="InvalidOperationException"/> before the claim when the context already tracks entities or holds
+    /// events, also without such a strategy. No injected service may keep an entity in a field either, and nothing checks that. When
+    /// one does, use a retry of the endpoint or a redelivery, with a new scope for each attempt, instead of <c>EnableRetryOnFailure</c>.
     /// </para>
     /// </remarks>
     /// <param name="services">The service collection.</param>
@@ -96,7 +96,7 @@ public static class EFCoreInboxServiceCollectionExtensions
                     throw new InvalidOperationException($"{typeof(TContext).Name} is registered as transient, so the inbox and the "
                         + "handler would get different objects, and the handler's work would be lost. Register it as scoped.");
                 }
-                return new EFCoreInboxRepository<TContext>(context, ownsContext: false, milliseconds, refuseUsedContextWhenRetrying: true);
+                return new EFCoreInboxRepository<TContext>(context, ownsContext: false, milliseconds, refuseUsedContext: true);
             }));
     }
 }

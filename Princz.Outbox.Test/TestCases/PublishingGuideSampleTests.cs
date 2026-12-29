@@ -1032,23 +1032,26 @@ public sealed class PublishingGuideSampleTests(PublishingGuideSampleTests.ShopDa
 
     public enum Before { ALoadedEntity, AStagedEvent, APendingEvent, AnEarlierMessage }
 
-    public static TheoryData<OutboxStorageLayout, Before> LayoutsAndWorkBeforeTheClaim()
+    public static TheoryData<OutboxStorageLayout, Before, bool> LayoutsAndWorkBeforeTheClaim()
     {
-        var data = new TheoryData<OutboxStorageLayout, Before>();
+        var data = new TheoryData<OutboxStorageLayout, Before, bool>();
         foreach (var before in Enum.GetValues<Before>())
         {
-            data.Add(OutboxStorageLayout.SingleTable, before);
-            data.Add(OutboxStorageLayout.Split, before);
+            foreach (var retry in new[] { false, true })
+            {
+                data.Add(OutboxStorageLayout.SingleTable, before, retry);
+                data.Add(OutboxStorageLayout.Split, before, retry);
+            }
         }
         return data;
     }
 
-    // A second attempt would work on a context that has lost all this, without an error. So the first one is refused.
+    // It can be out of date, and a second attempt would work on a context that has lost all this, without an error.
     [Theory]
     [MemberData(nameof(LayoutsAndWorkBeforeTheClaim))]
-    public async Task TheSharedContext_UnderARetryingStrategy_RefusesAContextThatIsInUse(OutboxStorageLayout layout, Before before)
+    public async Task TheSharedContext_RefusesAContextThatIsInUse(OutboxStorageLayout layout, Before before, bool retry)
     {
-        await using var provider = Host(layout, retry: true);
+        await using var provider = Host(layout, retry: retry);
         var stored = await StoredOrderAsync(layout);
         await using var scope = provider.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<ShopDbContext>();
@@ -1074,28 +1077,6 @@ public sealed class PublishingGuideSampleTests(PublishingGuideSampleTests.ShopDa
         Assert.Contains("before the claim", error.Message, StringComparison.Ordinal);
         var earlier = before == Before.AnEarlierMessage ? 1 : 0;
         Assert.Equal((earlier, earlier, 0), await InvoiceAsync(layout, number, messageId));
-    }
-
-    // Without a retrying strategy there is one attempt, so nothing is lost and nothing is refused.
-    [Theory]
-    [MemberData(nameof(Layouts))]
-    public async Task AnEntityLoadedBeforeTheClaim_IsSavedWithItsEvent_WhenNothingRetries(OutboxStorageLayout layout)
-    {
-        await using var provider = Host(layout);
-        var order = await StoredOrderAsync(layout);
-        await using var scope = provider.CreateAsyncScope();
-        var loaded = await scope.ServiceProvider.GetRequiredService<ShopDbContext>().Orders.SingleAsync(o => o.Id == order.Id);
-
-        await InboxProcessor.ProcessAsync(scope.ServiceProvider.GetRequiredService<IInboxRepository>(), Guid.CreateVersion7(), ConsumerId,
-            (_, _, _) =>
-            {
-                loaded.Total = 2m;
-                scope.ServiceProvider.GetRequiredService<IIntegrationEvents>().Add(new OrderPlaced(loaded.Id, loaded.Total));
-                return ValueTask.CompletedTask;
-            }, 0, NullLogger.Instance);
-
-        Assert.Equal(2m, await TotalAsync(layout, order));
-        Assert.Equal((1, 1), await OrderAsync(layout, order));
     }
 
     private async Task<Order> StoredOrderAsync(OutboxStorageLayout layout)

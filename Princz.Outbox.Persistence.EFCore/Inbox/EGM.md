@@ -59,9 +59,9 @@ commits and rolls back for each delivery.
   [EFCoreInboxServiceCollectionExtensions.cs:ownsContext]
 - On a shared context use one scope for each delivery, and load, change and stage nothing before the claim. When a retrying
   strategy runs the handler again, a change to an entity loaded before the claim is not saved, but its event is.
-  `AddInboxServicesOnSharedContext` therefore throws `InvalidOperationException` before the claim when the strategy retries and
-  the context tracks entities or holds events. `AddInboxServices()` does not check this.
-  [Repository/EFCore/EFCoreInboxRepository.cs:refuseUsedContextWhenRetrying]
+  `AddInboxServicesOnSharedContext` therefore throws `InvalidOperationException` before the claim when the context tracks
+  entities or holds events, with or without such a strategy. `AddInboxServices()` does not check this.
+  [Repository/EFCore/EFCoreInboxRepository.cs:refuseUsedContext]
 - A retrying strategy runs the handler again in the same scope, so no injected service may keep an entity of an earlier
   attempt: its change is lost and its event is sent. Nothing enforces this. Otherwise use the endpoint's retry or a redelivery.
   [Princz.Outbox.Test/TestCases/PublishingGuideSampleTests.cs:ARepositoryThatKeepsAnEntity_LosesItsChangeUnderTheStrategy_NotWithARedelivery]

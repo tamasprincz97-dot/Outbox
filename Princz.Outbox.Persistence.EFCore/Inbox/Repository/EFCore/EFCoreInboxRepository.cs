@@ -10,7 +10,7 @@ using Princz.Outbox.Persistence.Npgsql;
 namespace Princz.Outbox.Persistence.EFCore;
 
 internal sealed class EFCoreInboxRepository<T>(T dbContext, bool ownsContext = true, int? lockWaitMilliseconds = null,
-    bool refuseUsedContextWhenRetrying = false) : IInboxRepository, IDisposable, IAsyncDisposable
+    bool refuseUsedContext = false) : IInboxRepository, IDisposable, IAsyncDisposable
     where T : DbContext, IOutboxDbContext
 {
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
@@ -68,13 +68,14 @@ internal sealed class EFCoreInboxRepository<T>(T dbContext, bool ownsContext = t
     {
         EnsureOwnTransaction();
         var strategy = dbContext.Database.CreateExecutionStrategy();
-        // A failed attempt clears the context. The next one would then lose a change to an entity loaded earlier, but send its event.
-        if (refuseUsedContextWhenRetrying && strategy.RetriesOnFailure
+        // A scope used for several deliveries reads stale entities, and a failed attempt clears the context: a retry would then lose
+        // a change to an entity loaded earlier, but send its event.
+        if (refuseUsedContext
             && (dbContext.ChangeTracker.Entries().Any() || OutboxSaveChangesInterceptor.HasPendingMessages(dbContext)))
         {
-            throw new InvalidOperationException($"{typeof(T).Name} already tracks entities or holds events before the claim. With "
-                + "EnableRetryOnFailure a second attempt would lose them without an error. Use a new scope for each delivery, and load, "
-                + "change and stage only in the handler.");
+            throw new InvalidOperationException($"{typeof(T).Name} already tracks entities or holds events before the claim. They can "
+                + "be out of date, and a failed attempt would lose them without an error. Use a new scope for each delivery, and load, change "
+                + "and stage only in the handler.");
         }
 
         return strategy.RetriesOnFailure
