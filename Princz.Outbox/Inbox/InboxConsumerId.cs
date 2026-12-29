@@ -22,8 +22,11 @@ public static class InboxConsumerId
     // ever come from one. N28 measured an array of the seen types scanned by reference: faster only up to about 4 types.
     private static readonly ConcurrentDictionary<Type, int> Ids = new();
 
-    // The types that Name gave an id, by id.
-    private static readonly ConcurrentDictionary<int, Type> Named = new();
+    // The types that Name gave an id, by id. Under Gate.
+    private static readonly Dictionary<int, Type> Named = [];
+
+    // Held to give a type its id, so that two types at the same time cannot both take one. A later use reads Ids without it.
+    private static readonly Lock Gate = new();
 
     private const uint FnvOffsetBasis = 2166136261u;
     private const uint FnvPrime = 16777619u;
@@ -39,45 +42,64 @@ public static class InboxConsumerId
     public static int Of(Type consumerType)
     {
         ArgumentNullException.ThrowIfNull(consumerType);
-        return Ids.GetOrAdd(consumerType, static type => Unshared(type, Hash(type)));
+        return Ids.TryGetValue(consumerType, out var id) ? id : FirstUse(consumerType, out _);
+    }
+
+    private static int FirstUse(Type consumerType, out bool added)
+    {
+        lock (Gate)
+        {
+            added = !Ids.TryGetValue(consumerType, out var id);
+            if (added) Ids[consumerType] = id = Unshared(consumerType, Hash(consumerType));
+            return id;
+        }
     }
 
     /// <summary>As <see cref="Of(Type)"/>; the first use of a type without a <see cref="Name"/> logs the call that keeps its id.</summary>
     internal static int Of(Type consumerType, ILogger logger)
     {
         if (Ids.TryGetValue(consumerType, out var id)) return id;
-        id = Of(consumerType);
-        OutboxLogger.LogInboxConsumerUnnamed(logger, consumerType, id, StableName(consumerType));
+        id = FirstUse(consumerType, out var added);
+        if (added) OutboxLogger.LogInboxConsumerUnnamed(logger, consumerType, id, StableName(consumerType));
         return id;
     }
 
     /// <summary>
     /// Gives a consumer type a fixed name and returns its id, which <see cref="Of(Type)"/> returns from then on. The class can
     /// then be renamed or moved without a change of its id. The first name of a consumer that already has markers must be its
-    /// present full type name, which gives the present id. Call it at startup, before the consumer's first message.
+    /// present full type name, which gives the present id. For a closed generic type that is not <see cref="Type.FullName"/>, which
+    /// has the assembly versions of the type arguments: the error for that name says the right one. Call it at startup, before the
+    /// consumer's first message.
     /// </summary>
     /// <param name="consumerType">The consumer's type.</param>
     /// <param name="name">The name, compared by its exact characters. Never change it.</param>
-    /// <exception cref="ArgumentException"><paramref name="name"/> is null or blank.</exception>
+    /// <exception cref="ArgumentException"><paramref name="name"/> is null or blank, or the <see cref="Type.FullName"/> of a type
+    /// whose id comes from another name.</exception>
     /// <exception cref="InvalidOperationException">The type is already in use with another id, or another consumer type in
     /// this process has the same id: one of the two would skip what the other processed.</exception>
     public static int Name(Type consumerType, string name)
     {
         ArgumentNullException.ThrowIfNull(consumerType);
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
-        var id = Unshared(consumerType, Of(name));
-        foreach (var (type, used) in Ids)
+        if (name == consumerType.FullName && StableName(consumerType) is var stable && stable != name)
+            throw new ArgumentException($"This name has the assembly versions of the type arguments, and gives another id than the consumer has now. Use \"{stable}\".", nameof(name));
+        lock (Gate)
         {
-            if (used == id && type != consumerType) throw Shared(consumerType, type, id);
+            var id = Unshared(consumerType, Of(name));
+            foreach (var (type, used) in Ids)
+            {
+                if (used == id && type != consumerType) throw Shared(consumerType, type, id);
+            }
+            if (Ids.TryGetValue(consumerType, out var present) && present != id)
+                throw new InvalidOperationException(
+                    $"Inbox consumer {consumerType} is already in use with the id {present}, so the name '{name}' (id {id}) comes too late or is a second name.");
+            Ids[consumerType] = id;
+            Named[id] = consumerType;
+            return id;
         }
-        if (Ids.GetOrAdd(consumerType, id) is var present && present != id)
-            throw new InvalidOperationException(
-                $"Inbox consumer {consumerType} is already in use with the id {present}, so the name '{name}' (id {id}) comes too late or is a second name.");
-        Named.TryAdd(id, consumerType);
-        return id;
     }
 
-    // An id that Name gave to another type is refused.
+    // An id that Name gave to another type is refused. Under Gate.
     private static int Unshared(Type type, int id) =>
         Named.TryGetValue(id, out var other) && other != type ? throw Shared(type, other, id) : id;
 

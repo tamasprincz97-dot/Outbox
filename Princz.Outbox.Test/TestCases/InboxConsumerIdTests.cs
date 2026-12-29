@@ -79,6 +79,48 @@ public class InboxConsumerIdTests
     }
 
     private sealed class Late;
+    private sealed class RaceA<T>;
+    private sealed class RaceB<T>;
+    private sealed class Handler<T>;
+
+    // Two consumers with one id skip each other's messages, so of two calls at the same time only one may succeed.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TwoTypesThatTakeOneIdAtTheSameTime_OneIsRefused(bool bothNamed)
+    {
+        // Fresh types for each round, and other ones for each case.
+        var (a, b) = bothNamed ? (typeof(int), typeof(int)) : (typeof(long), typeof(long));
+        using var barrier = new Barrier(2);
+        for (var round = 0; round < 300; round++)
+        {
+            (a, b) = (typeof(RaceA<>).MakeGenericType(round % 20 == 0 ? a : a.GenericTypeArguments[0].MakeArrayType()),
+                typeof(RaceB<>).MakeGenericType(round % 20 == 0 ? b : b.GenericTypeArguments[0].MakeArrayType()));
+            var (first, second, name) = (a, b, InboxConsumerId.StableName(b));
+            bool Succeeds(Action register)
+            {
+                barrier.SignalAndWait();
+                try { register(); return true; }
+                catch (InvalidOperationException) { return false; }
+            }
+            var one = Task.Run(() => Succeeds(() => InboxConsumerId.Name(first, name)));
+            var two = Task.Run(() => Succeeds(() => _ = bothNamed ? InboxConsumerId.Name(second, name) : InboxConsumerId.Of(second)));
+            Assert.True(await one ^ await two, $"round {round}: {one.Result} {two.Result}");
+        }
+    }
+
+    // Reflection's full name of a closed generic type has the assembly versions of its arguments; the id never had them.
+    [Fact]
+    public void Name_OfAGenericConsumer_RefusesReflectionsFullName_AndSaysTheNameThatKeepsTheId()
+    {
+        var type = typeof(Handler<List<int>>);
+        var stable = InboxConsumerId.StableName(type);
+
+        var refused = Assert.Throws<ArgumentException>("name", () => InboxConsumerId.Name(type, type.FullName!));
+
+        Assert.Contains($"\"{stable}\"", refused.Message);
+        Assert.Equal(InboxConsumerId.Hash(type), InboxConsumerId.Name(type, stable));
+    }
 
     [Fact]
     public void ConsumerId_OfTwoConsumersOfOneMessage_IsEachOnesOwn_InAnyOrder()

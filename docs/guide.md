@@ -1569,7 +1569,8 @@ InboxConsumerId.Name(typeof(ShipOrderConsumer), "Shop.Shipping.ShipOrderConsumer
 ```
 
 For a consumer that already has markers, use the full type name that it has today: the id then stays the same, and so do
-the markers. An `InboxConsumer<T>` without a name logs that name once, at its first message (`InboxBatchConsumer<T>` has no
+the markers. For a closed generic class, `Type.FullName` is not that name, because it has the assembly versions of the type
+arguments. `Name` refuses it, and the error says the name to use. An `InboxConsumer<T>` without a name logs that name once, at its first message (`InboxBatchConsumer<T>` has no
 logger and does not). After that, rename or move the class and leave the name as it is. Every use of
 `InboxConsumerId.Of(typeof(X))` returns the id of the name, in an `InboxFilter<T>` or with another client too. The start fails with
 `InvalidOperationException` when two named consumers of one process have the same id, or when a name comes after the
@@ -1946,7 +1947,8 @@ mapping such a message twice. It does that for a mapper of your own too, except 
 mapper of your own for Pulsar: those must not make up an id.
 
 **The consumer number** is `InboxConsumerId.Of(handlerType)`, as for the other consumers. It changes when the class is renamed or
-moved, and old messages would then run again. Give the old number for such a class, and null for a handler that stays outside:
+moved, and old messages would then run again. `InboxConsumerId.Name` keeps it, when you call it before the host starts. Or give
+the old number for such a class. Null is for a handler that stays outside:
 
 ```csharp
 opts.UseHandlerInbox<ShippingDbContext>(handler =>
