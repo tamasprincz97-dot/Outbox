@@ -319,8 +319,8 @@ Lower priority because their audiences are smaller.
   destinations are failures with their own retry window; start-up checks catch misconfiguration. Plus
   `MassTransitOutboxPublisher` (through `IBus`, slower: 2,811 against 7,408 msg/s in the publisher comparison) and
   `WolverineOutboxPublisher` (through configured Wolverine endpoints).
-- **Consuming: half done.** `InboxConsumer<T>` covers MassTransit consumers. There is no Wolverine equivalent (a
-  middleware or a handler wrapper), so a Wolverine handler calls `InboxProcessor` by hand.
+- **Consuming: done with EF Core.** `InboxConsumer<T>` covers MassTransit consumers, and `UseHandlerInbox<TContext>()` covers
+  Wolverine handlers. Without EF Core a Wolverine handler calls `InboxProcessor` by hand.
 - **Ease of use: the weak part.** The README section is correct but long, and a first-time user must get several
   things right at once: JSON settings the consumer reads (no string enums), JSON storage with no encoding for every
   formatted type, every type id registered in the dispatcher, the consumer's topology (MassTransit's interface
@@ -371,14 +371,16 @@ Lower priority because their audiences are smaller.
   holds for both consumers at their defaults: neither MassTransit 8's `SystemTextJsonMessageSerializer` (8.3.6 and
   8.5.12) nor Wolverine 6.59.1's `SystemTextJsonSerializer.DefaultOptions()` adds a string-enum converter, so both read
   enums as numbers only.
-- **Idea 3: option B verified, not built.** A spike (`WolverineInboxClaimTests`) shows that a Before middleware can
+- **Idea 3: option B built** (2026-12-29) as `UseHandlerInbox<TContext>()` in the package `Princz.Outbox.Inbox.Wolverine`; see
+  [Wolverine handlers](guide.md#wolverine-handlers). It sets the order itself and turns a missing RabbitMQ message id into an
+  error. The findings before it was built: a spike (`WolverineInboxClaimTests`) shows that a Before middleware can
   claim the marker with `TryClaimInboxAsync` on the handler's `DbContext` inside the transaction of Wolverine's EF Core
   middleware, and return `HandlerContinuation.Stop` on a duplicate: the transaction is open when the middleware runs,
   a duplicate is acknowledged without an error, a failing handler rolls the marker back, and an empty envelope id fails
   the delivery. On RabbitMQ a message with no parsable message id gets a new envelope id on every delivery
   (`RabbitMqEnvelopeMapper`), so such a producer's redeliveries are not deduplicated. Conditions: the EF middleware's
   Eager mode, database-backed Wolverine message persistence (Eager mode needs it), and `AutoApplyTransactions()` called
-  before `AddMiddleware`. Where the middleware ships is open. Wolverine's own durable inbox (`UseDurableInbox`) needs
+  before `AddMiddleware`. Wolverine's own durable inbox (`UseDurableInbox`) needs
   the same database-backed persistence, so the choice between the two is not about that dependency: option B shares
   its markers with `InboxConsumer<T>` and the other consumers of this library, and the durable inbox keeps a second
   inbox table of its own.
@@ -387,7 +389,7 @@ Lower priority because their audiences are smaller.
   [A MassTransit filter instead of the base class](guide.md#a-masstransit-filter-instead-of-the-base-class).
 - **Idea 1, presets: deferred.** The start-up check covers most misconfiguration, and an assembly scan registers types
   no consumer reads. Revisit on a user request.
-- **Idea 5, samples: deferred.** A Wolverine consumer sample waits for the decision on idea 3; a Kafka consumer adds a
+- **Idea 5, samples: deferred.** A Wolverine consumer sample can now use idea 3; a Kafka consumer adds a
   broker to the sample compose file and to `Outbox.SampleApps`.
 - **Idea 6, migration guide: deferred** until someone migrates; `docs/integrations.md` covers consuming today.
 - **G13, CloudEvents: deferred**; no user is asking for it.

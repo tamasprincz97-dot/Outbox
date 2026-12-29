@@ -23,7 +23,8 @@ public static class WolverineOutboxServiceCollectionExtensions
         configure(options);
         services.AddSingleton(sp => new WolverineOutboxGuard(sp.GetRequiredService<IWolverineRuntime>(), options));
         services.AddHostedService(static sp => sp.GetRequiredService<WolverineOutboxGuard>());
-        services.TryAddSingleton<IOutboxPublisher>(static sp => new WolverineOutboxPublisher(sp.GetRequiredService<WolverineOutboxGuard>()));
+        services.TryAdd(ServiceDescriptor.Singleton<IOutboxPublisher, WolverineOutboxPublisher>(static sp =>
+            new WolverineOutboxPublisher(sp.GetRequiredService<WolverineOutboxGuard>())));
         return services;
     }
 }

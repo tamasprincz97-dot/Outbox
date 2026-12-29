@@ -38,6 +38,75 @@ public sealed class OutboxDrainAndMetricsTests
         Assert.Equal(1, store.Reads);
     }
 
+    /// <summary>
+    /// Work that no signal announced is counted with its age when the poll finds it. The counter runs on the worker's own
+    /// async flow, so an AsyncLocal set before the start keeps out what other tests record.
+    /// </summary>
+    [Theory]
+    [InlineData(1, 0, "under_1s")]
+    [InlineData(4, 0, "under_1s")]
+    [InlineData(1, 5, "1s_to_10s")]
+    [InlineData(4, 60, "over_10s")]
+    public async Task WorkFoundByThePoll_IsCountedWithItsAge(int concurrentBatches, int ageSeconds, string expected)
+    {
+        var store = new Store(0) { IdAge = TimeSpan.FromSeconds(ageSeconds) };
+        PollScope.Value = new object();
+        using var found = new PollFinds();
+        await using var provider = Worker(store, new Publisher(), o => { o.ConcurrentBatches = concurrentBatches; o.PollInterval = TimeSpan.FromMilliseconds(300); });
+        var worker = provider.GetServices<IHostedService>().OfType<OutboxBackgroundService>().Single();
+        await worker.StartAsync(default);
+        await store.WaitForReadsAsync(1);
+        store.Add(3);
+        await store.WaitForCompletedAsync(3);
+        await worker.StopAsync(default);
+
+        Assert.Equal([(expected, 3L)], found.Counted);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public async Task WorkFoundByASignalOrAtStartup_IsNotCountedForThePoll(int concurrentBatches)
+    {
+        var store = new Store(2);
+        PollScope.Value = new object();
+        using var found = new PollFinds();
+        await using var provider = Worker(store, new Publisher(), o => o.ConcurrentBatches = concurrentBatches);
+        var worker = provider.GetServices<IHostedService>().OfType<OutboxBackgroundService>().Single();
+        await worker.StartAsync(default);
+        await store.WaitForCompletedAsync(2);
+        store.Add(1);
+        provider.GetRequiredService<IOutboxNotifier>().SignalNewMessages();
+        await store.WaitForCompletedAsync(3);
+        await worker.StopAsync(default);
+
+        Assert.Empty(found.Counted);
+    }
+
+    private static readonly AsyncLocal<object?> PollScope = new();
+
+    private sealed class PollFinds : IDisposable
+    {
+        private readonly MeterListener _listener = new();
+        private readonly ConcurrentQueue<(string, long)> _counted = new();
+        public (string, long)[] Counted => [.. _counted];
+
+        public PollFinds()
+        {
+            _listener.InstrumentPublished = (published, listener) =>
+            {
+                if (published.Name == "outbox.messages_found_by_poll") listener.EnableMeasurementEvents(published);
+            };
+            _listener.SetMeasurementEventCallback<long>((_, value, tags, _) =>
+            {
+                if (PollScope.Value is not null) _counted.Enqueue(((string)tags[0].Value!, value));
+            });
+            _listener.Start();
+        }
+
+        public void Dispose() => _listener.Dispose();
+    }
+
     [Theory]
     [InlineData(1)]
     [InlineData(4)]
@@ -973,6 +1042,8 @@ public sealed class OutboxDrainAndMetricsTests
         /// time-ordered ids, so those come back in id order before newer ones.
         /// </summary>
         public bool ReleasedComeBack { get; init; }
+        /// <summary>Gives the rows ids of this age; null gives random ids.</summary>
+        public TimeSpan? IdAge { get; init; }
         private readonly ConcurrentQueue<OutboxStoredMessage> _released = new();
         /// <summary>Rows only the due lane hands out.</summary>
         public int Due { get => Volatile.Read(ref _due); init => _due = value; }
@@ -1036,7 +1107,7 @@ public sealed class OutboxDrainAndMetricsTests
             {
                 var content = new byte[8];
                 if (i == 0 && remaining == MarkFirstRowWhenRemaining) content[0] = 1;
-                rows[back.Count + i] = new OutboxStoredMessage(ReleasedComeBack ? OutboxMessageIds.New() : Guid.NewGuid(), 1, content,
+                rows[back.Count + i] = new OutboxStoredMessage(IdAge is { } age ? OutboxMessageIds.New(DateTimeOffset.UtcNow - age) : ReleasedComeBack ? OutboxMessageIds.New() : Guid.NewGuid(), 1, content,
                     RetryCount, OutboxContentFormat.Raw, OutboxContentEncoding.None);
             }
             var batch = new FakeOutboxReadBatch(rows, (saved, _) =>

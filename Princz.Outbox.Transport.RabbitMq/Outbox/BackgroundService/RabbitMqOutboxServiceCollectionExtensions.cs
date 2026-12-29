@@ -36,8 +36,8 @@ public static class RabbitMqOutboxServiceCollectionExtensions
         var options = new RabbitMqOutboxPublisherOptions();
         configure(options);
         RabbitMqOutboxPublisher.Validate(options);
-        services.TryAddSingleton<IOutboxPublisher>(sp => new RabbitMqConnectingPublisher(sp, connect, options,
-            sp.GetService<ILoggerFactory>()?.CreateLogger<RabbitMqOutboxPublisher>() ?? NullLogger<RabbitMqOutboxPublisher>.Instance));
+        services.TryAdd(ServiceDescriptor.Singleton<IOutboxPublisher, RabbitMqConnectingPublisher>(sp => new RabbitMqConnectingPublisher(sp, connect, options,
+            sp.GetService<ILoggerFactory>()?.CreateLogger<RabbitMqOutboxPublisher>() ?? NullLogger<RabbitMqOutboxPublisher>.Instance)));
         return services;
     }
 }

@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Princz.Outbox.Inbox.Wolverine</RootNamespace>
+
+    <PackageId>Princz.Outbox.Inbox.Wolverine</PackageId>
+    <Version>0.2.0</Version>
+    <Description>The Princz.Outbox inbox around Wolverine message handlers, over EF Core and PostgreSQL: the effect, the inbox marker and staged events commit together, and a duplicate does not run the handler. Works with any Wolverine transport.</Description>
+    <PackageTags>inbox;outbox;idempotency;transactional;messaging;wolverine;efcore;postgresql;dotnet</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <GeneratePackageOnBuild>true</GeneratePackageOnBuild>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../Princz.Outbox.Persistence.EFCore/Princz.Outbox.Persistence.EFCore.csproj" />
+    <PackageReference Include="WolverineFx" />
+    <PackageReference Include="WolverineFx.EntityFrameworkCore" />
+  </ItemGroup>
+</Project>

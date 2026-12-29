@@ -52,6 +52,8 @@ internal static partial class OutboxLogger
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Outbox rows have metadata written by a newer version of the library than this process runs; they are released, or deferred for up to 15 minutes, without spending a retry (logged once, counted in outbox.unknown_type)")]
     internal static partial void LogNewerMetadata(ILogger logger);
+    [LoggerMessage(Level = LogLevel.Warning, Message = "InboxRetentionDuration ({InboxRetention}) is less than 2 days longer than the replay window ({ReplayWindow}). A replayed message that waits longer than the difference finds its inbox row deleted and is processed twice")]
+    internal static partial void LogReplayMarginShort(ILogger logger, TimeSpan inboxRetention, TimeSpan replayWindow);
 
     [LoggerMessage(Level = LogLevel.Error, Message = "Outbox cleanup iteration failed")]
     internal static partial void LogCleanupFailed(ILogger logger, Exception exception);
@@ -106,4 +108,15 @@ internal static partial class OutboxLogger
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "The outbox WAL watcher on publication {Publication} failed; the worker polls until it reconnects in {Delay}")]
     internal static partial void LogWalWatchFailed(ILogger logger, Exception exception, string publication, TimeSpan delay);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "The outbox LISTEN connection on channel {Channel} is up again after {Failures} failed attempts")]
+    internal static partial void LogListenReconnected(ILogger logger, string channel, int failures);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "The outbox WAL watcher on publication {Publication} is up again after {Failures} failed attempts")]
+    internal static partial void LogWalWatchReconnected(ILogger logger, string publication, int failures);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Outbox settings: library {Version}, worker {Worker}, wake {Wake}, poll {PollInterval}, publisher {Publisher}, completion {Completion}, layout {Layout}, partitioned {Partitioned}, cleanup {Cleanup} every {CleanupInterval}, retention: processed {ProcessedRetention}, failed {FailedRetention}, inbox {InboxRetention}")]
+    internal static partial void LogSettings(ILogger logger, string version, bool worker, string wake, string pollInterval, string publisher,
+        string completion, string layout, bool partitioned, bool cleanup, string cleanupInterval, string processedRetention,
+        string failedRetention, string inboxRetention);
 }

@@ -50,7 +50,11 @@ internal static partial class Program
             return;
         }
 
-        var transaction = (NpgsqlTransaction)session.Transaction;
+        await InsertInboxBusinessAsync((NpgsqlTransaction)session.Transaction, message, ct);
+    }
+
+    private static async ValueTask InsertInboxBusinessAsync(NpgsqlTransaction transaction, BenchmarkEvent message, CancellationToken ct)
+    {
         await using var insert = new NpgsqlCommand(
             "INSERT INTO bench_business (message_id, payload_length) VALUES ($1, $2)", transaction.Connection, transaction);
         insert.Parameters.Add(new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = message.OutboxMessageId });
@@ -76,16 +80,15 @@ internal static partial class Program
         await insert.ExecuteNonQueryAsync(ct);
     }
 
-    private static async ValueTask WriteProducerBusinessAsync(IOutboxUnitOfWork unit, BenchmarkEvent[] messages,
-        bool oneBusinessWritePerTransaction, CancellationToken ct)
+    private static async ValueTask WriteProducerBusinessAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        BenchmarkEvent[] messages, bool oneBusinessWritePerTransaction, CancellationToken ct)
     {
-        var postgres = (INpgsqlOutboxUnitOfWork)unit;
         if (oneBusinessWritePerTransaction)
         {
             // The first event's ID identifies the operation in this fixture. All its events have the same payload size.
             await using var operation = new NpgsqlCommand("""
                 INSERT INTO bench_producer (operation_id, event_count, payload_length) VALUES ($1, $2, $3)
-                """, postgres.Connection, postgres.Transaction);
+                """, connection, transaction);
             operation.Parameters.Add(new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = messages[0].OutboxMessageId });
             operation.Parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = messages.Length });
             operation.Parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = messages[0].Text.Length });
@@ -105,7 +108,7 @@ internal static partial class Program
             INSERT INTO bench_producer (message_id, payload_length)
             SELECT message_id, payload_length
             FROM unnest($1::uuid[], $2::integer[]) AS business(message_id, payload_length)
-            """, postgres.Connection, postgres.Transaction);
+            """, connection, transaction);
         insert.Parameters.Add(new NpgsqlParameter<Guid[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid, TypedValue = ids });
         insert.Parameters.Add(new NpgsqlParameter<int[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Integer, TypedValue = payloadLengths });
         await insert.ExecuteNonQueryAsync(ct);

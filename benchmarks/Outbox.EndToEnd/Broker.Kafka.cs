@@ -108,7 +108,7 @@ internal static partial class Program
                     {
                         var id = KafkaHeader(delivery.Message.Headers, KafkaOutboxHeaders.MessageId);
                         if (!Guid.TryParse(id, out var messageId))
-                            throw new InvalidDataException("Kafka delivery did not carry an outbox message id.");
+                            throw new EffectException("Kafka delivery did not carry an outbox message id.");
 
                         var row = workload.Validate(messageId, KafkaHeader(delivery.Message.Headers, KafkaOutboxHeaders.ContentType),
                             delivery.Message.Value);

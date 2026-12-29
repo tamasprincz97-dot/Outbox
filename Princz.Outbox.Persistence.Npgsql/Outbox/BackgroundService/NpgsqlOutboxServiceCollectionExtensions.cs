@@ -27,7 +27,7 @@ public static class NpgsqlOutboxServiceCollectionExtensions
     {
         ArgumentNullException.ThrowIfNull(listenDataSource);
         NpgsqlOutboxNotifier.ValidateChannel(channel);
-        services.Replace(ServiceDescriptor.Singleton<IOutboxNotifier>(sp => new NpgsqlOutboxNotifier(listenDataSource, channel,
+        services.Replace(ServiceDescriptor.Singleton<IOutboxNotifier, NpgsqlOutboxNotifier>(sp => new NpgsqlOutboxNotifier(listenDataSource, channel,
             sp.GetService<ILoggerFactory>()?.CreateLogger<NpgsqlOutboxNotifier>(), Clock(sp))));
         return services;
     }
@@ -48,7 +48,7 @@ public static class NpgsqlOutboxServiceCollectionExtensions
         ArgumentException.ThrowIfNullOrEmpty(connectionString);
         NpgsqlWalOutboxNotifier.ValidatePublication(publication);
         // The store knows the layout of an EF model; without one, the registered layout applies.
-        services.Replace(ServiceDescriptor.Singleton<IOutboxNotifier>(sp => new NpgsqlWalOutboxNotifier(connectionString,
+        services.Replace(ServiceDescriptor.Singleton<IOutboxNotifier, NpgsqlWalOutboxNotifier>(sp => new NpgsqlWalOutboxNotifier(connectionString,
             (sp.GetService<IOutboxStore>() as NpgsqlOutboxStore)?.Layout ?? Layout(sp), publication,
             sp.GetService<ILoggerFactory>()?.CreateLogger<NpgsqlWalOutboxNotifier>(), Clock(sp))));
         return services;
@@ -201,6 +201,7 @@ public static class NpgsqlOutboxServiceCollectionExtensions
         services.TryAddSingleton<IOutboxRetention>(static sp => sp.GetRequiredService<IOutboxStore>() as IOutboxRetention
             ?? ThrowHelper.ThrowInvalidOperationException<IOutboxRetention>(
                 $"The registered {nameof(IOutboxStore)} does not implement {nameof(IOutboxRetention)}; register one."));
+        services.TryAddSingleton(new OutboxSchemaCheck.Registrations(services));
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IHostedService, OutboxSchemaCheck>());
     }
 
@@ -255,9 +256,12 @@ public static class NpgsqlOutboxServiceCollectionExtensions
 
     private static TimeProvider Clock(IServiceProvider sp) => sp.GetService<TimeProvider>() ?? TimeProvider.System;
 
-    internal static NpgsqlOutboxStore Configure(NpgsqlOutboxStore store, IServiceProvider sp, OutboxStorageLayout layout) =>
-        store.Configure(Completion(sp), layout, Partitioning(sp), Clock(sp), StoreLogger(sp),
-            sp.GetRequiredService<IOptions<OutboxOptions>>().Value.StrictContentLeases);
+    internal static NpgsqlOutboxStore Configure(NpgsqlOutboxStore store, IServiceProvider sp, OutboxStorageLayout layout)
+    {
+        var options = sp.GetRequiredService<IOptions<OutboxOptions>>().Value;
+        return store.Configure(Completion(sp), layout, Partitioning(sp), Clock(sp), StoreLogger(sp), options.StrictContentLeases,
+            options.EffectiveReplayWindow);
+    }
 
     private static ILogger? StoreLogger(IServiceProvider sp) => sp.GetService<ILoggerFactory>()?.CreateLogger<NpgsqlOutboxStore>();
 }

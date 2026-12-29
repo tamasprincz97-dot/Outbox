@@ -33,7 +33,16 @@ internal static class EFCoreCheckedSave
         database.AutoSavepointsEnabled = false;
         try { await context.SaveChangesAsync(ct); }
         finally { database.AutoSavepointsEnabled = savepoints; }
+        ThrowIfUnsaved(context);
+        await CheckWithNextCommandAsync(transaction, ct);
+        try { await transaction.CommitAsync(ct); }
+        catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.InFailedSqlTransaction) { throw NpgsqlCheckedCommit.Aborted(ex); }
+    }
 
+    /// <summary>For the time between the last save and the commit.</summary>
+    /// <exception cref="InvalidOperationException">The save left work unsaved.</exception>
+    internal static void ThrowIfUnsaved(DbContext context)
+    {
         // What the save wrote is accepted by now, so only the states count and no second search for changes is needed.
         var tracker = context.ChangeTracker;
         var detect = tracker.AutoDetectChangesEnabled;
@@ -44,13 +53,13 @@ internal static class EFCoreCheckedSave
         if (left)
             throw new InvalidOperationException("The save before the commit left changes or events unsaved, so nothing is committed. "
                 + "Probably an EF Core interceptor answered the save (SuppressWithResult), or added changes after it.");
+    }
 
+    /// <summary>Makes the next command, the commit, fail when PostgreSQL has aborted the transaction.</summary>
+    internal static Task CheckWithNextCommandAsync(IDbContextTransaction transaction, CancellationToken ct) =>
         // PostgreSQL answers the COMMIT of an aborted transaction with a rollback, and Npgsql reports that as success. EF must send
         // the COMMIT, because its interceptors wake the dispatcher. A savepoint costs no round trip: Npgsql sends it in front of
         // the next command, and an aborted transaction refuses it (SQLSTATE 25P02). Npgsql then closes that connection.
         // A transaction that the library did not begin itself may be of another type, and has then no such check.
-        if (transaction is IInfrastructure<DbTransaction> { Instance: NpgsqlTransaction npgsql }) await npgsql.SaveAsync(CheckName, ct);
-        try { await transaction.CommitAsync(ct); }
-        catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.InFailedSqlTransaction) { throw NpgsqlCheckedCommit.Aborted(ex); }
-    }
+        transaction is IInfrastructure<DbTransaction> { Instance: NpgsqlTransaction npgsql } ? npgsql.SaveAsync(CheckName, ct) : Task.CompletedTask;
 }

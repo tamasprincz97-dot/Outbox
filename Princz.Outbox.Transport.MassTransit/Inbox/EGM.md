@@ -106,8 +106,8 @@ Batches:
   attempt that succeeds. A redelivery on the consumer commits the failed attempt with its marker, and the redelivered
   message is then skipped as a duplicate. [InboxFilter.cs:UseScheduledRedelivery]
 - With the filter, business writes commit with the marker only when the EF Core repository is registered with the
-  non-generic `AddInboxServices()` and the consumer injects the scope's `OutboxDbContext`, or a derived context
-  registered as that same instance. [InboxFilter.cs:Npgsql]
+  `AddInboxServicesOnSharedContext<TContext>()` and the consumer injects the scope's `TContext`. The non-generic
+  `AddInboxServices()` does this for `OutboxDbContext`, or a derived context registered as that same instance. [InboxFilter.cs:Npgsql]
 - `AddInboxServices<TDbContext>()` gives the repository its own context. The consumer's saves then commit apart from the
   marker and survive a failed delivery, and changes that it only tracks are never written. The Npgsql repository gives a
   plain consumer no access to the transaction. In both cases use `InboxConsumer<T>` and its session.

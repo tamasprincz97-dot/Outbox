@@ -35,8 +35,8 @@ namespace Princz.Outbox.Transport.MassTransit;
 /// <para>
 /// Each delivery gets the consume scope (created here, or the one already on the context), and the filter resolves
 /// <see cref="IInboxRepository"/> and its logger from it. The consumer factory then reuses that scope. With the EF Core
-/// repository registered by <c>AddInboxServices()</c> (Princz.Outbox.Persistence.EFCore), the repository and a consumer
-/// that injects the scoped <c>OutboxDbContext</c> (or the derived context registered as it) share one context: the
+/// repository registered by <c>AddInboxServicesOnSharedContext&lt;TContext&gt;()</c> (Princz.Outbox.Persistence.EFCore), or by
+/// <c>AddInboxServices()</c> for <c>OutboxDbContext</c>, the repository and a consumer that injects that context share it: the
 /// consumer's tracked changes, and its own <c>SaveChangesAsync</c>, join the claim's transaction, and the processor
 /// commits them with the marker. Business writes through the filter are EF only. The Npgsql repository gives an
 /// <see cref="IConsumer{T}"/> no access to the session's transaction; Npgsql users keep <see cref="InboxConsumer{T}"/>.
