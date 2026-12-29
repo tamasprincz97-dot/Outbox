@@ -38,8 +38,12 @@ All types are internal. Applications reach them through `AddNpgsqlInboxServices`
   batch and returns its reader, which stands on the result of the limit statement. The insert's result comes next. The
   caller reads to the last result, calls `AnswerRead()` so that the pool may keep the batch, and disposes the reader.
   [NpgsqlLockLimitedInsert.cs:ExecuteAsync]
-- `NpgsqlCheckedCommit.CommitAsync(transaction, ct)` checks and commits in one round trip. The Npgsql units of work use it
-  too when they commit without an event. `Aborted(exception)` makes the error text, which the EF Core session and unit of work
+- `NpgsqlCheckedCommit.CommitAsync(transaction, ct, timeout, reportUnknown)` checks and commits in one round trip. The
+  inbox sessions pass neither optional argument and keep their errors and the command timeout of the connection. The Npgsql
+  units of work and `outbox.CommitAsync` call it through `NpgsqlOutboxCommit`, with a time limit and `reportUnknown`, which
+  turns an unknown outcome of the round trip with the `COMMIT` into `OutboxCommitUnknownException` and keeps the token away
+  from that round trip; the token and, on a connection without a command timeout, the time limit apply to the preparation
+  before it, through a `CancellationTokenSource` that stays with the pooled commit. `Aborted(exception)` makes the error text, which the EF Core session and unit of work
   share. [NpgsqlCheckedCommit.cs:Aborted]
 - `NpgsqlInboxInsert.ValidateLockWaitTimeout(timeout)` converts an optional timeout to whole milliseconds. The Npgsql and
   EF Core registrations both use it. [NpgsqlInboxInsert.cs:ValidateLockWaitTimeout]

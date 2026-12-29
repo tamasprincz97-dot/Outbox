@@ -106,8 +106,15 @@ public sealed class NpgsqlOutboxUnitOfWork(
                 {
                     var batch = buffer.Bind(connection, transaction, _rows.AsSpan(0, _count), bufferWriter.WrittenMemory, CommitWithInsert);
                     await batch.PrepareAsync(ct);
-                    // The inserts and any combined COMMIT return no rows, so Npgsql reads all results before returning.
-                    await using (await batch.ExecuteReaderAsync(ct)) { }
+                    try
+                    {
+                        // The inserts and any combined COMMIT return no rows, so Npgsql reads all results before returning.
+                        await using (await batch.ExecuteReaderAsync(ct)) { }
+                    }
+                    catch (Exception ex) when (CommitWithInsert && NpgsqlOutboxCommit.IsUnknown(ex, transaction))
+                    {
+                        throw new OutboxCommitUnknownException([], ex);
+                    }
                 }
                 finally
                 {
@@ -116,8 +123,7 @@ public sealed class NpgsqlOutboxUnitOfWork(
                 }
             }
             // An insert fails by itself in a transaction that PostgreSQL has aborted; without one the commit needs the check.
-            if (_count == 0) await NpgsqlCheckedCommit.CommitAsync(transaction, ct);
-            else if (!CommitWithInsert) await transaction.CommitAsync(ct);
+            if (_count == 0 || !CommitWithInsert) await NpgsqlOutboxCommit.CommitAsync(transaction, ct);
             _lifetime.Committed(notifier, _count, started);
         }
         catch
