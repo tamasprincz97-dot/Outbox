@@ -90,10 +90,25 @@ public static class OutboxInstrumentation
     /// <summary>A start for <see cref="RecordCommit"/>: the timestamp, or 0 when nobody listens.</summary>
     internal static long StartCommit() => CommitDuration.Enabled ? Stopwatch.GetTimestamp() : 0;
 
-    /// <summary>Records the time since <paramref name="started"/>; nothing for a start of 0 (no listener at the start).</summary>
+    /// <summary>Records the time since <paramref name="started"/>; nothing for a start of 0 (no listener at the start). Never throws.</summary>
     internal static void RecordCommit(long started)
     {
-        if (started != 0) CommitDuration.Record(Stopwatch.GetElapsedTime(started).TotalSeconds);
+        if (started == 0) return;
+        try { CommitDuration.Record(Stopwatch.GetElapsedTime(started).TotalSeconds); }
+        catch (Exception)
+        {
+            // A listener runs inside this call. The commit is done, so its error must not invite a duplicate retry.
+        }
+    }
+
+    /// <summary>Adds to <see cref="MessagesEnqueued"/>. Never throws, because the messages can be committed already.</summary>
+    internal static void CountEnqueued(int messages)
+    {
+        try { MessagesEnqueued.Add(messages); }
+        catch (Exception)
+        {
+            // As in RecordCommit.
+        }
     }
 
     private const long UnknownDeadLetterCount = -1;
