@@ -473,7 +473,7 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   after a poll woke an idle worker. An old one is no proof of a lost signal; [monitoring](../monitoring.md) says how to
   read it.
 - Added: a host with an Npgsql store logs one Information entry after its start, `Outbox settings: ...`, with the library
-  version, worker, wake, poll interval, publisher, completion mode, layout, partitioning, cleanup and retention times.
+  version, worker, wake, poll interval, publisher, completion mode, layout, partitioning, cleanup and retention times. It builds no service and cannot stop the host.
 - Added: the histogram `outbox.commit_duration` (seconds), one value per successful producer commit that saved at least
   one message. It shows the commit's part of a limit such as a p99 of 100 ms from request to commit: a p99 above the
   limit breaks it, a p99 below it does not prove the whole time is under it. A unit of work (every Npgsql writer mode,

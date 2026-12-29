@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics.Metrics;
+using System.Runtime.CompilerServices;
 using Microsoft.Extensions.Logging;
 
 namespace Princz.Outbox.Test.TestUtils;
@@ -23,6 +24,8 @@ internal sealed class WakeConnectionLog : ILogger
     /// <summary>The sample of outbox.wake_connected for this kind of connection, or null when there is none.</summary>
     public static int? Gauge(string kind)
     {
+        // The gauge exists from the first use of the instruments, which is a worker's; a test may run without one.
+        RuntimeHelpers.RunClassConstructor(typeof(OutboxInstrumentation).TypeHandle);
         int? sample = null;
         using var listener = new MeterListener();
         listener.InstrumentPublished = (published, l) =>

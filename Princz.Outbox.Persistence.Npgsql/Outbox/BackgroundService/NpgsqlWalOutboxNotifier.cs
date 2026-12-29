@@ -113,7 +113,9 @@ public sealed class NpgsqlWalOutboxNotifier : IOutboxNotifier, IAsyncDisposable,
                     temporarySlot: true, slotSnapshotInitMode: LogicalSlotSnapshotInitMode.NoExport, cancellationToken: ct);
                 SlotName = slot.Name;
                 wake.Set(true);
-                if (Interlocked.Increment(ref _connections) > 1 || failures > 0) OutboxLogger.LogWalWatchReconnected(_logger, Publication, failures);
+                // The first failure after a connection is its loss, not an attempt.
+                var again = Interlocked.Increment(ref _connections) > 1;
+                if (again || failures > 0) OutboxLogger.LogWalWatchReconnected(_logger, Publication, again ? failures - 1 : failures);
                 failures = 0;
                 // Anything committed while nobody watched. The slot streams from its creation, so nothing after this is missed.
                 _local.SignalNewMessages();

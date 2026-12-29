@@ -148,20 +148,44 @@ public abstract class OutboxDispatchTargetCheckTests(LayoutDatabases databases, 
             Assert.Contains(expected, entry.Message, StringComparison.Ordinal);
     }
 
-    /// <summary>The entry must not stop a host whose publisher cannot be built: the worker already logs that and retries.</summary>
-    [Fact]
-    public async Task StartedHost_WithAPublisherThatCannotBeBuilt_StillLogsItsSettings()
+    /// <summary>The entry names what is registered and builds none of it: a factory can block, or throw and stop the host.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task StartedHost_NamesItsRegistrations_AndBuildsNoneOfThem(bool worker)
     {
+        var built = 0;
         var log = new LogSink();
         await using var source = NpgsqlDataSource.Create(A);
         var services = Services(log);
-        services.AddSingleton<IOutboxPublisher>(_ => throw new InvalidOperationException("no broker settings"));
         services.AddOutboxStorageLayout(Layout);
         services.AddNpgsqlOutboxServices(source);
-        await using var provider = services.BuildServiceProvider();
-        await provider.GetServices<IHostedService>().OfType<IHostedLifecycleService>().Single(s => s.GetType().Name == nameof(OutboxSchemaCheck)).StartedAsync(default);
+        services.Replace(ServiceDescriptor.Singleton<IOutboxPublisher>(_ => Fail<IOutboxPublisher>()));
+        if (!worker)
+        {
+            // With a store of its own, nothing in this host reads the notifier or the options before the entry does.
+            services.Replace(ServiceDescriptor.Singleton<IOutboxStore>(new NpgsqlPooledOutboxStore(source) { Layout = Layout }));
+            foreach (var hosted in services.Where(static d => d.ImplementationType == typeof(OutboxBackgroundService)
+                || d.ImplementationType == typeof(OutboxRetryService) || d.ServiceType == typeof(OutboxWorkerMarker)).ToArray())
+                services.Remove(hosted);
+            services.Replace(ServiceDescriptor.Singleton<IOutboxNotifier>(_ => Fail<IOutboxNotifier>()));
+            services.Configure<OutboxOptions>(_ => Fail<OutboxOptions>());
+        }
 
-        Assert.Contains("publisher not available", Assert.Single(log.Entries).Message, StringComparison.Ordinal);
+        await using var provider = services.BuildServiceProvider();
+        await StartAsync(provider);
+        await provider.GetServices<IHostedService>().OfType<OutboxSchemaCheck>().Single().StartedAsync(default);
+
+        var entry = Assert.Single(log.Entries, e => e.Message.StartsWith("Outbox settings:", StringComparison.Ordinal)).Message;
+        Assert.Contains(worker ? $"wake {nameof(OutboxNotifier)}, poll 00:00:05, publisher from a factory"
+            : "wake from a factory, poll not used, publisher not used", entry, StringComparison.Ordinal);
+        Assert.Equal(0, built);
+
+        T Fail<T>()
+        {
+            built++;
+            throw new InvalidOperationException("must not be built for a log entry");
+        }
     }
 
     [Fact]

@@ -13,8 +13,8 @@ public static class MassTransitOutboxServiceCollectionExtensions
     /// </summary>
     public static IServiceCollection AddMassTransitOutboxPublisher(this IServiceCollection services)
     {
-        services.TryAddSingleton<IOutboxPublisher>(static sp => new MassTransitOutboxPublisher(
-            sp.GetRequiredService<global::MassTransit.IBus>(), sp.GetRequiredService<IOutboxSerializer>()));
+        services.TryAdd(ServiceDescriptor.Singleton<IOutboxPublisher, MassTransitOutboxPublisher>(static sp => new MassTransitOutboxPublisher(
+            sp.GetRequiredService<global::MassTransit.IBus>(), sp.GetRequiredService<IOutboxSerializer>())));
         return services;
     }
 }

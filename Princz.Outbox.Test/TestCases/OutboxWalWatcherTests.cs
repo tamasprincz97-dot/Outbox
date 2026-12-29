@@ -144,7 +144,10 @@ public sealed class OutboxWalWatcherTests(WalDbInDockerFixture fixture) : IClass
             await CommitOneAsync(Provider(source), 2);
             await woken.WaitAsync(TimeSpan.FromSeconds(5));
             slot = watcher.SlotName!;
-            Assert.Contains(watcher.Publication, Assert.Single(log.Reconnects));
+            // The loss itself is no failed attempt.
+            var reconnect = Assert.Single(log.Reconnects);
+            Assert.Contains(watcher.Publication, reconnect);
+            Assert.Contains("after 0 failed attempts", reconnect);
             Assert.Equal(1, WakeConnectionLog.Gauge("wal"));
         }
         Assert.Null(WakeConnectionLog.Gauge("wal"));

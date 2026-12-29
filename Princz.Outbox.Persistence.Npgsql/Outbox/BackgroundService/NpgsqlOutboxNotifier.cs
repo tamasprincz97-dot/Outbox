@@ -121,7 +121,9 @@ public sealed class NpgsqlOutboxNotifier : IOutboxNotifier, IAsyncDisposable, ID
                 await using (var listen = new NpgsqlCommand($"LISTEN \"{Channel}\"", connection))
                     await listen.ExecuteNonQueryAsync(ct);
                 wake.Set(true);
-                if (Interlocked.Increment(ref _connections) > 1 || failures > 0) OutboxLogger.LogListenReconnected(_logger, Channel, failures);
+                // The first failure after a connection is its loss, not an attempt.
+                var again = Interlocked.Increment(ref _connections) > 1;
+                if (again || failures > 0) OutboxLogger.LogListenReconnected(_logger, Channel, again ? failures - 1 : failures);
                 failures = 0;
                 // Anything committed while nobody listened.
                 _local.SignalNewMessages();

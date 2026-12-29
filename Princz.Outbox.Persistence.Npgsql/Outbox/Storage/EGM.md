@@ -221,8 +221,10 @@ SQL text and schema:
   only logs a warning. The check then runs every 5 s until the database answers, and logs Critical what would have failed the
   start; it does not stop the running host. [NpgsqlOutboxStore.cs:CheckSchemaAsync] [OutboxSchemaCheck.cs:ExecuteAsync]
   [Princz.Outbox.Test/TestCases/OutboxPartitioningTests.cs:SchemaCheck_OnAnUnreachableDatabase_RunsAgainWhenItAnswers]
-- Once the host has started, `OutboxSchemaCheck` logs one Information entry with the active settings. It resolves the
-  publisher only then, and a publisher that cannot be built does not stop the host. [OutboxSchemaCheck.cs:StartedAsync]
+- Once the host has started, `OutboxSchemaCheck` logs one Information entry with the active settings. It builds no
+  service and lets no exception out: the wake and the publisher are named from the registration, and the options are read only
+  in a host that runs the worker or the cleanup. [OutboxSchemaCheck.cs:StartedAsync]
+  [Princz.Outbox.Test/TestCases/OutboxDispatchTargetCheckTests.cs:StartedHost_NamesItsRegistrations_AndBuildsNoneOfThem]
 - The missing-table check runs first. Its error names every missing table and the script that creates it, and names the other
   layout when the database has that layout's tables. It does not look for the inbox and the types table.
   [NpgsqlOutboxStore.cs:CheckTablesAsync]

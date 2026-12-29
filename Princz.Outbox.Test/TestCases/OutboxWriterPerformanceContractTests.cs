@@ -430,7 +430,10 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         await using (var notify = other.CreateCommand($"NOTIFY \"{channel}\""))
             await notify.ExecuteNonQueryAsync(patience.Token);
         await woken.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.Contains(channel, Assert.Single(log.Reconnects));
+        // The loss itself is no failed attempt.
+        var reconnect = Assert.Single(log.Reconnects);
+        Assert.Contains(channel, reconnect);
+        Assert.Contains("after 0 failed attempts", reconnect);
         // Other tests listen too, so the gauge shows 1 only while all of them are connected.
         while (WakeConnectionLog.Gauge("listen_notify") != 1) await Task.Delay(20, patience.Token);
     }

@@ -111,7 +111,7 @@ internal static partial class OutboxLogger
     internal static partial void LogWalWatchReconnected(ILogger logger, string publication, int failures);
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Outbox settings: library {Version}, worker {Worker}, wake {Wake}, poll {PollInterval}, publisher {Publisher}, completion {Completion}, layout {Layout}, partitioned {Partitioned}, cleanup {Cleanup} every {CleanupInterval}, retention: processed {ProcessedRetention}, failed {FailedRetention}, inbox {InboxRetention}")]
-    internal static partial void LogSettings(ILogger logger, string version, bool worker, string wake, TimeSpan pollInterval, string publisher,
-        string completion, string layout, bool partitioned, bool cleanup, TimeSpan cleanupInterval, TimeSpan processedRetention,
-        TimeSpan failedRetention, TimeSpan inboxRetention);
+    internal static partial void LogSettings(ILogger logger, string version, bool worker, string wake, string pollInterval, string publisher,
+        string completion, string layout, bool partitioned, bool cleanup, string cleanupInterval, string processedRetention,
+        string failedRetention, string inboxRetention);
 }
