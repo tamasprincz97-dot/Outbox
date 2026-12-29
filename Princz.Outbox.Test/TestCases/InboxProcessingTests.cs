@@ -1192,6 +1192,8 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture, ITestOutputHelp
         {
             "get_Message" => Batch,
             "get_CancellationToken" => CancellationToken.None,
+            // What a published message takes over: this delivery has none of it.
+            "get_ConversationId" or "get_CorrelationId" or "get_RequestId" or "get_Headers" => null,
             _ => throw new NotSupportedException(targetMethod?.Name)
         };
     }
@@ -1247,6 +1249,8 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture, ITestOutputHelp
         {
             "get_Message" => Message,
             "get_CancellationToken" => CancellationToken,
+            // What a published message takes over: this delivery has none of it.
+            "get_ConversationId" or "get_CorrelationId" or "get_RequestId" or "get_Headers" => null,
             _ => throw new NotSupportedException(targetMethod?.Name)
         };
     }
