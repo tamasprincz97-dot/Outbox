@@ -683,7 +683,7 @@ Limits:
 - The command text must be constant, with the values in parameters, because each text stays prepared on its connection.
   The same command object may be passed to a later unit, for example in a retry loop.
 - After a connection lost during `COMMIT`, a different count in the next attempt can also mean that the lost attempt was
-  saved. Look for the event's own row before you treat it as a conflict. That needs published rows to be kept
+  saved. Look for the event's own row in the database before you treat it as a conflict. That needs published rows to be kept
   (`MarkProcessed`, the default).
 - Rows the statement returns cannot be read. A `SELECT`, or a `WITH` that ends in `SELECT`, counts as -1 rows. Run such
   statements on `unit.Connection` and `unit.Transaction` before the call; they stay in the transaction.
@@ -1041,12 +1041,14 @@ Under `EnableRetryOnFailure()` a single `SaveChangesAsync` repeats by itself. A 
 strategy, and there the first line matters:
 
 ```csharp
+// orderId is made before this line, so every attempt uses the same key.
 var strategy = db.Database.CreateExecutionStrategy();
 await strategy.ExecuteAsync(async ct =>
 {
     db.ChangeTracker.Clear();   // otherwise the event of a failed attempt is stored too, beside the new one
-    // Load, change and stage everything after this line.
+    // Create, load, change and stage everything after this line.
     await using var transaction = await db.Database.BeginTransactionAsync(ct);
+    var order = new Order(orderId, total);
     db.Orders.Add(order);
     outbox.For(db).Stage(new OrderPlaced(order.Id, order.Total));
     await db.SaveChangesAsync(ct);
@@ -1054,13 +1056,16 @@ await strategy.ExecuteAsync(async ct =>
 }, ct);   // with the token here, a cancellation also ends the wait between two attempts
 ```
 
-- **Load, change and stage everything inside the delegate.** `Clear()` runs in the first attempt too. A change to an entity
-  that was loaded before it is not saved, but its event is. An event that was staged before it is lost. Neither gives an error.
+- **Create, load, change and stage everything inside the delegate.** `Clear()` runs in the first attempt too. A change to an
+  entity that was loaded before it is not saved, but its event is. An event that was staged before it is lost. An object that
+  was created outside and [collects its own events](#layered-applications) has given them away in the first attempt, and the
+  second one stores it without them. None of these gives an error.
 - **The order brings its own key.** When the answer to the `COMMIT` is lost and the first attempt was stored, the next attempt
   fails on that key, and nothing is stored twice. The caller then gets a `DbUpdateException` with `23505` for an order that
-  **is** stored, together with its event. A single `SaveChangesAsync` that the strategy repeats can end in the same way. So look
-  whether the order is stored, and never try again with a new key. For work without such a key, use one of the checks in
-  [Retrying with EF Core](#retrying-with-ef-core).
+  **is** stored, together with its event. A single `SaveChangesAsync` that the strategy repeats can end in the same way. So ask
+  the database whether the order is stored, with `AnyAsync` or on a new context, and never try again with a new key. `FindAsync`
+  on this context is no check: it returns the order that is still tracked, stored or not. For work without such a key, use one of
+  the checks in [Retrying with EF Core](#retrying-with-ef-core).
 - **A cancellation, a timeout or a lost connection** of your own save or commit leaves the outcome unknown. EF Core has no
   exception of its own for that, and a cancellation while the strategy waits hides that an earlier attempt may be stored.
 
@@ -1281,7 +1286,11 @@ catch (DbUpdateException ex) when (ex.InnerException is PostgresException
 ```
 
 - **One run for each save, on a context that holds nothing else.** The failed save stores none of the pending work, and
-  `Clear()` forgets all of it. A second run or another change in the same save would be lost without an error.
+  `Clear()` forgets all of it. A second run or another change in the same save would be lost without an error. So never run this
+  code in an inbox handler on [the context of the scope](#the-inbox-on-the-context-of-the-scope): `Clear()` would drop the work
+  of the handler, and its marker would still commit.
+- **The same run twice on one context,** the first time stored, throws "already being tracked" from `Add`. Nothing is staged
+  then. Use a new context for each call, or do not ask twice.
 - **The run row and the event go into the same save.** A run row that commits alone loses the message for good after a crash,
   because the next run finds the row and stops.
 - **The key comes from the planned time,** not from the clock when the job starts. Quartz.NET has `ScheduledFireTimeUtc`;
@@ -1342,9 +1351,11 @@ public sealed class DomainEventsInterceptor(IOutbox outbox) : SaveChangesInterce
     {
         foreach (var entity in db.ChangeTracker.Entries<IHasDomainEvents>().Select(e => e.Entity).ToList())
         {
-            foreach (var message in entity.DomainEvents)
-                outbox.For(db).Stage(message);
-            entity.DomainEvents.Clear();   // a repeated save must not stage them again
+            while (entity.DomainEvents.Count > 0)
+            {
+                outbox.For(db).Stage(entity.DomainEvents[0]);
+                entity.DomainEvents.RemoveAt(0);   // a tracked row now: a repeated save must not stage it again
+            }
         }
     }
 }
@@ -1356,8 +1367,13 @@ services.AddDbContext<ShopDbContext>((sp, o) => o.UseNpgsql(connectionString)
     .UseOutbox(sp));   // after the interceptor that stages
 ```
 
-**Load or create the entities again for each attempt.** After the first save an entity holds no events any more. When a retry
-clears the tracker and adds the same object again, it is stored without its event, and there is no error.
+An event leaves the list only when it is a tracked row of the context. When `Stage` throws, that event and the ones after it are
+still on the list, and the save stores nothing. When the save itself fails, the rows stay tracked beside their entity, so
+repeating the same save stores each event once.
+
+**Load or create the entities again for each attempt that starts over.** After the first save an entity holds no events any
+more. When a retry clears the tracker and adds the same object again, or adds it to a new context, it is stored without its
+event, and there is no error.
 
 ### Testing code that publishes
 
@@ -1581,6 +1597,8 @@ public sealed class OrderPlacedConsumer(IInboxRepository inbox, IOutbox outbox, 
 }
 ```
 
+- **The received message implements `IOutboxEvent`.** `InboxConsumer<T>` and `InboxFilter<T>` read the message id from it. The
+  answers need no interface.
 - **Let one statement read and decide.** Another handler may change the same row at the same moment, on another endpoint. The
   inbox does not help there, because the two messages have different ids. A row that is read first and saved later can be
   decided on an old state. Use a condition in the statement, `UPDATE ... RETURNING`, or `SELECT ... FOR UPDATE`.
@@ -1638,10 +1656,18 @@ await InboxProcessor.ProcessAsync(inbox, messageId, InboxConsumerId.Of(typeof(Is
 
 The invoice, the event and the marker commit together, or none of them. A repeated delivery skips the handler.
 
-- **One scope for each delivery.**
-- **Load, change and stage nothing on this context before the claim.** A failed attempt clears the whole change tracker. When a
-  retrying strategy then runs the handler again, a change to an entity that was loaded before the claim is not saved, but its
-  event is, and there is no error.
+- **One scope for each delivery, and a scoped context.** A context that is registered as transient is refused when the inbox is
+  resolved, because the handler would write on another object.
+- **Load, change and stage nothing on this context before the claim.** A failed attempt clears the whole change tracker. With
+  `EnableRetryOnFailure()` the delivery throws `InvalidOperationException` when the context already tracks an entity or holds an
+  event, because a second attempt would lose it. That includes a second message in the same scope. MassTransit gives each
+  delivery and each group a scope of its own.
+- **With `EnableRetryOnFailure()` no injected service may keep an entity.** A retry runs the handler again in the same scope. A
+  repository that keeps a loaded entity in a field gives the second attempt an object that the context no longer tracks: its
+  change is lost, its event is sent, and there is no error. When you cannot rule that out, leave `EnableRetryOnFailure()` out and
+  use a retry of the endpoint or a redelivery, which start each attempt in a new scope.
+- **No service in the handler may call `ChangeTracker.Clear()`.** It drops what the others changed and staged, and the marker
+  still commits.
 - `session.GetDbContext<TContext>()` returns the same object, so handlers of both kinds can stand side by side.
 - An unknown commit keeps EF Core's own error, as in every inbox session. Do not acknowledge then: the redelivery finds the marker
   and skips the handler, or does the work when nothing was stored.

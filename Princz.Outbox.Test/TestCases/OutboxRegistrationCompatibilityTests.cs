@@ -60,6 +60,31 @@ public class OutboxRegistrationCompatibilityTests
         Assert.Throws<InvalidOperationException>(() => shared.AddInboxServices<FirstMicroserviceDbContext>(TimeSpan.FromSeconds(1)));
         Assert.Throws<ArgumentOutOfRangeException>(() =>
             new ServiceCollection().AddInboxServicesOnSharedContext<OutboxDbContext>(TimeSpan.Zero));
+
+        // The older form checks less, so it does not stand in for the new one.
+        var older = new ServiceCollection();
+        older.AddInboxServices();
+        Assert.Throws<InvalidOperationException>(() => older.AddInboxServicesOnSharedContext<OutboxDbContext>());
+    }
+
+    // With a transient context the inbox would commit its marker on one object and lose the handler's work on another.
+    [Fact]
+    public async Task InboxOnTheSharedContext_RefusesATransientContext_AddInboxServicesDoesNot()
+    {
+        var shared = new ServiceCollection();
+        shared.AddDbContext<FirstMicroserviceDbContext>(o => o.UseNpgsql(Unused), ServiceLifetime.Transient);
+        shared.AddInboxServicesOnSharedContext<FirstMicroserviceDbContext>();
+        await using var provider = shared.BuildServiceProvider();
+        await using var scope = provider.CreateAsyncScope();
+        var error = Assert.Throws<InvalidOperationException>(() => scope.ServiceProvider.GetRequiredService<IInboxRepository>());
+        Assert.Contains("scoped", error.Message, StringComparison.Ordinal);
+
+        var older = new ServiceCollection();
+        older.AddDbContext<OutboxDbContext, FirstMicroserviceDbContext>(o => o.UseNpgsql(Unused), ServiceLifetime.Transient);
+        older.AddInboxServices();
+        await using var olderProvider = older.BuildServiceProvider();
+        await using var olderScope = olderProvider.CreateAsyncScope();
+        Assert.NotNull(olderScope.ServiceProvider.GetRequiredService<IInboxRepository>());
     }
 
     [Fact]

@@ -3,6 +3,7 @@ using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using MassTransit;
+using MassTransit.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
@@ -35,6 +36,8 @@ public sealed class PublishingGuideSampleTests(PublishingGuideSampleTests.ShopDa
         MessageTypeHelper.Add(9972, typeof(GenerateDailyReport));
         MessageTypeHelper.Add(9973, typeof(Reservation.StockReserved));
         MessageTypeHelper.Add(9974, typeof(Reservation.StockRejected));
+        MessageTypeHelper.Add(9975, typeof(OrderCreated));
+        MessageTypeHelper.Add(9976, typeof(Reservation.OrderPlaced));
     }
 
     public static TheoryData<OutboxStorageLayout> Layouts() => [OutboxStorageLayout.SingleTable, OutboxStorageLayout.Split];
@@ -45,8 +48,21 @@ public sealed class PublishingGuideSampleTests(PublishingGuideSampleTests.ShopDa
 
     public sealed record GenerateDailyReport(DateOnly Day);
 
+    /// <summary>Raised by the order itself; stored only where the interceptor of the samples stages domain events.</summary>
+    public sealed record OrderCreated(Guid OrderId);
+
+    public sealed record NotRegistered;
+
     public sealed class Order : IHasDomainEvents
     {
+        public Order() { }
+
+        public Order(Guid id, decimal total)
+        {
+            (Id, Total) = (id, total);
+            DomainEvents.Add(new OrderCreated(id));
+        }
+
         public Guid Id { get; init; } = Guid.CreateVersion7();
         public decimal Total { get; set; }
         public List<object> DomainEvents { get; } = [];
@@ -149,14 +165,15 @@ public sealed class PublishingGuideSampleTests(PublishingGuideSampleTests.ShopDa
         }
     }
 
-    private static async Task PlaceInOwnTransactionAsync(ShopDbContext db, IOutbox outbox, Order order, CancellationToken ct)
+    private static async Task PlaceInOwnTransactionAsync(ShopDbContext db, IOutbox outbox, Guid orderId, decimal total, CancellationToken ct)
     {
         var strategy = db.Database.CreateExecutionStrategy();
         await strategy.ExecuteAsync(async ct =>
         {
             db.ChangeTracker.Clear();   // otherwise the event of a failed attempt is stored too, beside the new one
-            // Load, change and stage everything after this line.
+            // Create, load, change and stage everything after this line.
             await using var transaction = await db.Database.BeginTransactionAsync(ct);
+            var order = new Order(orderId, total);
             db.Orders.Add(order);
             outbox.For(db).Stage(new OrderPlaced(order.Id, order.Total));
             await db.SaveChangesAsync(ct);
@@ -247,9 +264,11 @@ public sealed class PublishingGuideSampleTests(PublishingGuideSampleTests.ShopDa
         {
             foreach (var entity in db.ChangeTracker.Entries<IHasDomainEvents>().Select(e => e.Entity).ToList())
             {
-                foreach (var message in entity.DomainEvents)
-                    outbox.For(db).Stage(message);
-                entity.DomainEvents.Clear();   // a repeated save must not stage them again
+                while (entity.DomainEvents.Count > 0)
+                {
+                    outbox.For(db).Stage(entity.DomainEvents[0]);
+                    entity.DomainEvents.RemoveAt(0);   // a tracked row now: a repeated save must not stage it again
+                }
             }
         }
     }
@@ -376,7 +395,8 @@ public sealed class PublishingGuideSampleTests(PublishingGuideSampleTests.ShopDa
     }
 
     /// <summary>The registration of the samples. A fault or a retrying strategy adds to the options of the same context.</summary>
-    private ServiceProvider Host(OutboxStorageLayout layout, bool retry = false, Fault? fault = null, bool domainEvents = false)
+    private ServiceProvider Host(OutboxStorageLayout layout, bool retry = false, Fault? fault = null, bool domainEvents = false,
+        Action<IServiceCollection>? more = null)
     {
         var connectionString = databases[layout];
         var services = new ServiceCollection();
@@ -402,6 +422,7 @@ public sealed class PublishingGuideSampleTests(PublishingGuideSampleTests.ShopDa
             if (fail is not null) o.AddInterceptors(fail);
             if (retry) o.UseNpgsql(n => n.EnableRetryOnFailure(3, TimeSpan.FromMilliseconds(20), null));
         });
+        more?.Invoke(services);
         return services.BuildServiceProvider(validateScopes: true);
     }
 
@@ -466,7 +487,7 @@ public sealed class PublishingGuideSampleTests(PublishingGuideSampleTests.ShopDa
             if (ownTransaction) outbox.For(db).Stage(new OrderPlaced(order.Id, 1m));   // a used context: Clear() drops this event
 
             var error = await Record.ExceptionAsync(() => ownTransaction
-                ? PlaceInOwnTransactionAsync(db, outbox, order, default)
+                ? PlaceInOwnTransactionAsync(db, outbox, order.Id, order.Total, default)
                 : scope.ServiceProvider.GetRequiredService<PlaceOrder>().HandleAsync(order, default));
 
             Assert.Equal((1, 1), await OrderAsync(layout, order));
@@ -479,6 +500,37 @@ public sealed class PublishingGuideSampleTests(PublishingGuideSampleTests.ShopDa
             Assert.Equal(PostgresErrorCodes.UniqueViolation, duplicate.SqlState);
             if (ownTransaction) Assert.Equal("PK_Orders", duplicate.ConstraintName);
         }
+    }
+
+    // An order object gives its events away in the first attempt, so the sample must create the order in each attempt.
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public async Task ARetriedOwnTransaction_WithTheDomainEventsInterceptor_KeepsTheEventsOfTheOrder(OutboxStorageLayout layout)
+    {
+        await using var provider = Host(layout, retry: true, Fault.BeforeTheCommit, domainEvents: true);
+        await using var scope = provider.CreateAsyncScope();
+        var order = new Order();
+
+        await PlaceInOwnTransactionAsync(scope.ServiceProvider.GetRequiredService<ShopDbContext>(),
+            scope.ServiceProvider.GetRequiredService<IOutbox>(), order.Id, 10m, default);
+
+        Assert.Equal((1, 1), await OrderAsync(layout, order));
+        Assert.Equal(1, await EventsAsync<OrderCreated>(layout, e => e.OrderId == order.Id));
+    }
+
+    // Why the guide says AnyAsync: after a save that stored nothing, the context still holds the order.
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public async Task AfterAFailedSave_FindAsyncReturnsAnOrderThatIsNotStored_AnyAsyncDoesNot(OutboxStorageLayout layout)
+    {
+        await using var provider = Host(layout, fault: Fault.BeforeTheCommit);
+        await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<ShopDbContext>();
+        var order = new Order();
+        Assert.NotNull(await Record.ExceptionAsync(() => scope.ServiceProvider.GetRequiredService<PlaceOrder>().HandleAsync(order, default)));
+
+        Assert.NotNull(await db.Orders.FindAsync(order.Id));
+        Assert.False(await db.Orders.AnyAsync(o => o.Id == order.Id));
     }
 
     // Pins the limit that the guide names: Clear() runs in the first attempt too.
@@ -602,6 +654,11 @@ public sealed class PublishingGuideSampleTests(PublishingGuideSampleTests.ShopDa
 
         Assert.Equal((1, 1), await RunsAsync(layout, first));
         Assert.Equal((1, 1), await RunsAsync(layout, second));
+
+        // A run that this context itself has stored is refused before anything is staged.
+        await Assert.ThrowsAsync<InvalidOperationException>(() => RunDailyReportAsync(db, outbox, second, default));
+        await db.SaveChangesAsync();
+        Assert.Equal((1, 1), await RunsAsync(layout, second));
     }
 
     [Theory]
@@ -692,6 +749,28 @@ public sealed class PublishingGuideSampleTests(PublishingGuideSampleTests.ShopDa
             Assert.NotNull(await Record.ExceptionAsync(() => db.SaveChangesAsync()));
             Assert.Equal((0, 0), await OrderAsync(layout, order));
         }
+        await db.SaveChangesAsync();
+
+        Assert.Equal((1, 1), await OrderAsync(layout, order));
+    }
+
+    // The first event is staged when the second one throws. It is a tracked row then, and no longer on the list.
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public async Task ADomainEventThatCannotBeStaged_FailsTheSave_AndTheNextSaveStoresTheOthersOnce(OutboxStorageLayout layout)
+    {
+        await using var provider = Host(layout, domainEvents: true);
+        await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<ShopDbContext>();
+        var order = new Order { DomainEvents = { new NotRegistered() } };
+        order.DomainEvents.Insert(0, new OrderPlaced(order.Id, 0m));
+        db.Orders.Add(order);
+
+        Assert.NotNull(await Record.ExceptionAsync(() => db.SaveChangesAsync()));
+        Assert.NotNull(await Record.ExceptionAsync(() => db.SaveChangesAsync()));
+        Assert.Equal((0, 0), await OrderAsync(layout, order));
+        Assert.Contains(order.DomainEvents, e => e is NotRegistered);   // not lost: the event that failed is still there
+        order.DomainEvents.RemoveAll(e => e is NotRegistered);
         await db.SaveChangesAsync();
 
         Assert.Equal((1, 1), await OrderAsync(layout, order));
@@ -951,21 +1030,61 @@ public sealed class PublishingGuideSampleTests(PublishingGuideSampleTests.ShopDa
         }
     }
 
-    // Pins the limit that the guide names for the shared context.
-    [Theory]
-    [MemberData(nameof(Layouts))]
-    public async Task AnEntityLoadedBeforeTheClaim_IsNotSavedByARetry_ButItsEventIs(OutboxStorageLayout layout)
+    public enum Before { ALoadedEntity, AStagedEvent, APendingEvent, AnEarlierMessage }
+
+    public static TheoryData<OutboxStorageLayout, Before> LayoutsAndWorkBeforeTheClaim()
     {
-        await using var provider = Host(layout, retry: true, Fault.BeforeTheCommit);
-        var order = new Order { Total = 1m };
-        await using (var seed = Observer(layout))
+        var data = new TheoryData<OutboxStorageLayout, Before>();
+        foreach (var before in Enum.GetValues<Before>())
         {
-            seed.Orders.Add(order);
-            await seed.SaveChangesAsync();
+            data.Add(OutboxStorageLayout.SingleTable, before);
+            data.Add(OutboxStorageLayout.Split, before);
         }
+        return data;
+    }
+
+    // A second attempt would work on a context that has lost all this, without an error. So the first one is refused.
+    [Theory]
+    [MemberData(nameof(LayoutsAndWorkBeforeTheClaim))]
+    public async Task TheSharedContext_UnderARetryingStrategy_RefusesAContextThatIsInUse(OutboxStorageLayout layout, Before before)
+    {
+        await using var provider = Host(layout, retry: true);
+        var stored = await StoredOrderAsync(layout);
         await using var scope = provider.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<ShopDbContext>();
-        var loaded = await db.Orders.SingleAsync(o => o.Id == order.Id);
+        var inbox = scope.ServiceProvider.GetRequiredService<IInboxRepository>();
+        var (messageId, number) = (Guid.CreateVersion7(), NewNumber());
+        Task DeliverAsync(Guid id) => InboxProcessor.ProcessAsync(inbox, id, ConsumerId, (_, _, _) =>
+        {
+            scope.ServiceProvider.GetRequiredService<IssueInvoice>().Handle(number);
+            return ValueTask.CompletedTask;
+        }, 0, NullLogger.Instance).AsTask();
+        switch (before)
+        {
+            case Before.ALoadedEntity: await db.Orders.SingleAsync(o => o.Id == stored.Id); break;
+            case Before.AStagedEvent: provider.GetRequiredService<IOutbox>().For(db).Stage(new OrderPlaced(stored.Id, 0m)); break;
+            case Before.APendingEvent:
+                OutboxSaveChangesInterceptor.AddPendingMessage(db, new Reservation.OrderPlaced(stored.Id, stored.Id, 1));
+                break;
+            default: await DeliverAsync(Guid.CreateVersion7()); break;
+        }
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => DeliverAsync(messageId));
+
+        Assert.Contains("before the claim", error.Message, StringComparison.Ordinal);
+        var earlier = before == Before.AnEarlierMessage ? 1 : 0;
+        Assert.Equal((earlier, earlier, 0), await InvoiceAsync(layout, number, messageId));
+    }
+
+    // Without a retrying strategy there is one attempt, so nothing is lost and nothing is refused.
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public async Task AnEntityLoadedBeforeTheClaim_IsSavedWithItsEvent_WhenNothingRetries(OutboxStorageLayout layout)
+    {
+        await using var provider = Host(layout);
+        var order = await StoredOrderAsync(layout);
+        await using var scope = provider.CreateAsyncScope();
+        var loaded = await scope.ServiceProvider.GetRequiredService<ShopDbContext>().Orders.SingleAsync(o => o.Id == order.Id);
 
         await InboxProcessor.ProcessAsync(scope.ServiceProvider.GetRequiredService<IInboxRepository>(), Guid.CreateVersion7(), ConsumerId,
             (_, _, _) =>
@@ -975,9 +1094,156 @@ public sealed class PublishingGuideSampleTests(PublishingGuideSampleTests.ShopDa
                 return ValueTask.CompletedTask;
             }, 0, NullLogger.Instance);
 
-        await using var observer = Observer(layout);
-        Assert.Equal(1m, (await observer.Orders.SingleAsync(o => o.Id == order.Id)).Total);
+        Assert.Equal(2m, await TotalAsync(layout, order));
         Assert.Equal((1, 1), await OrderAsync(layout, order));
+    }
+
+    private async Task<Order> StoredOrderAsync(OutboxStorageLayout layout)
+    {
+        var order = new Order { Total = 1m };
+        await using var seed = Observer(layout);
+        seed.Orders.Add(order);
+        await seed.SaveChangesAsync();
+        return order;
+    }
+
+    private async Task<decimal> TotalAsync(OutboxStorageLayout layout, Order order)
+    {
+        await using var db = Observer(layout);
+        return (await db.Orders.SingleAsync(o => o.Id == order.Id)).Total;
+    }
+
+    /// <summary>A scoped repository that keeps what it has loaded.</summary>
+    public sealed class KeepingRepository(ShopDbContext db)
+    {
+        private Order? _order;
+
+        public async Task<Order> GetAsync(Guid id, CancellationToken ct) => _order ??= await db.Orders.SingleAsync(o => o.Id == id, ct);
+    }
+
+    // Pins the limit that the guide names. The strategy repeats the handler in the same scope, and the repository hands out the
+    // detached order of the first attempt. A redelivery in a scope of its own, which the guide recommends, loses nothing.
+    [Theory]
+    [InlineData(OutboxStorageLayout.SingleTable, true)]
+    [InlineData(OutboxStorageLayout.SingleTable, false)]
+    [InlineData(OutboxStorageLayout.Split, true)]
+    [InlineData(OutboxStorageLayout.Split, false)]
+    public async Task ARepositoryThatKeepsAnEntity_LosesItsChangeUnderTheStrategy_NotWithARedelivery(OutboxStorageLayout layout, bool retry)
+    {
+        await using var provider = Host(layout, retry, Fault.BeforeTheCommit, more: s => s.AddScoped<KeepingRepository>());
+        var order = await StoredOrderAsync(layout);
+        var messageId = Guid.CreateVersion7();
+        async Task DeliverAsync()
+        {
+            await using var scope = provider.CreateAsyncScope();
+            await InboxProcessor.ProcessAsync(scope.ServiceProvider.GetRequiredService<IInboxRepository>(), messageId, ConsumerId,
+                async (_, _, ct) =>
+                {
+                    var loaded = await scope.ServiceProvider.GetRequiredService<KeepingRepository>().GetAsync(order.Id, ct);
+                    loaded.Total = 2m;
+                    scope.ServiceProvider.GetRequiredService<IIntegrationEvents>().Add(new OrderPlaced(loaded.Id, loaded.Total));
+                }, 0, NullLogger.Instance);
+        }
+
+        if (!retry) Assert.NotNull(await Record.ExceptionAsync(DeliverAsync));
+        await DeliverAsync();
+
+        Assert.Equal(retry ? 1m : 2m, await TotalAsync(layout, order));
+        Assert.Equal((1, 1), await OrderAsync(layout, order));
+    }
+
+    // Pins the limit that the guide names: a service that clears the shared context drops the work of the others, and the marker
+    // commits. The job sample does so when its run is already done.
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public async Task TheJobSampleInAHandlerOnTheSharedContext_DropsTheWorkOfTheHandler(OutboxStorageLayout layout)
+    {
+        var day = NewDay();
+        await using var provider = Host(layout);
+        var outbox = provider.GetRequiredService<IOutbox>();
+        await using (var earlier = provider.CreateAsyncScope())
+            await RunDailyReportAsync(earlier.ServiceProvider.GetRequiredService<ShopDbContext>(), outbox, day, default);
+        var (messageId, number) = (Guid.CreateVersion7(), NewNumber());
+        await using var scope = provider.CreateAsyncScope();
+
+        await InboxProcessor.ProcessAsync(scope.ServiceProvider.GetRequiredService<IInboxRepository>(), messageId, ConsumerId,
+            async (_, _, ct) =>
+            {
+                scope.ServiceProvider.GetRequiredService<IssueInvoice>().Handle(number);
+                await RunDailyReportAsync(scope.ServiceProvider.GetRequiredService<ShopDbContext>(), outbox, day, ct);
+            }, 0, NullLogger.Instance);
+
+        Assert.Equal((0, 0, 1), await InvoiceAsync(layout, number, messageId));
+    }
+
+    private static void AddInvoice(ShopDbContext db, IIntegrationEvents events, string number)
+    {
+        db.Invoices.Add(new Invoice { Number = number });
+        events.Add(new InvoiceIssued(number));
+    }
+
+    public sealed class SingleConsumer(IInboxRepository inbox, ShopDbContext db, IIntegrationEvents events,
+        ILogger<InboxConsumer<Reservation.OrderPlaced>> logger) : InboxConsumer<Reservation.OrderPlaced>(inbox, logger)
+    {
+        protected override Task ConsumeMessage(Reservation.OrderPlaced message, IInboxProcessingSession session, CancellationToken ct)
+        {
+            AddInvoice(db, events, $"single-{message.OrderId}");
+            return Task.CompletedTask;
+        }
+    }
+
+    public sealed class GroupConsumer(IInboxRepository inbox, ShopDbContext db, IIntegrationEvents events)
+        : InboxBatchConsumer<Reservation.OrderPlaced>(inbox)
+    {
+        protected override Task ConsumeMessages(IReadOnlyList<Reservation.OrderPlaced> messages, IInboxBatchProcessingSession session,
+            CancellationToken ct)
+        {
+            foreach (var message in messages) AddInvoice(db, events, $"group-{message.OrderId}");
+            return Task.CompletedTask;
+        }
+    }
+
+    public sealed class FilteredConsumer(ShopDbContext db, IIntegrationEvents events) : IConsumer<Reservation.OrderPlaced>
+    {
+        public Task Consume(ConsumeContext<Reservation.OrderPlaced> context)
+        {
+            AddInvoice(db, events, $"filter-{context.Message.OrderId}");
+            return Task.CompletedTask;
+        }
+    }
+
+    // MassTransit gives each delivery, group and endpoint retry a scope of its own, so none meets a context that is in use.
+    // One commit fails, and the strategy of its consumer repeats it.
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public async Task TheMassTransitConsumers_OnTheSharedContext_UnderARetryingStrategy_HandleEveryMessageOnce(OutboxStorageLayout layout)
+    {
+        await using var provider = Host(layout, retry: true, Fault.BeforeTheCommit, more: services => services.AddLogging()
+            .AddMassTransitTestHarness(cfg =>
+            {
+                cfg.AddConsumer<SingleConsumer>();
+                cfg.AddConsumer<GroupConsumer>(c => c.Options<BatchOptions>(o => o.SetMessageLimit(2).SetTimeLimit(TimeSpan.FromMilliseconds(100))));
+                cfg.AddConsumer<FilteredConsumer>((context, c) => c.Message<Reservation.OrderPlaced>(m => m.UseFilter(
+                    new InboxFilter<Reservation.OrderPlaced>(context, InboxConsumerId.Of(typeof(FilteredConsumer))))));
+                cfg.AddConfigureEndpointsCallback((_, _, e) => e.UseMessageRetry(r => r.Immediate(1)));
+            }));
+        var harness = provider.GetRequiredService<ITestHarness>();
+        await harness.Start();
+        var orders = Enumerable.Range(0, 6).Select(_ => new Reservation.OrderPlaced(Guid.CreateVersion7(), Guid.Empty, 1)).ToList();
+        foreach (var order in orders) await harness.Bus.Publish(order);
+        var expected = orders.SelectMany(o => new[] { $"filter-{o.OrderId}", $"group-{o.OrderId}", $"single-{o.OrderId}" }).Order().ToList();
+
+        async Task<List<string>> InvoicesAsync()
+        {
+            await using var db = Observer(layout);
+            return await db.Invoices.Where(i => expected.Contains(i.Number)).Select(i => i.Number).ToListAsync();
+        }
+        for (var i = 0; i < 200 && (await InvoicesAsync()).Count < expected.Count; i++) await Task.Delay(50);
+        await harness.Stop();
+
+        Assert.Equal(expected, (await InvoicesAsync()).Order());
+        Assert.Equal(expected.Count, await EventsAsync<InvoiceIssued>(layout, e => expected.Contains(e.Number)));
+        Assert.Empty(harness.Published.Select<ReceiveFault>());
     }
 
     // Two orders want the last piece at the same time, and each message is delivered twice: one answer for each order.

@@ -174,8 +174,10 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   so a serializer of your own still compiles; override it when that serializer compresses.
 - Added: `AddInboxServicesOnSharedContext<TContext>()` runs the EF Core inbox on the context of the scope, for any
   `IOutboxDbContext`, so that what injected repositories write and stage commits with the marker
-  ([The inbox on the context of the scope](../guide.md#the-inbox-on-the-context-of-the-scope)). `AddInboxServices()` does the
-  same for `OutboxDbContext` and is unchanged. `AddInboxServices<TContext>()` keeps a context of its own.
+  ([The inbox on the context of the scope](../guide.md#the-inbox-on-the-context-of-the-scope)). The new call
+  refuses a transient context, and with `EnableRetryOnFailure` a context that is already in use before the claim.
+  `AddInboxServices()` shares `OutboxDbContext` without these checks and is unchanged. `AddInboxServices<TContext>()` keeps a
+  context of its own.
 - Documentation: the guide has tested samples for a transaction under a retrying strategy, for
   [a scheduled job that can run twice](../guide.md#a-scheduled-job-that-can-run-twice), for
   [layered applications](../guide.md#layered-applications) and for

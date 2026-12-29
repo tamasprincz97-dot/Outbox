@@ -18,8 +18,13 @@ public static class EFCoreInboxServiceCollectionExtensions
     public static IServiceCollection AddInboxServices(this IServiceCollection services) => AddInboxServices(services, null);
 
     /// <summary>Registers a shared EF context inbox with an optional lock-wait timeout for claiming a marker.</summary>
-    public static IServiceCollection AddInboxServices(this IServiceCollection services, TimeSpan? lockWaitTimeout) =>
-        AddInboxServicesOnSharedContext<OutboxDbContext>(services, lockWaitTimeout);
+    public static IServiceCollection AddInboxServices(this IServiceCollection services, TimeSpan? lockWaitTimeout)
+    {
+        var milliseconds = NpgsqlInboxInsert.ValidateLockWaitTimeout(lockWaitTimeout);
+        return InboxRepositoryRegistration.Add(services, typeof(EFCoreInboxServiceCollectionExtensions), null, milliseconds,
+            ServiceDescriptor.Scoped<IInboxRepository>(sp =>
+                new EFCoreInboxRepository<OutboxDbContext>(sp.GetRequiredService<OutboxDbContext>(), ownsContext: false, milliseconds)));
+    }
 
     /// <summary>
     /// Registers durable inbox processing through a dedicated factory-created context.
@@ -60,10 +65,19 @@ public static class EFCoreInboxServiceCollectionExtensions
     /// <see cref="AddInboxServices{TDbContext}(IServiceCollection)"/> gives the inbox a context of its own instead.
     /// </summary>
     /// <remarks>
-    /// Register the context as scoped, as <c>AddDbContext</c> does. Use one scope for each delivery, and load, change and stage
-    /// nothing on the context before the claim: a failed attempt clears its whole change tracker, and when a retrying execution
-    /// strategy then runs the handler again, a change to an entity loaded before the claim is not saved, but its event is. The inbox
-    /// saves and commits; the handler must not commit.
+    /// <para>
+    /// Register the context as scoped, as <c>AddDbContext</c> does; resolving the inbox throws for a transient one. Use one scope for
+    /// each delivery, and load, change and stage nothing on the context before the claim. The inbox saves and commits; the handler
+    /// must not commit, and must not call <c>ChangeTracker.Clear()</c>, which drops the work of the other services while the marker
+    /// still commits.
+    /// </para>
+    /// <para>
+    /// A failed attempt clears the whole change tracker, and a retrying execution strategy (<c>EnableRetryOnFailure</c>) then runs the
+    /// handler again in the same scope. A change to an entity of an earlier attempt is not saved, but its event is. So a delivery
+    /// throws <see cref="InvalidOperationException"/> before the claim when the strategy retries and the context already tracks
+    /// entities or holds events. No injected service may keep an entity in a field either, and nothing checks that. When one does, use
+    /// a retry of the endpoint or a redelivery, with a new scope for each attempt, instead of <c>EnableRetryOnFailure</c>.
+    /// </para>
     /// </remarks>
     /// <param name="services">The service collection.</param>
     /// <param name="lockWaitTimeout">How long a claim waits for another delivery of the same message; null sets no limit.</param>
@@ -75,6 +89,14 @@ public static class EFCoreInboxServiceCollectionExtensions
         // The context type is the key beside the provider: a second call for another context is a conflict.
         return InboxRepositoryRegistration.Add(services, typeof(EFCoreInboxServiceCollectionExtensions), typeof(TContext), milliseconds,
             ServiceDescriptor.Scoped<IInboxRepository>(sp =>
-                new EFCoreInboxRepository<TContext>(sp.GetRequiredService<TContext>(), ownsContext: false, milliseconds)));
+            {
+                var context = sp.GetRequiredService<TContext>();
+                if (!ReferenceEquals(context, sp.GetRequiredService<TContext>()))
+                {
+                    throw new InvalidOperationException($"{typeof(TContext).Name} is registered as transient, so the inbox and the "
+                        + "handler would get different objects, and the handler's work would be lost. Register it as scoped.");
+                }
+                return new EFCoreInboxRepository<TContext>(context, ownsContext: false, milliseconds, refuseUsedContextWhenRetrying: true);
+            }));
     }
 }

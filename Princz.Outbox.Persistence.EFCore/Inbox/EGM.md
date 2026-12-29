@@ -21,8 +21,8 @@ commits and rolls back for each delivery.
   `IInboxRepository` with its own context from `IDbContextFactory<TDbContext>`. Both forms also have an overload
   without the timeout. [EFCoreInboxServiceCollectionExtensions.cs:IDbContextFactory]
 - `AddInboxServicesOnSharedContext<TContext>(services, lockWaitTimeout = null)` is a public extension that registers a
-  scoped `IInboxRepository` on the scope's `TContext`, for any `IOutboxDbContext`. `AddInboxServices()` is the same call with
-  `OutboxDbContext`. [EFCoreInboxServiceCollectionExtensions.cs:AddInboxServicesOnSharedContext]
+  scoped `IInboxRepository` on the scope's `TContext`, for any `IOutboxDbContext`. It refuses a
+  transient context and, under a retrying strategy, a context that is in use. `AddInboxServices()` checks neither. [EFCoreInboxServiceCollectionExtensions.cs:AddInboxServicesOnSharedContext]
 - `InboxMessageEntity` and `InboxMessageConfiguration` are public and sealed and map the marker table.
   [InboxMessageEntity.cs:InboxMessageConfiguration]
 - Subdirectory: [Repository](./Repository/EGM.md) contains the public session type and the internal repository.
@@ -58,11 +58,19 @@ commits and rolls back for each delivery.
   clears everything tracked in it and drops the events added to it. Use the generic `AddInboxServices` for a dedicated context.
   [EFCoreInboxServiceCollectionExtensions.cs:ownsContext]
 - On a shared context use one scope for each delivery, and load, change and stage nothing before the claim. When a retrying
-  strategy runs the handler again, a change to an entity loaded before the claim is not saved, but its event is. Nothing
-  enforces this.
-  [Princz.Outbox.Test/TestCases/PublishingGuideSampleTests.cs:AnEntityLoadedBeforeTheClaim_IsNotSavedByARetry_ButItsEventIs]
+  strategy runs the handler again, a change to an entity loaded before the claim is not saved, but its event is.
+  `AddInboxServicesOnSharedContext` therefore throws `InvalidOperationException` before the claim when the strategy retries and
+  the context tracks entities or holds events. `AddInboxServices()` does not check this.
+  [Repository/EFCore/EFCoreInboxRepository.cs:refuseUsedContextWhenRetrying]
+- A retrying strategy runs the handler again in the same scope, so no injected service may keep an entity of an earlier
+  attempt: its change is lost and its event is sent. Nothing enforces this. Otherwise use the endpoint's retry or a redelivery.
+  [Princz.Outbox.Test/TestCases/PublishingGuideSampleTests.cs:ARepositoryThatKeepsAnEntity_LosesItsChangeUnderTheStrategy_NotWithARedelivery]
+- No service in a handler on a shared context may call `ChangeTracker.Clear()`: it drops the work of the others, and the marker
+  still commits. Nothing enforces this.
+  [Princz.Outbox.Test/TestCases/PublishingGuideSampleTests.cs:TheJobSampleInAHandlerOnTheSharedContext_DropsTheWorkOfTheHandler]
 - A shared context must be registered as scoped. With a transient one the inbox and the handler get different objects.
-  Nothing checks this. [EFCoreInboxServiceCollectionExtensions.cs:GetRequiredService]
+  `AddInboxServicesOnSharedContext` throws when the inbox is resolved; `AddInboxServices()` does not check this.
+  [EFCoreInboxServiceCollectionExtensions.cs:ReferenceEquals]
 - Use `AddDbContextFactory` or `AddPooledDbContextFactory` for the generic form. `AddDbContextPool` alone supplies no
   factory. When pooling, set tenant and other application state on every lease and close connections the handler
   opened. EF does not reset those fields or interceptor state. [EFCoreInboxServiceCollectionExtensions.cs:AddPooledDbContextFactory]
