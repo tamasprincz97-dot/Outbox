@@ -165,7 +165,7 @@ public sealed class MassTransitContentTests
 
     // ------------------------------------------------------------------ wire format
 
-    private const int TypeId = 9971;
+    private const int TypeId = 9977;
 
     static MassTransitContentTests() => MessageTypeHelper.Add(TypeId, typeof(NativeOrder));
 

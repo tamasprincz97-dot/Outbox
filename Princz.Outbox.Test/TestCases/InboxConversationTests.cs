@@ -29,7 +29,7 @@ public sealed class InboxConversationTests(RabbitMqPublisherFixture broker, Layo
 
     private static readonly SystemTextJsonOutboxSerializer Serializer = SystemTextJsonOutboxSerializer.CreateMassTransit();
 
-    static InboxConversationTests() => MessageTypeHelper.Add(9972, typeof(ConversationReply));
+    static InboxConversationTests() => MessageTypeHelper.Add(9978, typeof(ConversationReply));
 
     private sealed class Seen
     {
