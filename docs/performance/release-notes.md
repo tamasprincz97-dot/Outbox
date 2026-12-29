@@ -174,9 +174,11 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   keep working. A message with `IOutboxEvent` keeps its `OutboxMessageId` as the key, so existing markers stay valid. Any
   other message is keyed on MassTransit's original message id (`MT-OriginalMessageId`, else the message id), so a
   scheduled redelivery, a delayed redelivery and a message moved back from the error queue run the effect once. A message
-  without an id fails with `ArgumentException` and is never skipped
-  ([Ordinary messages](../guide.md#ordinary-messages)). `InboxProcessor.ProcessAsync` and `ProcessBatchAsync` have one more
-  overload each that takes the sent time: the age then comes from it, never from the id. The new counter
+  without an id fails with the new `InboxMessageIdMissingException`, an `ArgumentException`; an endpoint with
+  `UseScheduledRedelivery`, or `UseDelayedRedelivery` with `ReplaceMessageId`, must ignore it, or the redelivery's new id
+  lets the effect run ([Ordinary messages](../guide.md#ordinary-messages)). `InboxProcessor.ProcessAsync` and
+  `ProcessBatchAsync` have one more overload each that takes the sent time: the age then comes from it, never from the id.
+  For raw JSON, MassTransit itself reads the sent time from the message id, so the age is known only for NewId ids. The new counter
   `inbox.message_age_unknown` counts new inbox messages without a known age, also ids without a time on the present calls.
   Tests: `InboxOrdinaryMessageTests`, `InboxMetricsTests`.
 - Fixed: with `AddOutboxListenNotify`, a save inside a `TransactionScope` could abort the business transaction. The loop that
