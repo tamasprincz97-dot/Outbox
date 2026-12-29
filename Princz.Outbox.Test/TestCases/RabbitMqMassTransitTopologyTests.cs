@@ -116,7 +116,7 @@ namespace Princz.Outbox.Test.TestCases
     /// </summary>
     public sealed class RabbitMqMassTransitTopologyTests(RabbitMqManagementFixture broker) : IClassFixture<RabbitMqManagementFixture>
     {
-        private const int OrderTypeId = 9851;
+        private const int OrderTypeId = 9861;
         private static readonly Type[] s_types = [typeof(TopoOrder), typeof(TopoFromExcluded), typeof(TopoOuter.Nested), typeof(TopoEnvelope<TopoPayload>)];
 
         static RabbitMqMassTransitTopologyTests() => MessageTypeHelper.Add(OrderTypeId, typeof(TopoOrder));
