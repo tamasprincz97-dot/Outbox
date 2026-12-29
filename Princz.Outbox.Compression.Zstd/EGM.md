@@ -39,6 +39,8 @@ All of these types are public. The directory has no internal types, only a priva
 - `ZstdOutboxServiceCollectionExtensions.AddZstdDictionaryOutboxSerializer` registers the serializer in the service
   collection. It has no parameter for the size limit, so it always uses the default; construct the serializer yourself to
   change it. [ZstdDictionaryOutboxSerializer.cs:AddZstdDictionaryOutboxSerializer]
+- `TryDecompress` undoes a frame of any registered dictionary and returns a copy; other encodings go to the inner serializer.
+  [ZstdDictionaryOutboxSerializer.cs:TryDecompress]
 
 ## Invariants
 - Register a new dictionary on every reader before any writer makes it current. Keep previous dictionaries while

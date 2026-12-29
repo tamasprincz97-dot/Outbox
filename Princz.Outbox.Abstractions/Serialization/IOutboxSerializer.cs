@@ -44,4 +44,17 @@ public interface IOutboxSerializer
     /// <summary>Allows serializers that accept memory to avoid copying stored payloads.</summary>
     object? DeserializeMemory(ReadOnlyMemory<byte> data, Type type, OutboxContentFormat format, OutboxContentEncoding encoding) =>
         Deserialize(data.Span, type, format, encoding);
+
+    /// <summary>
+    /// The content as it was before <paramref name="encoding"/> was applied, for the comparison of a message with a stored one
+    /// (<see cref="IStandaloneOutbox"/>). False when this serializer cannot undo that encoding.
+    /// </summary>
+    /// <remarks>The default knows only <see cref="OutboxContentEncoding.None"/>. A serializer that compresses overrides it;
+    /// without that, a stored message whose compressed bytes differ cannot be compared, and the call fails.</remarks>
+    /// <exception cref="InvalidDataException">The content is corrupt, or needs a dictionary that is not registered.</exception>
+    bool TryDecompress(ReadOnlyMemory<byte> data, OutboxContentEncoding encoding, out ReadOnlyMemory<byte> plain)
+    {
+        plain = data;
+        return encoding == OutboxContentEncoding.None;
+    }
 }
