@@ -1,16 +1,17 @@
 # Step 6: isolation of a destination that hangs
 
 > **Newer version:** [the design, version 2](2026-12-29-design-v2.md) counts where the two differ.
-> This document stays for the full design of step 6, which is still not decided.
+> This document stays for the full design of step 6.
 
-State on 2026-12-29: **a design, not decided, and nothing is built.** Written against `main` at `48d560e`. It answers
+State on 2026-12-29: **decided, and nothing is built.** The owner took the recommended answer to each of the questions O1 to O6 and
+wants all six parts of [section 12](#12-parts), after step 5.7. Written against `main` at `48d560e`. It answers
 [section 5 of the guide](2026-12-28-steps-3-to-8-guide.md#5-step-6-isolation), which step 6 starts with (W24 in the
 [adoption design](2026-12-26-adoption-questions-q5-q30.md)).
 
 Every fact carries a mark. **Run:** seen in a run; "run, guide" means a run that the guide reports, "run, T1" to "run, T12" a
 trial of [section 9](#9-trials). **Read:** read in the code of this branch. **Calculated** and **proposed** mean what they say. A
-rule without a mark in sections 4 to 8 is proposed. A **destination** is the place that answers for a message: a queue, a topic, a
-stream.
+rule without a mark in sections 4 to 8 was proposed and is now decided, but not tested. A **destination** is the place that answers
+for a message: a queue, a topic, a stream.
 
 ## 1. The problem
 
@@ -188,7 +189,7 @@ The other numbers (15 minutes, 5 s to 60 s, 60 s) are constants until somebody n
 connection more in each process, for the early claim, and one more connection to the broker, for the side connection.
 `ChargeUnavailableAfter` keeps its meaning for a silent broker.
 
-**Off by default** (proposed, question O1): the cost without a fault is not measured, two publishers cannot support it, and a
+**Off by default** (decided, question O1): the cost without a fault is not measured, two publishers cannot support it, and a
 broker whose normal confirmations take longer than the limit would be asked and paused without need.
 
 ## 7. What changes in the library
@@ -332,6 +333,8 @@ Each part is a change of its own and leaves a library that works. Sizes are prop
 release (W22).
 
 ## 13. Questions for the owner
+
+**All answered on 2026-12-29: in each case the recommended option.**
 
 Each question first says what happens, then what the numbers assume. "Now" is the behaviour of today. The recommendation comes last.
 
