@@ -63,7 +63,8 @@ public sealed class MassTransitOutboxPublisher(IPublishEndpoint endpoint, IOutbo
             using (parent)
             {
                 send = endpoint.Publish(payload, type, new MessageIdPipe(message.WireId, message.CorrelationId, traceParent,
-                    !MessageTypeHelper.AllowsNoSubscribers(message.TypeId)), ct);
+                    !MessageTypeHelper.AllowsNoSubscribers(message.TypeId), message.ReadHeaders(),
+                    StoredId(OutboxWireValue.StoredConversationId, message), StoredId(OutboxWireValue.InitiatorId, message)), ct);
                 // MassTransit declares a type's topology at its first publish, and that step can ignore the token when the broker
                 // stops in the middle of it. The dispatcher's timeout must still end the wait.
                 await send.WaitAsync(ct);
@@ -88,10 +89,16 @@ public sealed class MassTransitOutboxPublisher(IPublishEndpoint endpoint, IOutbo
         return OutboxPublishResult.Published;
     }
 
+    private static Guid? StoredId(OutboxWireValue value, in OutboxStoredMessage message) =>
+        message.Metadata.IsEmpty || OutboxWireText.StoredId(value, message) is not { } id ? null : Guid.Parse(id);
+
     /// <summary>Sends the outside id of the row, else the row id, as MassTransit's message id, which is the consumer's inbox key;
     /// a stored correlation id as MassTransit's correlation id, and a stored traceparent as the header a MassTransit consumer
-    /// continues its trace from. With <paramref name="mandatory"/> on RabbitMQ it sets <c>Mandatory</c>.</summary>
-    private sealed class MessageIdPipe(Guid id, Guid? correlationId, string? traceParent, bool mandatory) : IPipe<PublishContext>
+    /// continues its trace from. The application's headers go through MassTransit, which puts them into the envelope and on the
+    /// broker, and a stored conversation and initiator id replace the ones MassTransit would make.
+    /// With <paramref name="mandatory"/> on RabbitMQ it sets <c>Mandatory</c>.</summary>
+    private sealed class MessageIdPipe(Guid id, Guid? correlationId, string? traceParent, bool mandatory,
+        IReadOnlyList<KeyValuePair<string, object>> headers, Guid? conversationId, Guid? initiatorId) : IPipe<PublishContext>
     {
         public Task Send(PublishContext context)
         {
@@ -99,6 +106,9 @@ public sealed class MassTransitOutboxPublisher(IPublishEndpoint endpoint, IOutbo
             // Only RabbitMQ answers it; the other transports stay as they were.
             if (mandatory && context.DestinationAddress?.Scheme is "rabbitmq" or "rabbitmqs") context.Mandatory = true;
             if (correlationId is not null) context.CorrelationId = correlationId;
+            if (conversationId is not null) context.ConversationId = conversationId;
+            if (initiatorId is not null) context.InitiatorId = initiatorId;
+            for (var i = 0; i < headers.Count; i++) context.Headers.Set(headers[i].Key, headers[i].Value);
             if (traceParent is not null) context.Headers.Set("MT-Activity-Id", traceParent);
             return Task.CompletedTask;
         }

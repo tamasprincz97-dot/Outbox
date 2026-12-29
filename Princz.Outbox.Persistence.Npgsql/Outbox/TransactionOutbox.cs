@@ -62,7 +62,7 @@ public readonly struct TransactionOutbox
     public ValueTask<Guid> InsertAsync<T>(T message, OutboxPublishOptions options, CancellationToken ct = default) where T : notnull
     {
         ArgumentNullException.ThrowIfNull(options);
-        return Writer.InsertOneAsync(_connection!, _transaction!, _session, message, options.EventId, options.MessageId, ct);
+        return Writer.InsertOneAsync(_connection!, _transaction!, _session, message, options.EventId, options, ct);
     }
 
     /// <summary>

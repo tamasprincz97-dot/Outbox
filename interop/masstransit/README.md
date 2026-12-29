@@ -46,8 +46,9 @@ For each virtual host (the default one, `recordings/default`, and `interop`, `re
   `OutboxWireFormats.MassTransit<OrderPlaced>(...)`: `Publish()` (envelope), `Publish().RawJson()`, and
   `Publish().EntityName("Interop.Contracts:IOrderPlaced").Urns("urn:message:Interop.Contracts:IOrderPlaced")`, the way the
   guide describes for a team that published through an interface. The content is the library's `SystemTextJsonOutboxSerializer`
-  with `JsonSerializerDefaults.Web`, as in the samples. A library message cannot carry custom headers today, so it has no
-  header case.
+  with `JsonSerializerDefaults.Web`, as in the samples. Two more cases, `native-content-envelope` and `native-content-raw-json`,
+  use `SystemTextJsonOutboxSerializer.CreateMassTransit()` and `NativeContent(...)`, with the correlation id and the headers of
+  `publish-headers`. The capture sets both on the row itself; the tests of the library cover the way into the row.
 - `topology.txt`: all exchanges, bindings and queues at the end, with the number of waiting messages.
 
 Each case shows, as received from a queue bound to the type exchanges: exchange, routing key, every AMQP property that is
@@ -76,13 +77,34 @@ removes the container at the end. The run of 2026-12-29 on RabbitMQ 4.4.1 gave e
 
 To run the kept consumer alone: `./run-consumer.sh <host> <port> <virtual-host> <user> <password> <output.jsonl>`.
 
-## Differences between the native output and what this library sends today
+## Differences between the native output and what this library sends
+
+### With MassTransit's own content
+
+What the kept consumer reads from `publish-headers` (native) and from the two `native-content` cases, compared field by field on all
+three endpoints and with all three native serializers. Everything that is not in this table is equal: ids, addresses, type list,
+body and headers with their .NET types. It read all 13 messages of the library.
+
+| Item | Native | Library | Why it stays |
+|---|---|---|---|
+| Message id | a `NewId` | the outside id, else the row id (a UUIDv7) | the row id orders the outbox |
+| Conversation id of a message that starts one | a new id | the message id | the same at every attempt, and nothing to store |
+| Source address | the bus's own temporary endpoint | the name that `NativeContent` gets | the dispatcher sends, not the producer's bus |
+| `Host` | machine, process and versions of the producer | an object whose fields are null | it would name the dispatcher and cost about 220 bytes in each message |
+| Raw JSON: a `DateTimeOffset` header | an AMQP timestamp in whole seconds | text with the offset and the milliseconds | the text keeps the whole value |
+| Raw JSON: `x-dotnet-pub-seq-no` | set by RabbitMQ.Client | not set | the library tracks confirmations itself |
+| Raw JSON: `SentTime` | near the send time | null or far off | MassTransit reads it from the message id, which works only for a `NewId` |
+
+On the wire, but not seen by the consumer, rows 5, 6, 8 and 27 of the next table stay too, and the fields that are null in a native
+envelope are left out.
+
+### Without it, the default
 
 "Native" is MassTransit 8.5.12 with the serializer named. "Library" is `RabbitMqOutboxPublisher` with the MassTransit wire
 formats, envelope (E) or raw JSON (R). All rows were run, except where the row says read. The kept consumer read every
 message of both producers without an error, and no error queue was created.
 
-| # | Item | Native | Library today | What the kept consumer sees |
+| # | Item | Native | Library by default | What the kept consumer sees |
 |---|---|---|---|---|
 | 1 | Exchange and routing key of `Publish(order)` | `Interop.Contracts:OrderPlaced`, `""` | the same | the same |
 | 2 | `content-type`, `delivery-mode` | `application/vnd.masstransit+json` (STJ and Newtonsoft) or `application/json` (raw); 2 | the same | the same |
@@ -114,6 +136,7 @@ message of both producers without an error, and no error queue was created.
 | 28 | Virtual host | addresses carry it as a path: `rabbitmq://<broker>/interop/...`, and nothing for the default host | E has no addresses | the destination address of a raw JSON message is the consumer's queue, with the virtual host, for both |
 
 Not covered by this capture: a trace parent (`MT-Activity-Id`, `traceparent`), because no activity listener ran; a publish
-inside a consumer (conversation and initiator id, copied headers); MassTransit's bus publisher of this library
+inside a consumer (conversation and initiator id, copied headers), which `InboxConversationTests` compares with a native consumer;
+MassTransit's bus publisher of this library
 (`MassTransitOutboxPublisher`), which publishes through MassTransit itself. By reading its code, its output is the native one
 except the message id (the row id), the correlation id (only when stored) and the host block, which names the dispatcher.

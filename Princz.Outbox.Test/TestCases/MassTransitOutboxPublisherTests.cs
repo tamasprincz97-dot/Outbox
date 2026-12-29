@@ -129,6 +129,31 @@ namespace Princz.Outbox.Test.TestCases
             finally { await StopAsync(bus); }
         }
 
+        [Fact]
+        public async Task TheConsumer_GetsTheConversationTheInitiatorAndTheHeadersOfTheRow()
+        {
+            var received = System.Threading.Channels.Channel.CreateUnbounded<ConsumeContext>();
+            var bus = Bus.Factory.CreateUsingInMemory(cfg => cfg.ReceiveEndpoint("headers", e =>
+                e.Handler<ProductAddedEvent>(context => received.Writer.WriteAsync(context).AsTask())));
+            await bus.StartAsync();
+            try
+            {
+                Guid conversation = Guid.NewGuid(), initiator = Guid.NewGuid();
+                var publisher = new MassTransitOutboxPublisher(bus, Serializer);
+                var metadata = $$$"""{"v":2,"conversationId":"{{{conversation}}}","initiatorId":"{{{initiator}}}","headers":{"flag":true,"ratio":2.5,"size":7,"tenant":"north"}}""";
+                Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(Row().WithMetadata(metadata))).Status);
+                var with = await received.Reader.ReadAsync(new CancellationTokenSource(Patience).Token);
+                Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(Row())).Status);
+                var without = await received.Reader.ReadAsync(new CancellationTokenSource(Patience).Token);
+
+                Assert.Equal((conversation, initiator), (with.ConversationId, with.InitiatorId));
+                Assert.Equal((true, 2.5, 7L, "north"), (with.Headers.Get<bool>("flag"), with.Headers.Get<double>("ratio"), with.Headers.Get<long>("size"), with.Headers.Get<string>("tenant")));
+                Assert.Null(without.InitiatorId);
+                Assert.False(without.Headers.TryGetHeader("tenant", out _));
+            }
+            finally { await StopAsync(bus); }
+        }
+
         [Theory]
         [InlineData(false)]
         [InlineData(true)]

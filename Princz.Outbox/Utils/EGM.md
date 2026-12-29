@@ -32,10 +32,16 @@ Only `MessageTypeHelper` is public, and some of its members are internal. All ot
   overload keeps an upper bound so that a unit of work does not read the clock for every event.
   [OutboxEventId.cs:ForEnqueue]
 - Internal: `OutboxEventId.Of` returns the id after the check for an empty id only. [OutboxEventId.cs:Of]
-- Internal: `OutboxEventId.CurrentTraceParent()` and `CorrelationOf<T>(T message)` return the other values that a writer
-  stores with a row. Both can be null. [OutboxEventId.cs:CurrentTraceParent] [OutboxEventId.cs:CorrelationOf]
-- Internal: `OutboxEventId.MetadataOf(message, messageId)` returns the metadata text for an outside id, null without one. It
-  refuses an empty id and any outside id for an `IOutboxEvent`. [OutboxEventId.cs:MetadataOf]
+- Internal: `OutboxEventId.CurrentTraceParent()` and `CorrelationOf(message, serializer, options)` return the other values that a
+  writer stores with a row. Both can be null. The correlation id is the one of the options, else the message's
+  `IOutboxCorrelated`, else MassTransit's rule for a serializer of `CreateMassTransit`. [OutboxEventId.cs:CurrentTraceParent]
+  [OutboxEventId.cs:CorrelationOf]
+- Internal: `OutboxEventId.MetadataOf(message, serializer, options)` returns the metadata text for an outside id, headers and what
+  the message takes over from a consumed one; null without any. It refuses an empty id and any outside id for an
+  `IOutboxEvent`. Every write path calls it. [OutboxEventId.cs:MetadataOf]
+- Internal: `OutboxHeaders.Collect` checks the caller's headers and throws; `OutboxHeaders.Copy` filters those of a consumed message,
+  never throws and counts what it drops. Together they may take 32 KiB. [OutboxHeaders.cs:Collect] [OutboxHeaders.cs:Copy]
+  [OutboxHeaders.cs:MaxBytes]
 - Internal: `IPooledResettable.TryReset()` readies a pooled object for its next user. [IPooledResettable.cs:TryReset]
 - Internal: `OutboxLogger` has one source-generated method per log message and the scope `BeginMessageScope`.
   [OutboxLogger.cs:OutboxLogger]

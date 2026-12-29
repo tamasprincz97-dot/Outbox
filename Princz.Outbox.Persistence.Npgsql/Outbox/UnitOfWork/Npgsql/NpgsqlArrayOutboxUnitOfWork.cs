@@ -57,7 +57,8 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
         var serializer = _serializer.For(typeof(T));
         var encoding = serializer.Serialize(message, _writer);
         _buffer.Add(id, MessageTypeHelper.GetIdFromType<T>(),
-            offset, _writer.WrittenCount - offset, encoding, serializer.Format, OutboxEventId.CurrentTraceParent(), OutboxEventId.CorrelationOf(message));
+            offset, _writer.WrittenCount - offset, encoding, serializer.Format, OutboxEventId.CurrentTraceParent(),
+            OutboxEventId.CorrelationOf(message, serializer), OutboxEventId.MetadataOf(message, serializer));
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]

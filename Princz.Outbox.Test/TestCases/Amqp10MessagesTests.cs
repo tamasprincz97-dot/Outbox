@@ -51,6 +51,22 @@ public sealed class Amqp10MessagesTests
         Assert.Equal(without.CreationTime, with.CreationTime);
     }
 
+    [Fact]
+    public void Create_WithHeaders_SendsThemTyped_AndTheLibrarysOwnWin()
+    {
+        var row = new OutboxStoredMessage(OutboxMessageIds.New(), 9306, new byte[] { 1 }, 0, OutboxContentFormat.Json, OutboxContentEncoding.None,
+            "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"u8.ToArray());
+        ApplicationProperties? Sent(OutboxStoredMessage message) => Amqp10Messages.Create(message, fixedContentType: null, serializer: null, "9306",
+            RabbitMqAmqp10IdFormat.Text, deliverAtUnixMilliseconds: null).NativeMessage.ApplicationProperties;
+
+        var sent = Sent(row.WithMetadata("""{"v":2,"headers":{"flag":false,"ratio":2.0,"size":7,"tenant":"north","traceparent":"forged"}}"""))!;
+
+        Assert.Equal(["False", 2.0, 7L, "north", "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"],
+            new[] { "flag", "ratio", "size", "tenant", "traceparent" }.Select(name => sent[name]));
+        Assert.Single(Sent(row)!.Map);
+        Assert.Null(Sent(row with { TraceParent = default }));
+    }
+
     /// <summary>A delivery time belongs to one message: written into the shared annotations it would delay every later message of the type.</summary>
     [Fact]
     public void Create_WithADeliveryTime_GivesTheMessageItsOwnAnnotations_AndLeavesTheSharedOnesAlone()

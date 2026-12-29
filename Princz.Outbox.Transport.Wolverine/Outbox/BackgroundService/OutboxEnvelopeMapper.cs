@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using RabbitMQ.Client;
 using Wolverine;
 using Wolverine.Configuration;
@@ -11,10 +12,31 @@ namespace Princz.Outbox.Transport.Wolverine;
 /// Wolverine does that only for a durable endpoint and the outbox needs an inline one: a broker restart would delete the
 /// message from a classic queue after its row counted as published. It also changes the type of a mapper's
 /// <see cref="NotSupportedException"/>: with telemetry on, Wolverine ignores exactly that type and the send would look successful.
+/// It writes the headers of the row itself, because Wolverine leaves out a header whose name it uses.
 /// Last, it tells the publisher that RabbitMQ's sender has the envelope: the broker's answer is all that can still end the send.
 /// </summary>
 internal sealed class OutboxEnvelopeMapper(IRabbitMqEnvelopeMapper inner, Uri endpoint) : IRabbitMqEnvelopeMapper
 {
+    // Only a message with headers gets an entry, and it goes with its envelope.
+    private static readonly ConditionalWeakTable<Envelope, IReadOnlyList<KeyValuePair<string, object>>> s_headers = [];
+
+    /// <summary>Gives <paramref name="envelope"/> the headers of its row.</summary>
+    internal static void SendHeaders(Envelope envelope, IReadOnlyList<KeyValuePair<string, object>> headers) => s_headers.AddOrUpdate(envelope, headers);
+
+    /// <exception cref="InvalidOperationException">Wolverine or the host's mapper has sent another value under the name.</exception>
+    private void WriteHeaders(Envelope envelope, IBasicProperties outgoing)
+    {
+        if (!s_headers.TryGetValue(envelope, out var headers)) return;
+        outgoing.Headers ??= new Dictionary<string, object?>(StringComparer.Ordinal);
+        foreach (var (name, value) in headers)
+        {
+            var text = OutboxWireText.HeaderText(value);
+            if (outgoing.Headers.TryGetValue(name, out var other) && !text.Equals(other as string, StringComparison.Ordinal))
+                throw new InvalidOperationException($"The header '{name}' cannot be sent: Wolverine or the envelope mapper of the endpoint {endpoint} uses the name itself.");
+            outgoing.Headers[name] = text;
+        }
+    }
+
     public void MapEnvelopeToOutgoing(Envelope envelope, IBasicProperties outgoing)
     {
         // The rules of the host may use this property, some of them after the publisher's callback, and so may its mapper. So the
@@ -26,6 +48,7 @@ internal sealed class OutboxEnvelopeMapper(IRabbitMqEnvelopeMapper inner, Uri en
         {
             throw new InvalidOperationException($"The envelope mapper of the Wolverine endpoint {endpoint} failed: {ex.Message}", ex);
         }
+        WriteHeaders(envelope, outgoing);
         outgoing.Persistent = true;
         envelope.RoutingInformation = routing is null ? Reached.Unused : new Reached(routing);
     }

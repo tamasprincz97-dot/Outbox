@@ -257,6 +257,16 @@ public static class OutboxInstrumentation
             description: "Messages RabbitMQ returned as unroutable that fit no message in flight.");
 
     /// <summary>
+    /// Headers of a consumed message that could not be stored with a message published while it was handled, so the new message
+    /// goes out without them. Instrument name: <c>outbox.copied_headers_dropped</c>.
+    /// </summary>
+    public static readonly Counter<long> CopiedHeadersDropped =
+        Meter.CreateCounter<long>(
+            "outbox.copied_headers_dropped",
+            unit: "headers",
+            description: "Headers of a consumed message that could not be copied to a message published while it was handled.");
+
+    /// <summary>
     /// Number of outbox rows this process could not publish because it has no type registered for their type id, tagged with
     /// <c>outbox.type_id</c>; they are released or deferred without spending a retry. Expected briefly during a rolling
     /// deploy; alert when it keeps rising, because no running version can publish those rows.

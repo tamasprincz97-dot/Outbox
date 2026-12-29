@@ -134,4 +134,45 @@ public sealed class NatsWireFormatTests(NatsPublisherFixture fixture) : IClassFi
         Assert.Equal([outside.ToString("D"), outside.ToString("D"), null], received.Select(m => NatsTestServer.Header(m, NatsOutboxHeaders.OutsideMessageId)));
         Assert.Equal(outside.ToString("D"), NatsTestServer.Header(received[0], "id"));
     }
+
+    [Fact]
+    public async Task HeadersOfTheRow_AreSent_AndTheLibrarysOwnWin()
+    {
+        await using var connection = await NatsTestServer.ConnectAsync(fixture.Url);
+        var (stream, subject) = await NatsTestServer.CreateStreamAsync(connection);
+        await using var publisher = new NatsOutboxPublisher(connection, new() { Subject = subject });
+        var row = Row(PlainType).WithMetadata("""{"v":2,"headers":{"empty":"","flag":true,"Nats-Msg-Id":"forged","ratio":2.5,"size":7,"tenant":"north west"}}""");
+
+        Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(row)).Status);
+        Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(Row(PlainType))).Status);
+
+        var received = await NatsTestServer.ReadAllAsync(stream);
+        Assert.Equal(["", "True", "2.5", "7", "north west", row.Id.ToString("D")],
+            new[] { "empty", "flag", "ratio", "size", "tenant", NatsOutboxHeaders.MessageId }.Select(name => NatsTestServer.Header(received[0], name)));
+        Assert.Null(NatsTestServer.Header(received[1], "tenant"));
+    }
+
+    /// <summary>What NATS would change or cut fails its own message only, and nothing of it is sent.</summary>
+    [Theory]
+    [InlineData("""{"with space":"x"}""")]
+    [InlineData("""{"with:colon":"x"}""")]
+    [InlineData("""{"\u00e9szak":"x"}""")]
+    [InlineData("""{"x":"two\r\nlines"}""")]
+    [InlineData("""{"x":"two\nlines"}""")]
+    [InlineData("""{"x":" before"}""")]
+    [InlineData("""{"x":"after "}""")]
+    [InlineData("""{"x":"\u00e9szak"}""")]
+    public async Task AHeaderThatNatsCannotCarry_FailsTheMessage(string headers)
+    {
+        await using var connection = new NatsConnection(new NatsOpts { Url = fixture.Url, HeaderEncoding = Encoding.ASCII });
+        var (stream, subject) = await NatsTestServer.CreateStreamAsync(connection);
+        await using var publisher = new NatsOutboxPublisher(connection, new() { Subject = subject });
+        var results = NatsTestServer.Unset(3);
+
+        await publisher.PublishBatchAsync([Row(PlainType), Row(PlainType).WithMetadata($$"""{"v":2,"headers":{{headers}}}"""), Row(PlainType)], results, maxInFlight: 3);
+
+        Assert.Equal([OutboxPublishStatus.Published, OutboxPublishStatus.Failed, OutboxPublishStatus.Published], results.Select(r => r.Status));
+        Assert.Contains("header", results[1].Error, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(2, await NatsTestServer.CountAsync(stream));
+    }
 }

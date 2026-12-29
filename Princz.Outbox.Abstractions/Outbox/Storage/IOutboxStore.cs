@@ -107,8 +107,20 @@ public readonly record struct OutboxStoredMessage(Guid Id, int TypeId, ReadOnlyM
     /// <exception cref="InvalidOperationException">The metadata is invalid or of a newer version.</exception>
     public Guid WireId => Metadata.IsEmpty ? Id : ReadWireId();
 
-    private Guid ReadWireId() => OutboxMetadata.Read(Metadata.Span, out var messageId) == OutboxMetadataState.Readable
-        ? messageId ?? Id
+    private Guid ReadWireId() => ReadMetadata().MessageId ?? Id;
+
+    /// <summary>
+    /// The headers that the producer gave the message (<see cref="OutboxPublishOptions.Headers"/>), in stored order; empty for a
+    /// row without any. A value is a <see cref="string"/>, <see cref="long"/>, <see cref="double"/> or <see cref="bool"/>. A
+    /// publisher sends all of them or reports the message as failed. Each call reads <see cref="Metadata"/> again.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The metadata is invalid or of a newer version.</exception>
+    public IReadOnlyList<KeyValuePair<string, object>> ReadHeaders() =>
+        Metadata.IsEmpty ? [] : OutboxMetadata.ReadHeaders(ReadMetadata().Headers);
+
+    /// <summary>All of the metadata, in slices of <see cref="Metadata"/>; empty for a row without any.</summary>
+    internal OutboxMetadataContent ReadMetadata() => Metadata.IsEmpty ? default
+        : OutboxMetadata.ReadAll(Metadata.Span, out OutboxMetadataContent content) == OutboxMetadataState.Readable ? content
         : throw new InvalidOperationException($"The metadata of outbox message {Id} is invalid or of a newer version.");
 }
 /// <summary>Counts known to be durable, because the commit that saved them succeeded. <paramref name="Retried"/> is the

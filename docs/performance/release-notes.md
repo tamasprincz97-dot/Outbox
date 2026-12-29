@@ -43,13 +43,14 @@ locked while the indexes are built. For large tables write `HasIndex(...).IsCrea
 one-to-one relation look for double rows first
 ([Indexes on your own foreign keys](../guide.md#indexes-on-your-own-foreign-keys)).
 
-**Before you use outside message ids** (`OutboxPublishOptions.MessageId`), every process that dispatches must run the new
-version: 0.2.0 sends such a row with its event id and without an error. An application that produces and dispatches in one
-process therefore needs two deployments: the new version everywhere, then the code that sets `MessageId`.
+**Before you use outside message ids or headers** (`OutboxPublishOptions.MessageId` or `Headers`, or
+`SystemTextJsonOutboxSerializer.CreateMassTransit()` in a MassTransit consumer), every process that dispatches must run the new
+version: 0.2.0 sends such a row with its event id, without the headers and without an error. An application that produces and
+dispatches in one process therefore needs two deployments: the new version everywhere, then the code that uses them.
 
-**The way back.** The column stays; 0.2.0 ignores it. Without outside ids, deploy the old version. With them:
+**The way back.** The column stays; 0.2.0 ignores it. Without outside ids and headers, deploy the old version. With them:
 
-1. Stop the producers that set `MessageId`, and wait until their open transactions have ended.
+1. Stop the producers that set them, and wait until their open transactions have ended.
 2. Wait until no row with metadata is left to send. Rows that wait for a retry count, dead letters do not:
 
    ```sql
@@ -58,7 +59,7 @@ process therefore needs two deployments: the new version everywhere, then the co
    ```
 
    Under Split use `outbox.outbox_message_records r JOIN outbox.outbox_message_state s USING (id)`.
-3. Deploy the old dispatchers. They send a row with metadata without its outside id and without an error, so do not replay a
+3. Deploy the old dispatchers. They send a row with metadata without its outside id and its headers, and without an error, so do not replay a
    dead letter that has metadata, and do not send such an event again, while they run.
 
 ### Code and configuration
@@ -246,6 +247,17 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   ([A message id from outside](../guide.md#a-message-id-from-outside)). It is stored in the new column `metadata`. Without it
   every wire format is byte for byte as before. Tests: `OutsideMessageIdTests`, `OutboxMetadataTests`,
   `OutboxMetadataSchemaTests`.
+- Added: headers and a correlation id for each message, `OutboxPublishOptions.Headers` and `CorrelationId`. Every transport sends
+  the headers or reports the message as `Failed` ([Message headers](../guide.md#message-headers)). They are stored in `metadata` with
+  version 2. A publisher of your own reads them with `OutboxStoredMessage.ReadHeaders()`. Tests: `OutboxHeadersTests`,
+  `MessageHeadersPathTests`.
+- Added: MassTransit 8.5's own content, off by default. `SystemTextJsonOutboxSerializer.CreateMassTransit()` stores its JSON style and
+  correlation id, and `NativeContent(hostAddress, sourceName)` of the wire format sends the conversation id and the addresses. A
+  message published in an `InboxFilter` or `InboxConsumer` then continues the conversation and takes over the
+  headers ([MassTransit and Wolverine consumers](../guide.md#masstransit-and-wolverine-consumers)). A consumer that was built before
+  and not rebuilt reads both producers ([recordings](../../interop/masstransit/README.md)). A type without the two settings is sent
+  as before. Tests: `MassTransitContentTests`, `InboxConversationTests`.
+- Added: the counter `outbox.copied_headers_dropped`.
 - Added: `OutboxSchema.MetadataColumnSql(layout, schema)`, the statement that adds the column within 5 s or changes nothing.
   The start of a dispatcher checks for the column.
 - Added: `OutboxStoredMessage.Metadata` and `OutboxStoredMessage.WireId`. A publisher of your own sends `WireId` as the message

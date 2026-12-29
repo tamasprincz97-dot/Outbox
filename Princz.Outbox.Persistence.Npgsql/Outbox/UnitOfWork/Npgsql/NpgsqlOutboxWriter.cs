@@ -325,23 +325,24 @@ public sealed partial class NpgsqlOutboxWriter(
             var typeSerializer = serializer.For(type);
             var encoding = typeSerializer.Serialize(message, type, writer);
             buffer.Add(id, typeId, offset, writer.WrittenCount - offset, encoding, typeSerializer.Format,
-                OutboxEventId.CurrentTraceParent(), OutboxEventId.CorrelationOf(message));
+                OutboxEventId.CurrentTraceParent(), OutboxEventId.CorrelationOf(message, typeSerializer),
+                OutboxEventId.MetadataOf(message, typeSerializer));
         }
     }
 
     /// <summary>
     /// Serializes one message of any registered type and inserts it, for <see cref="TransactionOutbox"/>. Its id is
-    /// <paramref name="eventId"/>, the id of an <see cref="IOutboxEvent"/>, or a new one; <paramref name="messageId"/> is the
-    /// outside id for the wire, if any. Every mistake is thrown before there is
+    /// <paramref name="eventId"/>, the id of an <see cref="IOutboxEvent"/>, or a new one; <paramref name="options"/> holds what else
+    /// the call sets, if anything. Every mistake is thrown before there is
     /// a task; cancellation and database errors arrive through it.
     /// </summary>
     internal ValueTask<Guid> InsertOneAsync<T>(NpgsqlConnection connection, NpgsqlTransaction transaction,
-        NpgsqlInboxRepository.ProcessingSession? session, T message, Guid? eventId, Guid? messageId, CancellationToken ct) where T : notnull
+        NpgsqlInboxRepository.ProcessingSession? session, T message, Guid? eventId, OutboxPublishOptions? options, CancellationToken ct) where T : notnull
     {
         // Not ThrowIfNull, which takes an object and could box a struct message.
         if (message is null) ThrowHelper.ThrowArgumentNullException(nameof(message));
         EnsureActive(connection, transaction);
-        var buffer = SerializeOne(message, eventId, messageId, "InsertManyAsync", out var id);
+        var buffer = SerializeOne(message, eventId, options, "InsertManyAsync", out var id);
         if (ct.IsCancellationRequested)
         {
             _buffers.Return(buffer);
@@ -378,11 +379,11 @@ public sealed partial class NpgsqlOutboxWriter(
     /// for <see cref="InsertOneAsync{T}"/>.
     /// </summary>
     internal ValueTask<Guid> ExecuteAndInsertOneAsync<T>(NpgsqlBatch batch, NpgsqlInboxRepository.ProcessingSession? session,
-        T message, Guid? eventId, Guid? messageId, CancellationToken ct) where T : notnull
+        T message, Guid? eventId, OutboxPublishOptions? options, CancellationToken ct) where T : notnull
     {
         if (message is null) ThrowHelper.ThrowArgumentNullException(nameof(message));
         var (connection, transaction) = EnsureBatch(batch, session);
-        var buffer = SerializeOne(message, eventId, messageId, "ExecuteAndInsertManyAsync", out var id);
+        var buffer = SerializeOne(message, eventId, options, "ExecuteAndInsertManyAsync", out var id);
         if (ct.IsCancellationRequested)
         {
             _buffers.Return(buffer);
@@ -443,23 +444,24 @@ public sealed partial class NpgsqlOutboxWriter(
     }
 
     // A pooled buffer that holds the one message, or none when a check throws.
-    private NpgsqlArrayWriteBuffer SerializeOne<T>(T message, Guid? eventId, Guid? messageId, string callForMany, out Guid id) where T : notnull
+    private NpgsqlArrayWriteBuffer SerializeOne<T>(T message, Guid? eventId, OutboxPublishOptions? options, string callForMany, out Guid id) where T : notnull
     {
         var type = message.GetType();
         EnsureRegistered(type, message, callForMany);
         id = EventId(message, eventId);
-        var metadata = OutboxEventId.MetadataOf(message, messageId);
+        var typeSerializer = serializer.For(type);
+        var metadata = OutboxEventId.MetadataOf(message, typeSerializer, options);
+        var correlationId = OutboxEventId.CorrelationOf(message, typeSerializer, options);
         OutboxMessageIds.EnsureTimeOrdered(id, timeProvider.GetUtcNow(), _maxIdClockSkew, maxIdAge);
         var buffer = _buffers.Get();
         try
         {
             var writer = buffer.Payload;
-            var typeSerializer = serializer.For(type);
             var offset = writer.WrittenCount;
             // Serialize<T> only for the exact type: a message held as an interface keeps all its fields. No box for a struct.
             var encoding = typeof(T) == type ? typeSerializer.Serialize(message, writer) : typeSerializer.Serialize(message, type, writer);
             buffer.Add(id, MessageTypeHelper.GetIdFromType(type), offset, writer.WrittenCount - offset, encoding, typeSerializer.Format,
-                OutboxEventId.CurrentTraceParent(), OutboxEventId.CorrelationOf(message), metadata);
+                OutboxEventId.CurrentTraceParent(), correlationId, metadata);
             return buffer;
         }
         catch
@@ -491,7 +493,8 @@ public sealed partial class NpgsqlOutboxWriter(
                 var offset = writer.WrittenCount;
                 var encoding = typeSerializer.Serialize(message, type, writer);
                 buffer.Add(id, MessageTypeHelper.GetIdFromType(type), offset, writer.WrittenCount - offset, encoding,
-                    typeSerializer.Format, OutboxEventId.CurrentTraceParent(), OutboxEventId.CorrelationOf(message));
+                    typeSerializer.Format, OutboxEventId.CurrentTraceParent(), OutboxEventId.CorrelationOf(message, typeSerializer),
+                    OutboxEventId.MetadataOf(message, typeSerializer));
                 ids[count++] = id;
             }
             if (count != ids.Length) ThrowHelper.ThrowArgumentException(nameof(messages), "The collection holds fewer messages than its Count.");

@@ -1,6 +1,7 @@
 using CommunityToolkit.Diagnostics;
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using System.Text;
 using System.Threading.Tasks.Sources;
 using Confluent.Kafka;
 
@@ -192,8 +193,30 @@ internal sealed class KafkaMessageScratch
         _message.Value = payload;
         var sets = wire is null ? _headerSets
             : (_formattedHeaderSets ??= new()).GetValue(wire, static _ => new Headers?[8]);
-        _message.Headers = sets[set] ??= HeaderSet(set, wire);
+        _message.Headers = (stored.Metadata.IsEmpty ? null : OwnHeaders(set, wire, stored)) ?? (sets[set] ??= HeaderSet(set, wire));
         return _message;
+    }
+
+    /// <summary>A list for this message alone, when its metadata holds headers or ids that become headers; null for an outside id
+    /// only. The row's headers come first, because a reader takes the last header of a name, and that must be the library's.</summary>
+    private Headers? OwnHeaders(int set, KafkaWireFormat? wire, in OutboxStoredMessage stored)
+    {
+        Headers? own = null;
+        var headers = stored.ReadHeaders();
+        for (var i = 0; i < headers.Count; i++)
+            (own ??= []).Add(headers[i].Key, Encoding.UTF8.GetBytes(OutboxWireText.HeaderText(headers[i].Value)));
+        if (wire is not null)
+        {
+            foreach (var header in wire.Headers)
+            {
+                if (header.Value is OutboxWireValue.ConversationId or OutboxWireValue.StoredConversationId or OutboxWireValue.InitiatorId
+                    && OutboxWireText.StoredId(header.Value, stored) is { } id)
+                    (own ??= []).Add(header.Name, Encoding.UTF8.GetBytes(id));
+            }
+        }
+        if (own is null) return null;
+        foreach (var header in HeaderSet(set, wire)) own.Add(header);
+        return own;
     }
 
     // Only a length change gets here, so the flag costs nothing on the hit path.
@@ -236,6 +259,9 @@ internal sealed class KafkaMessageScratch
                         break;
                     case OutboxWireValue.TraceParent:
                         if ((set & HasTraceParent) != 0) headers.Add(new AliasedHeader(header.Name, _traceParent));
+                        break;
+                    case OutboxWireValue.ConversationId or OutboxWireValue.StoredConversationId or OutboxWireValue.InitiatorId:
+                        // Not the same for every message of the set: OwnHeaders adds them.
                         break;
                     default:
                         return ThrowHelper.ThrowArgumentOutOfRangeException<Headers>(nameof(wire));

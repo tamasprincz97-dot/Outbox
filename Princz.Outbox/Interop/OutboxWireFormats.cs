@@ -101,6 +101,9 @@ public sealed class OutboxWireFormats
             if (resolved.Error(transport) is { } error) ThrowHelper.ThrowInvalidOperationException(error);
     }
 
+    /// <summary>Whether <paramref name="type"/> was given MassTransit's native content, which its rows must hold too.</summary>
+    internal bool NeedsMassTransitSerializer(Type type) => ByType[type].Registration.NativeContent;
+
     /// <summary>One line on what <paramref name="type"/> sends, for the start-up log.</summary>
     internal string Describe(Type type) => ByType[type].Registration.Describe(type);
 
@@ -181,7 +184,8 @@ internal sealed record OutboxWireRegistration(
     string? UnsupportedOnKafka,
     string? UnsupportedOnNats,
     OutboxWireDestination Destination,
-    TimeSpan? RetryMissingDestinationAfter)
+    TimeSpan? RetryMissingDestinationAfter,
+    bool NativeContent = false)
 {
     /// <summary>One message for both frameworks: body, content type and destination must agree.</summary>
     public static OutboxWireRegistration Merge(Type type, OutboxWireRegistration first, OutboxWireRegistration second)

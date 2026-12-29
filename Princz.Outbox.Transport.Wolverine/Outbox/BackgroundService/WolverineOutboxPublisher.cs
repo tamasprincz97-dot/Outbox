@@ -99,7 +99,7 @@ public sealed class WolverineOutboxPublisher : IOutboxPublisher
     internal sealed class ScheduledSendException(string message) : InvalidOperationException(message);
 
     /// <summary>What one send writes on its envelope, and the envelope itself once Wolverine has called back.</summary>
-    internal sealed class RawSend(Guid id, string? correlationId)
+    internal sealed class RawSend(Guid id, string? correlationId, IReadOnlyList<KeyValuePair<string, object>> headers)
     {
         public Envelope? Envelope { get; private set; }
 
@@ -116,6 +116,7 @@ public sealed class WolverineOutboxPublisher : IOutboxPublisher
                     + "ScheduleAt or ScheduledTime). The outbox needs the broker's confirmation now, so nothing was sent. Remove the rule for this message type.");
             envelope.Id = id;
             envelope.CorrelationId = correlationId;
+            if (headers.Count > 0) OutboxEnvelopeMapper.SendHeaders(envelope, headers);
             Envelope = envelope;
         }
     }
@@ -124,7 +125,7 @@ public sealed class WolverineOutboxPublisher : IOutboxPublisher
     {
         // Also the key of the stored parent, which is matched by the envelope id.
         var id = message.WireId;
-        raw = new RawSend(id, message.CorrelationId?.ToString("D"));
+        raw = new RawSend(id, message.CorrelationId?.ToString("D"), message.ReadHeaders());
         var previousParent = t_storedParent;
         try
         {

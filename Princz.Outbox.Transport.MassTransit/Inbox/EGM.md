@@ -34,6 +34,8 @@ adapters; the transaction rules belong to the core package. All types are in the
   working. [InboxFilter.cs:InboxFilter]
 - Internal: `InboxMessage<T>.IsOutboxEvent`, a constant per message type, chooses the key; `InboxMessage.Key` and
   `InboxMessage.SentTime` read an ordinary message's key and sent time. [InboxMessage.cs:Key]
+- Internal: `InboxMessage.Flow` lets the messages that the handler publishes find the consumed one, for their conversation id,
+  initiator id and headers. Each type holds it until the delivery ends. [InboxMessage.cs:Flow]
 - `InboxMessageIdMissingException`, derived from `ArgumentException`, is what an ordinary message without a lasting id
   fails with, so that a redelivery can ignore it. [InboxMessageIdMissingException.cs:InboxMessageIdMissingException]
 

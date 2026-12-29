@@ -9,9 +9,31 @@ internal static class InboxMessage<T> where T : class
     internal static readonly bool IsOutboxEvent = typeof(IOutboxEvent).IsAssignableFrom(typeof(T));
 }
 
-/// <summary>The key and the sent time of an ordinary message: one without <see cref="IOutboxEvent"/>.</summary>
+/// <summary>What the inbox classes read from a MassTransit delivery: the key and the sent time of an ordinary message (one without
+/// <see cref="IOutboxEvent"/>), and what the messages published meanwhile take over.</summary>
 internal static class InboxMessage
 {
+    /// <summary>
+    /// Lets the messages that the handler publishes find the consumed one; only those of a serializer with MassTransit's native
+    /// content look for it. Always set, because the container may build that serializer only when the handler asks for it. Call it
+    /// in the async method that runs the handler, and dispose the result when that ends.
+    /// </summary>
+    internal static OutboxConsumedMessage Flow(ConsumeContext context)
+    {
+        var message = new OutboxConsumedMessage(context, static delivery =>
+        {
+            var consumed = (ConsumeContext)delivery;
+            return new(consumed.ConversationId, consumed.CorrelationId ?? consumed.RequestId, Headers(consumed.Headers));
+        });
+        OutboxConsumedMessage.SetCurrent(message);
+        return message;
+    }
+
+    private static IEnumerable<KeyValuePair<string, object>> Headers(Headers headers)
+    {
+        foreach (var header in headers.GetAll()) yield return header;
+    }
+
     /// <summary>
     /// MassTransit's original message id: the header <c>MT-OriginalMessageId</c>, else the message id. A scheduled redelivery
     /// gets a new message id and carries the first one in the header; a delayed redelivery and a message moved back from the

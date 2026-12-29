@@ -29,6 +29,12 @@ internal enum OutboxWireValue
     CorrelationId,
     /// <summary>The stored traceparent; the header is written only when one was recorded.</summary>
     TraceParent,
+    /// <summary>The conversation id of a row that has one, else its message id: MassTransit's rule.</summary>
+    ConversationId,
+    /// <summary>The conversation id; the header is written only when the row has one.</summary>
+    StoredConversationId,
+    /// <summary>The initiator id; the header is written only when the row has one.</summary>
+    InitiatorId,
 }
 
 internal readonly record struct OutboxWireHeader(string Name, OutboxWireValue Value, string? Constant = null);
@@ -63,49 +69,80 @@ internal sealed class OutboxHeaderWireFormat
 }
 
 /// <summary>
-/// The MassTransit envelope around a row's stored JSON: <c>messageId</c>, <c>correlationId</c> (only when stored),
-/// <c>messageType</c>, <c>message</c> (the stored bytes, unchanged) and <c>sentTime</c> (the time in the row id, so every
-/// attempt writes the same bytes; the last date there is for an id whose time is past it). UTF-8, no BOM, compact, in that order.
+/// The MassTransit envelope around a row's stored JSON: <c>messageId</c>, <c>correlationId</c>, <c>conversationId</c> and
+/// <c>initiatorId</c> (each only when stored), <c>messageType</c>, <c>message</c> (the stored bytes, unchanged), <c>sentTime</c> (the
+/// time in the row id, so every attempt writes the same bytes; the last date there is for an id whose time is past it) and
+/// <c>headers</c> (the stored object, only when there is one). UTF-8, no BOM, compact, in that order.
+/// <para>With addresses (<see cref="MassTransitWireFormat.NativeContent"/>) it also has <c>sourceAddress</c> and
+/// <c>destinationAddress</c>, and a row without a conversation id gets its message id as <c>conversationId</c>.</para>
 /// </summary>
 internal sealed class MassTransitEnvelope
 {
     private static ReadOnlySpan<byte> MessageIdStart => "{\"messageId\":\""u8;
     private static ReadOnlySpan<byte> CorrelationIdStart => "\",\"correlationId\":\""u8;
+    private static ReadOnlySpan<byte> ConversationIdStart => "\",\"conversationId\":\""u8;
+    private static ReadOnlySpan<byte> InitiatorIdStart => "\",\"initiatorId\":\""u8;
+    private static ReadOnlySpan<byte> HeadersStart => ",\"headers\":"u8;
     private static ReadOnlySpan<byte> SentTimeStart => ",\"sentTime\":\""u8;
-    private static ReadOnlySpan<byte> End => "\"}"u8;
+    private static ReadOnlySpan<byte> SentTimeEnd => "\""u8;
+    private static ReadOnlySpan<byte> End => "}"u8;
     private const int GuidLength = 36;
     // DateTime (Kind Utc) in round-trip format: yyyy-MM-ddTHH:mm:ss.fffffffZ.
     private const int SentTimeLength = 28;
     private static readonly long MaxUnixMilliseconds = DateTimeOffset.MaxValue.ToUnixTimeMilliseconds();
 
-    // "\",\"messageType\":[...],\"message\":", escaped once per type.
+    // "\",\"messageType\":[...],\"message\":" with the addresses before it, escaped once per type.
     private readonly byte[] _middle;
     private readonly int _fixedLength;
+    private readonly bool _native;
 
-    public MassTransitEnvelope(string[] urns)
+    public MassTransitEnvelope(string[] urns, string? sourceAddress = null, string? destinationAddress = null)
     {
         Urns = urns;
-        _middle = [.. "\",\"messageType\":"u8, .. JsonSerializer.SerializeToUtf8Bytes(urns), .. ",\"message\":"u8];
-        _fixedLength = MessageIdStart.Length + GuidLength + _middle.Length + SentTimeStart.Length + SentTimeLength + End.Length;
+        _native = sourceAddress is not null;
+        byte[] addresses = _native
+            ? [.. ",\"sourceAddress\":"u8, .. JsonSerializer.SerializeToUtf8Bytes(sourceAddress), .. ",\"destinationAddress\":"u8,
+                .. JsonSerializer.SerializeToUtf8Bytes(destinationAddress)] : [];
+        _middle = [.. "\""u8, .. addresses, .. ",\"messageType\":"u8, .. JsonSerializer.SerializeToUtf8Bytes(urns), .. ",\"message\":"u8];
+        _fixedLength = MessageIdStart.Length + GuidLength + _middle.Length + SentTimeStart.Length + SentTimeLength
+            + SentTimeEnd.Length + End.Length;
     }
 
     public string[] Urns { get; }
 
     /// <summary>Exact byte length of the envelope for <paramref name="message"/>.</summary>
-    public int GetLength(in OutboxStoredMessage message) =>
-        _fixedLength + message.Content.Length
-        + (message.CorrelationId is null ? 0 : CorrelationIdStart.Length + GuidLength);
+    public int GetLength(in OutboxStoredMessage message)
+    {
+        var metadata = message.ReadMetadata();
+        return _fixedLength + message.Content.Length
+            + (message.CorrelationId is null ? 0 : CorrelationIdStart.Length + GuidLength)
+            + (_native || metadata.ConversationId is not null ? ConversationIdStart.Length + GuidLength : 0)
+            + (metadata.InitiatorId is null ? 0 : InitiatorIdStart.Length + GuidLength)
+            + (metadata.Headers.IsEmpty ? 0 : HeadersStart.Length + metadata.Headers.Length);
+    }
 
     /// <summary>Writes exactly <see cref="GetLength"/> bytes. The row must hold a JSON object (see
     /// <see cref="OutboxWireFormats.RejectReason"/>); this writer does not check it.</summary>
     public void Write(in OutboxStoredMessage message, Span<byte> destination)
     {
+        var metadata = message.ReadMetadata();
+        var messageId = metadata.MessageId ?? message.Id;
         var at = Copy(MessageIdStart, destination, 0);
-        at += FormatGuid(message.WireId, destination[at..]);
+        at += FormatGuid(messageId, destination[at..]);
         if (message.CorrelationId is { } correlationId)
         {
             at = Copy(CorrelationIdStart, destination, at);
             at += FormatGuid(correlationId, destination[at..]);
+        }
+        if ((metadata.ConversationId ?? (_native ? messageId : null)) is { } conversationId)
+        {
+            at = Copy(ConversationIdStart, destination, at);
+            at += FormatGuid(conversationId, destination[at..]);
+        }
+        if (metadata.InitiatorId is { } initiatorId)
+        {
+            at = Copy(InitiatorIdStart, destination, at);
+            at += FormatGuid(initiatorId, destination[at..]);
         }
         at = Copy(_middle, destination, at);
         at = Copy(message.Content.Span, destination, at);
@@ -115,7 +152,9 @@ internal sealed class MassTransitEnvelope
         var sentTime = DateTime.UnixEpoch.AddMilliseconds(Math.Min(OutboxMessageIds.GetUnixMilliseconds(message.Id), MaxUnixMilliseconds));
         if (!Utf8Formatter.TryFormat(sentTime, destination[at..], out var written, new StandardFormat('O')) || written != SentTimeLength)
             ThrowHelper.ThrowInvalidOperationException("The envelope's sentTime did not format to its fixed length.");
-        Copy(End, destination, at + written);
+        at = Copy(SentTimeEnd, destination, at + written);
+        if (!metadata.Headers.IsEmpty) at = Copy(metadata.Headers, destination, Copy(HeadersStart, destination, at));
+        Copy(End, destination, at);
     }
 
     private static int Copy(ReadOnlySpan<byte> source, Span<byte> destination, int at)

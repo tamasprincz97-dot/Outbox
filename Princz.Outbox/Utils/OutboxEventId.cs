@@ -65,26 +65,49 @@ internal static class OutboxEventId
         Activity.Current is { Recorded: true, IdFormat: ActivityIdFormat.W3C } activity ? activity.Id : null;
 
     /// <summary>
-    /// The event's <see cref="IOutboxCorrelated.CorrelationId"/>, or null for an event that does not carry one. Generic, so the
-    /// JIT asks a value-type event without boxing it.
+    /// The event's <see cref="IOutboxCorrelated.CorrelationId"/>, or null for an event that does not carry one; MassTransit's rule
+    /// when <paramref name="serializer"/> writes MassTransit's native content. Generic, so the JIT asks a value-type event
+    /// without boxing it.
     /// </summary>
     // Optimized from the first call: unoptimized (tier-0) code boxes a value-type event here, about 56 B per enqueue.
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal static Guid? CorrelationOf<T>(T message) => message is IOutboxCorrelated ? ((IOutboxCorrelated)message).CorrelationId : null;
+    internal static Guid? CorrelationOf<T>(T message, IOutboxSerializer? serializer = null) =>
+        message is IOutboxCorrelated ? ((IOutboxCorrelated)message).CorrelationId
+        : serializer is SystemTextJsonOutboxSerializer { IsMassTransit: true } native ? native.CorrelationOf(message!) : null;
+
+    /// <summary>As <see cref="CorrelationOf{T}(T, IOutboxSerializer?)"/>, after the id that the publishing call gave.</summary>
+    internal static Guid? CorrelationOf<T>(T message, IOutboxSerializer serializer, OutboxPublishOptions? options)
+    {
+        if (options?.CorrelationId is not { } given) return CorrelationOf(message, serializer);
+        if (given == Guid.Empty)
+            ThrowHelper.ThrowArgumentException(nameof(OutboxPublishOptions.CorrelationId), "The correlation id is empty.");
+        return given;
+    }
 
     /// <summary>
-    /// The row's metadata for the outside id <paramref name="messageId"/> of a publishing call: null without one, so nothing is
-    /// allocated. An <see cref="IOutboxEvent"/> refuses it, because its own id is the message id.
+    /// The row's metadata: the outside id and the headers of the publishing call, and what the message takes over from the one that
+    /// a MassTransit consumer handles now (<see cref="OutboxConsumedMessage"/>). Null when there is none of it, and nothing is
+    /// allocated then. Every write path calls this, so all of them store the same bytes.
     /// </summary>
-    internal static string? MetadataOf<T>(T message, Guid? messageId) where T : notnull
+    /// <param name="message">The message. An <see cref="IOutboxEvent"/> refuses an outside id, because its own id is the message id.</param>
+    /// <param name="serializer">The serializer of the message's type.</param>
+    /// <param name="options">What the call sets; null for a call without options.</param>
+    internal static string? MetadataOf<T>(T message, IOutboxSerializer serializer, OutboxPublishOptions? options = null) where T : notnull
     {
-        if (messageId is not { } id)
-            return null;
+        if (options?.MessageId is { } id) EnsureOutsideId(message, id);
+        var consumed = OutboxConsumedMessage.For(serializer);
+        return consumed is null && options?.Headers is null
+            ? options?.MessageId is { } only ? OutboxMetadata.Format(only) : null
+            : OutboxMetadata.Format(options?.MessageId, consumed?.ConversationId, consumed?.InitiatorId,
+                OutboxHeaders.Collect(options?.Headers, consumed?.Headers));
+    }
+
+    private static void EnsureOutsideId<T>(T message, Guid id) where T : notnull
+    {
         if (id == Guid.Empty)
             ThrowHelper.ThrowArgumentException(nameof(OutboxPublishOptions.MessageId), "The message id is empty.");
         if (message is IOutboxEvent)
             ThrowHelper.ThrowArgumentException(nameof(OutboxPublishOptions.MessageId), $"{message.GetType().Name} carries its own id, which "
                 + $"is its message id. Leave {nameof(OutboxPublishOptions)}.{nameof(OutboxPublishOptions.MessageId)} unset.");
-        return OutboxMetadata.Format(id);
     }
 }

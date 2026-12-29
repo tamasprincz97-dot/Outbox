@@ -25,18 +25,18 @@ internal abstract class StandaloneOutbox(NpgsqlOutboxWriter writer) : IStandalon
         where T : notnull
     {
         ArgumentNullException.ThrowIfNull(options);
-        return PublishAsync(message, options.EventId, options.MessageId, ct);
+        return PublishAsync(message, options.EventId, options, ct);
     }
 
     // Not async: every mistake that the call can notice is thrown before there is a task.
-    private Task<OutboxPublishReceipt> PublishAsync<T>(T message, Guid? eventId, Guid? messageId, CancellationToken ct) where T : notnull
+    private Task<OutboxPublishReceipt> PublishAsync<T>(T message, Guid? eventId, OutboxPublishOptions? options, CancellationToken ct) where T : notnull
     {
         if (message is null) ThrowHelper.ThrowArgumentNullException(nameof(message));
         // The connection would join the scope, so "stored" would not be true before the scope completes.
         if (System.Transactions.Transaction.Current is not null)
             ThrowHelper.ThrowInvalidOperationException("PublishInNewTransactionAsync commits a transaction of its own and does not run "
                 + "inside a TransactionScope. Publish in the scope with outbox.For(...), or call this after the scope has ended.");
-        var row = writer.SerializeStandalone(message, eventId, messageId, out var id);
+        var row = writer.SerializeStandalone(message, eventId, options, out var id);
         if (!ct.IsCancellationRequested)
             return StoreAsync(row, id, ct);
         writer.Return(row);

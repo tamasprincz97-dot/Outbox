@@ -630,7 +630,9 @@ public sealed partial class OutboxSaveChangesInterceptor(IOutboxSerializer seria
             ContentEncoding = encoding,
             // Captured when the message was added, which is its enqueue: the save may run under another Activity.
             TraceParent = item.TraceParent,
-            CorrelationId = OutboxEventId.CorrelationOf(item.Message),
+            CorrelationId = OutboxEventId.CorrelationOf(item.Message, serializer),
+            // Read at the save, not when the message was added: a consumer adds and saves within one delivery.
+            Metadata = OutboxEventId.MetadataOf(item.Message, serializer),
         };
     }
 

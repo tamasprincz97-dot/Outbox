@@ -591,6 +591,8 @@ internal sealed class RabbitMqConfirmedChannel
             // string pool would miss and only add a lock. Null clears the previous message's value.
             Properties.CorrelationId = message.CorrelationId?.ToString("D");
             Properties.Headers?.Clear();
+            // First, so the library's own headers win over anything a row holds.
+            if (!message.Metadata.IsEmpty) AddApplicationHeaders(message.ReadHeaders());
             var traceParent = message.TraceParent.Span;
             byte[]? header = null;
             if (!traceParent.IsEmpty)
@@ -621,7 +623,8 @@ internal sealed class RabbitMqConfirmedChannel
                         OutboxWireValue.Constant => extra.Constant,
                         OutboxWireValue.MessageId => Properties.MessageId,
                         OutboxWireValue.CorrelationId => Properties.CorrelationId,
-                        _ => header,
+                        OutboxWireValue.TraceParent => header,
+                        _ => OutboxWireText.StoredId(extra.Value, message),
                     };
                     if (value is not null) (Properties.Headers ??= new Dictionary<string, object?>(4, StringComparer.Ordinal))[extra.Name] = value;
                 }
@@ -633,6 +636,12 @@ internal sealed class RabbitMqConfirmedChannel
             _completion = 0;
             _result = default;
             _owners = WaiterAndChannel;
+        }
+
+        private void AddApplicationHeaders(IReadOnlyList<KeyValuePair<string, object>> headers)
+        {
+            for (var i = 0; i < headers.Count; i++)
+                (Properties.Headers ??= new Dictionary<string, object?>(headers.Count, StringComparer.Ordinal))[headers[i].Key] = OutboxWireText.HeaderValue(headers[i].Value);
         }
 
         /// <summary>
