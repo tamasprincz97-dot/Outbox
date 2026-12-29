@@ -57,8 +57,8 @@ public sealed class NpgsqlOutboxUnitOfWork(
 
         var size = bufferWriter.WrittenCount - offset;
 
-        if (_count == _rows.Length) GrowRows();
-        _rows[_count++] = new OutboxContentMetadata(
+        // Complete before it is counted: reading the correlation id or the metadata can fail.
+        var row = new OutboxContentMetadata(
             messageId: id,
             typeId: MessageTypeHelper.GetIdFromType<T>(),
             offset: offset,
@@ -71,6 +71,8 @@ public sealed class NpgsqlOutboxUnitOfWork(
         {
             Metadata = OutboxEventId.MetadataOf(message, writer),
         };
+        if (_count == _rows.Length) GrowRows();
+        _rows[_count++] = row;
     }
 
     private void GrowRows()

@@ -182,7 +182,7 @@ internal static class OutboxMetadata
         return true;
     }
 
-    private static bool IsDouble(ReadOnlySpan<byte> number) => number.IndexOfAny((byte)'.', (byte)'e', (byte)'E') >= 0;
+    internal static bool IsDouble(ReadOnlySpan<byte> number) => number.IndexOfAny((byte)'.', (byte)'e', (byte)'E') >= 0;
 
     /// <summary>The names and values of <see cref="OutboxMetadataContent.Headers"/>, in stored order.</summary>
     internal static KeyValuePair<string, object>[] ReadHeaders(ReadOnlySpan<byte> headers)

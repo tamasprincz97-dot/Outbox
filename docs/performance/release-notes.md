@@ -250,7 +250,7 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   `MessageHeadersPathTests`.
 - Added: MassTransit 8.5's own content, off by default. `SystemTextJsonOutboxSerializer.CreateMassTransit()` stores its JSON style and
   correlation id, and `NativeContent(hostAddress, sourceName)` of the wire format sends the conversation id and the addresses. A
-  message published in an `InboxFilter`, `InboxConsumer` or `InboxBatchConsumer` then continues the conversation and takes over the
+  message published in an `InboxFilter` or `InboxConsumer` then continues the conversation and takes over the
   headers ([MassTransit and Wolverine consumers](../guide.md#masstransit-and-wolverine-consumers)). A consumer that was built before
   and not rebuilt reads both producers ([recordings](../../interop/masstransit/README.md)). A type without the two settings is sent
   as before. Tests: `MassTransitContentTests`, `InboxConversationTests`.

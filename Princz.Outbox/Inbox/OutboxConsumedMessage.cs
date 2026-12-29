@@ -11,8 +11,9 @@ internal sealed class OutboxConsumedMessage(object delivery, Func<object, Outbox
 {
     private static readonly AsyncLocal<OutboxConsumedMessage?> s_current = new();
 
-    // Work that a handler starts and does not await keeps the value, and could publish for other business much later.
-    private volatile bool _ended;
+    // Null when the delivery has ended. Work that a handler starts and does not await keeps this object, and could publish for
+    // other business much later: it finds nothing then, and does not keep the delivery in memory.
+    private object? _delivery = delivery;
     private volatile Content? _content;
 
     internal OutboxConsumedMessage(Content content) : this(content, static content => (Content)content) { }
@@ -20,18 +21,25 @@ internal sealed class OutboxConsumedMessage(object delivery, Func<object, Outbox
     /// <summary>Set it in an async method: the value ends with that method.</summary>
     internal static void SetCurrent(OutboxConsumedMessage message) => s_current.Value = message;
 
-    public void Dispose() => _ended = true;
+    public void Dispose()
+    {
+        lock (this)
+        {
+            _delivery = null;
+            _content = null;
+        }
+    }
 
     /// <summary>What a message that <paramref name="serializer"/> writes takes over; null outside a consumer, and for a serializer
     /// without MassTransit's native content.</summary>
     internal static Content? For(IOutboxSerializer serializer) =>
-        serializer is SystemTextJsonOutboxSerializer { IsMassTransit: true } && s_current.Value is { _ended: false } current ? current.Read() : null;
+        serializer is SystemTextJsonOutboxSerializer { IsMassTransit: true } && s_current.Value is { } current ? current.Read() : null;
 
-    private Content Read()
+    private Content? Read()
     {
         if (_content is { } content) return content;
         // A handler may publish from several threads, and the headers that cannot be copied are counted once.
-        lock (this) return _content ??= read(delivery);
+        lock (this) return _delivery is null ? null : _content ??= read(_delivery);
     }
 
     /// <param name="conversationId">The conversation id of the consumed message.</param>

@@ -2624,9 +2624,10 @@ var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new() { Wi
   and the addresses, and to raw JSON the headers with the ids and `MT-Host-Info`, without which `context.Host` is null there. Other
   readers of the queue must accept `decimal` as text. The remaining differences are listed in
   [interop/masstransit](../interop/masstransit/README.md#with-masstransits-own-content).
-- **Publishing inside a MassTransit consumer.** With `CreateMassTransit`, a message that is published while `InboxFilter`,
-  `InboxConsumer` or `InboxBatchConsumer` handles another one takes over its conversation id and its headers, and has its
-  correlation id, else its request id, as the initiator id. This ends with the delivery: work that the handler started and did not
+- **Publishing inside a MassTransit consumer.** With `CreateMassTransit`, a message that is published while `InboxFilter` or
+  `InboxConsumer` handles another one takes over its conversation id and its headers, and has its
+  correlation id, else its request id, as the initiator id. In an `InboxBatchConsumer` it takes nothing over, because the messages
+  of a batch can belong to different conversations and tenants: set the headers in the options. This ends with the delivery: work that the handler started and did not
   await takes nothing over afterwards. Names of the library, the framework and the transport are not copied, so a header of your
   own that is named `id` or `type` is not copied either. A header that cannot be stored is left out and counted in
   `outbox.copied_headers_dropped`, and the publish goes on. Wolverine handlers copy nothing.

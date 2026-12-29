@@ -151,6 +151,34 @@ public sealed class MessageHeadersPathTests(LayoutDatabases databases) : IClassF
         foreach (var e in events) Assert.Equal("""{"v":2,""" + Origin + Headers, (await RowAsync(layout, e.OutboxMessageId)).Metadata);
     }
 
+    /// <summary>What a message takes over can fail to be read. The unit then has no row for it, and goes on with the next one.</summary>
+    [Theory]
+    [InlineData(OutboxStorageLayout.SingleTable, false)]
+    [InlineData(OutboxStorageLayout.SingleTable, true)]
+    [InlineData(OutboxStorageLayout.Split, false)]
+    [InlineData(OutboxStorageLayout.Split, true)]
+    public async Task AMessageThatCannotBeAdded_LeavesNoRowInTheUnit(OutboxStorageLayout layout, bool copy)
+    {
+        var fails = true;
+        OutboxConsumedMessage.SetCurrent(new(new object(), _ => fails ? throw new InvalidOperationException("unreadable") : new(Conversation, null, [])));
+        var (refused, stored) = (new WriterEvent(OutboxMessageIds.New(), null, "refused"), new WriterEvent(OutboxMessageIds.New(), null, "stored"));
+        await using var own = new NpgsqlConnection(Cs(layout));
+        await own.OpenAsync();
+        await using var unit = new NpgsqlOutboxUnitOfWork(own, await own.BeginTransactionAsync(), Native, new DotNext.Buffers.PoolingArrayBufferWriter<byte>(),
+            TimeProvider.System, null) { Sql = OutboxLayoutSql.For(layout), UseBinaryCopy = copy };
+
+        Assert.Throws<InvalidOperationException>(() => unit.AddOutboxMessage(refused));
+        fails = false;
+        unit.AddOutboxMessage(stored);
+        await unit.CommitAsync();
+
+        await using var db = databases.Factory(layout).CreateDbContext();
+        var rows = await db.OutboxMessages.Where(m => m.Id == refused.OutboxMessageId || m.Id == stored.OutboxMessageId || m.Id == Guid.Empty).ToListAsync();
+        var row = Assert.Single(rows);
+        Assert.Equal(stored.OutboxMessageId, row.Id);
+        Assert.Contains("\"stored\"", System.Text.Encoding.UTF8.GetString(row.Content));
+    }
+
     // Present users: a consumer that publishes with any other serializer stores what it stored before.
     [Theory]
     [MemberData(nameof(Layouts))]

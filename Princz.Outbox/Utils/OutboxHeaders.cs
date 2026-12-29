@@ -1,4 +1,5 @@
 using CommunityToolkit.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 
@@ -33,6 +34,8 @@ internal static class OutboxHeaders
     private static readonly HashSet<string> s_transport = new(StringComparer.OrdinalIgnoreCase)
     {
         "RabbitMQ-ExchangeName", "RabbitMQ-RoutingKey", "RabbitMQ-DeliveryTag", "RabbitMQ-ConsumerTag", "x-dotnet-pub-seq-no",
+        "x-death", "x-first-death-exchange", "x-first-death-queue", "x-first-death-reason", "x-last-death-exchange", "x-last-death-queue",
+        "x-last-death-reason", "x-delivery-count", "x-delay",
     };
 
     // The names of what the outbox cannot do, for a clearer error than "reserved".
@@ -55,7 +58,7 @@ internal static class OutboxHeaders
         SortedDictionary<string, object>? copied)
     {
         if (given is null) return copied;
-        var headers = copied is null ? New() : new SortedDictionary<string, object>(copied, StringComparer.OrdinalIgnoreCase);
+        var headers = New();
         foreach (var (name, value) in given)
         {
             if (NameError(name) is { } nameError) ThrowHelper.ThrowArgumentException(nameof(OutboxPublishOptions.Headers), nameError);
@@ -71,20 +74,17 @@ internal static class OutboxHeaders
             headers[name] = value;
         }
         if (Size(headers) > MaxBytes)
-        {
-            // The caller's own are too large, or the copied ones, which never make a call fail.
-            if (copied is not null) return CollectWithoutCopies(given, copied.Count);
             ThrowHelper.ThrowArgumentException(nameof(OutboxPublishOptions.Headers), $"The headers take more than {MaxBytes} bytes together. "
                 + "Put large values into the message.");
+        if (copied is not null)
+        {
+            var all = new SortedDictionary<string, object>(headers, StringComparer.OrdinalIgnoreCase);
+            foreach (var (name, value) in copied) all.TryAdd(name, value);
+            if (Size(all) <= MaxBytes) return all;
+            // The copied ones never make a call fail.
+            OutboxInstrumentation.CopiedHeadersDropped.Add(copied.Count);
         }
         return headers.Count == 0 ? null : headers;
-    }
-
-    private static SortedDictionary<string, object>? CollectWithoutCopies(IEnumerable<KeyValuePair<string, object>> given, int dropped)
-    {
-        var headers = Collect(given, null);
-        OutboxInstrumentation.CopiedHeadersDropped.Add(dropped);
-        return headers;
     }
 
     /// <summary>
@@ -104,13 +104,7 @@ internal static class OutboxHeaders
                 int or short or sbyte or byte or ushort or uint => Convert.ToInt64(value, null),
                 float single => (double)single,
                 // What MassTransit's own serializer makes of a header in an envelope.
-                JsonElement json => json.ValueKind switch
-                {
-                    JsonValueKind.String => json.GetString(),
-                    JsonValueKind.True or JsonValueKind.False => json.GetBoolean(),
-                    JsonValueKind.Number => json.TryGetInt64(out var number) ? (object)number : json.GetDouble(),
-                    _ => json,
-                },
+                JsonElement json => FromJson(json),
                 _ => value,
             };
             if (NameError(name) is null && ValueError(stored) is null) (headers ??= New())[name!] = stored!;
@@ -123,6 +117,23 @@ internal static class OutboxHeaders
         }
         if (dropped > 0) OutboxInstrumentation.CopiedHeadersDropped.Add(dropped);
         return headers;
+    }
+
+    // What cannot be stored without a change stays a JsonElement, or is null; ValueError then refuses it.
+    private static object? FromJson(JsonElement json)
+    {
+        switch (json.ValueKind)
+        {
+            case JsonValueKind.String:
+                try { return json.GetString(); }
+                catch (InvalidOperationException) { return null; } // Half of a surrogate pair.
+            case JsonValueKind.True or JsonValueKind.False: return json.GetBoolean();
+            case JsonValueKind.Number:
+                if (json.TryGetInt64(out var number)) return number;
+                // An integer beyond long would lose digits as a double.
+                return OutboxMetadata.IsDouble(JsonMarshal.GetRawUtf8Value(json)) ? json.GetDouble() : json;
+            default: return json;
+        }
     }
 
     private static SortedDictionary<string, object> New() => new(StringComparer.OrdinalIgnoreCase);

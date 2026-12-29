@@ -130,6 +130,11 @@ public sealed class OutboxHeadersTests
         var dropped = Counted(() => collected = OutboxHeaders.Collect([H("own", new string('x', 20_000))], copied));
         Assert.Equal("own", Assert.Single(collected!).Key);
         Assert.Equal(2, dropped);
+        // A sequence that can be read only once.
+        var once = new Queue<KeyValuePair<string, object>>([H("own", new string('x', 20_000))]);
+        IEnumerable<KeyValuePair<string, object>> Once() { while (once.TryDequeue(out var header)) yield return header; }
+        Assert.Equal("own", Assert.Single(OutboxHeaders.Collect(Once(), copied)!).Key);
+        Assert.Throws<ArgumentException>("Headers", () => OutboxHeaders.Collect([H("own", new string('x', 33_000))], copied));
     }
 
     [Fact]
@@ -146,11 +151,29 @@ public sealed class OutboxHeadersTests
         Assert.Equal(3, dropped);
     }
 
+    // Another program can send these. The publish goes on without them, and a number never arrives as another one.
+    [Theory]
+    [InlineData("""{"x":"\ud800"}""")]
+    [InlineData("""{"x":9223372036854775809}""")]
+    [InlineData("""{"x":1e999}""")]
+    public void AJsonValueThatCannotBeStored_IsLeftOutAndCounted(string json)
+    {
+        using var document = JsonDocument.Parse(json);
+        Assert.Equal((null, 1L), Copy(H("x", document.RootElement.GetProperty("x"))));
+    }
+
+    // RabbitMQ adds them to a delivery. x-delay on a new message could hold it back.
+    [Fact]
+    public void WhatRabbitMqAddsToARedeliveredMessage_IsNotCopied() =>
+        Assert.Equal((null, 0L), Copy(H("x-death", new List<object>()), H("x-delivery-count", 2L), H("x-delay", 5000), H("x-first-death-exchange", "e"),
+            H("x-first-death-queue", "q"), H("x-first-death-reason", "rejected"), H("x-last-death-exchange", "e"), H("x-last-death-queue", "q"),
+            H("x-last-death-reason", "rejected")));
+
     [Fact]
     public void TheCallersHeaders_WinOverCopiedOnes_WhichStayAsTheyAre()
     {
         var copied = OutboxHeaders.Copy([H("tenant", "north"), H("other", 1L)])!;
-        Assert.Equal([H("other", 1L), H("tenant", "south")], OutboxHeaders.Collect([H("Tenant", "south")], copied)!.Select(h => H(h.Key, h.Value)));
+        Assert.Equal([H("other", 1L), H("Tenant", "south")], OutboxHeaders.Collect([H("Tenant", "south")], copied)!.Select(h => H(h.Key, h.Value)));
         Assert.Equal("north", copied["tenant"]);
         Assert.Same(copied, OutboxHeaders.Collect(null, copied));
     }
@@ -234,5 +257,39 @@ public sealed class OutboxHeadersTests
         ended.SetResult();
 
         Assert.Null(await late!);
+    }
+
+    /// <summary>Such work can run as long as the process, and a delivery holds its message and its service scope.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task WorkThatOutlivesTheDelivery_DoesNotKeepItInMemory(bool published)
+    {
+        var serializer = SystemTextJsonOutboxSerializer.CreateMassTransit();
+        var end = new TaskCompletionSource();
+        Task? late = null;
+        async Task<WeakReference> DeliverAsync()
+        {
+            var delivery = new object();
+            using var consumed = new OutboxConsumedMessage(delivery, static _ => new(Guid.NewGuid(), null, []));
+            OutboxConsumedMessage.SetCurrent(consumed);
+            late = Task.Run(async () => await end.Task);
+            await Task.Yield();
+            if (published) Assert.NotNull(OutboxConsumedMessage.For(serializer));
+            return new WeakReference(delivery);
+        }
+
+        var delivery = await DeliverAsync();
+        for (var i = 0; delivery.IsAlive && i < 20; i++)
+        {
+            await Task.Delay(10);
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+
+        Assert.False(delivery.IsAlive);
+        Assert.False(late!.IsCompleted);
+        end.SetResult();
+        await late;
     }
 }

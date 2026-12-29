@@ -39,7 +39,7 @@ public abstract class InboxBatchConsumer<T>(IInboxRepository inboxRepository) : 
     /// </summary>
     public async Task Consume(ConsumeContext<Batch<T>> context)
     {
-        using var consumed = InboxMessage.Flow(context);
+        // No InboxMessage.Flow: the context of a batch has the conversation and the headers of one of its messages, perhaps of a duplicate.
         var batch = context.Message;
         var messages = new T[batch.Length];
         var ids = new Guid[messages.Length];

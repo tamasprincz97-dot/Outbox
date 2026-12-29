@@ -70,11 +70,6 @@ public sealed class InboxConversationTests(RabbitMqPublisherFixture broker, Layo
         public Task Consume(ConsumeContext<ConversationStarted> context) => context.Publish(new ConversationReply(Reply, context.Message.Name));
     }
 
-    private sealed class NativeBatchConsumer : IConsumer<Batch<ConversationStarted>>
-    {
-        public Task Consume(ConsumeContext<Batch<ConversationStarted>> context) => context.Publish(new ConversationReply(Reply, context.Message[0].Message.Name));
-    }
-
     private sealed class ReplyConsumer(Seen seen) : IConsumer<ConversationReply>
     {
         public Task Consume(ConsumeContext<ConversationReply> context)
@@ -112,8 +107,6 @@ public sealed class InboxConversationTests(RabbitMqPublisherFixture broker, Layo
         services.AddInboxServices();
         services.AddMassTransit(cfg =>
         {
-            void Batched<T>() where T : class, IConsumer => cfg.AddConsumer<T>(c => c.Options<BatchOptions>(o => o.SetMessageLimit(1).SetTimeLimit(TimeSpan.FromMilliseconds(50))))
-                .Endpoint(e => e.Name = $"{typeof(T).Name}-{suffix}");
             switch (inbox)
             {
                 case Inbox.Filter:
@@ -121,10 +114,12 @@ public sealed class InboxConversationTests(RabbitMqPublisherFixture broker, Layo
                         m.UseFilter(new InboxFilter<ConversationStarted>(context, 77)))).Endpoint(e => e.Name = "filter-" + suffix);
                     break;
                 case Inbox.Consumer: cfg.AddConsumer<OwnConsumer>().Endpoint(e => e.Name = "consumer-" + suffix); break;
-                default: Batched<BatchConsumer>(); break;
+                default:
+                    cfg.AddConsumer<BatchConsumer>(c => c.Options<BatchOptions>(o => o.SetMessageLimit(1).SetTimeLimit(TimeSpan.FromMilliseconds(50))))
+                        .Endpoint(e => e.Name = "batch-" + suffix);
+                    break;
             }
-            if (inbox == Inbox.Batch) Batched<NativeBatchConsumer>();
-            else cfg.AddConsumer<NativeConsumer>().Endpoint(e => e.Name = "native-" + suffix);
+            cfg.AddConsumer<NativeConsumer>().Endpoint(e => e.Name = "native-" + suffix);
             cfg.AddConsumer<ReplyConsumer>().Endpoint(e => e.Name = "reply-" + suffix);
             cfg.UsingRabbitMq((context, b) =>
             {
@@ -163,6 +158,13 @@ public sealed class InboxConversationTests(RabbitMqPublisherFixture broker, Layo
                 if (row is null) await Task.Delay(20);
             }
 
+            // A batch can hold messages of several conversations and tenants, so what is published for it takes over none of them.
+            if (inbox == Inbox.Batch)
+            {
+                Assert.NotNull(row);
+                Assert.Null(row.Metadata);
+                return;
+            }
             Assert.Equal(OutboxMetadataState.Readable, OutboxMetadata.ReadAll(Encoding.UTF8.GetBytes(row!.Metadata!), out var metadata));
             var (conversationId, initiatorId) = (metadata.ConversationId, metadata.InitiatorId);
             var headers = OutboxMetadata.ReadHeaders(metadata.Headers).ToDictionary(h => h.Key, h => h.Value);
