@@ -133,7 +133,7 @@ public sealed class InboxOrdinaryMessageTests(RabbitMqPublisherFixture broker, L
         await using (var connection = await broker.ConnectAmqp091Async())
         await using (var channel = await connection.CreateChannelAsync())
         {
-            var failed = await RabbitMqPublisherFixture.GetAsync(channel, bus.Queue + "_error", TimeSpan.FromSeconds(30));
+            var failed = await GetFailedAsync(connection, bus.Queue);
             await channel.BasicPublishAsync(bus.Queue, "", false, new Amqp091.BasicProperties(failed.BasicProperties), failed.Body);
         }
         await Polling.WaitUntil(() => Volatile.Read(ref script.Finished) >= 2, "the moved message finished");
@@ -160,8 +160,7 @@ public sealed class InboxOrdinaryMessageTests(RabbitMqPublisherFixture broker, L
         Assert.Equal((null, null), Assert.Single(script.Deliveries));
         Assert.Equal(0, await EffectsAsync(layout, name));
         await using var connection = await broker.ConnectAmqp091Async();
-        await using var channel = await connection.CreateChannelAsync();
-        var failed = await RabbitMqPublisherFixture.GetAsync(channel, bus.Queue + "_error", TimeSpan.FromSeconds(30));
+        var failed = await GetFailedAsync(connection, bus.Queue);
         Assert.Equal(typeof(InboxMessageIdMissingException).FullName,
             Encoding.UTF8.GetString((byte[])failed.BasicProperties.Headers!["MT-Fault-ExceptionType"]!));
     }
@@ -185,10 +184,9 @@ public sealed class InboxOrdinaryMessageTests(RabbitMqPublisherFixture broker, L
         await Polling.WaitUntil(() => Volatile.Read(ref script.Finished) >= 2, "both deliveries finished");
 
         await using var connection = await broker.ConnectAmqp091Async();
-        await using var channel = await connection.CreateChannelAsync();
         for (var i = 0; i < 2; i++)
         {
-            var failed = await RabbitMqPublisherFixture.GetAsync(channel, bus.Queue + "_error", TimeSpan.FromSeconds(30));
+            var failed = await GetFailedAsync(connection, bus.Queue);
             Assert.Equal(typeof(InboxMessageIdMissingException).FullName,
                 Encoding.UTF8.GetString((byte[])failed.BasicProperties.Headers!["MT-Fault-ExceptionType"]!));
         }
@@ -207,8 +205,7 @@ public sealed class InboxOrdinaryMessageTests(RabbitMqPublisherFixture broker, L
         await Polling.WaitUntil(() => Volatile.Read(ref script.Finished) >= 2, "the delivery and its redelivery finished");
 
         await using var connection = await broker.ConnectAmqp091Async();
-        await using var channel = await connection.CreateChannelAsync();
-        var failed = await RabbitMqPublisherFixture.GetAsync(channel, bus.Queue + "_error", TimeSpan.FromSeconds(30));
+        var failed = await GetFailedAsync(connection, bus.Queue);
         Assert.Equal(typeof(InboxMessageIdMissingException).FullName,
             Encoding.UTF8.GetString((byte[])failed.BasicProperties.Headers!["MT-Fault-ExceptionType"]!));
         Assert.Equal(0, await EffectsAsync(layout, name));
@@ -263,8 +260,7 @@ public sealed class InboxOrdinaryMessageTests(RabbitMqPublisherFixture broker, L
         Assert.Equal(0, await EffectsAsync(layout, fresh));
         Assert.Empty(await MarkersAsync(layout, freshId));
         await using var connection = await broker.ConnectAmqp091Async();
-        await using var channel = await connection.CreateChannelAsync();
-        var failed = await RabbitMqPublisherFixture.GetAsync(channel, bus.Queue + "_error", TimeSpan.FromSeconds(30));
+        var failed = await GetFailedAsync(connection, bus.Queue);
         Assert.Equal(typeof(InboxMessageIdMissingException).FullName,
             Encoding.UTF8.GetString((byte[])failed.BasicProperties.Headers!["MT-Fault-ExceptionType"]!));
     }
@@ -339,6 +335,23 @@ public sealed class InboxOrdinaryMessageTests(RabbitMqPublisherFixture broker, L
     private static int InboxIdOf(Inbox inbox) => inbox == Inbox.Filter ? FilterId : ConsumerId;
 
     private static string Name() => Guid.NewGuid().ToString("N");
+
+    /// <summary>The next message in the error queue of <paramref name="queue"/>. MassTransit declares that queue only when it moves
+    /// the first message there, after the consumer is done. Until then the broker answers 404 and closes the channel.</summary>
+    private static async Task<Amqp091.BasicGetResult> GetFailedAsync(Amqp091.IConnection connection, string queue)
+    {
+        var patience = TimeSpan.FromSeconds(30);
+        var deadline = DateTime.UtcNow + patience;
+        while (true)
+        {
+            await using var channel = await connection.CreateChannelAsync();
+            try { return await RabbitMqPublisherFixture.GetAsync(channel, queue + "_error", patience); }
+            catch (Amqp091.Exceptions.OperationInterruptedException ex) when (ex.ShutdownReason?.ReplyCode == 404 && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(20);
+            }
+        }
+    }
 
     /// <summary>A MassTransit envelope, or raw JSON, with no message id, in the body or in the AMQP properties.</summary>
     private async Task PublishWithoutIdAsync(string queue, string name, bool rawJson = false)

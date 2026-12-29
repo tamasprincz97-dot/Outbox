@@ -319,9 +319,6 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   PostgreSQL has not aborted the transaction. With `CommitWithInsert` the token still goes with the batch.
 - Fixed: a metrics listener that throws no longer turns a stored event into an error. The EF Core interceptor kept such an
   event and could store it again with the next save.
-- Fixed: `UseOutboxDispatchSettings` threw `MissingMethodException` with Npgsql 11, which removed the `Multiplexing`
-  setting. It now turns multiplexing off by name, only where Npgsql knows the setting. A CI job runs the tests with
-  Npgsql 11 against the library built with Npgsql 10.0.3, without the tests that need WolverineFx.Postgresql 6.
 - Added: `InboxFilter<T>`, `InboxConsumer<T>` and `InboxBatchConsumer<T>` accept ordinary messages: `T` must be a class,
   no longer an `IOutboxEvent`. Existing subclasses and registrations compile unchanged, and assemblies built against 0.2.0
   keep working. A message with `IOutboxEvent` keeps its `OutboxMessageId` as the key, so existing markers stay valid. Any
@@ -334,6 +331,9 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   For raw JSON, MassTransit itself reads the sent time from the message id, so the age is known only for NewId ids. The new counter
   `inbox.message_age_unknown` counts new inbox messages without a known age, also ids without a time on the present calls.
   Tests: `InboxOrdinaryMessageTests`, `InboxMetricsTests`.
+- Fixed: `UseOutboxDispatchSettings` threw `MissingMethodException` with Npgsql 11, which removed the `Multiplexing`
+  setting. It now turns multiplexing off by name, only where Npgsql knows the setting. A CI job runs the tests with
+  Npgsql 11 against the library built with Npgsql 10.0.3, without the tests that need WolverineFx.Postgresql 6.
 - Fixed: with `AddOutboxListenNotify`, a save inside a `TransactionScope` could abort the business transaction. The loop that
   sends `NOTIFY` started with the first save, and its connection could join the caller's transaction; the commit then failed
   with `TransactionAbortedException` and stored nothing. The loops of `NOTIFY`, `LISTEN` and the WAL watcher now start
