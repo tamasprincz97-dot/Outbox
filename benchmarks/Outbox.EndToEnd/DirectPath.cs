@@ -13,8 +13,9 @@ internal static partial class Program
     /// The path without an outbox (--path direct), the other side of "what the outbox adds": commit the business row, then
     /// send with the plain client and wait for the broker's confirm. A crash between the two loses the event, so it is not
     /// crash-safe, and the report says so. It sends as the outbox publisher does: persistent, mandatory, confirmed, with the
-    /// same id, content type and body, from reused buffers, so that the difference in allocation is the outbox's and not a
-    /// wasteful sender's. One channel per concurrent producer.
+    /// same id, content type and body, from reused buffers. It uses the client's own confirm tracking, as an application
+    /// without this library would, and that allocates more than the outbox publisher's: the difference in allocation is what
+    /// the outbox adds to such an application, not all that the outbox allocates. One channel per concurrent producer.
     /// </summary>
     private sealed class DirectSender(IConnection connection, string queue, Workload workload) : IAsyncDisposable
     {

@@ -349,6 +349,11 @@ def pilot_verdict(report, results, all_checkpoints):
     return 'holds', text, rows
 
 
+def undisturbed(verdict, reasons):
+    """A disturbed pilot cannot hold: it must not start the pairs or support the promise."""
+    return 'undecided' if verdict == 'holds' and reasons else verdict
+
+
 # ---- Step 4: the same load with and without the outbox, in pairs (Q22, Q23). A run of a pair is named <group>-p<number>-<arm>.
 # Odd pairs run the first arm of ARMS first, even pairs the second. The report shows every attempted pair.
 
@@ -399,7 +404,9 @@ def same_build_verdict(a_first, b_first, failures=()):
             f'{fmt(statistics.mean(a_first))} ms with a first and {fmt(statistics.mean(b_first))} ms with b first.')
 
 
-def planted_verdict(difference):
+def planted_verdict(difference, failures=()):
+    if failures:
+        return broken(failures)
     if difference is None:
         return 'undecided', 'No valid pair.'
     low, high = PLANTED_MS
@@ -417,13 +424,16 @@ def allocation_verdict(differences):
 
 
 def soak_verdict(found):
-    """The soak with cleanup: the limits of its run, and a cleanup that ran and never failed."""
+    """The soak with cleanup: the limits of its run, and cleanups that removed rows under the load and never failed."""
     if not found['report']:
         return 'fail', f"The run failed: {found['error']}."
     cleanups = found['report'].get('cleanups') or []
     failures = found['limits'] + [f"a cleanup failed: {c['error']}" for c in cleanups if c.get('error')]
     if not cleanups:
         failures.append('no cleanup ran')
+    # The one at the start of the service runs before the load and finds nothing to remove.
+    elif not all(sum(c[rows] for c in cleanups if c['startedAtMs'] >= 0) for rows in ('processed', 'inbox')):
+        failures.append('no cleanup removed messages and inbox markers during the measured run')
     if failures:
         return 'fail', '; '.join(failures) + '.'
     if found['void']:
@@ -517,7 +527,7 @@ def pair_value(found):
     if not report:
         return None
     if found['run']['phase'] == 'memory':
-        return report['cpu']['allocatedBytes'] / report['businessCommitted']
+        return report['cpu']['allocatedBytes'] / report['businessCommitted'] if report['businessCommitted'] else None
     return (report.get('scheduledToBusinessCommitMs') or {}).get('mean')
 
 
@@ -539,8 +549,12 @@ def group_verdict(group, pairs):
     if group.startswith('same-'):
         return same_build_verdict(*([p['difference'] for p in valid if p['first'] == arm] for arm in 'ab'), failures)
     if group.startswith('planted-'):
-        return planted_verdict(differences[0] if differences else None)
+        return planted_verdict(differences[0] if differences else None, failures)
     if group.startswith('memory-'):
+        # The goal does not depend on the latency (Q23), but arms that did different work cannot be compared.
+        dropped = [found['name'] for p in valid for found in p['arms'].values() if found['report'].get('droppedBeforeCommit')]
+        if dropped:
+            return 'undecided', f"Runs dropped events, so the arms did not do the same work: {', '.join(dropped)}."
         return allocation_verdict(differences)
     return None
 
@@ -559,6 +573,8 @@ def judge_session(inspected, meta, preflight):
             dropped = (found['report'] or {}).get('droppedBeforeCommit')
             verdicts['planted-stall'] = ('pass' if dropped else 'fail', 'The producer stood still for 1.5 s, and the harness '
                                          f"reported {'nothing' if dropped is None else dropped} dropped events; it must report some.")
+            if dropped and found['void']:
+                verdicts['planted-stall'] = 'undecided', 'The run was disturbed: ' + '; '.join(found['void']) + '.'
         if found['run']['phase'] == 'soak':
             verdicts['soak'] = soak_verdict(found)
     return verdicts
@@ -613,7 +629,7 @@ def pairs_section(inspected, runs, meta, verdicts, pilot_text):
         out += [f'The longer pair, with a checkpoint in it: direct {fmt(longer[0], 2)} ms, full {fmt(longer[1], 2)} ms, difference '
                 f'{fmt(longer[1] - longer[0], 2)} ms. It is published and does not count among the ten.', '']
     # The promise needs both cells, and controls that show that the harness sees a difference.
-    open_ = not_passed(verdicts, ('series-sparse', 'series-steady', *CONTROLS))
+    open_ = not_passed(verdicts, ('series-sparse', 'series-steady', *CONTROLS, *(['soak'] if 'soak' in verdicts else [])))
     open_ += [f"counters {verdict}" for verdict in [next(('pass' if r['exit'] == '0' else 'fail' for r in runs
                                                           if r['phase'] == 'counters'), 'missing')] if verdict != 'pass']
     if pilot_text != 'holds':
@@ -921,6 +937,7 @@ def summary(folder):
         run, report, results, reasons = pilot
         verdict, text, rows = pilot_verdict(report, results, all_checkpoints)
         if reasons:
+            verdict = undisturbed(verdict, reasons)
             text += f" The pilot was disturbed ({', '.join(reasons)}), so this verdict is a lead only."
         out += [f'Verdict: **{verdict}**. {text}', '',
                 '| Window (60 s) | Events | Dropped | Commit to handler p99 | Wait before commit p99 | Normal checkpoint in it |', '|---|---|---|---|---|---|']
@@ -1030,9 +1047,11 @@ def main(argv):
     if len(argv) == 3 and argv[1] == 'pilot':
         folder = Path(argv[2])
         run = next((r for r in read_runs(folder) if r['phase'] == 'pilot'), None)
-        loaded = load_report(folder / run['report']) if run and run['exit'] == '0' else None
-        print(pilot_verdict(*loaded, checkpoints((folder / 'pg.log').read_text(encoding='utf-8', errors='replace')))[0]
-              if loaded else 'failed')
+        wsl = 'WSL2' in (read_json(folder / 'session.json') or {}).get('machine', '')
+        found = inspect(folder, run, read_stat_samples(folder), wsl) if run else None
+        print(undisturbed(pilot_verdict(found['report'], found['results'], checkpoints(
+            (folder / 'pg.log').read_text(encoding='utf-8', errors='replace')))[0], found['reasons'])
+              if found and found['report'] else 'failed')
         return 0
     if len(argv) == 3 and argv[1] == 'controls':
         print(', '.join(open_controls(argv[2])))

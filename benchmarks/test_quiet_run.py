@@ -1,5 +1,7 @@
 """python3 -m unittest benchmarks/test_quiet_run.py, or from benchmarks/: python3 -m unittest test_quiet_run"""
 import csv
+import contextlib
+import io
 import json
 import os
 import re
@@ -10,6 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -399,8 +402,13 @@ class Pairs(unittest.TestCase):
         text = self.summary()
         for name in ('same-sparse', 'planted-sparse', 'planted-stall'):
             self.assertIn(f'Verdict of {name}: **pass**', text)
+        disturbed = dict(droppedBeforeCommit=5, postgresDisk=dict(otherClients=4, otherDatabaseWrites=0))
+        self.arm('planted-stall', 10.0, phase='planted', report=disturbed)
+        self.assertIn('Verdict of planted-stall: **undecided**', self.summary())
         self.arm('planted-stall', 10.0, phase='planted')
         self.assertIn('Verdict of planted-stall: **fail**', self.summary())
+        self.arm('planted-sparse-p01-full', 45.0, phase='planted', report=dict(droppedBeforeCommit=300))
+        self.assertIn('Verdict of planted-sparse: **fail**', self.summary())
 
     def test_allocation_pairs_reject_a_counter_that_lost_bytes(self):
         for i in range(1, 11):
@@ -409,6 +417,8 @@ class Pairs(unittest.TestCase):
         text = self.summary()
         self.assertIn('Verdict of memory-steady: **pass**', text)
         self.assertIn('6000', text)
+        self.arm('memory-steady-p01-full', 1.0, phase='memory', bytes_=26_000, report=dict(droppedBeforeCommit=300))
+        self.assertIn('Verdict of memory-steady: **undecided**', self.summary())
         self.arm('memory-steady-p01-full', 1.0, phase='memory', bytes_=26_000, report=dict(allocationCounterPlausible=False))
         self.assertIn('Verdict of memory-steady: **undecided**', self.summary())
 
@@ -421,18 +431,20 @@ class Pairs(unittest.TestCase):
         slow = dict(half, scheduledToProducerCommit=dict(p99=150.0))
         self.assertEqual(q.judge_run(dict(report, measuredSecondHalf=slow), None, 'soak')[1],
                          ['wait before commit p99 150.0 ms in the second half'])
-        report.update(cleanups=[dict(startedAtMs=-100.0, durationMs=5.0, processed=1, failed=0, inbox=2, partitionsDropped=0, error=None)],
+        report.update(cleanups=[dict(startedAtMs=100.0, durationMs=5.0, processed=1, failed=0, inbox=2, partitionsDropped=0, error=None)],
                       memoryBefore=dict(liveBytes=1_000_000, committedBytes=2_000_000, residentBytes=3_000_000),
                       memoryAfter=dict(liveBytes=1_500_000, committedBytes=2_000_000, residentBytes=3_000_000), seedRows=10,
                       duplicateDeliveriesObservedThroughLastAck=3)
         (self.folder / 'e2e' / 'soak.json').write_text(json.dumps(dict(report=report, results=None)))
         self.lines.append(row(phase='soak', name='soak', exit=0, report='e2e/soak.json', log='e2e/soak.log'))
         text = self.summary()
-        self.assertIn('| -0.1 | 5.0 | 1 | 0 | 2 | 0 |', text)
+        self.assertIn('| 0.1 | 5.0 | 1 | 0 | 2 | 0 |', text)
         self.assertIn('Live', text)
         self.assertIn('Verdict of soak: **pass**', text)
         self.assertIn('Duplicate deliveries up to the last settlement: 3', text)
         for change, reason in ((dict(cleanups=[]), 'no cleanup ran'),
+                               (dict(cleanups=[dict(report['cleanups'][0], startedAtMs=-100.0)]), 'no cleanup removed'),
+                               (dict(cleanups=[dict(report['cleanups'][0], inbox=0)]), 'no cleanup removed'),
                                (dict(cleanups=[dict(report['cleanups'][0], error='deadlock detected')]), 'deadlock detected'),
                                (dict(droppedBeforeCommit=4), '4 dropped')):
             with self.subTest(reason=reason):
@@ -442,6 +454,16 @@ class Pairs(unittest.TestCase):
                 self.assertIn(reason, text)
         (self.folder / 'e2e' / 'soak.json').unlink()
         self.assertIn('Verdict of soak: **fail**', self.summary())
+
+    def test_a_disturbed_pilot_does_not_start_the_pairs(self):
+        (self.folder / 'pg.log').write_text('')
+        for clients, printed in ((0, 'holds'), (4, 'undecided')):
+            self.arm('pilot', 10.0, phase='pilot', report=dict(postgresDisk=dict(otherClients=clients, otherDatabaseWrites=0)))
+            self.summary()  # writes the folder
+            with self.subTest(clients=clients), mock.patch.object(q, 'pilot_verdict', return_value=('holds', '', [])), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                q.main(['quiet_run.py', 'pilot', str(self.folder)])
+                self.assertEqual(out.getvalue().strip(), printed)
 
     def test_checkpoints_and_wal_are_shown_by_half(self):
         self.arm('steady-1', 10.0, phase='steady', report=dict(postgresWindow=dict(

@@ -68,6 +68,8 @@ repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 bench="$repo/benchmarks"
 [ -x "$HOME/.dotnet/dotnet" ] && export PATH="$HOME/.dotnet:$PATH" DOTNET_ROOT="${DOTNET_ROOT:-$HOME/.dotnet}"
 export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
+# As in a service on ASP.NET Core and in check-reports.py. A console program gets the workstation GC without it.
+export DOTNET_gcServer=1
 project=outbox-quiet-run
 compose=(docker compose -p "$project" -f "$bench/quiet-run.compose.yml")
 pg_port=${QR_PG_PORT:-26432}
