@@ -5,15 +5,17 @@ This directory connects the outbox dispatcher to MassTransit. `MassTransitOutbox
 back into its message type and publishes the object through a MassTransit publish endpoint, so consumers receive a
 normal MassTransit message. `AddMassTransitOutboxPublisher` registers that publisher in the host's service collection.
 
-Unlike the direct broker publishers, this class handles one message per call and does not classify transport errors. It
-returns `Published` or `UnknownType`; every other outcome is an exception that the dispatcher interprets. Both types are
+Unlike the direct broker publishers, this class handles one message per call and classifies one transport error only: a
+message that RabbitMQ returned. It returns `Published`, `UnknownType` or that `Failed`; every other outcome is an
+exception that the dispatcher interprets. Both types are
 in the namespace `Princz.Outbox.Transport.MassTransit`.
 
 ## Interface
 - `MassTransitOutboxPublisher` is a public sealed class that implements `IOutboxPublisher`. Its constructor takes an
   `IPublishEndpoint` and an `IOutboxSerializer`. [MassTransitOutboxPublisher.cs:MassTransitOutboxPublisher]
 - `PublishAsync(OutboxStoredMessage, CancellationToken)` publishes one message and returns
-  `OutboxPublishResult.Published` or `OutboxPublishResult.UnknownType`. [MassTransitOutboxPublisher.cs:PublishAsync]
+  `OutboxPublishResult.Published`, `OutboxPublishResult.UnknownType`, or `Failed` for a message that RabbitMQ returned.
+  [MassTransitOutboxPublisher.cs:PublishAsync]
 - `AddMassTransitOutboxPublisher(this IServiceCollection)` is an extension method on the public static class
   `MassTransitOutboxServiceCollectionExtensions`. It registers the publisher as the singleton `IOutboxPublisher`, over
   the container's `IBus` and `IOutboxSerializer`, and returns the same collection.
@@ -28,8 +30,15 @@ in the namespace `Princz.Outbox.Transport.MassTransit`.
   [MassTransitOutboxPublisher.cs:MessageId]
 - This class sets the MassTransit correlation id only when the row has one.
   [MassTransitOutboxPublisher.cs:CorrelationId]
-- `Published` is returned only after the awaited `Publish` call completes. The class catches no exceptions, and the
-  caller's token is passed to the call. [MassTransitOutboxPublisher.cs:Publish]
+- `Published` is returned only after the awaited `Publish` call completes. The caller's token is passed to the call.
+  [MassTransitOutboxPublisher.cs:Publish]
+- On RabbitMQ (a destination address with the scheme `rabbitmq` or `rabbitmqs`) the publish sets `Mandatory`, so a
+  message that no queue takes throws MassTransit's `MessageReturnedException`. That exception is caught by the name of
+  its type, without a reference to MassTransit.RabbitMQ, and is `Failed` (W7): charged, and a dead letter after its last
+  retry. A test on RabbitMQ pins the name. Every other exception is still thrown. [MassTransitOutboxPublisher.cs:ReturnedExceptionName]
+- A type with `MessageTypeHelper.AllowNoSubscribers` is published without `Mandatory`. Other transports never get the
+  flag and behave as before; none of them reports a missing queue. Returns need publisher confirms, which MassTransit
+  turns on by default. [MassTransitOutboxPublisher.cs:MessageIdPipe]
 - `PublishAsync` uses the library's shared-pool builder, so its result must be read once, and not between completion and
   the run of a registered continuation, as the dispatcher does. [MassTransitOutboxPublisher.cs:SharedPoolValueTaskMethodBuilder]
   [Princz.Outbox/Threading/EGM.md]

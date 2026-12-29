@@ -75,6 +75,18 @@ With Npgsql 11 a `TransactionScope` that the application completes after an SQL 
 `TransactionAbortedException` when it ends; with Npgsql 10 it ended without an error. PostgreSQL stores nothing in either
 case. The pool metrics of the dispatcher carry the name `outbox-dispatcher` with Npgsql 11 and no longer the connection
 string; set `NpgsqlDataSourceBuilder.Name` to tell several apart.
+**RabbitMQ: an event that no queue takes now fails.** A message that reaches its exchange but no queue is `Failed`: charged,
+retried, and a dead letter after the last retry, about 12.5 minutes with the default `RetryIntervals`. Before, the direct
+RabbitMQ publishers paused, put such rows off or charged them depending on the rest of the batch, and
+`MassTransitOutboxPublisher` counted them as published and lost them. If you publish event types that nobody reads yet, call
+`MessageTypeHelper.AllowNoSubscribers<T>()` for each of them at startup in every process that dispatches, before you deploy.
+
+- `MassTransitOutboxPublisher` on RabbitMQ sets `Mandatory` on every publish. It needs publisher confirms, which MassTransit
+  turns on by default. Other MassTransit transports do not change.
+- A RabbitMQ publisher whose destination is a queue (an empty `Exchange`, or `SendToQueue` in a wire format) refuses to start
+  while a type it sends there has `AllowNoSubscribers()`.
+- The Wolverine bus publisher reports a missing exchange (reply code 404) as a missing destination instead of `Unavailable`
+  or `Failed`.
 
 **Timing and storage.**
 
@@ -143,6 +155,26 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
 
 ## Changes since 0.2.0
 
+- Added: `RabbitMqMassTransitTopology.DeclareAsync(connection, types)` in `Princz.Outbox.Transport.RabbitMq`, an optional
+  step that declares the exchanges and bindings MassTransit 8.5's own RabbitMQ publisher declares for the given types, and
+  never deletes any. With it a MassTransit consumer of an interface or a base class receives what the direct publisher
+  sends with a `Publish()` wire format. Run it in `connect` or as a command in the deployment
+  ([MassTransit and Wolverine consumers](../guide.md#masstransit-and-wolverine-consumers)).
+- Changed: a RabbitMQ message that reaches its exchange but no queue is `Failed` in every publisher (W7): in both direct
+  publishers, on their own exchange and on one that a wire format names, and in `MassTransitOutboxPublisher`, which now
+  sets `Mandatory` on RabbitMQ and reports MassTransit's `MessageReturnedException` as `Failed`. Before, the direct
+  publishers reported it as `Unavailable` (with `DestinationMissing` under `RoutingKeyForType` or wire formats), so one such
+  event alone was never charged and paused the dispatcher, a full batch of them was put off again and again, and only one
+  beside a sent event was charged. `MassTransitOutboxPublisher` completed the row. Now all three end in the same way.
+- Added: `MessageTypeHelper.AllowNoSubscribers<T>()` and `AllowNoSubscribers(Type)`. Such a type counts as published when no
+  queue takes it: AMQP 0.9.1 sends it without the `mandatory` flag, AMQP 1.0 counts a released message on an open link as
+  published, and MassTransit publishes it without `Mandatory`. Only for a named exchange: a missing exchange stays a failure,
+  and a publisher that sends such a type to a queue refuses to start. On AMQP 1.0 a link whose exchange was deleted releases
+  one message before it fails, and for such a type that message counts as published. Kafka and NATS do not change
+  ([Events that nobody reads yet](../guide.md#events-that-nobody-reads-yet)).
+- Changed: the Wolverine bus publisher reports a send that failed with reply code 404 (a missing exchange) as `Unavailable`
+  with `DestinationMissing`, also when Wolverine reports the endpoint as disconnected after it. When RabbitMQ closes the
+  whole connection over it, the sends fail without the code for a few seconds and stay `Unavailable`.
 - Added: `outbox.For(db).Stage(message)` stages an event on an EF Core context as a tracked row, and the context's normal
   save stores it with the business changes
   ([Staging an event on an EF Core context](../guide.md#staging-an-event-on-an-ef-core-context)). `IOutbox` is the injected service; `AddOutboxWriter` and `AddNpgsqlOutboxServices` register it. The message can be any
@@ -189,6 +221,16 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
 - Fixed: `UseOutboxDispatchSettings` threw `MissingMethodException` with Npgsql 11, which removed the `Multiplexing`
   setting. It now turns multiplexing off by name, only where Npgsql knows the setting. A CI job runs the tests with
   Npgsql 11 against the library built with Npgsql 10.0.3, without the tests that need WolverineFx.Postgresql 6.
+- Added: `InboxFilter<T>`, `InboxConsumer<T>` and `InboxBatchConsumer<T>` accept ordinary messages: `T` must be a class,
+  no longer an `IOutboxEvent`. Existing subclasses and registrations compile unchanged, and assemblies built against 0.2.0
+  keep working. A message with `IOutboxEvent` keeps its `OutboxMessageId` as the key, so existing markers stay valid. Any
+  other message is keyed on MassTransit's original message id (`MT-OriginalMessageId`, else the message id), so a
+  scheduled redelivery, a delayed redelivery and a message moved back from the error queue run the effect once. A message
+  without an id fails with `ArgumentException` and is never skipped
+  ([Ordinary messages](../guide.md#ordinary-messages)). `InboxProcessor.ProcessAsync` and `ProcessBatchAsync` have one more
+  overload each that takes the sent time: the age then comes from it, never from the id. The new counter
+  `inbox.message_age_unknown` counts new inbox messages without a known age, also ids without a time on the present calls.
+  Tests: `InboxOrdinaryMessageTests`, `InboxMetricsTests`.
 - Fixed: with `AddOutboxListenNotify`, a save inside a `TransactionScope` could abort the business transaction. The loop that
   sends `NOTIFY` started with the first save, and its connection could join the caller's transaction; the commit then failed
   with `TransactionAbortedException` and stored nothing. The loops of `NOTIFY`, `LISTEN` and the WAL watcher now start

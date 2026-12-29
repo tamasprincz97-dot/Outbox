@@ -17,9 +17,19 @@ namespace Princz.Outbox.Transport.MassTransit;
 /// instance whose fresh lane reads nothing (also because another instance holds the fresh rows), each such message is
 /// charged a retry, so a broker outage longer than a message's remaining retry delays dead-letters it there. A retry-lane
 /// batch around the start or the end of an outage can be charged too, which dead-letters a message on its last attempt. Any other exception is the message's failure.
+/// <para>
+/// On RabbitMQ the publish sets <c>Mandatory</c>, so a message that no queue takes comes back as MassTransit's
+/// <c>MessageReturnedException</c> and is <see cref="OutboxPublishStatus.Failed"/>: charged, and a dead letter after its last
+/// retry. A type with <see cref="MessageTypeHelper.AllowNoSubscribers{T}"/> is published without it. Other transports give no
+/// such sign and are published as before.
+/// </para>
 /// </summary>
 public sealed class MassTransitOutboxPublisher(IPublishEndpoint endpoint, IOutboxSerializer serializer) : IOutboxPublisher
 {
+    /// <summary>The name of the type that MassTransit.RabbitMQ throws for a returned message. Matched by name, so this package
+    /// needs no reference to MassTransit.RabbitMQ; a test on RabbitMQ pins it.</summary>
+    internal const string ReturnedExceptionName = "MessageReturnedException";
+
     [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder<>))]
     public async ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
     {
@@ -40,19 +50,30 @@ public sealed class MassTransitOutboxPublisher(IPublishEndpoint endpoint, IOutbo
             parent = new Activity("outbox.publish").SetParentId(trace.TraceId, trace.SpanId, trace.TraceFlags).Start();
         }
         // Stopping it puts back the activity that was current before, also when the publish throws.
-        using (parent)
-            await endpoint.Publish(payload, type, new MessageIdPipe(message.Id, message.CorrelationId, traceParent), ct);
+        try
+        {
+            using (parent)
+                await endpoint.Publish(payload, type, new MessageIdPipe(message.Id, message.CorrelationId, traceParent,
+                    !MessageTypeHelper.AllowsNoSubscribers(message.TypeId)), ct);
+        }
+        catch (Exception ex) when (ex.GetType().Name == ReturnedExceptionName)
+        {
+            // RabbitMQ answered that no queue takes this message: its own failure (W7).
+            return OutboxPublishResult.Failed(OutboxErrorText.Describe("RabbitMQ returned the message: no queue is bound for it. ", ex));
+        }
         return OutboxPublishResult.Published;
     }
 
     /// <summary>Sends the row id as MassTransit's message id, so the transport carries the same id as the outbox and the inbox,
     /// a stored correlation id as MassTransit's correlation id, and a stored traceparent as the header a MassTransit consumer
-    /// continues its trace from.</summary>
-    private sealed class MessageIdPipe(Guid id, Guid? correlationId, string? traceParent) : IPipe<PublishContext>
+    /// continues its trace from. With <paramref name="mandatory"/> on RabbitMQ it sets <c>Mandatory</c>.</summary>
+    private sealed class MessageIdPipe(Guid id, Guid? correlationId, string? traceParent, bool mandatory) : IPipe<PublishContext>
     {
         public Task Send(PublishContext context)
         {
             context.MessageId = id;
+            // Only RabbitMQ answers it; the other transports stay as they were.
+            if (mandatory && context.DestinationAddress?.Scheme is "rabbitmq" or "rabbitmqs") context.Mandatory = true;
             if (correlationId is not null) context.CorrelationId = correlationId;
             if (traceParent is not null) context.Headers.Set("MT-Activity-Id", traceParent);
             return Task.CompletedTask;

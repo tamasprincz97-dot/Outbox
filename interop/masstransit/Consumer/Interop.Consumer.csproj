@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Built once. Its own assemblies are kept in ../consumer-kept and run by ../run-consumer.sh; do not rebuild them. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="MassTransit.RabbitMQ" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
+    <ProjectReference Include="..\Contracts\Interop.Contracts.csproj" />
+  </ItemGroup>
+</Project>

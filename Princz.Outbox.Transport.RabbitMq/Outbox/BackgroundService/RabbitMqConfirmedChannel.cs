@@ -106,13 +106,16 @@ internal sealed class RabbitMqConfirmedChannel
     internal ValueTask PublishAsync(CachedString exchange, CachedString routingKey, ConfirmWaiter waiter, in OutboxStoredMessage message,
         CancellationToken ct)
     {
+        // Without the flag only for a type with AllowNoSubscribers on a named exchange: to a queue (the default exchange) the
+        // broker would confirm a message to a queue that does not exist, so there the flag stays.
+        var mandatory = exchange.Value.Length == 0 || !MessageTypeHelper.AllowsNoSubscribers(message.TypeId);
         // ponytail: an envelope never takes the zero-copy path; pass an IMemoryOwner over the waiter's buffer if the copy shows up.
-        if (waiter.HasEnvelope) return Channel.BasicPublishAsync(exchange, routingKey, mandatory: true, waiter.Properties, waiter.Envelope, ct);
+        if (waiter.HasEnvelope) return Channel.BasicPublishAsync(exchange, routingKey, mandatory, waiter.Properties, waiter.Envelope, ct);
         // Taken last, so nothing can throw between the hold and the call that takes it over.
         var owner = _zeroCopy ? message.ContentLease?.Retain() : null;
         return owner is null
-            ? Channel.BasicPublishAsync(exchange, routingKey, mandatory: true, waiter.Properties, message.Content, ct)
-            : Channel.BasicPublishAsync(exchange, routingKey, mandatory: true, waiter.Properties, message.Content, owner, ct);
+            ? Channel.BasicPublishAsync(exchange, routingKey, mandatory, waiter.Properties, message.Content, ct)
+            : Channel.BasicPublishAsync(exchange, routingKey, mandatory, waiter.Properties, message.Content, owner, ct);
     }
 
     /// <summary>

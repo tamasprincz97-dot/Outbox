@@ -210,11 +210,14 @@ ORDER BY failed_permanently_on_utc, id LIMIT 50;
 
 Two kinds of row cannot be sent by a process even though the broker works: a row whose type id the process does not
 know (`outbox.unknown_type`; the RabbitMQ, Kafka and NATS publishers report it only with `WireFormats`, and without it
-send every type id), and a row whose destination the transport reports missing, such as a queue with no binding
-for its routing key, a topic that does not exist or is closed to the client, or a subject no stream captures. The second
-kind is reported only by publishers with more than one destination: RabbitMQ (AMQP 0.9.1 and 1.0) with `RoutingKeyForType`,
-the Confluent and Dekaf Kafka publishers with `TopicForType`, NATS with `SubjectForType`, and each of them with
-`WireFormats`. With one destination nothing behind such a row could be sent either, so it counts as an outage.
+send every type id), and a row whose destination the transport reports missing, such as a queue or exchange that does
+not exist, a topic that does not exist or is closed to the client, or a subject no stream captures. The second kind is
+reported only by publishers with more than one destination: RabbitMQ AMQP 1.0 with `RoutingKeyForType`, the Confluent and
+Dekaf Kafka publishers with `TopicForType`, NATS with `SubjectForType`, each of them with `WireFormats`, and the Wolverine
+bus publisher for a missing exchange (reply code 404). With one destination nothing behind such a row could be sent
+either, so it counts as an outage. A RabbitMQ message that reaches its exchange but no queue is neither: the broker
+answered, so it is `Failed`, charged and a dead letter after its last retry, unless its type has
+`MessageTypeHelper.AllowNoSubscribers` ([guide](guide.md#events-that-nobody-reads-yet)).
 
 The rule, in one place:
 

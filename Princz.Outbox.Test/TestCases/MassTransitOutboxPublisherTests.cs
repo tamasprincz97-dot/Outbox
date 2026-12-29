@@ -177,7 +177,12 @@ namespace Princz.Outbox.Test.TestCases
             var uri = new Uri(broker.GetConnectionString());
             // The proxy holds back what the bus sends, so the publish is certain to be waiting when the broker stops.
             await using var proxy = PausableTcpProxy.Start(uri.Host, uri.Port);
-            var bus = Bus.Factory.CreateUsingRabbitMq(cfg => cfg.Host(new UriBuilder(uri) { Host = "127.0.0.1", Port = proxy.Port }.Uri));
+            var bus = Bus.Factory.CreateUsingRabbitMq(cfg =>
+            {
+                cfg.Host(new UriBuilder(uri) { Host = "127.0.0.1", Port = proxy.Port }.Uri);
+                // A queue for the type: the publisher sets Mandatory, so a message that no queue takes would be Failed.
+                cfg.ReceiveEndpoint($"mt-publisher-stopped-{Guid.NewGuid():N}", e => e.Handler<ProductAddedEvent>(_ => Task.CompletedTask));
+            });
             await bus.StartAsync();
             try
             {

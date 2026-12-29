@@ -30,8 +30,11 @@ namespace Princz.Outbox.Transport.RabbitMqAmqp10;
 /// row enqueued under a recorded Activity). An AMQP 0.9.1 reader sees the properties the AMQP 0.9.1 publisher sends.
 /// </para>
 /// <para>
-/// Outcomes: accepted is <see cref="OutboxPublishStatus.Published"/>. Released (no binding) and a queue that reports itself
-/// unavailable are <see cref="OutboxPublishStatus.Unavailable"/>, which the dispatcher charges as that status describes. A
+/// Outcomes: accepted is <see cref="OutboxPublishStatus.Published"/>. Released on an open link (no queue took it) is
+/// <see cref="OutboxPublishStatus.Failed"/>, or published for a type with <see cref="MessageTypeHelper.AllowNoSubscribers{T}"/>
+/// on a named exchange; <see cref="CreateAsync(ConnectionSettings, RabbitMqAmqp10OutboxPublisherOptions, CancellationToken)"/>
+/// refuses such a type whose address is a queue. A queue that reports itself unavailable is
+/// <see cref="OutboxPublishStatus.Unavailable"/>, which the dispatcher charges as that status describes. A
 /// full queue (overflow reject-publish) is <see cref="OutboxPublishStatus.Failed"/> and names the
 /// queue. Anything while the connection or the link is not open is an <see cref="OutboxPublishStatus.Outage"/>, except the
 /// broker's answer that the message is over its size limit (see below). When the connection goes down the publisher closes
@@ -222,6 +225,8 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
     /// answered "not found") makes sure that a detach the broker sent right after its attach has been read.
     /// </remarks>
     /// <exception cref="ArgumentException">The exchange and the routing key are both empty, or the content type is blank.</exception>
+    /// <exception cref="InvalidOperationException">A type with <see cref="MessageTypeHelper.AllowNoSubscribers{T}"/> would be
+    /// sent to a queue.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><c>MaxMessageBytes</c> or <c>QueueFullRetryDelay</c> is negative.</exception>
     /// <exception cref="PublisherException">The link could not be opened; the connection is closed again.</exception>
     public static ValueTask<RabbitMqAmqp10OutboxPublisher> CreateAsync(ConnectionSettings settings,
@@ -250,6 +255,7 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
         // A negative limit would dead-letter every message, and a negative delay is not a delay.
         if (options.MaxMessageBytes is { } maxMessageBytes) ArgumentOutOfRangeException.ThrowIfNegative(maxMessageBytes);
         if (options.QueueFullRetryDelay is { } queueFullRetryDelay) ArgumentOutOfRangeException.ThrowIfLessThan(queueFullRetryDelay, TimeSpan.Zero);
+        MessageTypeHelper.RefuseNoSubscribersToAQueue(options.Exchange, options.WireFormats);
         // The client ignores the token of a publish; the deadline is kept by this publisher.
         send ??= static (link, message) => link.PublishAsync(message, CancellationToken.None);
         // Built before connecting, so an option it refuses opens nothing.
@@ -522,7 +528,7 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
                 }
                 var outcome = Amqp10Outcomes.Classify(result.Outcome, alone, IsOpen(link, sender), OnlyTarget,
                     _queueFullRetryDelay, out var linkDead, destination, ConnectionOpen(sender), abandonedBeside,
-                    manyDestinations: !OnlyTarget);
+                    noSubscribersAllowed: link.Exchange.Length != 0 && MessageTypeHelper.AllowsNoSubscribers(message.TypeId));
                 // Every message that was in flight on the dead link gets here; the first one drops the link, and the next send
                 // opens another.
                 if (linkDead) Drop(link, sender);
