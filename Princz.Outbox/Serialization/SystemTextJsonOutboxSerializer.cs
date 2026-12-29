@@ -40,6 +40,54 @@ public sealed class SystemTextJsonOutboxSerializer : IOutboxSerializer
     }
 
     /// <summary>
+    /// Creates a serializer that stores a message as MassTransit 8.5 writes it, for consumers and other readers of a native
+    /// producer's queue. Nothing uses it unless an application registers it, for every type or with
+    /// <c>AddOutboxSerializers(defaultSerializer, s => s.For&lt;T&gt;(...))</c> for some.
+    /// </summary>
+    /// <remarks>
+    /// <list type="bullet">
+    /// <item>The JSON is camelCase with letters outside ASCII as they are, <see cref="decimal"/> is text at every depth (other
+    /// numbers and enums stay numbers), and a member of an interface type is written with every member of its object.
+    /// A naming policy, an encoder or a converter in <paramref name="options"/> stays as it is set there.</item>
+    /// <item>The correlation id follows MassTransit's rule: <see cref="OutboxPublishOptions.CorrelationId"/>, else the message's
+    /// <see cref="IOutboxCorrelated"/>, else a rule of <see cref="CorrelateBy{T}"/>, else <c>CorrelatedBy&lt;Guid&gt;</c>, else the first property of
+    /// type <see cref="Guid"/> or <c>Guid?</c> named CorrelationId, EventId or CommandId, in any case. The property is chosen once
+    /// per type; when it holds no id, the message has none.</item>
+    /// <item>A message published while <c>InboxFilter</c>, <c>InboxConsumer</c> or <c>InboxBatchConsumer</c> handles another one
+    /// takes over its conversation id and its headers, and has its correlation id, else its request id, as the initiator.</item>
+    /// </list>
+    /// Such rows hold metadata of version 2, so every dispatcher of the database must know that version first. On the dispatcher's
+    /// side the type's wire format gets <see cref="MassTransitWireFormat.NativeContent"/>.
+    /// </remarks>
+    public static SystemTextJsonOutboxSerializer CreateMassTransit(JsonSerializerOptions? options = null) =>
+        new(MassTransitContent.Options(options)) { IsMassTransit = true };
+
+    /// <summary>
+    /// The correlation id of <typeparamref name="T"/>, for an application that gave MassTransit a rule of its own (for example
+    /// <c>MessageCorrelation.UseCorrelationId</c>). Register the same rule here, before the first message is published. The type
+    /// must match exactly. A rule that returns null or an empty id means that the message has none.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The serializer was not made by <see cref="CreateMassTransit"/>.</exception>
+    public SystemTextJsonOutboxSerializer CorrelateBy<T>(Func<T, Guid?> rule) where T : notnull
+    {
+        ArgumentNullException.ThrowIfNull(rule);
+        if (!IsMassTransit)
+            ThrowHelper.ThrowInvalidOperationException("Only a serializer made by CreateMassTransit reads a correlation id from the message.");
+        _correlation[typeof(T)] = message => rule((T)message);
+        return this;
+    }
+
+    /// <summary>Made by <see cref="CreateMassTransit"/>.</summary>
+    internal bool IsMassTransit { get; private init; }
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<Type, Func<object, Guid?>> _correlation = new();
+
+    /// <summary>The correlation id that MassTransit gives <paramref name="message"/>.</summary>
+    internal Guid? CorrelationOf(object message) => _correlation.TryGetValue(message.GetType(), out var rule)
+        ? rule(message) is { } id && id != Guid.Empty ? id : null
+        : MassTransitContent.CorrelationOf(message);
+
+    /// <summary>
     /// Creates a JSON serializer with a read-only copy of <paramref name="jsonSerializerOptions"/>, taken now: a later change
     /// to the caller's instance does not reach it. Options that are already read-only are used as they are.
     /// </summary>

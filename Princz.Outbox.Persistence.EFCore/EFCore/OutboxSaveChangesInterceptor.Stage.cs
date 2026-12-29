@@ -31,7 +31,7 @@ public sealed partial class OutboxSaveChangesInterceptor
         return rows;
     }
 
-    internal static void Stage<T>(DbContext db, StagedRows rows, T message, Guid eventId, string? metadata) where T : notnull
+    internal static void Stage<T>(DbContext db, StagedRows rows, T message, Guid eventId, OutboxPublishOptions? options) where T : notnull
     {
         var type = message.GetType();
         if (!MessageTypeHelper.IsRegistered(type))
@@ -44,6 +44,8 @@ public sealed partial class OutboxSaveChangesInterceptor
         var interceptor = rows.Interceptor!;
         OutboxMessageIds.EnsureTimeOrdered(eventId, interceptor._timeProvider.GetUtcNow(), interceptor._maxIdClockSkew, interceptor._maxIdAge);
         var serializer = interceptor._serializer.For(type);
+        var metadata = OutboxEventId.MetadataOf(message, serializer, options);
+        var correlationId = OutboxEventId.CorrelationOf(message, serializer, options);
         // Serialize<T> only for the exact type: a message held as an interface keeps all its fields. No box for a struct.
         var (content, encoding) = typeof(T) == type ? serializer.Serialize(message) : serializer.Serialize(message, type);
         var row = new OutboxMessageEntity
@@ -54,7 +56,7 @@ public sealed partial class OutboxSaveChangesInterceptor
             ContentFormat = serializer.Format,
             ContentEncoding = encoding,
             TraceParent = OutboxEventId.CurrentTraceParent(),
-            CorrelationId = OutboxEventId.CorrelationOf(message),
+            CorrelationId = correlationId,
             Metadata = metadata,
         };
         // An event the context holds through AddPendingMessage: its save would add a second row with the id. Looked at outside

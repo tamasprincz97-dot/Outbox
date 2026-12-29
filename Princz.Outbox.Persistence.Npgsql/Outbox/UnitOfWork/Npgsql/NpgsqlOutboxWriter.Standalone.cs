@@ -18,8 +18,8 @@ public sealed partial class NpgsqlOutboxWriter
     internal void Return(NpgsqlArrayWriteBuffer buffer) => _buffers.Return(buffer);
 
     /// <summary>A pooled buffer with the one message, for <see cref="StoreStandaloneAsync"/>. The caller returns it. Every mistake is thrown here.</summary>
-    internal NpgsqlArrayWriteBuffer SerializeStandalone<T>(T message, Guid? eventId, Guid? messageId, out Guid id) where T : notnull =>
-        SerializeOne(message, eventId, messageId, "outbox.For(connection, transaction).InsertManyAsync", out id);
+    internal NpgsqlArrayWriteBuffer SerializeStandalone<T>(T message, Guid? eventId, OutboxPublishOptions? options, out Guid id) where T : notnull =>
+        SerializeOne(message, eventId, options, "outbox.For(connection, transaction).InsertManyAsync", out id);
 
     /// <summary>
     /// Stores the message of <paramref name="row"/> unless its id is stored, on an open connection without a transaction.
@@ -96,8 +96,8 @@ public sealed partial class NpgsqlOutboxWriter
 
     /// <summary>
     /// Whether the message of <paramref name="row"/> is stored under <paramref name="id"/>; false when no such row exists. This is
-    /// the only place that says what counts as the same message: the type, the format, the content before compression
-    /// and the metadata, which holds the outside message id.
+    /// the only place that says what counts as the same message: the type, the format, the content before compression,
+    /// the outside message id and the headers.
     /// </summary>
     /// <exception cref="InvalidOperationException">Another message is stored under the id.</exception>
     private async Task<bool> IsStoredAsync(NpgsqlConnection connection, NpgsqlArrayWriteBuffer row, Guid id, int timeout, CancellationToken ct)
@@ -112,8 +112,7 @@ public sealed partial class NpgsqlOutboxWriter
             reader.GetInt32(0) != typeId ? "type"
             : reader.GetInt16(1) != (short)format ? "format"
             : !SameContent(await reader.GetFieldValueAsync<byte[]>(3, ct), (OutboxContentEncoding)reader.GetInt16(2), content, encoding, id) ? "content"
-            : (await reader.IsDBNullAsync(4, ct) ? null : reader.GetString(4)) != metadata ? "message id"
-            : null;
+            : OutboxMetadata.Difference(await reader.IsDBNullAsync(4, ct) ? null : reader.GetString(4), metadata);
         return differs is null || ThrowHelper.ThrowInvalidOperationException<bool>(
             $"The event id {id} is already stored, and the {differs} differs. This call stored nothing. Either another message has this id, "
             + "or the same message serialized to other bytes this time. A call with a new id stores a second message, which is sent too.");

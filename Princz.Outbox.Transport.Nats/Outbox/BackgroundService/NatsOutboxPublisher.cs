@@ -222,6 +222,8 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
                 string subject;
                 try
                 {
+                    // First, so the library's own headers win over anything a row holds.
+                    if (!message.Metadata.IsEmpty) AddApplicationHeaders(headers, message.ReadHeaders());
                     FillHeaders(headers, message, ContentTypeOf(message), wire);
                     subject = wire?.Subject ?? SubjectFor(message.TypeId);
                 }
@@ -255,6 +257,24 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
         }
     }
 
+    /// <summary>Throws, which is this message's own failure, for a header that NATS cannot carry unchanged.</summary>
+    private void AddApplicationHeaders(NatsHeaders headers, IReadOnlyList<KeyValuePair<string, object>> stored)
+    {
+        for (var i = 0; i < stored.Count; i++)
+        {
+            var name = stored[i].Key;
+            var text = OutboxWireText.HeaderText(stored[i].Value);
+            foreach (var letter in name)
+                if (letter is <= ' ' or ':' or > '~')
+                    ThrowHelper.ThrowInvalidOperationException($"The header name '{name}' cannot be sent on NATS: it has a space, a colon or a letter outside ASCII.");
+            // A header ends at the line break, and a reader takes the spaces around a value away.
+            if (text.AsSpan().IndexOfAny('\r', '\n') >= 0 || text.AsSpan().Trim().Length != text.Length)
+                ThrowHelper.ThrowInvalidOperationException($"The value of the header '{name}' cannot be sent on NATS unchanged: it has a line break, or a space at its start or end.");
+            if (!Ascii.IsValid(text) && !Holds(text)) ThrowHelper.ThrowInvalidOperationException(Lossy(text));
+            headers[name] = text;
+        }
+    }
+
     internal static void FillHeaders(NatsHeaders headers, in OutboxStoredMessage message, string contentType, NatsWireFormat? wire)
     {
         var id = message.Id.ToString("D");
@@ -279,7 +299,7 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
                 OutboxWireValue.MessageId => id,
                 OutboxWireValue.CorrelationId => correlation,
                 OutboxWireValue.TraceParent => trace,
-                _ => ThrowHelper.ThrowArgumentOutOfRangeException<string?>(nameof(wire)),
+                _ => OutboxWireText.StoredId(header.Value, message),
             };
             if (value is not null) headers[header.Name] = value;
         }

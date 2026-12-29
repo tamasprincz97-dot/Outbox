@@ -62,6 +62,18 @@ public sealed class RabbitMqReturnMatchingTests
         Assert.Equal(without.Timestamp, with.Timestamp);
     }
 
+    [Fact]
+    public void HeadersOfTheRow_AreSentTyped_AndAreGoneFromTheNextMessage()
+    {
+        using var sends = new Sends();
+        var with = sends.Arm(1, Row().WithMetadata("""{"v":2,"headers":{"flag":true,"ratio":2.0,"size":7,"tenant":"north"}}""")).Properties;
+        var without = sends.Arm(2, Row()).Properties;
+
+        Assert.Equal(["True", 2.0, 7L, "north"], new[] { "flag", "ratio", "size", "tenant" }.Select(name => with.Headers![name]));
+        Assert.Equal(4, with.Headers!.Count);
+        Assert.True(without.Headers is null or { Count: 0 });
+    }
+
     // 64 slots: numbers a multiple of 64 apart share one, so the ring has grown or set a send aside by then.
     [Theory]
     [InlineData(1, 2)]
@@ -103,6 +115,26 @@ public sealed class RabbitMqReturnMatchingTests
 
         await AssertReturnedAsync(ordinary);
         await named.Confirmed.WaitAsync(Limit);
+    }
+
+    // No call stores this name, but a row written by hand could: the publisher leaves it to its own number.
+    [Fact]
+    public async Task AnOrdinaryRow_WhoseStoredHeadersHoldAnOldNumber_IsFoundByItsRowId()
+    {
+        using var sends = new Sends();
+        var named = sends.Arm(5, Row().WithOutsideId(Guid.NewGuid()));
+        var ordinary = sends.Arm(6, Row().WithMetadata("""{"v":2,"headers":{"MT-Outbox-Seq":5,"tenant":"north"}}"""));
+        var outside = sends.Arm(7, Row().WithMetadata($$$"""{"v":2,"messageId":"{{{Guid.NewGuid()}}}","headers":{"MT-Outbox-Seq":5}}"""));
+        Assert.Equal(5L, ordinary.Properties.Headers![Header]);
+        Assert.Equal("north", ordinary.Properties.Headers["tenant"]);
+        Assert.Equal(7L, outside.Properties.Headers![Header]);
+
+        await sends.Channel.ReturnAsync(ordinary.Properties);
+        await sends.Channel.AckAsync(7, multiple: true);
+
+        await AssertReturnedAsync(ordinary);
+        await named.Confirmed.WaitAsync(Limit);
+        await outside.Confirmed.WaitAsync(Limit);
     }
 
     public static TheoryData<object?> UnexpectedNumbers => [null, "5", 5, 5UL, -5L, 0L, long.MaxValue, 5.0, true, new byte[] { 5 }, new List<object?> { 5L }];

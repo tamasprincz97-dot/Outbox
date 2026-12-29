@@ -15,6 +15,8 @@ public sealed class MassTransitWireFormat
     private string? _entityName;
     private bool _publish;
     private TimeSpan? _retry;
+    private string? _hostAddress;
+    private string? _sourceAddress;
 
     /// <summary>To a consumer's queue, through the default exchange.</summary>
     public MassTransitWireFormat SendToQueue(string queue) => Set(() => _destination.Queue(queue));
@@ -45,6 +47,32 @@ public sealed class MassTransitWireFormat
     /// intervals. Attempts are not added: the window a late consumer gets is (attempts - 1) × delay.</summary>
     public MassTransitWireFormat RetryMissingDestinationAfter(TimeSpan delay) => Set(() => _retry = OutboxWireNameRules.Delay(delay));
 
+    /// <summary>
+    /// On RabbitMQ, sends everything that a MassTransit 8.5 producer sends and this format leaves out otherwise: a conversation id
+    /// for every message (the one of the consumed message, else the message id), the source and the destination address, and with
+    /// <see cref="RawJson"/> also the message id and the correlation id as headers and an empty <c>MT-Host-Info</c>, without which a
+    /// consumer finds no <c>Host</c>. Needs a RabbitMQ destination in the format.
+    /// </summary>
+    /// <remarks>The JSON style and the correlation id are fixed when a message is stored, so the producers register
+    /// <see cref="SystemTextJsonOutboxSerializer.CreateMassTransit"/> for the type; a host that registers another serializer
+    /// for it does not start.</remarks>
+    /// <param name="hostAddress">The broker as MassTransit names it, with the virtual host: <c>rabbitmq://broker/orders</c>. No
+    /// user name or password: every consumer sees it.</param>
+    /// <param name="sourceName">The name of this application's endpoint, the last part of the source address.</param>
+    public MassTransitWireFormat NativeContent(Uri hostAddress, string sourceName) => Set(() =>
+    {
+        ArgumentNullException.ThrowIfNull(hostAddress);
+        if (!hostAddress.IsAbsoluteUri || hostAddress.Scheme is not ("rabbitmq" or "rabbitmqs" or "amqp" or "amqps")
+            || hostAddress.UserInfo.Length > 0 || hostAddress.Query.Length > 0 || hostAddress.Fragment.Length > 0)
+            ThrowHelper.ThrowArgumentException(nameof(hostAddress), "The host address is rabbitmq://host/virtual-host, without a user name, a password or a query.");
+        var host = hostAddress.GetLeftPart(UriPartial.Path).TrimEnd('/');
+        _sourceAddress = Address(host, OutboxWireNameRules.Name(sourceName, nameof(sourceName)));
+        _hostAddress = host;
+    });
+
+    // MassTransit leaves the colon of a type's exchange as it is.
+    private static string Address(string host, string name) => $"{host}/{Uri.EscapeDataString(name).Replace("%3A", ":", StringComparison.Ordinal)}";
+
     private MassTransitWireFormat Set(Action set)
     {
         set();
@@ -61,19 +89,33 @@ public sealed class MassTransitWireFormat
         // A Kafka-only format sends no URN, so a type whose URN is not computed needs none.
         var onlyKafka = destination.Topic is not null && destination.Exchange is null;
         var urns = _urns ?? (onlyKafka ? null : OutboxWireNames.MassTransitUrns(type));
+        if (_hostAddress is not null && destination.Exchange is null)
+            ThrowHelper.ThrowArgumentException($"{type}: NativeContent writes the destination address on RabbitMQ, and the format names no RabbitMQ destination. Add Publish(), ToExchange or SendToQueue, or remove NativeContent.");
+        // ! Checked above: with a host address there is an exchange.
+        var destinationAddress = _hostAddress is null ? null
+            : Address(_hostAddress, destination.Exchange!.Length > 0 ? destination.Exchange : destination.RoutingKey);
         var activity = new OutboxWireHeader("MT-Activity-Id", OutboxWireValue.TraceParent);
+        var initiator = new OutboxWireHeader("MT-InitiatorId", OutboxWireValue.InitiatorId);
+        // Only a row that was stored inside a consumer has these two ids, so other rows are sent as before.
+        OutboxWireHeader[] raw = _hostAddress is null
+            ? [activity, new("ConversationId", OutboxWireValue.StoredConversationId), initiator]
+            : [activity, new("MessageId", OutboxWireValue.MessageId), new("CorrelationId", OutboxWireValue.CorrelationId),
+                new("ConversationId", OutboxWireValue.ConversationId), initiator,
+                new("MT-Source-Address", OutboxWireValue.Constant, _sourceAddress), new("MT-Host-Info", OutboxWireValue.Constant, "{}")];
         return new OutboxWireRegistration(
             Framework: "MassTransit",
-            Envelope: _rawJson || urns is null ? null : new MassTransitEnvelope(urns),
+            Envelope: _rawJson || urns is null ? null : new MassTransitEnvelope(urns, _sourceAddress, destinationAddress),
             AmqpContentType: _rawJson ? OutboxContentTypes.Json : OutboxWireFormats.MassTransitContentType,
             TypeName: null,
-            AmqpHeaders: _rawJson && urns is not null ? [new("MT-MessageType", OutboxWireValue.Constant, string.Join(';', urns)), activity] : [activity],
-            KafkaHeaders: [new("MessageId", OutboxWireValue.MessageId), new("CorrelationId", OutboxWireValue.CorrelationId), activity],
+            AmqpHeaders: _rawJson && urns is not null ? [new("MT-MessageType", OutboxWireValue.Constant, string.Join(';', urns)), .. raw] : [activity],
+            KafkaHeaders: [new("MessageId", OutboxWireValue.MessageId), new("CorrelationId", OutboxWireValue.CorrelationId),
+                new("ConversationId", OutboxWireValue.StoredConversationId), initiator, activity],
             NatsHeaders: null,
             UnsupportedOnKafka: null,
             UnsupportedOnNats: "MassTransit has no NATS transport",
             Destination: destination,
-            RetryMissingDestinationAfter: _retry);
+            RetryMissingDestinationAfter: _retry,
+            NativeContent: _hostAddress is not null);
     }
 }
 

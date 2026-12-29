@@ -74,6 +74,7 @@ public sealed class InboxFilter<T>(IRegistrationContext context, int consumerId)
     /// </summary>
     public async Task Send(ConsumeContext<T> context, IPipe<ConsumeContext<T>> next)
     {
+        InboxMessage.Flow(context);
         var started = Stopwatch.GetTimestamp();
         await using var scope = await _scopes.GetScope(context);
         var ran = new StrongBox<bool>();

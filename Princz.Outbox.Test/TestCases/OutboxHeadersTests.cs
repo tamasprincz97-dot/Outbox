@@ -1,0 +1,210 @@
+using System.Diagnostics.Metrics;
+using System.Text;
+using System.Text.Json;
+using Xunit;
+
+namespace Princz.Outbox.Test.TestCases;
+
+/// <summary>Which headers a publishing call takes, what it stores for them, and what is copied from a consumed message.</summary>
+public sealed class OutboxHeadersTests
+{
+    private static readonly Guid Id = Guid.Parse("01890a5d-ac96-774b-bcce-b302099a8057");
+    private static readonly DateTimeOffset Time = new(2020, 1, 2, 3, 4, 5, 678, TimeSpan.FromHours(2));
+
+    private static KeyValuePair<string, object> H(string name, object value) => new(name, value);
+
+    private static string? Stored(params KeyValuePair<string, object>[] headers) =>
+        OutboxMetadata.Format(null, null, null, OutboxHeaders.Collect(headers, null));
+
+    private static KeyValuePair<string, object>[] Read(string metadata)
+    {
+        Assert.Equal(OutboxMetadataState.Readable, OutboxMetadata.ReadAll(Encoding.UTF8.GetBytes(metadata), out var content));
+        return OutboxMetadata.ReadHeaders(content.Headers);
+    }
+
+    [Fact]
+    public void EveryValueType_IsStoredInOneText_WhateverTheOrder_AndReadsBack()
+    {
+        KeyValuePair<string, object>[] headers =
+        [
+            H("x-text", "Kov\u00e1cs \"q\" <\ud83d\ude00>\n"), H("x-long", long.MaxValue), H("x-double", 2.0), H("X-Small", 1e-300), H("x-bool", true),
+            H("x-guid", Id), H("x-time", Time),
+        ];
+
+        var text = Stored(headers);
+
+        Assert.Equal("""{"v":2,"headers":{"x-bool":true,"x-double":2.0,"x-guid":"01890a5d-ac96-774b-bcce-b302099a8057","x-long":9223372036854775807,"""
+            + "\"X-Small\":1E-300,\"x-text\":\"Kov\u00e1cs \\\"q\\\" <\\uD83D\\uDE00>\\n\",\"x-time\":\"2020-01-02T03:04:05.678+02:00\"}}", text);
+        Assert.Equal(text, Stored([.. headers.Reverse()]));
+        Assert.Equal([H("x-bool", true), H("x-double", 2.0), H("x-guid", Id.ToString()), H("x-long", long.MaxValue), H("X-Small", 1e-300),
+            H("x-text", headers[0].Value), H("x-time", "2020-01-02T03:04:05.678+02:00")], Read(text!));
+    }
+
+    [Theory]
+    [InlineData(0.0)]
+    [InlineData(-0.0)]
+    [InlineData(0.1)]
+    [InlineData(1e15)]
+    [InlineData(1e16)]
+    [InlineData(double.MaxValue)]
+    [InlineData(double.Epsilon)]
+    public void ADouble_StaysADouble(double value) =>
+        Assert.Equal(value, Assert.IsType<double>(Assert.Single(Read(Stored(H("x", value))!)).Value));
+
+    // Version 1 stays for what a dispatcher of version 1 sends rightly.
+    [Fact]
+    public void TheVersion_IsTheLowestThatFits()
+    {
+        Assert.Null(OutboxMetadata.Format(null, null, null, null));
+        Assert.Null(Stored());
+        Assert.Equal(OutboxMetadata.Format(Id), OutboxMetadata.Format(Id, null, null, null));
+        Assert.StartsWith("""{"v":1,""", OutboxMetadata.Format(Id));
+        Assert.Equal($$$"""{"v":2,"conversationId":"{{{Id}}}"}""", OutboxMetadata.Format(null, Id, null, null));
+        Assert.Equal($$$"""{"v":2,"messageId":"{{{Id}}}","conversationId":"{{{Id}}}","initiatorId":"{{{Id}}}","headers":{"a":1}}""",
+            OutboxMetadata.Format(Id, Id, Id, OutboxHeaders.Collect([H("a", 1L)], null)));
+    }
+
+    [Fact]
+    public void NamesThatDifferOnlyInCase_AreOneHeader_AndTheLastValueCounts() =>
+        Assert.Equal("""{"v":2,"headers":{"Tenant":"c"}}""", Stored(H("Tenant", "a"), H("tenant", "b"), H("TENANT", "c")));
+
+    public static TheoryData<string> OwnedNames =>
+    [
+        "message-id", "Type", "content-type", "content-encoding", "correlation-id", "traceparent", "TraceParent", "message-type", "id", "parent-id",
+        "MessageId", "CorrelationId", "ConversationId", "InitiatorId", "RequestId", "SourceAddress", "DestinationAddress", "ResponseAddress",
+        "FaultAddress", "ExpirationTime", "SentTime", "CC", "bcc", "MT-Outbox-Seq", "mt-anything", "MT-Host-Info", "Nats-Msg-Id", "nats-ttl",
+    ];
+
+    [Theory]
+    [MemberData(nameof(OwnedNames))]
+    public void ANameOfTheLibrary_IsRefused_AndNotCopied(string name)
+    {
+        Assert.Contains(name, Assert.Throws<ArgumentException>("Headers", () => Stored(H(name, "x"))).Message);
+        Assert.Equal((null, 0L), Copy(H(name, "x")));
+    }
+
+    [Theory]
+    [InlineData("RequestId")]
+    [InlineData("ResponseAddress")]
+    [InlineData("MT-Response-Address")]
+    [InlineData("MT-Fault-Address")]
+    [InlineData("ExpirationTime")]
+    public void WhatTheOutboxCannotDo_IsRefused_WithTheReason(string name) =>
+        Assert.Contains("no request id, response address, fault address or expiry", Assert.Throws<ArgumentException>(() => Stored(H(name, "x"))).Message);
+
+    [Fact]
+    public void ANameThatNoBrokerTakes_IsRefused()
+    {
+        foreach (var name in new[] { "", "a\nb", "a\u007f", "a\u0085", new string('x', 256), new string('\u00e1', 128), "a\ud800" })
+        {
+            Assert.Throws<ArgumentException>("Headers", () => Stored(H(name, "x")));
+            Assert.Equal((null, 1L), Copy(H(name, "x")));
+        }
+        Assert.NotNull(Stored(H(new string('x', 255), "x"), H(new string('\u00e1', 127), "x"), H("with space: and colon", "x")));
+    }
+
+    [Fact]
+    public void AValueThatCannotBeStored_IsRefused_AndCountedWhenCopied()
+    {
+        foreach (var value in new object?[]
+        {
+            null, double.NaN, double.PositiveInfinity, double.NegativeInfinity, "a\0b", "a\ud800", 1.5m, DateTime.UtcNow, ulong.MaxValue, new byte[] { 1 },
+            new[] { "a" }, 'c', DayOfWeek.Monday, new Uri("http://localhost"),
+        })
+        {
+            Assert.Contains("'x'", Assert.Throws<ArgumentException>("Headers", () => Stored(H("x", value!))).Message);
+            Assert.Equal((null, 1L), Copy(H("x", value!)));
+        }
+        // An int is a mistake that the error explains.
+        Assert.Contains("only string, long", Assert.Throws<ArgumentException>(() => Stored(H("x", 1))).Message);
+    }
+
+    [Fact]
+    public void MoreThan32KiB_IsRefused_AndCopiedHeadersNeverMakeACallFail()
+    {
+        Assert.NotNull(Stored(H("x", new string('x', 32_000))));
+        Assert.Contains("32768", Assert.Throws<ArgumentException>("Headers", () => Stored(H("x", new string('x', 33_000)))).Message);
+
+        var copied = OutboxHeaders.Copy([H("copied", new string('x', 20_000)), H("two", 2L)]);
+        var collected = default(SortedDictionary<string, object>);
+        var dropped = Counted(() => collected = OutboxHeaders.Collect([H("own", new string('x', 20_000))], copied));
+        Assert.Equal("own", Assert.Single(collected!).Key);
+        Assert.Equal(2, dropped);
+    }
+
+    [Fact]
+    public void ACopy_LeavesOutTheTransport_KeepsTheRest_AndWidensSmallNumbers()
+    {
+        var json = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>("""{"text":"a","long":4,"double":1.5,"yes":true,"no":false,"null":null,"list":[1]}""")!;
+        var (copied, dropped) = Copy([
+            H("RabbitMQ-ExchangeName", "e"), H("rabbitmq-routingkey", "r"), H("RabbitMQ-DeliveryTag", 1UL), H("RabbitMQ-ConsumerTag", "c"),
+            H("x-dotnet-pub-seq-no", 5L), H("traceparent", "t"), H("MT-Outbox-Seq", 9L), H("tenant", "north"), H("int", 5), H("float", 0.5f),
+            H("bytes", new byte[] { 1 }), .. json.Select(p => H("json-" + p.Key, p.Value))]);
+
+        Assert.Equal([H("float", 0.5), H("int", 5L), H("json-double", 1.5), H("json-long", 4L), H("json-no", false), H("json-text", "a"),
+            H("json-yes", true), H("tenant", "north")], copied);
+        Assert.Equal(3, dropped);
+    }
+
+    [Fact]
+    public void TheCallersHeaders_WinOverCopiedOnes_WhichStayAsTheyAre()
+    {
+        var copied = OutboxHeaders.Copy([H("tenant", "north"), H("other", 1L)])!;
+        Assert.Equal([H("other", 1L), H("tenant", "south")], OutboxHeaders.Collect([H("Tenant", "south")], copied)!.Select(h => H(h.Key, h.Value)));
+        Assert.Equal("north", copied["tenant"]);
+        Assert.Same(copied, OutboxHeaders.Collect(null, copied));
+    }
+
+    [Theory]
+    [InlineData("""{"v":2,"headers":7}""")]
+    [InlineData("""{"v":2,"headers":{"a":null}}""")]
+    [InlineData("""{"v":2,"headers":{"a":{}}}""")]
+    [InlineData("""{"v":2,"headers":{"a":[1]}}""")]
+    [InlineData("""{"v":2,"headers":{"a":99999999999999999999}}""")]
+    [InlineData("""{"v":2,"headers":{"a":1e999}}""")]
+    [InlineData("""{"v":2,"headers":{"a":"\ud800"}}""")]
+    [InlineData("""{"v":2,"headers":{"\ud800":1}}""")]
+    [InlineData("""{"v":2,"headers":{"a":1}""")]
+    [InlineData("""{"v":2,"conversationId":"x"}""")]
+    [InlineData("""{"v":2,"initiatorId":1}""")]
+    public void HeadersThatNoWriterStores_AreInvalid(string text)
+    {
+        Assert.Equal(OutboxMetadataState.Invalid, OutboxMetadata.ReadAll(Encoding.UTF8.GetBytes(text), out var content));
+        Assert.True(content.Headers.IsEmpty);
+        Assert.Null(content.ConversationId);
+    }
+
+    [Fact]
+    public void Difference_ComparesTheIdAndTheHeaders_NotWhereAMessageCameFrom()
+    {
+        var headers = OutboxHeaders.Collect([H("a", 1L)], null);
+        var plain = OutboxMetadata.Format(Id, null, null, headers);
+        Assert.Null(OutboxMetadata.Difference(null, null));
+        Assert.Null(OutboxMetadata.Difference(plain, OutboxMetadata.Format(Id, Guid.NewGuid(), Guid.NewGuid(), headers)));
+        Assert.Null(OutboxMetadata.Difference(null, OutboxMetadata.Format(null, Guid.NewGuid(), null, null)));
+        Assert.Equal("message id", OutboxMetadata.Difference(plain, OutboxMetadata.Format(null, null, null, headers)));
+        Assert.Equal("set of headers", OutboxMetadata.Difference(plain, OutboxMetadata.Format(Id)));
+        Assert.Equal("metadata", OutboxMetadata.Difference("""{"v":9}""", null));
+    }
+
+    private static (SortedDictionary<string, object>? Copied, long Dropped) Copy(params KeyValuePair<string, object>[] headers)
+    {
+        SortedDictionary<string, object>? copied = null;
+        var dropped = Counted(() => copied = OutboxHeaders.Copy(headers));
+        return (copied, dropped);
+    }
+
+    private static long Counted(Action action)
+    {
+        var thread = Environment.CurrentManagedThreadId;
+        long count = 0;
+        using var listener = new MeterListener
+        {
+            InstrumentPublished = static (instrument, l) => { if (instrument.Name == "outbox.copied_headers_dropped") l.EnableMeasurementEvents(instrument); },
+        };
+        listener.SetMeasurementEventCallback<long>((_, value, _, _) => { if (Environment.CurrentManagedThreadId == thread) count += value; });
+        listener.Start();
+        action();
+        return count;
+    }
+}

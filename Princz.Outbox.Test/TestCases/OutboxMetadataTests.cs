@@ -36,7 +36,7 @@ public sealed class OutboxMetadataTests
 
     // The rest of a newer text can be anything, so it is not looked at.
     [Theory]
-    [InlineData("""{"v":2,"messageId":17}""")]
+    [InlineData("""{"v":3,"messageId":17}""")]
     [InlineData("""{"v":2147483647}""")]
     public void Read_OfAHigherVersion_IsNewer(string text) =>
         Assert.Equal((OutboxMetadataState.NewerVersion, null), Read(text));
@@ -81,7 +81,7 @@ public sealed class OutboxMetadataTests
         Assert.Equal(row.Id, row.WithMetadata("""{"v":1}""").WireId);
         Assert.Equal(Guid.Parse(Id), row.WithOutsideId(Guid.Parse(Id)).WireId);
         Assert.Throws<InvalidOperationException>(() => row.WithMetadata("{}").WireId);
-        Assert.Throws<InvalidOperationException>(() => row.WithMetadata("""{"v":2}""").WireId);
+        Assert.Throws<InvalidOperationException>(() => row.WithMetadata("""{"v":3}""").WireId);
     }
 
     // The batch owns its memory, so nothing it hands out points to the source.

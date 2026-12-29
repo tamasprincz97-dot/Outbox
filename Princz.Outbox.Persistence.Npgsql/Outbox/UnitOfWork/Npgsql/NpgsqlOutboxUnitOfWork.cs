@@ -66,8 +66,11 @@ public sealed class NpgsqlOutboxUnitOfWork(
             encoding: encoding,
             format: writer.Format,
             traceParent: OutboxEventId.CurrentTraceParent(),
-            correlationId: OutboxEventId.CorrelationOf(message)
-            );
+            correlationId: OutboxEventId.CorrelationOf(message, writer)
+            )
+        {
+            Metadata = OutboxEventId.MetadataOf(message, writer),
+        };
     }
 
     private void GrowRows()

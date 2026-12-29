@@ -90,7 +90,11 @@ internal static class Amqp10Messages
         };
         // No section at all for a row without a trace, so an AMQP 0.9.1 reader gets no headers table.
         string? trace = message.TraceParent.IsEmpty ? null : Encoding.ASCII.GetString(message.TraceParent.Span);
-        if (trace is not null) native.ApplicationProperties = new ApplicationProperties { [TraceParent] = trace };
+        // First, so the library's own properties win over anything a row holds.
+        var headers = message.ReadHeaders();
+        for (var i = 0; i < headers.Count; i++)
+            (native.ApplicationProperties ??= new ApplicationProperties())[headers[i].Key] = OutboxWireText.HeaderValue(headers[i].Value);
+        if (trace is not null) (native.ApplicationProperties ??= new ApplicationProperties())[TraceParent] = trace;
         if (wire is not null)
         {
             foreach (var header in wire.Headers)
@@ -101,7 +105,7 @@ internal static class Amqp10Messages
                     OutboxWireValue.MessageId => properties.MessageId,
                     OutboxWireValue.CorrelationId => properties.CorrelationId,
                     OutboxWireValue.TraceParent => trace,
-                    _ => ThrowHelper.ThrowArgumentOutOfRangeException<object?>(nameof(wire)),
+                    _ => OutboxWireText.StoredId(header.Value, message),
                 };
                 if (value is not null)
                     (native.ApplicationProperties ??= new ApplicationProperties())[header.Name] = value;

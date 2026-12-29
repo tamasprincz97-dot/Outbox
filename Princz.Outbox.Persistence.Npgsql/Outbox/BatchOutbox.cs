@@ -68,7 +68,7 @@ public readonly struct BatchOutbox
     public ValueTask<Guid> ExecuteAndInsertAsync<T>(T message, OutboxPublishOptions options, CancellationToken ct = default) where T : notnull
     {
         ArgumentNullException.ThrowIfNull(options);
-        return Writer.ExecuteAndInsertOneAsync(_batch!, _session, message, options.EventId, options.MessageId, ct);
+        return Writer.ExecuteAndInsertOneAsync(_batch!, _session, message, options.EventId, options, ct);
     }
 
     /// <summary>

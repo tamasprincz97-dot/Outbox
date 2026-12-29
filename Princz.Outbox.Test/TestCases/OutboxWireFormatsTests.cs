@@ -151,7 +151,7 @@ namespace Princz.Outbox.Test.TestCases
             MessageTypeHelper.Add(9703, typeof(Holder.Nested));
             Assert.Equal(OutboxWireResolution.Format, formats.ResolveHeaders(9703, OutboxWireTransport.Kafka, out var kafka));
             Assert.Equal("stock", kafka!.Destination);
-            Assert.Equal(["MessageId", "CorrelationId", "MT-Activity-Id"], kafka.Headers.Select(h => h.Name));
+            Assert.Equal(["MessageId", "CorrelationId", "ConversationId", "MT-InitiatorId", "MT-Activity-Id"], kafka.Headers.Select(h => h.Name));
             Assert.Throws<InvalidOperationException>(() => formats.Validate(OutboxWireTransport.RabbitMq));
         }
 
@@ -196,7 +196,7 @@ namespace Princz.Outbox.Test.TestCases
             Assert.Null(format.Envelope);
             Assert.Equal("application/json", format.ContentType);
             Assert.Equal(typeof(OrderPlaced).FullName, format.TypeName);
-            Assert.Equal(["MT-MessageType", "MT-Activity-Id", "parent-id"], format.Headers.Select(h => h.Name));
+            Assert.Equal(["MT-MessageType", "MT-Activity-Id", "ConversationId", "MT-InitiatorId", "parent-id"], format.Headers.Select(h => h.Name));
             Assert.Equal(string.Join(';', OutboxWireNames.MassTransitUrns(typeof(OrderPlaced))), format.Headers[0].Constant);
         }
 
@@ -256,7 +256,7 @@ namespace Princz.Outbox.Test.TestCases
             Assert.Contains($"already has a {framework} wire format", error.Message, StringComparison.Ordinal);
             formats.ResolveAmqp(9701, out var format);
             Assert.Equal(typeof(OrderPlaced).FullName, format!.TypeName);
-            Assert.Equal(["MT-MessageType", "MT-Activity-Id", "parent-id"], format.Headers.Select(h => h.Name));
+            Assert.Equal(["MT-MessageType", "MT-Activity-Id", "ConversationId", "MT-InitiatorId", "parent-id"], format.Headers.Select(h => h.Name));
         }
 
         [Fact]
@@ -264,7 +264,7 @@ namespace Princz.Outbox.Test.TestCases
         {
             var formats = new OutboxWireFormats().MassTransit<OrderPlaced>(m => m.ToTopic("orders")).Wolverine<OrderPlaced>(w => w.ToTopic("orders"));
             formats.ResolveHeaders(9701, OutboxWireTransport.Kafka, out var kafka);
-            Assert.Equal(["MessageId", "CorrelationId", "MT-Activity-Id", "message-type", "id", "parent-id"], kafka!.Headers.Select(h => h.Name));
+            Assert.Equal(["MessageId", "CorrelationId", "ConversationId", "MT-InitiatorId", "MT-Activity-Id", "message-type", "id", "parent-id"], kafka!.Headers.Select(h => h.Name));
             Assert.Equal(typeof(OrderPlaced).FullName, kafka.TypeName);
         }
 

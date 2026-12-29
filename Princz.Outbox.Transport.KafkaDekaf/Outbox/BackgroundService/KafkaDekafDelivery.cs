@@ -1,4 +1,5 @@
 using CommunityToolkit.Diagnostics;
+using System.Text;
 using System.Threading.Tasks.Sources;
 using Dekaf.Producer;
 using Dekaf.Serialization;
@@ -32,6 +33,11 @@ internal struct KafkaDekafRecordHeaders
         out byte[]? key, KafkaDekafWireFormat? wire = null)
     {
         _headers.Clear();
+        // First, because a reader takes the last header of a name, and that must be the library's. Arrays of their own: rows with
+        // application headers are the exception.
+        var headers = stored.ReadHeaders();
+        for (var i = 0; i < headers.Count; i++)
+            _headers.Add(new Header(headers[i].Key, Encoding.UTF8.GetBytes(OutboxWireText.HeaderText(headers[i].Value))));
         stored.WireId.TryFormat(_id, out _, "D");
         _headers.Add(new Header(KafkaDekafOutboxHeaders.MessageId, _id));
         _headers.Add(new Header(KafkaDekafOutboxHeaders.Type, type));
@@ -63,7 +69,7 @@ internal struct KafkaDekafRecordHeaders
                     OutboxWireValue.MessageId => _id,
                     OutboxWireValue.CorrelationId => stored.CorrelationId is null ? default : _correlationId,
                     OutboxWireValue.TraceParent => _traceParent.AsMemory(0, traceParent.Length),
-                    _ => ThrowHelper.ThrowArgumentOutOfRangeException<ReadOnlyMemory<byte>>(nameof(wire)),
+                    _ => OutboxWireText.StoredId(header.Value, stored) is { } id ? Encoding.UTF8.GetBytes(id) : default(ReadOnlyMemory<byte>),
                 };
                 if (!value.IsEmpty) _headers.Add(new Header(header.Name, value));
             }

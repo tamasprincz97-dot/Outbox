@@ -74,10 +74,10 @@ public readonly struct DbContextOutbox
     public Guid Stage<T>(T message, OutboxPublishOptions options) where T : notnull
     {
         ArgumentNullException.ThrowIfNull(options);
-        return StageCore(message, options.EventId, options.MessageId);
+        return StageCore(message, options.EventId, options);
     }
 
-    private Guid StageCore<T>(T message, Guid? given, Guid? messageId) where T : notnull
+    private Guid StageCore<T>(T message, Guid? given, OutboxPublishOptions? options) where T : notnull
     {
         ArgumentNullException.ThrowIfNull(message);
         if (_db is null || _rows is null)
@@ -91,7 +91,7 @@ public readonly struct DbContextOutbox
         if (own is not null && given is not null && own != given)
             ThrowHelper.ThrowArgumentException("eventId", $"{message.GetType().Name} carries its own id, which differs from {given}.");
         var eventId = given ?? own ?? OutboxMessageIds.New();
-        OutboxSaveChangesInterceptor.Stage(_db, _rows, message, eventId, OutboxEventId.MetadataOf(message, messageId));
+        OutboxSaveChangesInterceptor.Stage(_db, _rows, message, eventId, options);
         return eventId;
     }
 }

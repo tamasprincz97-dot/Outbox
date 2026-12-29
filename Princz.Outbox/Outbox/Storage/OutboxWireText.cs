@@ -66,6 +66,26 @@ internal static class OutboxWireText
             }
             : Utf8(fixedContentType);
 
+    /// <summary>An application header's value for a broker with typed headers. A bool goes as the text True or False, as
+    /// MassTransit sends it; a string, a long and a double as they are.</summary>
+    internal static object HeaderValue(object value) => value is bool flag ? flag ? bool.TrueString : bool.FalseString : value;
+
+    /// <summary>An application header's value for a broker whose headers are text.</summary>
+    internal static string HeaderText(object value) => value as string ?? Convert.ToString(value, CultureInfo.InvariantCulture) ?? "";
+
+    /// <summary>The text of one of the ids that only the row's metadata holds; null when the row has none.</summary>
+    internal static string? StoredId(OutboxWireValue value, in OutboxStoredMessage message)
+    {
+        var metadata = message.ReadMetadata();
+        return (value switch
+        {
+            OutboxWireValue.ConversationId => metadata.ConversationId ?? metadata.MessageId ?? message.Id,
+            OutboxWireValue.StoredConversationId => metadata.ConversationId,
+            OutboxWireValue.InitiatorId => metadata.InitiatorId,
+            _ => ThrowHelper.ThrowArgumentOutOfRangeException<Guid?>(nameof(value)),
+        })?.ToString("D");
+    }
+
     /// <summary><see cref="OutboxContentTypes.ContentEncoding"/> as UTF-8, by a switch on the encoding; null for none.</summary>
     internal static byte[]? ContentEncodingUtf8(OutboxContentEncoding encoding) => encoding switch
     {

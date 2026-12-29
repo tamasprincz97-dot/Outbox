@@ -137,4 +137,27 @@ public sealed class KafkaDekafWireFormatTests(KafkaPublisherFixture fixture)
         Assert.Equal(outside[0], KafkaPublisherFixture.Header(received[outside[0]], "MessageId"));
         Assert.Equal(outside[1], KafkaPublisherFixture.Header(received[outside[1]], "id"));
     }
+
+    /// <summary>Headers of the row travel as text beside the library's own, which a client reads last and so win, and nothing
+    /// stays for the next message.</summary>
+    [Fact]
+    public async Task HeadersOfTheRow_AreSent_AndDoNotReachTheNextMessage()
+    {
+        var topic = await fixture.CreateTopicAsync();
+        var formats = new OutboxWireFormats().MassTransit<DekafTransitOrder>(m => m.ToTopic(topic)).Wolverine<DekafWolverineOrder>(w => w.ToTopic(topic));
+        await using var publisher = fixture.Publisher(topic, options => options.WireFormats = formats);
+        foreach (var type in new[] { PlainType, TransitType, WolverineType })
+        {
+            var row = Row(type).WithMetadata("""{"v":2,"conversationId":"aaaaaaaa-0000-4000-8000-000000000001","headers":{"flag":true,"message-id":"forged","ratio":2.0,"size":7,"tenant":"\u00e9szak"}}""");
+            var next = Row(type);
+            Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(row)).Status);
+            Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(next)).Status);
+            var received = fixture.Read(topic).ToDictionary(record => KafkaPublisherFixture.Header(record, "message-id")!);
+            string?[] Sent(OutboxStoredMessage m) => [.. new[] { "flag", "ratio", "size", "tenant" }.Select(name => KafkaPublisherFixture.Header(received[m.Id.ToString("D")], name))];
+            Assert.Equal(["True", "2", "7", "\u00e9szak"], Sent(row));
+            Assert.Equal([null, null, null, null], Sent(next));
+            Assert.Equal(type == TransitType ? "aaaaaaaa-0000-4000-8000-000000000001" : null, KafkaPublisherFixture.Header(received[row.Id.ToString("D")], "ConversationId"));
+            Assert.Null(KafkaPublisherFixture.Header(received[next.Id.ToString("D")], "ConversationId"));
+        }
+    }
 }

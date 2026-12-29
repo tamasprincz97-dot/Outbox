@@ -14,7 +14,9 @@ public static class OutboxWireFormatsServiceCollectionExtensions
     /// <summary>
     /// Registers <paramref name="formats"/> and a start-up check. Call it in every host that declares the types: the hosts
     /// that write their rows as well as the dispatcher. The check fails the start when a registered type's serializer is not
-    /// <see cref="SystemTextJsonOutboxSerializer"/> (every built-in format needs JSON with no encoding) or has no id registered
+    /// <see cref="SystemTextJsonOutboxSerializer"/> (every built-in format needs JSON with no encoding), is not one of
+    /// <see cref="SystemTextJsonOutboxSerializer.CreateMassTransit"/> although its format has
+    /// <see cref="MassTransitWireFormat.NativeContent"/>, or has no id registered
     /// with <see cref="MessageTypeHelper.Add"/>, logs a warning when a type's JSON options hold a <c>JsonStringEnumConverter</c>
     /// (its consumers must then read enums as strings), and logs each type's format once at Information level. A host with no <see cref="IOutboxSerializer"/> writes no rows, so the serializer
     /// check and the string-enum warning are skipped there; the type-id check, the publisher check below and the log still run.
@@ -62,6 +64,11 @@ internal sealed partial class OutboxWireFormatsCheck(OutboxWireFormats formats, 
                     $"{type} has a wire format, which needs its rows stored as JSON with no encoding, but its serializer is " +
                     $"{writer.GetType().Name} ({writer.Format}). Register it with services.AddOutboxSerializers(defaultSerializer, " +
                     $"s => s.For<{type.Name}>(new SystemTextJsonOutboxSerializer(options))).");
+            if (writer is SystemTextJsonOutboxSerializer { IsMassTransit: false } && formats.NeedsMassTransitSerializer(type))
+                ThrowHelper.ThrowInvalidOperationException(
+                    $"{type} has a wire format with NativeContent, but its serializer does not write MassTransit's native JSON. Register " +
+                    $"it with services.AddOutboxSerializers(defaultSerializer, s => s.For<{type.Name}>(SystemTextJsonOutboxSerializer.CreateMassTransit())), " +
+                    "or remove NativeContent.");
             // The stored JSON goes to the consumer as it is, so it reads the enums as strings only if its own settings do.
             if (writer is SystemTextJsonOutboxSerializer json && HasStringEnumConverter(json.Options) && _logger.IsEnabled(LogLevel.Warning))
                 LogStringEnums(_logger, type);

@@ -50,7 +50,8 @@ public sealed class EFCoreOutboxUnitOfWork<T>(
             ContentFormat = serializer.Format,
             ContentEncoding = encoding,
             TraceParent = OutboxEventId.CurrentTraceParent(),
-            CorrelationId = OutboxEventId.CorrelationOf(message),
+            CorrelationId = OutboxEventId.CorrelationOf(message, serializer),
+            Metadata = OutboxEventId.MetadataOf(message, serializer),
         };
     }
 

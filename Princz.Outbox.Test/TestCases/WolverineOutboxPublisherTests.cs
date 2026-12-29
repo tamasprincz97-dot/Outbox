@@ -114,6 +114,33 @@ public sealed class WolverineOutboxPublisherTests(RabbitMqPublisherFixture fixtu
         finally { await host.StopAsync(); }
     }
 
+    /// <summary>Wolverine leaves out a header whose name it uses, so the names tenant-id and attempts show that none is lost.</summary>
+    [Fact]
+    public async Task HeadersOfTheRow_AreSent_AndOneThatWolverineWritesItself_FailsTheMessage()
+    {
+        const string queue = "outbox-headers";
+        using var host = HostFor(fixture.ConnectionString, options => options.DefaultEndpoint = queue, ownEndpoint: queue, otherEndpoint: "outbox-headers-other");
+        await host.StartAsync();
+        try
+        {
+            var publisher = host.Services.GetRequiredService<IOutboxPublisher>();
+            var row = Row().WithMetadata("""{"v":2,"headers":{"flag":true,"ratio":2.5,"saga-id":"s","size":7,"tenant":"north","tenant-id":"t"}}""");
+            Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(row)).Status);
+            // The row's own trace is Wolverine's parent-id. No call stores the name; a row written by hand can.
+            var forged = await publisher.PublishAsync(Row().WithMetadata("""{"v":2,"headers":{"parent-id":"forged"}}"""));
+            Assert.Equal(OutboxPublishStatus.Failed, forged.Status);
+            Assert.Contains("'parent-id'", forged.Error);
+
+            await using var connection = await fixture.ConnectAmqp091Async();
+            await using var channel = await connection.CreateChannelAsync();
+            var headers = (await RabbitMqPublisherFixture.GetAsync(channel, queue, Patience)).BasicProperties.Headers!;
+            Assert.Equal(["True", "2.5", "s", "7", "north", "t"], new[] { "flag", "ratio", "saga-id", "size", "tenant", "tenant-id" }
+                .Select(name => Encoding.UTF8.GetString(Assert.IsType<byte[]>(headers[name]))));
+            Assert.Equal(0u, await channel.MessageCountAsync(queue));
+        }
+        finally { await host.StopAsync(); }
+    }
+
     [Theory]
     [InlineData("buffered", "SendInline")]
     [InlineData("sync retry off", "UseSyncRetryBlock")]
