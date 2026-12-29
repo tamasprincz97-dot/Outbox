@@ -434,7 +434,7 @@ namespace Princz.Outbox.Test.TestCases
             await AssertRowAsync(layout, Sql(WaitingNative), 8);
             await AssertRowAsync(layout, WaitingHere(layout), 7);
             Assert.Equal(first.Concat(third), await NativeOrdersAsync(layout));
-            Assert.Equal(second, await OrdersHereAsync(layout));
+            Assert.Equal(second.Order(), (await OrdersHereAsync(layout)).Order());   // ids of one millisecond have no order among themselves
 
             // The host that is switched back sends for both outboxes. Two more switches while it runs.
             await native.StartAsync();
@@ -481,7 +481,7 @@ namespace Princz.Outbox.Test.TestCases
         private async Task<Guid[]> OrdersHereAsync(OutboxStorageLayout layout)
         {
             await using var db = Observer(layout);
-            var rows = await db.OutboxMessages.AsNoTracking().OrderBy(m => m.Id).Select(m => m.Content).ToListAsync();
+            var rows = await db.OutboxMessages.AsNoTracking().Select(m => m.Content).ToListAsync();
             return rows.Select(c => System.Text.Json.JsonDocument.Parse(c).RootElement.GetProperty("orderId").GetGuid()).ToArray();
         }
 
@@ -531,7 +531,7 @@ namespace Princz.Outbox.Test.TestCases
 
             // The pause: the numbers of the consumer, the counts, the import.
             var (consumerId, placedId, paidId) = Ids(queue);
-            Assert.Equal(new HashSet<Guid> { placedId, paidId }, await NativeIdsAsync(layout, before.Values.Select(MessageId)));
+            await AssertNativeIdsAsync(layout, before.Values.Select(MessageId).ToArray(), placedId, paidId);
             var mapping = Mapping(consumerId, placedId, paidId);
             await AssertRowAsync(layout, Sql(States, mapping), 3, 0, 1);
             Assert.Equal(3, await ExecuteAsync(layout, Sql(Import, mapping)));
@@ -667,10 +667,14 @@ namespace Princz.Outbox.Test.TestCases
             return (consumer, placed, paid);
         }
 
-        private async Task<HashSet<Guid>> NativeIdsAsync(OutboxStorageLayout layout, IEnumerable<Guid> messageIds)
+        /// <summary>MassTransit has a row for each message, under one of the ids that the guide calculates. A failure shows the rows.</summary>
+        private async Task AssertNativeIdsAsync(OutboxStorageLayout layout, Guid[] messageIds, Guid placedId, Guid paidId)
         {
             await using var db = Observer(layout);
-            return (await db.Set<InboxState>().Where(s => messageIds.Contains(s.MessageId)).Select(s => s.ConsumerId).ToListAsync()).ToHashSet();
+            var rows = await db.Set<InboxState>().AsNoTracking().Where(s => messageIds.Contains(s.MessageId)).ToListAsync();
+            Assert.True(rows.Count == messageIds.Length && rows.Select(r => r.ConsumerId).ToHashSet().SetEquals([placedId, paidId]),
+                $"Expected {placedId} and {paidId} for {string.Join(", ", messageIds)} at {DateTime.UtcNow:O}, but InboxState has:\n" + string.Join('\n',
+                    rows.Select(r => $"{r.MessageId} {r.ConsumerId}, received {r.Received:O}, consumed {r.Consumed:O}, delivered {r.Delivered:O}, expires {r.ExpirationTime:O}")));
         }
 
         private async Task<Guid[]> AnswersHereAsync(OutboxStorageLayout layout, Guid[] orders, Guid fresh)
