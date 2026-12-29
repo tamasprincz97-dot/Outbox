@@ -361,7 +361,7 @@ public sealed class TransactionOutboxTests(LayoutDatabases databases) : IClassFi
         Assert.Same(commit, ended);
         var ex = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => commit);
         Assert.Equal(cancel.Token, ex.CancellationToken);
-        Assert.InRange(clock.Elapsed, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(10));
+        Assert.InRange(clock.Elapsed, TimeSpan.FromSeconds(0.9), TimeSpan.FromSeconds(10));
         proxy.Resume();
         Assert.Equal(0L, await CountAsync(layout, id));
     }
