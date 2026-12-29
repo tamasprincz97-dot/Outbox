@@ -137,6 +137,8 @@ internal static partial class Program
             catch (Exception ex) when (settings.Output is not null)
             {
                 // The run deadline is this token source; reading it here tells a deadline from a failure that cancelled.
+                if (IsEffectFailure(ex) || limit.IsCancellationRequested && workload.Measured.Any(static row => row.AcknowledgedAt == 0))
+                    Console.Error.WriteLine($"{EffectMarker}: {ex.GetType().Name}: {ex.Message}");
                 await SaveIncompleteReportAsync(workload, settings, databaseName, ex, limit.IsCancellationRequested);
                 throw;
             }
@@ -592,18 +594,28 @@ internal static partial class Program
         check.Parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = ConsumerId });
         if (operationIds is not null)
             check.Parameters.Add(new NpgsqlParameter<Guid[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid, TypedValue = operationIds });
-        while (true)
+        var reconciled = -1L;
+        try
         {
-            await using (var reader = await check.ExecuteReaderAsync(ct))
+            while (true)
             {
-                if (!await reader.ReadAsync(ct) || reader.GetInt64(0) != expectedProducerRows
-                    || reader.GetInt64(1) != (settings.EmptyHandler ? 0 : rows.Length) || reader.GetInt64(2) != (settings.Direct ? 0 : rows.Length))
-                    throw new InvalidOperationException("The producer, inbox and business row counts did not match the committed cohort.");
-                if (reader.GetInt64(3) == rows.Length)
-                    return;
-            }
+                await using (var reader = await check.ExecuteReaderAsync(ct))
+                {
+                    if (!await reader.ReadAsync(ct) || reader.GetInt64(0) != expectedProducerRows
+                        || reader.GetInt64(1) != (settings.EmptyHandler ? 0 : rows.Length) || reader.GetInt64(2) != (settings.Direct ? 0 : rows.Length))
+                        throw new EffectException("The producer, inbox and business row counts did not match the committed cohort.");
+                    reconciled = reader.GetInt64(3);
+                    if (reconciled == rows.Length)
+                        return;
+                }
 
-            await Task.Delay(TimeSpan.FromMilliseconds(20), ct);
+                await Task.Delay(TimeSpan.FromMilliseconds(20), ct);
+            }
+        }
+        catch (OperationCanceledException ex) when (reconciled >= 0)
+        {
+            // The rows stayed wrong until the run's deadline: an effect that was lost or never finished.
+            throw new EffectException($"The run ended while {reconciled} of {rows.Length} events had all their rows.", ex);
         }
     }
 
@@ -716,10 +728,12 @@ internal static partial class Program
             // Validation never awaits, so this thread's counter covers it exactly and nothing else.
             var allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
             if (!_expected.TryGetValue(transportId, out var row) || contentType != ContentType || body.Length != Bytes)
-                throw new InvalidDataException($"Unexpected broker delivery {transportId} ({contentType}, {body.Length} bytes).");
-            if (Serializer.DeserializeMemory(body, typeof(BenchmarkEvent), Serializer.Format, OutboxContentEncoding.None)
-                is not BenchmarkEvent message || message != row.Message)
-                throw new InvalidDataException($"Delivered payload does not match the event {transportId}.");
+                throw new EffectException($"Unexpected broker delivery {transportId} ({contentType}, {body.Length} bytes).");
+            object? decodedEvent;
+            try { decodedEvent = Serializer.DeserializeMemory(body, typeof(BenchmarkEvent), Serializer.Format, OutboxContentEncoding.None); }
+            catch (Exception ex) { throw new EffectException($"Delivered payload of the event {transportId} cannot be read.", ex); }
+            if (decodedEvent is not BenchmarkEvent message || message != row.Message)
+                throw new EffectException($"Delivered payload does not match the event {transportId}.");
             var allocated = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
             var decoded = Stopwatch.GetTimestamp();
             bool repeat;
@@ -756,7 +770,7 @@ internal static partial class Program
         {
             var row = Volatile.Read(ref _brokerReplayRow);
             if (row is null || _brokerReplayObserved == 0 || row.HandlerAttempts != _brokerReplayHandlerAttempts)
-                throw new InvalidOperationException("The broker redelivery probe failed to replay a committed delivery without re-entering the handler.");
+                throw new EffectException("The broker redelivery probe failed to replay a committed delivery without re-entering the handler.");
         }
 
         public Task HandleAsync(IServiceProvider services, IReadOnlyList<Observation> group, CancellationToken ct)

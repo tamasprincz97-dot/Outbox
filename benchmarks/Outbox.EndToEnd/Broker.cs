@@ -70,7 +70,7 @@ internal static partial class Program
                 try
                 {
                     if (!Guid.TryParse(delivery.BasicProperties.MessageId, out var id))
-                        throw new InvalidDataException("RabbitMQ delivery did not carry an outbox message id.");
+                        throw new EffectException("RabbitMQ delivery did not carry an outbox message id.");
 
                     pending.Writer.TryWrite((workload.Validate(id, delivery.BasicProperties.ContentType, delivery.Body),
                         delivery.DeliveryTag));

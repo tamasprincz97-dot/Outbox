@@ -34,6 +34,8 @@ internal static partial class Program
                 _runs.Enqueue((started, Stopwatch.GetTimestamp(), purged, null));
                 return purged;
             }
+            // The host stopped during a cleanup: that is the end of the run and no failed cleanup.
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
                 _runs.Enqueue((started, Stopwatch.GetTimestamp(), default, ex.Message));

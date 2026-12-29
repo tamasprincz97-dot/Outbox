@@ -162,8 +162,10 @@ class ReportTests(unittest.TestCase):
             if inbox != "npgsql" or "per-group" in extra:
                 command.extend(["--inbox", inbox, "--probe-inbox-replay", "1"])
             result = subprocess.run(command, cwd=directory, env=env, timeout=90, capture_output=True, text=True)
-            partial = unavailable or messages == 17
+            partial = unavailable or messages == 17 or "--run-timeout-seconds" in extra
             self.assertEqual(result.returncode != 0, partial, result.stderr[-1000:])
+            # quiet_run.py reads this marker: unfinished events are lost effects, an unreachable broker is not.
+            self.assertEqual("EFFECT FAILURE" in result.stderr, partial and not unavailable, result.stderr[-1000:])
             if partial:
                 self.assertFalse(output.exists())
                 output = Path(str(output) + ".incomplete.json")
@@ -260,6 +262,11 @@ class ReportTests(unittest.TestCase):
         report = self.run_case(messages=17)
         self.assertEqual(report["incompleteReason"], "workloadDeadline")
         self.assertEqual(report["workloadDeadline"], {"phase": "drain", "seconds": 4, "settled": 16, "unfinished": 1})
+
+    def test_the_run_deadline_with_unfinished_events(self):
+        report = self.run_case(messages=1000, extra=["--run-timeout-seconds", "12"])
+        self.assertEqual(report["workloadDeadline"]["phase"], "run")
+        self.assertGreater(report["workloadDeadline"]["unfinished"], 0)
 
     def test_unavailable_broker(self):
         report = self.run_case(unavailable=True)

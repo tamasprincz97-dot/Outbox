@@ -97,7 +97,7 @@ internal static partial class Program
         var admitted = workload.Measured.Where(static row => row.ProducerCommitAt != 0).ToArray();
         if (admitted.Length != producerRun.AdmittedMessages
             || admitted.Any(static row => row.FirstHandlerAt == 0 || row.BusinessCommitAt == 0 || row.AcknowledgedAt == 0))
-            throw new InvalidOperationException("The measured cohort did not enter, commit, and settle exactly as expected.");
+            throw new EffectException("The measured cohort did not enter, commit, and settle exactly as expected.");
 
         var results = admitted.Select(row => new
         {

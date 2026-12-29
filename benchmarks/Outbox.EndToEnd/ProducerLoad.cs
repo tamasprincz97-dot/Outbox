@@ -229,7 +229,7 @@ internal static partial class Program
             try
             {
                 await unit.CommitAsync(ct);
-                throw new InvalidOperationException("The deferred producer failure did not prevent commit.");
+                throw new EffectException("The deferred producer failure did not prevent commit.");
             }
             catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.UniqueViolation
                 && ex.ConstraintName == constraint)
@@ -247,7 +247,7 @@ internal static partial class Program
         check.Parameters.Add(new NpgsqlParameter<Guid[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid,
             TypedValue = messages.Select(static message => message.OutboxMessageId).ToArray() });
         if (await check.ExecuteScalarAsync(ct) is not false)
-            throw new InvalidOperationException("An aborted producer left a business or outbox row visible.");
+            throw new EffectException("An aborted producer left a business or outbox row visible.");
     }
 
     private static async Task ProbeInboxReplayAsync(NpgsqlDataSource source, IServiceProvider services, Workload workload,
@@ -258,7 +258,7 @@ internal static partial class Program
         var businessCommit = row.BusinessCommitAt;
         await workload.ReplayAsync(services, row, ct);
         if (attempts == 0 || businessCommit == 0 || row.HandlerAttempts != attempts || row.BusinessCommitAt != businessCommit)
-            throw new InvalidOperationException("An already committed inbox delivery re-entered the business handler.");
+            throw new EffectException("An already committed inbox delivery re-entered the business handler.");
 
         // A conflict on the second business row must not leave the first row or either marker committed.
         if (settings.OneInboxWritePerGroup)
@@ -271,7 +271,7 @@ internal static partial class Program
             try
             {
                 await workload.ProbeGroupAsync(services, [first, second], ct);
-                throw new InvalidOperationException("The grouped inbox accepted a conflicting business key.");
+                throw new EffectException("The grouped inbox accepted a conflicting business key.");
             }
             catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.UniqueViolation && ex.TableName == "bench_business") { }
 
@@ -284,13 +284,13 @@ internal static partial class Program
             check.Parameters.AddWithValue(first.Message.OutboxMessageId);
             check.Parameters.AddWithValue(second.Message.OutboxMessageId);
             if (await check.ExecuteScalarAsync(ct) is not true)
-                throw new InvalidOperationException("An aborted inbox group left a business write or marker visible.");
+                throw new EffectException("An aborted inbox group left a business write or marker visible.");
         }
 
         var duplicate = new Observation(new BenchmarkEvent(OutboxMessageIds.New(), row.Message.Text), measured: false);
         await workload.ProbeGroupAsync(services, [duplicate, duplicate], ct);
         if (duplicate.HandlerAttempts != 1 || duplicate.BusinessCommitAt == 0)
-            throw new InvalidOperationException("Two occurrences of a fresh inbox ID in one group did not produce exactly one handler entry.");
+            throw new EffectException("Two occurrences of a fresh inbox ID in one group did not produce exactly one handler entry.");
 
         await using var cleanup = source.CreateCommand("""
             WITH business AS (DELETE FROM bench_business WHERE message_id = $1 RETURNING 1),
@@ -300,7 +300,7 @@ internal static partial class Program
         cleanup.Parameters.Add(new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = duplicate.Message.OutboxMessageId });
         cleanup.Parameters.AddWithValue(settings.EmptyHandler ? 0 : 1);
         if (await cleanup.ExecuteScalarAsync(ct) is not true)
-            throw new InvalidOperationException("The same-group replay probe left unexpected business rows or inbox markers.");
+            throw new EffectException("The same-group replay probe left unexpected business rows or inbox markers.");
     }
 }
 

@@ -17,7 +17,7 @@ internal static partial class Program
         const int rounds = 10, threads = 8, arrays = 20_000, length = 1_000;
         // An array's header and length take 24 bytes on a 64-bit runtime.
         const long known = (long)threads * arrays * (length + 24);
-        double worst = 1;
+        double low = double.MaxValue, high = 0;
         for (var round = 0; round < rounds; round++)
         {
             var before = GC.GetTotalAllocatedBytes(true);
@@ -29,12 +29,13 @@ internal static partial class Program
             foreach (var worker in workers) worker.Join();
             GC.Collect();
             var ratio = (double)(GC.GetTotalAllocatedBytes(true) - before) / known;
-            if (Math.Abs(ratio - 1) > Math.Abs(worst - 1)) worst = ratio;
+            low = Math.Min(low, ratio);
+            high = Math.Max(high, ratio);
         }
 
         var mode = Environment.GetEnvironmentVariable("DOTNET_GCDynamicAdaptationMode") ?? "not set";
         Console.WriteLine(FormattableString.Invariant(
-            $"The allocation counter saw {worst:P2} of the known amount in the worst of {rounds} rounds (server GC {GCSettings.IsServerGC}, DOTNET_GCDynamicAdaptationMode {mode})."));
-        return worst is >= 1 and <= 1.01 ? 0 : 1;
+            $"The allocation counter saw {low:P2} to {high:P2} of the known amount over {rounds} rounds (server GC {GCSettings.IsServerGC}, DOTNET_GCDynamicAdaptationMode {mode})."));
+        return low >= 1 && high <= 1.01 ? 0 : 1;
     }
 }

@@ -17,6 +17,7 @@ internal static partial class Program
             var workload = new Workload(serializer, text, null, settings);
             var row = workload.Measured[0];
             var body = serializer.Serialize(row.Message).Content;
+            if (order == "EVA") CheckEffectFailures(new Workload(serializer, text, null, settings), body);
             foreach (var step in order)
             {
                 if (step == 'V') workload.Validate(row.Message.OutboxMessageId, workload.ContentType, body);

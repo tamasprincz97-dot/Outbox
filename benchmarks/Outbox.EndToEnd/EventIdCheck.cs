@@ -81,7 +81,7 @@ internal static partial class Program
                 workload.Validate(message.OutboxMessageId, workload.ContentType, serializer.Serialize(message).Content);
                 return false;
             }
-            catch (InvalidDataException)
+            catch (EffectException)
             {
                 return true;
             }
