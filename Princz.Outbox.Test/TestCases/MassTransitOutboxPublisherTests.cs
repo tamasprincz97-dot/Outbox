@@ -79,6 +79,25 @@ namespace Princz.Outbox.Test.TestCases
             if (failsLater) send.SetException(new InvalidOperationException("late")); else send.SetResult();
         }
 
+        [Fact]
+        public async Task SendsThatNeverEnd_AreBounded_AndTheirEndMakesRoomAgain()
+        {
+            var endpoint = DispatchProxy.Create<IPublishEndpoint, DeafEndpoint>();
+            var send = ((DeafEndpoint)(object)endpoint).Send;
+            var publisher = new MassTransitOutboxPublisher(endpoint, Serializer);
+            using var timeout = new CancellationTokenSource();
+            var sends = Enumerable.Range(0, MassTransitOutboxPublisher.MaxAbandonedSends)
+                .Select(_ => publisher.PublishAsync(Row(), timeout.Token).AsTask()).ToArray();
+            await timeout.CancelAsync();
+            foreach (var publish in sends) await Assert.ThrowsAnyAsync<OperationCanceledException>(() => publish);
+
+            Assert.Equal(OutboxPublishStatus.Unavailable, (await publisher.PublishAsync(Row())).Status);
+
+            send.SetResult();
+            await Polling.WaitUntil(() => publisher.PublishAsync(Row()).AsTask() is { IsCompletedSuccessfully: true, Result.Status: OutboxPublishStatus.Published },
+                "the ended sends made room");
+        }
+
         public class DeafEndpoint : DispatchProxy
         {
             public TaskCompletionSource Send { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);

@@ -366,6 +366,28 @@ public sealed class TransactionOutboxTests(LayoutDatabases databases) : IClassFi
         Assert.Equal(0L, await CountAsync(layout, id));
     }
 
+    // A prepared connection needs no round trip before the COMMIT, so Npgsql does not look at the token there. The token is
+    // canceled here at the only moment that no other check covers: after the preparation, and before the COMMIT is sent (Q10).
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public async Task CheckedCommit_TokenCanceledAfterThePreparation_SendsNoCommit(OutboxStorageLayout layout)
+    {
+        var outbox = Outbox(layout, null);
+        await using var source = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(Cs(layout)) { MaxPoolSize = 1 }.ConnectionString);
+        await using var connection = await WarmConnectionAsync(source, outbox);
+        await using var transaction = await connection.BeginTransactionAsync();
+        var id = await outbox.For(connection, transaction).InsertAsync(new StockTaken(Guid.CreateVersion7(), 1));
+        using var cancel = new CancellationTokenSource();
+        await cancel.CancelAsync();
+
+        var ex = await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+            await NpgsqlCheckedCommit.CommitAsync(transaction, cancel.Token, 30, reportUnknown: true));
+
+        Assert.Equal(cancel.Token, ex.CancellationToken);
+        await transaction.RollbackAsync();
+        Assert.Equal(0L, await CountAsync(layout, id));
+    }
+
     /// <summary>
     /// Holds what the client sends next. After the timeout or a cancellation Npgsql sends a cancellation on a new connection and
     /// waits for the server to close it; refused, it does not wait.

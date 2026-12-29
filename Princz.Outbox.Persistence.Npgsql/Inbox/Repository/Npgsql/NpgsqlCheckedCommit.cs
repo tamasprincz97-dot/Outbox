@@ -63,6 +63,8 @@ internal sealed class NpgsqlCheckedCommit : IPooledResettable
                 await commit.PrepareWithinAsync(batch.Timeout, ct);
             else
                 await batch.PrepareAsync(ct);
+            // Nothing was sent yet, and from here on the token no longer counts. A preparation without a round trip ignores it.
+            if (reportUnknown) ct.ThrowIfCancellationRequested();
             // With reportUnknown the token does not reach the round trip that carries the COMMIT: canceling it could only turn a
             // known answer into an unknown one. The batch's time limit still ends it.
             var send = reportUnknown ? CancellationToken.None : ct;

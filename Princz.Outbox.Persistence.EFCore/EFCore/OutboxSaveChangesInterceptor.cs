@@ -912,7 +912,7 @@ public sealed partial class OutboxSaveChangesInterceptor(IOutboxSerializer seria
             {
                 state.RowsStillAdded = !rowsAccepted;
                 // Saved, not necessarily committed: an enclosing transaction may still roll back.
-                OutboxInstrumentation.MessagesEnqueued.Add(attempt.Messages.Count);
+                OutboxInstrumentation.CountEnqueued(attempt.Messages.Count);
                 // A commit time only for a save that EF committed itself: inside a transaction the rows are not durable yet.
                 if (started != 0 && dbContext.Database.CurrentTransaction is null && state.Outer is null)
                     OutboxInstrumentation.RecordCommit(started);

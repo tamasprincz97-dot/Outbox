@@ -58,7 +58,7 @@ public sealed partial class NpgsqlOutboxWriter
             }
             if (inserted > 0)
             {
-                OutboxInstrumentation.MessagesEnqueued.Add(1);
+                OutboxInstrumentation.CountEnqueued(1);
                 return OutboxStoreResult.Stored;
             }
             if (await IsStoredAsync(connection, row, id, timeout, ct))

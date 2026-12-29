@@ -30,10 +30,17 @@ public sealed class MassTransitOutboxPublisher(IPublishEndpoint endpoint, IOutbo
     /// needs no reference to MassTransit.RabbitMQ; a test on RabbitMQ pins it.</summary>
     internal const string ReturnedExceptionName = "MessageReturnedException";
 
+    // As many as the AMQP 1.0 publisher leaves on a link. The bus holds each one until the broker is back and then sends it.
+    internal const int MaxAbandonedSends = 128;
+    private static readonly OutboxPublishResult Stalled = OutboxPublishResult.Unavailable(
+        "Too many earlier sends passed their deadline and are still with the MassTransit bus.");
+    private int _abandoned;
+
     [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder<>))]
     public async ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
     {
         if (!MessageTypeHelper.TryGetTypeFromId(message.TypeId, out var type)) return OutboxPublishResult.UnknownType;
+        if (Volatile.Read(ref _abandoned) >= MaxAbandonedSends) return Stalled;
         var payload = serializer.DeserializeMemory(message.Content, type, message.Format, message.Encoding)
             ?? ThrowHelper.ThrowInvalidOperationException<object>($"Outbox message {message.Id} deserialized to null.");
         // The stored trace reaches the consumer in one of two ways. Without a listener on MassTransit's source, the header
@@ -63,11 +70,15 @@ public sealed class MassTransitOutboxPublisher(IPublishEndpoint endpoint, IOutbo
                 await send.WaitAsync(ct);
             }
         }
-        catch (OperationCanceledException) when (send is { IsCompleted: false })
+        catch (OperationCanceledException) when (send is not null)
         {
-            // The send may still fault after the wait ended; observe it so the fault is not reported as unobserved.
-            _ = send.ContinueWith(static task => { _ = task.Exception; }, CancellationToken.None,
-                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            // It counts until it ends. It may still fault then; observe it so the fault is not reported as unobserved.
+            Interlocked.Increment(ref _abandoned);
+            _ = send.ContinueWith((task, _) =>
+            {
+                _ = task.Exception;
+                Interlocked.Decrement(ref _abandoned);
+            }, null, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             throw;
         }
         catch (Exception ex) when (ex.GetType().Name == ReturnedExceptionName)
