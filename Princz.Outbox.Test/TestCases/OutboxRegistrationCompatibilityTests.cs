@@ -48,7 +48,18 @@ public class OutboxRegistrationCompatibilityTests
         Assert.Single(ef, static service => service.ServiceType == typeof(IInboxRepository));
         Assert.Throws<InvalidOperationException>(() => ef.AddInboxServices());
         Assert.Throws<InvalidOperationException>(() => ef.AddNpgsqlInboxServices(source));
+        Assert.Throws<InvalidOperationException>(() => ef.AddInboxServicesOnSharedContext<FirstMicroserviceDbContext>());
         Assert.Throws<ArgumentOutOfRangeException>(() => new ServiceCollection().AddInboxServices(TimeSpan.Zero));
+
+        var shared = new ServiceCollection();
+        shared.AddInboxServicesOnSharedContext<FirstMicroserviceDbContext>(TimeSpan.FromSeconds(1));
+        shared.AddInboxServicesOnSharedContext<FirstMicroserviceDbContext>(TimeSpan.FromSeconds(1));
+        Assert.Single(shared, static service => service.ServiceType == typeof(IInboxRepository));
+        Assert.Throws<InvalidOperationException>(() => shared.AddInboxServicesOnSharedContext<FirstMicroserviceDbContext>());
+        Assert.Throws<InvalidOperationException>(() => shared.AddInboxServicesOnSharedContext<OutboxDbContext>(TimeSpan.FromSeconds(1)));
+        Assert.Throws<InvalidOperationException>(() => shared.AddInboxServices<FirstMicroserviceDbContext>(TimeSpan.FromSeconds(1)));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new ServiceCollection().AddInboxServicesOnSharedContext<OutboxDbContext>(TimeSpan.Zero));
     }
 
     [Fact]
