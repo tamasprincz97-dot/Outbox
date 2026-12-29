@@ -1,9 +1,12 @@
 using System.Globalization;
+using System.Runtime.CompilerServices;
+using ImTools;
 using JasperFx;
 using JasperFx.CodeGeneration;
 using JasperFx.CodeGeneration.Frames;
 using JasperFx.CodeGeneration.Model;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Wolverine;
 using Wolverine.Attributes;
@@ -13,18 +16,22 @@ using Wolverine.Persistence.Durability;
 using Wolverine.Persistence.Sagas;
 using Wolverine.Runtime;
 using Wolverine.Runtime.Handlers;
+using Wolverine.Runtime.Partitioning;
 using Wolverine.Transports.Local;
 
 namespace Princz.Outbox.Inbox.Wolverine;
 
 /// <summary>
-/// Puts the claim directly behind the transaction frame of each handler, and refuses a handler that the inbox cannot protect.
+/// Puts the transaction and the claim in front of each handler, and refuses a handler that the inbox cannot protect.
 /// Wolverine applies the policies while the host starts, so a refusal fails the start and not each message.
 /// </summary>
-internal sealed class InboxHandlerPolicy<TDbContext>(Func<Type, int?> consumerId) : IHandlerPolicy where TDbContext : DbContext
+internal sealed class InboxHandlerPolicy<TDbContext>(Func<Type, int?> consumerId) : IHandlerPolicy, IEndpointPolicy where TDbContext : DbContext
 {
     public void Apply(IReadOnlyList<HandlerChain> chains, GenerationRules rules, IServiceContainer container)
     {
+        var graph = container.Services.GetRequiredService<HandlerGraph>();
+        foreach (var registered in HandlersOf(graph).Enumerate()) RefuseManual(registered.Value);
+
         var handlerOf = new Dictionary<int, Type>();
         var seen = new HashSet<(int, Type)>();
         // Wolverine writes the id of a handled message to its own store in the same transaction, also for an inline listener.
@@ -49,10 +56,50 @@ internal sealed class InboxHandlerPolicy<TDbContext>(Func<Type, int?> consumerId
             if (byId && !IsRelayed(chain) && !direct.Add(chain.MessageType))
                 throw Refuse(chain, "another handler gets the same message from another queue, and Wolverine's message store knows a message by its " +
                     "id alone, so it would refuse or drop the second one. Set Durability.MessageIdentity = MessageIdentity.IdAndDestination.");
-            RefuseUnprotected(chain, container);
-            AddClaim(chain, number, rules, container);
+
+            // Wolverine runs these after all policies, so the rest sees what a later policy and the host's own settings did.
+            graph.ConfigureHandlerForMessage(chain.MessageType, configured =>
+            {
+                if (configured != chain) return;
+                // Otherwise Wolverine applies [Middleware], other attributes and Configure(HandlerChain) only when it generates the
+                // code, in front of the claim. It does this once for a chain.
+                ApplyCustomizations(chain, rules, container);
+                RefuseUnprotected(chain, container);
+                AddClaim(chain, number, rules, container);
+            });
         }
     }
+
+    // A handler object for one endpoint. The other ones are in the graph.
+    public void Apply(Endpoint endpoint, IWolverineRuntime runtime)
+    {
+        foreach (var (_, handler) in StickyHandlersOf(endpoint)) RefuseManual(handler);
+    }
+
+    private void RefuseManual(IMessageHandler? handler)
+    {
+        // Wolverine has some of its own.
+        if (handler?.GetType() is not { } type || type.Assembly.GetName().Name!.Split('.')[0] == nameof(Wolverine)) return;
+        if (consumerId(type) is not null)
+            throw Refuse(type.ToString(), "it was added as an object (AddMessageHandler or AddStickyHandler), and Wolverine calls that " +
+                "without any middleware. Let Wolverine discover a handler class instead.");
+    }
+
+    // Internal members of Wolverine. When a later version renames one, the start fails and no message is handled without its marker.
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_handlers")]
+    private static extern ref ImHashMap<Type, IMessageHandler?> HandlersOf(HandlerGraph graph);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "AllStickyMessageHandlers")]
+    private static extern IEnumerable<KeyValuePair<Type, IMessageHandler>> StickyHandlersOf(Endpoint endpoint);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "applyCustomizations")]
+    private static extern void ApplyCustomizations(HandlerChain chain, GenerationRules rules, IServiceContainer container);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "set_TypeName")]
+    private static extern void SetTypeName(HandlerChain chain, string name);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "TryFindGlobalTopology")]
+    private static extern bool IsGloballyPartitioned(MessagePartitioningRules rules, Type messageType, out GlobalPartitionedMessageTopology? topology);
 
     // Over a local queue of its own, where the copy gets a new id.
     private static bool IsRelayed(HandlerChain chain) => chain.Endpoints.Any(static endpoint => endpoint is LocalQueue);
@@ -60,11 +107,16 @@ internal sealed class InboxHandlerPolicy<TDbContext>(Func<Type, int?> consumerId
     private static void RefuseUnprotected(HandlerChain chain, IServiceContainer container)
     {
         if (chain is SagaChain) throw Refuse(chain, "it is a saga, which the inbox does not support.");
-        if (chain.MessageType.IsArray)
+        var options = container.Services.GetRequiredService<WolverineOptions>();
+        // Wolverine hands a batch also to the handler of an interface or a base class of it.
+        if (chain.MessageType.IsArray || options.BatchMappings.Any(batch => batch.BatchMessageType.IsAssignableTo(chain.MessageType)))
             throw Refuse(chain, "it handles a batch, and Wolverine gives each batch a new id, so a repeated message would run again.");
         if (IsRelayed(chain) && !typeof(IOutboxEvent).IsAssignableFrom(chain.MessageType))
             throw Refuse(chain, "Wolverine relays a message to a separated handler over a local queue and gives the copy a new id, so a " +
                 $"repeated message would run again. Implement {nameof(IOutboxEvent)} on the message, or bind the handler to a queue of the broker.");
+        if (!typeof(IOutboxEvent).IsAssignableFrom(chain.MessageType) && IsGloballyPartitioned(options.MessagePartitioning, chain.MessageType, out _))
+            throw Refuse(chain, "its message is in a global partitioning, and Wolverine publishes such a message again with a new id when it " +
+                $"arrives on another queue, so a repeated message would run again. Implement {nameof(IOutboxEvent)} on the message.");
         if (chain.Handlers.SelectMany(static call => call.Creates).SelectMany(variable => variable.ReturnAction(chain).Frames())
             .Concat(chain.Middleware).Any(static frame => frame is CaptureCascadingMessages))
         {
@@ -106,14 +158,26 @@ internal sealed class InboxHandlerPolicy<TDbContext>(Func<Type, int?> consumerId
         if (transaction < 0)
             throw Refuse(chain, "Wolverine opens no transaction for it. Call UseEntityFrameworkCoreTransactions(TransactionMiddlewareMode.Eager). " +
                 "The Lightweight mode and the DbContexts that Wolverine creates for each tenant are not supported.");
-        chain.Middleware.InsertRange(transaction + 1, [claim, stopForDuplicate]);
+        var begin = chain.Middleware[transaction];
+        chain.Middleware.RemoveAt(transaction);
+        chain.Middleware.InsertRange(0, [begin, claim, stopForDuplicate]);
 
         var save = chain.Postprocessors.FindIndex(static frame => frame is MethodCall { Method.Name: nameof(DbContext.SaveChangesAsync) });
         if (save < 0) throw Refuse(chain, "this version of Wolverine does not save the DbContext before the commit.");
-        chain.Postprocessors.Insert(save + 1, new MethodCall(typeof(InboxClaim<TDbContext>), nameof(InboxClaim<TDbContext>.AfterAsync)));
+        var claimed = claim.Creates.Single(static variable => variable.VariableType == typeof(IDbContextTransaction));
+        var before = new MethodCall(typeof(InboxClaim<TDbContext>), nameof(InboxClaim<TDbContext>.BeforeSave)) { Arguments = { [1] = claimed } };
+        var after = new MethodCall(typeof(InboxClaim<TDbContext>), nameof(InboxClaim<TDbContext>.AfterAsync)) { Arguments = { [1] = claimed } };
+        chain.Postprocessors.Insert(save + 1, after);
+        chain.Postprocessors.Insert(save, before);
+
+        // Wolverine finds code that was generated in advance by this name alone. With the number and the context in it, code that was
+        // generated without the inbox or for another one is not found: Static then fails the start, and Auto generates the code again.
+        SetTypeName(chain, $"{chain.TypeName}_Inbox_{number:X8}_{InboxConsumerId.Of(typeof(TDbContext)):X8}");
     }
 
-    private static InvalidOperationException Refuse(HandlerChain chain, string reason) =>
-        new($"The inbox cannot protect the Wolverine handler '{chain}': {reason} To leave a handler outside the inbox, return null for it " +
+    private static InvalidOperationException Refuse(HandlerChain chain, string reason) => Refuse(chain.ToString(), reason);
+
+    private static InvalidOperationException Refuse(string handler, string reason) =>
+        new($"The inbox cannot protect the Wolverine handler '{handler}': {reason} To leave a handler outside the inbox, return null for it " +
             $"in the argument of {nameof(WolverineInboxExtensions.UseHandlerInbox)}.");
 }

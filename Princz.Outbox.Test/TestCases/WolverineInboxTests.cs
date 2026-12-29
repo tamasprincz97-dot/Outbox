@@ -2,8 +2,12 @@ using System.Collections.Concurrent;
 using System.Data.Common;
 using System.Text;
 using System.Text.Json;
+using JasperFx;
+using JasperFx.CodeGeneration;
+using JasperFx.CodeGeneration.Frames;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -17,10 +21,16 @@ using Princz.Outbox.Test.TestUtils.PostgreSql;
 using RabbitMQ.Client;
 using Wolverine;
 using Wolverine.Attributes;
+using Wolverine.Configuration;
 using Wolverine.EntityFrameworkCore;
 using Wolverine.Persistence;
 using Wolverine.Postgresql;
 using Wolverine.RabbitMQ;
+using Wolverine.Runtime;
+using Wolverine.Runtime.Batching;
+using Wolverine.Runtime.Handlers;
+using Wolverine.Transports;
+using Wolverine.Transports.Sending;
 using Xunit;
 
 namespace Princz.Outbox.Test.TestCases;
@@ -287,18 +297,387 @@ public sealed class WolverineInboxTests(TestDbInDockerFixture database, RabbitMq
         Assert.Equal((0, 0, 0), await StoredAsync(run, id, typeof(OrderHandler)));
     }
 
-    [Fact]
-    public async Task HandlerEndsTheTransactionItself_TheDeliveryFails()
+    /// <summary>
+    /// The marker went with the handler's rollback. Wolverine's save must not run after it: it would store the effect alone, and each
+    /// further copy would store it again. Without EF's savepoints, because one of those would hide some of the cases.
+    /// </summary>
+    [Theory]
+    [InlineData("rollback")]
+    [InlineData("rollback and begin")]
+    [InlineData("save, then rollback")]
+    [InlineData("foreign transaction")]
+    [InlineData("detach")]
+    [InlineData("close the context's connection")]
+    [InlineData("close the connection itself")]
+    [InlineData("close and open the connection itself")]
+    [InlineData("dispose the transaction")]
+    public async Task HandlerGivesUpTheTransaction_TheDeliveryFails_AndStoresNoEffectWithoutAMarker(string how)
     {
+        var id = Guid.NewGuid();
         await using var run = await StartAsync<WolverineInboxOrder>([typeof(OrderHandler)], recorder => recorder.Then = async (db, _) =>
         {
-            db.ChangeTracker.Clear();
-            await db.Database.RollbackTransactionAsync();
+            db.Database.AutoSavepointsEnabled = false;
+            var connection = db.Database.GetDbConnection();
+            switch (how)
+            {
+                case "rollback": await db.Database.RollbackTransactionAsync(); break;
+                case "rollback and begin":
+                    await db.Database.RollbackTransactionAsync();
+                    await db.Database.BeginTransactionAsync();
+                    break;
+                case "save, then rollback":
+                    await db.SaveChangesAsync();
+                    await db.Database.RollbackTransactionAsync();
+                    break;
+                case "foreign transaction":
+                    await db.Database.RollbackTransactionAsync();
+                    await db.Database.OpenConnectionAsync();
+                    await db.Database.UseTransactionAsync(await connection.BeginTransactionAsync());
+                    break;
+                case "detach": await db.Database.UseTransactionAsync(null); break;
+                case "close the context's connection": await db.Database.CloseConnectionAsync(); break;
+                case "close the connection itself": await connection.CloseAsync(); break;
+                case "close and open the connection itself":
+                    await connection.CloseAsync();
+                    await connection.OpenAsync();
+                    break;
+                case "dispose the transaction": await db.Database.CurrentTransaction!.GetDbTransaction().DisposeAsync(); break;
+                default: throw new ArgumentOutOfRangeException(nameof(how));
+            }
         });
 
-        await run.PublishAsync(Guid.NewGuid().ToString(), new WolverineInboxOrder(run.Name));
+        await run.PublishAsync(id.ToString(), new WolverineInboxOrder(run.Name));
         await run.DeadLetteredAsync();
-        Assert.Contains(run.Errors.Entries, static entry => entry.Contains("The handler ended the transaction", StringComparison.Ordinal));
+        await run.StopAsync();
+
+        Assert.Equal((0, 0, 0), await StoredAsync(run, id, typeof(OrderHandler)));
+        // Where the connection is gone, Wolverine's rollback fails too and hides the first error.
+        Assert.Contains(run.Errors.Entries, static entry => entry.Contains("The handler ended the transaction", StringComparison.Ordinal)
+            || entry.Contains("An error occurred using a transaction", StringComparison.Ordinal));
+    }
+
+    /// <summary>What the handler committed itself cannot be undone; what it adds afterwards is not stored.</summary>
+    [Fact]
+    public async Task HandlerCommitsItself_KeepsItsEffectAndTheMarker_ButTheDeliveryFails()
+    {
+        var id = Guid.NewGuid();
+        var late = $"late-{id}";
+        await using var run = await StartAsync<WolverineInboxOrder>([typeof(OrderHandler)], recorder => recorder.Then = async (db, _) =>
+        {
+            await db.SaveChangesAsync();
+            await db.Database.CommitTransactionAsync();
+            db.Products.Add(new Product { Name = late });
+        });
+
+        await run.PublishAsync(id.ToString(), new WolverineInboxOrder(run.Name));
+        await run.DeadLetteredAsync();
+        await run.StopAsync();
+
+        Assert.Equal((1, 1, 1), await StoredAsync(run, id, typeof(OrderHandler)));
+        Assert.Equal(0, await ProductsAsync(late));
+    }
+
+    /// <summary>A savepoint of the handler is younger than the marker, so going back to it is harmless.</summary>
+    [Fact]
+    public async Task HandlerGoesBackToItsOwnSavepoint_KeepsTheMarker()
+    {
+        var id = Guid.NewGuid();
+        await using var run = await StartAsync<WolverineInboxOrder>([typeof(OrderHandler)], recorder => recorder.Then = async (db, _) =>
+        {
+            await db.SaveChangesAsync();
+            await db.Database.CurrentTransaction!.CreateSavepointAsync("mine");
+            db.Products.Add(new Product { Name = $"undone-{id}" });
+            await db.SaveChangesAsync();
+            await db.Database.CurrentTransaction!.RollbackToSavepointAsync("mine");
+        });
+
+        await run.PublishAsync(id.ToString(), new WolverineInboxOrder(run.Name));
+        await Polling.WaitUntil(() => !run.Recorder.Handled.IsEmpty, "the handler ran");
+        await run.StopAsync();
+
+        Assert.Equal((1, 1, 1), await StoredAsync(run, id, typeof(OrderHandler)));
+        Assert.Equal(0, await ProductsAsync($"undone-{id}"));
+        Assert.Empty(run.Errors.Entries);
+    }
+
+    /// <summary>Code that was generated without the inbox, or with another number, must not be used: it runs without the right marker.</summary>
+    [Theory]
+    [InlineData(TypeLoadMode.Static, null)]
+    [InlineData(TypeLoadMode.Static, 5)]
+    [InlineData(TypeLoadMode.Auto, null)]
+    [InlineData(TypeLoadMode.Auto, 5)]
+    [InlineData(TypeLoadMode.Static, 7)]
+    public async Task CodeGeneratedEarlier_IsUsedOnlyWithTheSameInbox(TypeLoadMode mode, int? generatedWith)
+    {
+        System.Reflection.Assembly generated;
+        await using (var first = await StartAsync<WolverineInboxOrder>([typeof(OrderHandler)], consumerId: _ => generatedWith))
+        {
+            await first.InvokeAsync(new WolverineInboxOrder("generate"));
+            generated = first.HandlerFor<WolverineInboxOrder>().Assembly;
+        }
+
+        var id = Guid.NewGuid();
+        var start = () => StartAsync<WolverineInboxOrder>([typeof(OrderHandler)], consumerId: static _ => 7, after: options =>
+        {
+            options.CodeGeneration.ApplicationAssembly = generated;
+            options.CodeGeneration.TypeLoadMode = mode;
+            options.CodeGeneration.SourceCodeWritingEnabled = false;
+        });
+        if (mode == TypeLoadMode.Static && generatedWith != 7)
+        {
+            await Assert.ThrowsAsync<MissingPreBuiltTypesException>(start);
+            return;
+        }
+
+        await using var run = await start();
+        await run.PublishAsync(id.ToString(), new WolverineInboxOrder(run.Name));
+        await Polling.WaitUntil(() => !run.Recorder.Handled.IsEmpty, "the handler ran");
+        await run.StopAsync();
+        Assert.Equal(1, await MarkersAsync(id, 7));
+        Assert.Equal(generatedWith == 7, run.HandlerFor<WolverineInboxOrder>().Assembly == generated);
+    }
+
+    /// <summary>Wolverine applies an attribute and a Configure method of the handler only when it generates the code.</summary>
+    [Theory]
+    [InlineData(typeof(AttributeHandler))]
+    [InlineData(typeof(ConfiguredHandler))]
+    [InlineData(typeof(OrderHandler))] // the host changes the chain, after all policies
+    public async Task MiddlewareThatIsAddedLate_RunsBehindTheClaim(Type handler)
+    {
+        var id = Guid.NewGuid();
+        await using var run = await StartAsync<WolverineInboxOrder>([handler], after: options =>
+        {
+            if (handler == typeof(OrderHandler)) options.Policies.Add(new LateChange());
+        });
+
+        await run.PublishAsync(id.ToString(), new WolverineInboxOrder(run.Name));
+        await run.PublishAsync(id.ToString(), new WolverineInboxOrder(run.Name));
+        await run.PublishAsync(Guid.NewGuid().ToString(), new WolverineInboxOrder("last"));
+        await Polling.WaitUntil(() => run.Recorder.Handled.Contains("last"), "the message behind the copy ran");
+        await run.StopAsync();
+
+        Assert.Equal((1, 1, 1), await StoredAsync(run, id, handler));
+        Assert.Equal(1, await ProductsAsync($"middleware-{id}"));
+        Assert.Empty(run.Errors.Entries);
+    }
+
+    [Fact]
+    public async Task MiddlewareAttributeThatReturnsAMessage_FailsTheStart() =>
+        await AssertRefusedAsync([typeof(AttributeReplyHandler)], "returns a message");
+
+    [Theory]
+    [InlineData(typeof(OrderBatchHandler), true)]
+    [InlineData(typeof(OrderListHandler), false)] // Wolverine hands it the array of its default batcher
+    public async Task BatchThatIsNoArrayInTheHandler_FailsTheStart(Type handler, bool custom) =>
+        await AssertRefusedAsync([handler], "handles a batch", before: options => options.BatchMessagesOf<WolverineInboxOrder>(batching =>
+        {
+            if (custom) batching.Batcher = new OrderBatcher();
+        }));
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HandlerObjectOfTheHost_FailsTheStart(bool sticky) =>
+        await AssertRefusedAsync([], "AddMessageHandler", after: options => AddManualHandler(options, sticky, new Recorder()));
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HandlerObjectOfTheHost_LeftOutside_Runs(bool sticky)
+    {
+        var seen = new Recorder();
+        await using var run = await StartAsync<WolverineInboxOrder>([], consumerId: static _ => null, after: options => AddManualHandler(options, sticky, seen));
+        await run.InvokeOnAsync(sticky ? ManualQueue : null, new WolverineInboxOrder(run.Name));
+        await Polling.WaitUntil(() => !seen.Handled.IsEmpty, "the handler ran");
+    }
+
+    private const string ManualQueue = "wolverine-inbox-manual";
+
+    private static void AddManualHandler(WolverineOptions options, bool sticky, Recorder recorder)
+    {
+        if (sticky) options.LocalQueue(ManualQueue).AddStickyHandler(typeof(WolverineInboxOrder), new ManualHandler(recorder));
+        else options.AddMessageHandler(new ManualHandler(recorder));
+    }
+
+    /// <summary>Wolverine publishes a message that arrives outside its slot again, with a new id.</summary>
+    [Fact]
+    public async Task GloballyPartitionedMessageWithoutAnIdInItsBody_FailsTheStart() =>
+        await AssertRefusedAsync([typeof(OrderHandler)], "global partitioning", before: static options =>
+        {
+            options.UseRabbitMq();
+            options.MessagePartitioning.ByMessage<WolverineInboxOrder>(static order => order.Name);
+            options.MessagePartitioning.GlobalPartitioned(static topology =>
+            {
+                topology.UseShardedRabbitQueues("wolverine-inbox-slots", 2);
+                topology.Message<WolverineInboxOrder>();
+            });
+        });
+
+    /// <summary>The id of a CloudEvents message is in its body, and Wolverine reads that only after it has mapped the message.</summary>
+    [Theory]
+    [InlineData(true, false, false)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, false)]
+    [InlineData(false, true, false)]
+    [InlineData(false, true, true)]
+    [InlineData(false, false, false)]
+    public async Task CloudEvent_IsKeyedByAGuidInItsBody_AndFailsWithoutOne(bool guidInBody, bool guidInProperty, bool durable)
+    {
+        var queue = $"wolverine-inbox-ce-{Guid.NewGuid():N}";
+        await using var run = await StartAsync<WolverineInboxOrder>([typeof(OrderHandler)], after: options =>
+        {
+            var listener = options.ListenToRabbitQueue(queue).DefaultIncomingMessage<WolverineInboxOrder>()
+                .DeadLetterQueueing(new DeadLetterQueue(queue + "-dlq")).InteropWithCloudEvents();
+            if (durable) listener.UseDurableInbox();
+            else listener.ProcessInline();
+        }, schema: "wolverine_inbox_ce");
+        var id = Guid.NewGuid();
+        var body = new Dictionary<string, object>
+        {
+            ["specversion"] = "1.0", ["id"] = guidInBody ? id.ToString() : $"order-{id}", ["source"] = "test", ["type"] = "order",
+            ["datacontenttype"] = "application/json", ["data"] = new Dictionary<string, string> { ["name"] = run.Name, ["Name"] = run.Name },
+        };
+        var duplicate = run.Errors.DuplicateAsync();
+        for (var copy = 0; copy < 2; copy++) await run.PublishAsync(guidInProperty ? Guid.NewGuid().ToString() : null, body, queue);
+
+        if (guidInBody)
+        {
+            await duplicate.WaitAsync(TimeSpan.FromSeconds(30));
+            await run.StopAsync();
+            Assert.Equal((1, 1, 1), await StoredAsync(run, id, typeof(OrderHandler)));
+            Assert.Single(run.Recorder.Handled);
+        }
+        else
+        {
+            await Polling.WaitUntil(() => run.Errors.Entries.Count(static entry => entry.Contains("made up a new one", StringComparison.Ordinal)) >= 2,
+                "both deliveries failed");
+            await run.StopAsync();
+            Assert.Empty(run.Recorder.Handled);
+        }
+    }
+
+    /// <summary>
+    /// The MQTT transport has its mapper in a property of an endpoint that is not generic, and that mapper leaves an envelope without
+    /// an id in the message the id it was made with. So does the mapper for raw JSON on Kafka.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task MapperThatDoesNotDeriveFromWolverines_IsCheckedToo(bool withId)
+    {
+        using var host = Build<WolverineInboxOrder>("unused", [typeof(OrderHandler)], new Recorder(), new LogProbe(), null, null, null, null, true, true, broker: false);
+        await host.StartAsync();
+        var endpoint = new PlainEndpoint();
+        endpoint.Compile(host.Services.GetRequiredService<IWolverineRuntime>());
+
+        var envelope = new Envelope();
+        var id = Guid.NewGuid();
+        endpoint.EnvelopeMapper.MapIncomingToEnvelope(envelope, withId ? id.ToString() : "");
+        Assert.Equal(withId, !envelope.Headers.ContainsKey(GeneratedIdPolicy.Header));
+        if (withId) Assert.Equal(id, envelope.Id);
+        await host.StopAsync();
+    }
+
+    public interface IPlainMapper : IEnvelopeMapper<string, string>;
+
+    private sealed class PlainMapper : IPlainMapper
+    {
+        public void MapEnvelopeToOutgoing(Envelope envelope, string outgoing) { }
+
+        public void MapIncomingToEnvelope(Envelope envelope, string incoming)
+        {
+            if (Guid.TryParse(incoming, out var id)) envelope.Id = id;
+        }
+    }
+
+    private sealed class PlainEndpoint : Endpoint
+    {
+        public PlainEndpoint() : base(new Uri("plain://queue"), EndpointRole.Application) => IsListener = true;
+        public IPlainMapper EnvelopeMapper { get; set; } = new PlainMapper();
+        public override ValueTask<IListener> BuildListenerAsync(IWolverineRuntime runtime, IReceiver receiver) => throw new NotSupportedException();
+        protected override ISender CreateSender(IWolverineRuntime runtime) => throw new NotSupportedException();
+    }
+
+    public static class LateMiddleware
+    {
+        public static async Task BeforeAsync(FirstMicroserviceDbContext db, Envelope envelope)
+        {
+            db.Products.Add(new Product { Name = $"middleware-{envelope.Id}" });
+            await db.SaveChangesAsync();
+        }
+    }
+
+    public static class AttributeHandler
+    {
+        [Middleware(typeof(LateMiddleware))]
+        public static Task Handle(WolverineInboxOrder message, FirstMicroserviceDbContext db, Recorder recorder) =>
+            recorder.HandleAsync(message.Name, db);
+    }
+
+    public static class ConfiguredHandler
+    {
+        public static void Configure(HandlerChain chain) =>
+            chain.Middleware.Insert(0, new MethodCall(typeof(LateMiddleware), nameof(LateMiddleware.BeforeAsync)));
+
+        public static Task Handle(WolverineInboxOrder message, FirstMicroserviceDbContext db, Recorder recorder) =>
+            recorder.HandleAsync(message.Name, db);
+    }
+
+    /// <summary>A policy that comes after the inbox.</summary>
+    private sealed class LateChange : IHandlerPolicy
+    {
+        public void Apply(IReadOnlyList<HandlerChain> chains, GenerationRules rules, IServiceContainer container)
+        {
+            foreach (var chain in chains) ConfiguredHandler.Configure(chain);
+        }
+    }
+
+    public static class ReplyMiddleware
+    {
+        public static OutgoingMessages Before(WolverineInboxOrder message) => [new Reply(message.Name)];
+    }
+
+    public static class AttributeReplyHandler
+    {
+        [Middleware(typeof(ReplyMiddleware))]
+        public static Task Handle(WolverineInboxOrder message, FirstMicroserviceDbContext db, Recorder recorder) =>
+            recorder.HandleAsync(message.Name, db);
+    }
+
+    public sealed record OrderBatch(WolverineInboxOrder[] Orders);
+
+    private sealed class OrderBatcher : IMessageBatcher
+    {
+        public IEnumerable<Envelope> Group(IReadOnlyList<Envelope> envelopes) =>
+            [new Envelope(new OrderBatch(envelopes.Select(static envelope => envelope.Message).OfType<WolverineInboxOrder>().ToArray()), envelopes)];
+
+        public Type BatchMessageType => typeof(OrderBatch);
+    }
+
+    public static class OrderBatchHandler
+    {
+        public static Task Handle(OrderBatch batch, FirstMicroserviceDbContext db, Recorder recorder) => recorder.HandleAsync(batch.Orders[0].Name, db);
+    }
+
+    public static class OrderListHandler
+    {
+        public static Task Handle(IReadOnlyList<WolverineInboxOrder> batch, FirstMicroserviceDbContext db, Recorder recorder) =>
+            recorder.HandleAsync(batch[0].Name, db);
+    }
+
+    public sealed class ManualHandler(Recorder recorder) : MessageHandler<WolverineInboxOrder>
+    {
+        protected override Task HandleAsync(WolverineInboxOrder message, MessageContext context, CancellationToken cancellation)
+        {
+            recorder.Handled.Enqueue(message.Name);
+            return Task.CompletedTask;
+        }
+    }
+
+    private async Task<int> ProductsAsync(string name)
+    {
+        await using var db = database.TestDbInDocker.TestDbContextFactory.CreateDbContext();
+        return await db.Products.CountAsync(product => product.Name == name);
     }
 
     /// <summary>Wolverine's RabbitMQ mapper makes up a new id for a missing one, so only the inbox can turn it into an error.</summary>
@@ -613,7 +992,7 @@ public sealed class WolverineInboxTests(TestDbInDockerFixture database, RabbitMq
         }
     }
 
-    private sealed class LogProbe : ILoggerProvider, ILogger
+    internal sealed class LogProbe : ILoggerProvider, ILogger
     {
         private readonly ConcurrentQueue<(int Count, TaskCompletionSource Seen)> _waiters = new();
         private int _duplicates;
@@ -664,6 +1043,13 @@ public sealed class WolverineInboxTests(TestDbInDockerFixture database, RabbitMq
             await using var scope = host.Services.CreateAsyncScope();
             await scope.ServiceProvider.GetRequiredService<IMessageBus>().InvokeAsync(message);
         }
+
+        public Task InvokeOnAsync(string? localQueue, object message) => localQueue is null
+            ? InvokeAsync(message)
+            : host.Services.GetRequiredService<IMessageBus>().EndpointFor(localQueue).SendAsync(message).AsTask();
+
+        /// <summary>The type that Wolverine generated for the handler.</summary>
+        public Type HandlerFor<T>() => host.Services.GetRequiredService<HandlerGraph>().HandlerFor<T>()!.GetType();
 
         /// <summary>The messages in the queue and in its dead letter queue.</summary>
         public async Task<(uint, uint)> QueuesAsync() => (await CountAsync(queue), await CountAsync(queue + "-dlq"));

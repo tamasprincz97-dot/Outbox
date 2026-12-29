@@ -14,21 +14,30 @@ public static class WolverineInboxExtensions
     /// </summary>
     /// <remarks>
     /// <para>
-    /// This one call also calls <c>AutoApplyTransactions()</c>. The order of this call, of <c>AutoApplyTransactions()</c> and of
-    /// the host's own <c>AddMiddleware</c> calls does not matter. The host still calls
+    /// This one call also calls <c>AutoApplyTransactions()</c>. The claim comes before all middleware of the handler, whether the
+    /// host adds it before or after this call, by an attribute or in <c>Configure(HandlerChain)</c>. The host still calls
     /// <c>UseEntityFrameworkCoreTransactions()</c> and stores Wolverine's messages in the database
     /// (<c>PersistMessagesWithPostgresql</c>), because Wolverine's transaction needs both.
     /// </para>
     /// <para>
     /// The message id is <see cref="IOutboxEvent.OutboxMessageId"/> for a message that implements <see cref="IOutboxEvent"/>, and
     /// otherwise the id that the transport delivered (<see cref="Envelope.Id"/>). A message without a usable id fails before the
-    /// handler runs. That includes a RabbitMQ message whose message id is missing or not a GUID, for which Wolverine makes up a
-    /// new id at each delivery.
+    /// handler runs. That includes a message for which Wolverine makes up a new id at each delivery: on RabbitMQ one whose message
+    /// id is missing or not a GUID, on Kafka one without Wolverine's id header unless the listener is durable, and a CloudEvents
+    /// message whose id is not a GUID. An id that a mapper of the application for Amazon SQS makes up is not found.
     /// </para>
     /// <para>
     /// The start of the host fails for a handler that cannot be protected; the error names the handler and the way out. Among
     /// them are a handler that returns a message, which Wolverine would publish itself after the commit and outside the outbox
-    /// (stage it as an outbox event instead), and two handlers with one consumer number.
+    /// (stage it as an outbox event instead), two handlers with one consumer number, and a handler object of
+    /// <c>AddMessageHandler</c>. Code that was generated in advance must be generated again with the inbox: with
+    /// <c>TypeLoadMode.Static</c> the start fails until then. Not found: a message sent through an injected <see cref="IMessageBus"/>
+    /// or a returned side effect, and another DbContext that only a factory registration resolves.
+    /// </para>
+    /// <para>
+    /// The handler must leave the transaction to Wolverine. When it rolls back, closes or replaces it, the delivery fails and
+    /// nothing more is saved. What it commits itself, or writes itself after it ended the transaction, stays stored. Transaction
+    /// commands that it sends as SQL text are not found.
     /// </para>
     /// </remarks>
     /// <typeparam name="TDbContext">The registered context of the handlers. Its database holds the inbox table. A handler that uses no context gets this one.</typeparam>
