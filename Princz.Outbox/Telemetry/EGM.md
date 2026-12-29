@@ -70,6 +70,14 @@ cached gauge values are internal, and so is `TraceParentUtf8`.
 - Internal: `StartCommit` returns the start of a commit, or 0 when nobody listens to `outbox.commit_duration`, and
   `RecordCommit` records the time since a start that is not 0. [OutboxInstrumentation.cs:StartCommit]
   [OutboxInstrumentation.cs:RecordCommit]
+- The gauge `outbox.wake_connected`, tagged by `kind` (`listen_notify` or `wal`), is 1 while the connection that hears
+  commits is up and 0 while the worker only polls. [OutboxInstrumentation.cs:WakeConnected]
+- `outbox.messages_found_by_poll` counts the messages of the first batch after a poll woke an idle worker, tagged
+  `outbox.id_age` (`under_1s`, `1s_to_10s` or `over_10s`). An old one is no proof of a lost signal: it may have committed
+  late or waited behind a backlog. [OutboxInstrumentation.cs:MessagesFoundByPoll]
+  [Princz.Outbox/Outbox/BackgroundService/OutboxDispatcher.cs:CountFoundByPoll]
+- Internal: a notifier's loop holds one `OutboxWakeConnection` while it runs and calls `Set` at each change.
+  [OutboxWakeConnection.cs:Set]
 - Internal: writers count through `CountEnqueued`. It and `RecordCommit` swallow what a metrics listener throws, because
   the messages can be committed already. [OutboxInstrumentation.cs:CountEnqueued]
 - The gauges `outbox.oldest_pending_age` (seconds) and `outbox.dead_letters` show the backlog. With the built-in stores
@@ -101,6 +109,8 @@ cached gauge values are internal, and so is `TraceParentUtf8`.
 - The built-in stores estimate pending age from the ids of the first fresh row and the longest-due retry. Retries
   not yet due are excluded, and another due retry can be older than the estimate.
   [Princz.Outbox.Abstractions/Outbox/Storage/IOutboxStore.cs:GetBacklogAsync]
+- `outbox.wake_connected` emits no sample for a kind of which no notifier runs in the process. With several of one kind it
+  is 1 only when all are connected. [OutboxWakeConnection.cs:Read]
 - `outbox.dead_letters` emits no sample while the count is unavailable, and `outbox.partition.headroom` none in a
   process that has not maintained partitions. Do not read a missing sample as zero.
   [OutboxInstrumentation.cs:UnknownDeadLetterCount] [OutboxInstrumentation.cs:ReadPartitionHeadroom]

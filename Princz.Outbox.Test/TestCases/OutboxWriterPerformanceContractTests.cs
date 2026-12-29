@@ -412,10 +412,12 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         var application = "listen-" + Guid.NewGuid().ToString("N")[..16];
         await using var source = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(TestDbContextFactory.ConnectionString) { ApplicationName = application }.ConnectionString);
         await using var other = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        await using var listener = new NpgsqlOutboxNotifier(source, channel);
+        var log = new WakeConnectionLog();
+        await using var listener = new NpgsqlOutboxNotifier(source, channel, log);
         using var patience = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         await listener.WaitAsync(patience.Token);
         Assert.Equal(1, listener.Connections);
+        Assert.Empty(log.Reconnects);
 
         await using (var kill = other.CreateCommand($"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = '{application}'"))
             await kill.ExecuteNonQueryAsync(patience.Token);
@@ -428,6 +430,12 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         await using (var notify = other.CreateCommand($"NOTIFY \"{channel}\""))
             await notify.ExecuteNonQueryAsync(patience.Token);
         await woken.WaitAsync(TimeSpan.FromSeconds(5));
+        // The loss itself is no failed attempt.
+        var reconnect = Assert.Single(log.Reconnects);
+        Assert.Contains(channel, reconnect);
+        Assert.Contains("after 0 failed attempts", reconnect);
+        // Other tests listen too, so the gauge shows 1 only while all of them are connected.
+        while (WakeConnectionLog.Gauge("listen_notify") != 1) await Task.Delay(20, patience.Token);
     }
 
     [Fact]

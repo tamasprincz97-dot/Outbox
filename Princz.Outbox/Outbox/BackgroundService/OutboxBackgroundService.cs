@@ -23,6 +23,7 @@ internal sealed class OutboxBackgroundService(
     private long _totalIterations;
     private long _totalProcessedMessages;
     private int _consecutiveOutages;
+    private volatile bool _draining;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -49,6 +50,7 @@ internal sealed class OutboxBackgroundService(
                     OutboxDispatchTracing.RecordWorkerWake();
                 }
                 else await relay.WaitAsync();
+                _draining = true;
                 try
                 {
                     // Drains until idle here, not in helper methods: this method's box lives as long as the worker, while a
@@ -70,6 +72,7 @@ internal sealed class OutboxBackgroundService(
                     await Task.Delay(GetErrorDelay(consecutiveErrors), _timeProvider, stoppingToken);
                     notifier.Wake(); // drain again without waiting for the poll
                 }
+                _draining = false;
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
@@ -170,9 +173,16 @@ internal sealed class OutboxBackgroundService(
         using var timer = new PeriodicTimer(_options.PollInterval, _timeProvider);
         while (await timer.WaitForNextTickAsync(ct))
         {
-            notifier.Wake();
+            WakeByPoll();
             await RefreshOldestPendingAgeAsync(ct);
         }
+    }
+
+    // A worker that is draining finds its messages itself; only an idle one owes them to the poll.
+    private void WakeByPoll()
+    {
+        if (!_draining) pipeline.WokenByPoll();
+        notifier.Wake();
     }
 
     private static readonly TimeSpan OldestPendingRefreshInterval = TimeSpan.FromSeconds(5);
@@ -209,7 +219,7 @@ internal sealed class OutboxBackgroundService(
             OutboxInstrumentation.RecordOldestPending(oldest, _timeProvider);
             dispatchState?.OldestPendingObserved(oldest);
             OutboxInstrumentation.RecordDeadLetterCount(deadLetters);
-            if (_timeProvider.GetUtcNow().UtcDateTime - oldest > HiddenMessageAge) notifier.Wake();
+            if (_timeProvider.GetUtcNow().UtcDateTime - oldest > HiddenMessageAge) WakeByPoll();
         }
         // Keep the last observed timestamp; the drain logs failures against the same database.
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)

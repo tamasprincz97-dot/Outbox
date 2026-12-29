@@ -15,14 +15,17 @@ internal static partial class Program
     /// through the workload's settlement count, not through a database query.</summary>
     private sealed record ProducerRun(int AdmittedMessages, long OfferWindowEnd, ScopeBoundary LoadEnd, ScopeBoundary DrainEnd);
 
-    private static async Task ProduceWarmupAsync(IOutboxUnitOfWorkProvider provider, Workload workload, Settings settings,
+    /// <summary>Commits one group on the run's path and stamps its rows: through the outbox, or directly (--path).</summary>
+    private delegate Task CommitGroup(Observation[] group, bool recordStages, CancellationToken ct);
+
+    private static async Task ProduceWarmupAsync(CommitGroup commit, Workload workload, Settings settings,
         CancellationToken ct)
     {
-        await ProduceClosedAsync(provider, workload.Warmup, settings, ct);
+        await ProduceClosedAsync(commit, workload.Warmup, settings, ct);
         await DrainAsync(workload.WarmupDone.Task, workload.Warmup, settings, ct);
     }
 
-    private static async Task<ProducerRun> ProduceMeasuredAsync(IOutboxUnitOfWorkProvider provider, Workload workload,
+    private static async Task<ProducerRun> ProduceMeasuredAsync(CommitGroup commit, Workload workload,
         Settings settings, long startedAt, CancellationToken ct)
     {
         int admitted;
@@ -31,12 +34,12 @@ internal static partial class Program
         {
             admitted = workload.Measured.Length;
             workload.ExpectMeasuredAcks(admitted);
-            await ProduceClosedAsync(provider, workload.Measured, settings, ct);
+            await ProduceClosedAsync(commit, workload.Measured, settings, ct);
             offerWindowEnd = Stopwatch.GetTimestamp();
         }
         else
         {
-            admitted = await ProducePacedAsync(provider, workload, settings, startedAt, ct);
+            admitted = await ProducePacedAsync(commit, workload, settings, startedAt, ct);
             offerWindowEnd = startedAt + (long)Math.Ceiling((double)settings.Messages * Stopwatch.Frequency / settings.OfferedRate);
         }
 
@@ -49,13 +52,13 @@ internal static partial class Program
         return new ProducerRun(admitted, offerWindowEnd, loadEnd, ScopeBoundary.Take());
     }
 
-    private static Task ProduceClosedAsync(IOutboxUnitOfWorkProvider provider, Observation[] rows, Settings settings,
+    private static Task ProduceClosedAsync(CommitGroup commit, Observation[] rows, Settings settings,
         CancellationToken ct) =>
         Parallel.ForEachAsync(rows.Chunk(settings.ProducerBatch),
             new ParallelOptions { MaxDegreeOfParallelism = settings.Producers, CancellationToken = ct },
-            async (group, token) => await CommitGroupAsync(provider, group, settings.OneBusinessWritePerTransaction, false, token));
+            async (group, token) => await commit(group, false, token));
 
-    private static async Task<int> ProducePacedAsync(IOutboxUnitOfWorkProvider provider, Workload workload, Settings settings,
+    private static async Task<int> ProducePacedAsync(CommitGroup commit, Workload workload, Settings settings,
         long startedAt, CancellationToken ct)
     {
         using var phase = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -75,8 +78,10 @@ internal static partial class Program
             try
             {
                 await foreach (var group in queue.Reader.ReadAllAsync(phase.Token))
-                    await CommitGroupAsync(provider, group, settings.OneBusinessWritePerTransaction, settings.ProducerDiagnostics,
-                        phase.Token);
+                {
+                    await PlantFaultsAsync(settings, startedAt, phase.Token);
+                    await commit(group, settings.ProducerDiagnostics, phase.Token);
+                }
             }
             catch
             {
@@ -134,6 +139,19 @@ internal static partial class Program
         }
     }
 
+    /// <summary>The faults a run plants to prove that a verdict sees them: a delay before every commit (--plant-delay-ms), and
+    /// all producer workers standing still once from the middle of the window on (--plant-stall-ms).</summary>
+    private static async Task PlantFaultsAsync(Settings settings, long startedAt, CancellationToken ct)
+    {
+        if (settings.PlantDelayMilliseconds > 0)
+            await Task.Delay(settings.PlantDelayMilliseconds, ct);
+        if (settings.PlantStallMilliseconds == 0)
+            return;
+        var stalled = Elapsed(startedAt, Stopwatch.GetTimestamp()) - 500.0 * settings.Messages / settings.OfferedRate;
+        if (stalled >= 0 && stalled < settings.PlantStallMilliseconds)
+            await Task.Delay(TimeSpan.FromMilliseconds(settings.PlantStallMilliseconds - stalled), ct);
+    }
+
     private static async Task CommitGroupAsync(IOutboxUnitOfWorkProvider provider, Observation[] group,
         bool oneBusinessWritePerTransaction, bool recordStages, CancellationToken ct)
     {
@@ -156,7 +174,8 @@ internal static partial class Program
             }
 
             if (stages is not null) stages.Prepared = Stopwatch.GetTimestamp();
-            await WriteProducerBusinessAsync(unit, events, oneBusinessWritePerTransaction, ct);
+            var npgsql = (INpgsqlOutboxUnitOfWork)unit;
+            await WriteProducerBusinessAsync(npgsql.Connection, npgsql.Transaction, events, oneBusinessWritePerTransaction, ct);
             if (stages is not null) stages.Business = Stopwatch.GetTimestamp();
             await unit.CommitAsync(ct);
             var committed = Stopwatch.GetTimestamp();
@@ -202,15 +221,15 @@ internal static partial class Program
         {
             foreach (var message in messages)
                 unit.AddOutboxMessage(message);
-            await WriteProducerBusinessAsync(unit, messages, settings.OneBusinessWritePerTransaction, ct);
             var npgsql = (INpgsqlOutboxUnitOfWork)unit;
+            await WriteProducerBusinessAsync(npgsql.Connection, npgsql.Transaction, messages, settings.OneBusinessWritePerTransaction, ct);
             await using var violateAtCommit = new NpgsqlCommand(
                 "INSERT INTO bench_rollback_probe (id) VALUES (1), (1)", npgsql.Connection, npgsql.Transaction);
             await violateAtCommit.ExecuteNonQueryAsync(ct);
             try
             {
                 await unit.CommitAsync(ct);
-                throw new InvalidOperationException("The deferred producer failure did not prevent commit.");
+                throw new EffectException("The deferred producer failure did not prevent commit.");
             }
             catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.UniqueViolation
                 && ex.ConstraintName == constraint)
@@ -228,7 +247,7 @@ internal static partial class Program
         check.Parameters.Add(new NpgsqlParameter<Guid[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid,
             TypedValue = messages.Select(static message => message.OutboxMessageId).ToArray() });
         if (await check.ExecuteScalarAsync(ct) is not false)
-            throw new InvalidOperationException("An aborted producer left a business or outbox row visible.");
+            throw new EffectException("An aborted producer left a business or outbox row visible.");
     }
 
     private static async Task ProbeInboxReplayAsync(NpgsqlDataSource source, IServiceProvider services, Workload workload,
@@ -239,7 +258,7 @@ internal static partial class Program
         var businessCommit = row.BusinessCommitAt;
         await workload.ReplayAsync(services, row, ct);
         if (attempts == 0 || businessCommit == 0 || row.HandlerAttempts != attempts || row.BusinessCommitAt != businessCommit)
-            throw new InvalidOperationException("An already committed inbox delivery re-entered the business handler.");
+            throw new EffectException("An already committed inbox delivery re-entered the business handler.");
 
         // A conflict on the second business row must not leave the first row or either marker committed.
         if (settings.OneInboxWritePerGroup)
@@ -252,7 +271,7 @@ internal static partial class Program
             try
             {
                 await workload.ProbeGroupAsync(services, [first, second], ct);
-                throw new InvalidOperationException("The grouped inbox accepted a conflicting business key.");
+                throw new EffectException("The grouped inbox accepted a conflicting business key.");
             }
             catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.UniqueViolation && ex.TableName == "bench_business") { }
 
@@ -265,13 +284,13 @@ internal static partial class Program
             check.Parameters.AddWithValue(first.Message.OutboxMessageId);
             check.Parameters.AddWithValue(second.Message.OutboxMessageId);
             if (await check.ExecuteScalarAsync(ct) is not true)
-                throw new InvalidOperationException("An aborted inbox group left a business write or marker visible.");
+                throw new EffectException("An aborted inbox group left a business write or marker visible.");
         }
 
         var duplicate = new Observation(new BenchmarkEvent(OutboxMessageIds.New(), row.Message.Text), measured: false);
         await workload.ProbeGroupAsync(services, [duplicate, duplicate], ct);
         if (duplicate.HandlerAttempts != 1 || duplicate.BusinessCommitAt == 0)
-            throw new InvalidOperationException("Two occurrences of a fresh inbox ID in one group did not produce exactly one handler entry.");
+            throw new EffectException("Two occurrences of a fresh inbox ID in one group did not produce exactly one handler entry.");
 
         await using var cleanup = source.CreateCommand("""
             WITH business AS (DELETE FROM bench_business WHERE message_id = $1 RETURNING 1),
@@ -281,7 +300,7 @@ internal static partial class Program
         cleanup.Parameters.Add(new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = duplicate.Message.OutboxMessageId });
         cleanup.Parameters.AddWithValue(settings.EmptyHandler ? 0 : 1);
         if (await cleanup.ExecuteScalarAsync(ct) is not true)
-            throw new InvalidOperationException("The same-group replay probe left unexpected business rows or inbox markers.");
+            throw new EffectException("The same-group replay probe left unexpected business rows or inbox markers.");
     }
 }
 

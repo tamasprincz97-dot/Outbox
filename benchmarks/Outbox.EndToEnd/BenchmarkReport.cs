@@ -8,9 +8,9 @@ namespace Outbox.EndToEnd;
 
 internal static partial class Program
 {
-    private sealed record Latency(int Samples, double Min, double P50, double P95, double P99, double Max);
+    private sealed record Latency(int Samples, double Mean, double Min, double P50, double P95, double P99, double P999, double Max);
     private sealed record WindowCounts(int Offered, int ProducerCommitted, int FirstHandlerEntries, int BusinessCommitted,
-        int Acknowledged, Latency? EntryLatencyByCommitCohort);
+        int Acknowledged, Latency? EntryLatencyByCommitCohort, Latency? ScheduledToProducerCommit, Latency? ScheduledToBusinessCommit);
 
     // The shared-pool builder's counters (Stage 1), the GC's counts, the whole process's CPU time and allocated bytes
     // (the .NET 11 runtime-async plan), and the JIT's time and method count, user and kernel CPU, thread-pool work items
@@ -88,7 +88,7 @@ internal static partial class Program
         ProducerRun producerRun, string dispatchSynchronousCommit, DispatchCapture? dispatchTrace, PostgresDisk postgresDisk,
         ScopeBoundary start, ScopeBoundary afterDatabaseCheck, ScopeBoundary verificationEnd,
         DispatchBatchSizeCapture dispatchBatchSizes, InboxMetricsCapture inboxMetrics, string? statementsNote,
-        ProducerDiagnosticsSummary? producerDiagnostics, CancellationToken ct)
+        ProducerDiagnosticsSummary? producerDiagnostics, RunExtras extras, CancellationToken ct)
     {
         // The headline cpu, gc and boxPools figures cover load and drain only (measurementScope). Older reports have no
         // measurementScope and ended after the database check; the ...IncludingVerification values reproduce that window.
@@ -97,7 +97,7 @@ internal static partial class Program
         var admitted = workload.Measured.Where(static row => row.ProducerCommitAt != 0).ToArray();
         if (admitted.Length != producerRun.AdmittedMessages
             || admitted.Any(static row => row.FirstHandlerAt == 0 || row.BusinessCommitAt == 0 || row.AcknowledgedAt == 0))
-            throw new InvalidOperationException("The measured cohort did not enter, commit, and settle exactly as expected.");
+            throw new EffectException("The measured cohort did not enter, commit, and settle exactly as expected.");
 
         var results = admitted.Select(row => new
         {
@@ -211,6 +211,11 @@ internal static partial class Program
                 reasons.Add($"scheduledToBusinessCommitP99: {Describe(scheduledToBusinessCommit?.P99)} > {budget} ms");
             if (!(scheduledToSettlement?.P99 <= budget))
                 reasons.Add($"scheduledToSettlementP99: {Describe(scheduledToSettlement?.P99)} > {budget} ms");
+            // The wait before the commit has the same limit in each half, so a slow half cannot hide in the whole run.
+            if (!(firstHalf?.ScheduledToProducerCommit?.P99 <= budget))
+                reasons.Add($"firstHalfScheduledToProducerCommitP99: {Describe(firstHalf?.ScheduledToProducerCommit?.P99)} > {budget} ms");
+            if (!(secondHalf?.ScheduledToProducerCommit?.P99 <= budget))
+                reasons.Add($"secondHalfScheduledToProducerCommitP99: {Describe(secondHalf?.ScheduledToProducerCommit?.P99)} > {budget} ms");
             durableScreenReasons = [.. reasons];
             durableScreen = reasons.Count == 0;
         }
@@ -226,6 +231,13 @@ internal static partial class Program
         var report = new
         {
             resourceName,
+            path = settings.Path,
+            crashSafe = !settings.Direct,
+            pathNote = settings.Direct
+                ? "commit, then send, without an outbox and without an inbox marker: a crash between the commit and the broker's confirm loses the event"
+                : null,
+            settings.PlantDelayMilliseconds,
+            settings.PlantStallMilliseconds,
             broker = settings.Broker,
             codec = settings.Codec,
             inbox = settings.Inbox,
@@ -289,11 +301,20 @@ internal static partial class Program
             os = RuntimeInformation.OSDescription,
             processorCount = Environment.ProcessorCount,
             serverGc = GCSettings.IsServerGC,
+            // "0" fixes the number of heaps, without which .NET 10 can count allocated bytes wrongly.
+            gcDynamicAdaptationMode = Environment.GetEnvironmentVariable("DOTNET_GCDynamicAdaptationMode"),
             postgresFsync = "on",
             // run-matrix.ps1 rejects a report without synchronous_commit=on, so an --async-commit run never becomes a matrix result.
             postgresSynchronousCommit = settings.AsyncCommit ? "off" : "on",
             settings.AsyncCommit,
             postgresDisk,
+            // Checkpoints by reason and WAL bytes of each half of a paced window, and the settings that decide them.
+            postgresWindow = extras.Window,
+            cleanups = extras.Cleanups,
+            retention = settings.Cleanup ? new { processed = ProcessedRetention, failed = FailedRetention, inbox = InboxRetention, settings.CleanupIntervalMilliseconds } : null,
+            seedRows = settings.SeedRows,
+            memoryBefore = extras.MemoryBefore,
+            memoryAfter = extras.MemoryAfter,
             // The cluster-wide counters behind postgresDisk span more than the process scopes: they are read before the measured
             // start and again after the host stopped, the pools closed and a 1.5 s pause; rates divide by start to host stop.
             postgresDiskScope = "load+drain+verification+host stop (cluster-wide; read after pool close)",
@@ -408,6 +429,9 @@ internal static partial class Program
             cpu = CpuWindow.Between(afterWarmup, afterDrain, admitted.Length),
             // The harness's payload check, included in cpu.allocatedBytes: not a cost of the library or the broker client.
             payloadValidation = workload.ValidationThroughLastAck,
+            // False when the process counter is below what this check alone allocated: the counter is then wrong.
+            allocationCounterPlausible = workload.ValidationThroughLastAck is { } validation
+                ? afterDrain.AllocatedBytes - afterWarmup.AllocatedBytes >= validation.AllocatedBytes : (bool?)null,
             cpuIncludingVerification = CpuWindow.Between(afterWarmup, afterDatabaseCheck.Snapshot, admitted.Length),
             dispatchTrace = dispatchTrace is null ? null : new
             {
@@ -424,7 +448,7 @@ internal static partial class Program
         {
             // The runner only treats a run as successful once the raw report is available.
             await using var output = File.Create(path);
-            await JsonSerializer.SerializeAsync(output, new { report, results, dispatchTrace }, options, ct);
+            await JsonSerializer.SerializeAsync(output, new { report, results = settings.ResultRows ? results : null, dispatchTrace }, options, ct);
         }
 
         options = new JsonSerializerOptions(options) { WriteIndented = true };
@@ -529,17 +553,21 @@ internal static partial class Program
     {
         bool InWindow(long timestamp) => timestamp >= start && timestamp < end;
         var commits = rows.Where(row => InWindow(row.ProducerCommitAt)).ToArray();
+        var scheduled = rows.Where(row => row.ProducerCommitAt != 0 && InWindow(row.ScheduledAt)).ToArray();
         return new WindowCounts(rows.Count(row => InWindow(row.OfferedAt)), commits.Length,
             rows.Count(row => InWindow(row.FirstHandlerAt)), rows.Count(row => InWindow(row.BusinessCommitAt)),
             rows.Count(row => InWindow(row.AcknowledgedAt)),
-            Summarize(commits.Select(static row => Elapsed(row.ProducerCommitAt, row.FirstHandlerAt))));
+            Summarize(commits.Select(static row => Elapsed(row.ProducerCommitAt, row.FirstHandlerAt))),
+            Summarize(scheduled.Select(static row => Elapsed(row.ScheduledAt, row.ProducerCommitAt))),
+            Summarize(scheduled.Select(static row => Elapsed(row.ScheduledAt, row.BusinessCommitAt))));
     }
 
     private static Latency? Summarize(IEnumerable<double> observations)
     {
         var sorted = observations.Order().ToArray();
         return sorted.Length == 0 ? null
-            : new Latency(sorted.Length, sorted[0], Percentile(sorted, .50), Percentile(sorted, .95), Percentile(sorted, .99), sorted[^1]);
+            : new Latency(sorted.Length, sorted.Average(), sorted[0], Percentile(sorted, .50), Percentile(sorted, .95), Percentile(sorted, .99),
+                Percentile(sorted, .999), sorted[^1]);
     }
 
     /// <summary>

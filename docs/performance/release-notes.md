@@ -89,7 +89,7 @@ string; set `NpgsqlDataSourceBuilder.Name` to tell several apart.
   `outbox.type_id`. Sum over it in dashboards and alerts. A series appears only with its first failure, so alert on the
   gauge `outbox.dead_letters` for the first dead letter.
 - `outbox.unknown_type` also counts rows with an unknown payload encoding.
-- `outbox.commit_duration` is new.
+- `outbox.commit_duration`, `outbox.wake_connected` and `outbox.messages_found_by_poll` are new.
 - Npgsql's traces and command metrics count one more command for each inbox delivery on the Npgsql repository.
 - While the database is away, each worker lane logs an error about every 5 s instead of every 30 s.
 - A new error at the start names an outbox that this host writes but does not dispatch. New warnings name Wolverine
@@ -522,6 +522,13 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   `OutboxPartitioningTests.FreshClaimBound_FollowsEachLargePartitionsOwnStatistics` and
   `OutboxPartitioningTests.Plans_FreshIsAnOrderedAppend_DueIsAMergeAppend_SplitProbesOneRecordsPartition_AndCustomPlansLockOnlyTouchedPartitions`.
 
+- Added: the gauge `outbox.wake_connected`, tagged `kind` = `listen_notify` or `wal`. It is 1 while the connection that
+  hears commits is up and 0 while the worker only polls. The notifiers log one Information line for each reconnect.
+- Added: the counter `outbox.messages_found_by_poll`, tagged `outbox.id_age`. It counts the messages of the first batch
+  after a poll woke an idle worker. An old one is no proof of a lost signal; [monitoring](../monitoring.md) says how to
+  read it.
+- Added: a host with an Npgsql store logs one Information entry after its start, `Outbox settings: ...`, with the library
+  version, worker, wake, poll interval, publisher, completion mode, layout, partitioning, cleanup and retention times. It builds no service and cannot stop the host.
 - Added: the histogram `outbox.commit_duration` (seconds), one value per successful producer commit that saved at least
   one message. It shows the commit's part of a limit such as a p99 of 100 ms from request to commit: a p99 above the
   limit breaks it, a p99 below it does not prove the whole time is under it. A unit of work (every Npgsql writer mode,
