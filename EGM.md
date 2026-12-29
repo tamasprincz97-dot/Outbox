@@ -76,7 +76,7 @@ Transports:
 - Princz.Outbox.Transport.Wolverine: [contract](./Princz.Outbox.Transport.Wolverine/EGM.md) - A publisher over RabbitMQ
   endpoints that the host configured in Wolverine. It does not cover consuming.
 - Princz.Outbox.Inbox.Wolverine: [contract](./Princz.Outbox.Inbox.Wolverine/EGM.md) - The inbox around Wolverine message
-  handlers over EF Core, for any Wolverine transport.
+  handlers over EF Core, without a fixed transport.
 
 Payloads and diagnostics:
 - Princz.Outbox.Serialization.MemoryPack: [contract](./Princz.Outbox.Serialization.MemoryPack/EGM.md) - The MemoryPack

@@ -6,7 +6,7 @@ covers consuming only. Publishing through Wolverine is in
 [Princz.Outbox.Transport.Wolverine](../Princz.Outbox.Transport.Wolverine/EGM.md), which this package does not reference.
 
 Wolverine generates the code of each handler from a list of frames. `InboxHandlerPolicy` changes that list while the host
-starts: it puts the claim directly behind the frame that opens the transaction, and a check directly before the commit.
+starts: it puts the frame that opens the transaction and the claim in front, and a check before and after the save.
 
 ## Interface
 - `UseHandlerInbox<TDbContext>(consumerId)` on `WolverineOptions` is the only call a host needs.
@@ -19,18 +19,23 @@ starts: it puts the claim directly behind the frame that opens the transaction, 
 
 ## Invariants
 - The marker, the changes of the handler and its staged events commit in Wolverine's transaction, or none of them does.
-  The claim runs before any other code of the chain. [InboxHandlerPolicy.cs:AddClaim]
-- The order of the frames does not depend on the order of the host's calls. The policy is added at the end of the list,
-  and it searches for the transaction frame. [WolverineInboxExtensions.cs:Policies.Add]
-- The transaction frame is found by the name of an internal type of Wolverine. When a version renames it, the start fails
-  and no message is handled without a marker. [InboxHandlerPolicy.cs:EnrollDbContextInTransaction]
+  The transaction and the claim come before all middleware of the chain. [InboxHandlerPolicy.cs:AddClaim]
+- Wolverine applies attributes and `Configure(HandlerChain)` only when it generates the code. The policy makes it apply them
+  first, after all policies, so the order of the host's calls does not matter. [InboxHandlerPolicy.cs:ApplyCustomizations]
+- The save runs only in the transaction that holds the marker. A handler that ended it makes the delivery fail before the
+  save, which would store the effect alone. [InboxClaim.cs:BeforeSave]
+- The name of a generated class contains the consumer number and the context, so code that was generated in advance without
+  this inbox is not found. Change the name also when the frames change. [InboxHandlerPolicy.cs:SetTypeName]
+- The package uses internal members of Wolverine by name. When a version renames one, the start fails and no message is
+  handled without a marker. [InboxHandlerPolicy.cs:UnsafeAccessor], [InboxHandlerPolicy.cs:EnrollDbContextInTransaction]
 - A handler that the inbox cannot protect fails the start of the host, and the message says how to change it.
   [InboxHandlerPolicy.cs:Refuse]
 - PostgreSQL answers the commit of an aborted transaction with a rollback, and Npgsql reports a success. The check before
   the commit makes such a delivery fail. [InboxClaim.cs:AfterAsync]
-- A message without a usable id fails before the handler runs. Wolverine's RabbitMQ mapper makes up an id where the
-  message has none, so the listener's mapper maps each message twice and marks an id that differs. The mark must stay on
-  the envelope, because Wolverine keeps the made-up id when it sends the message again. [GeneratedIdPolicy.cs:Header]
+- A message without a usable id fails before the handler runs. Where the message has none, Wolverine makes one up, so the
+  listener maps each message twice and marks an id that differs. The mark holds that id: an id that Wolverine later takes
+  from the message or its place in the broker differs from the mark and is good. The mark must stay on the envelope, because
+  Wolverine keeps the made-up id when it sends the message again. [GeneratedIdPolicy.cs:Header]
 - The assembly must not reference a transport or a broker client. A test enforces this.
   [Princz.Outbox.Test/TestCases/PackageBoundaryTests.cs:InboxWolverine_ReferencesWolverineAndEfCore_ButNoTransport]
 - The code uses internal types of `Princz.Outbox` and `Princz.Outbox.Persistence.EFCore`, so both must keep this assembly

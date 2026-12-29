@@ -174,7 +174,7 @@ An arrow means "references". Purple is the core, blue storage, amber transports,
 | | `Princz.Outbox.Transport.RabbitMqAmqp10` | RabbitMQ over AMQP 1.0: broker refusal reasons, delayed delivery |
 | | `Princz.Outbox.Transport.MassTransit` | Publish through a MassTransit 8 bus; `InboxConsumer<T>` |
 | | `Princz.Outbox.Transport.Wolverine` | Publish through Wolverine RabbitMQ endpoints |
-| | `Princz.Outbox.Inbox.Wolverine` | The inbox around Wolverine handlers, over EF Core, for any Wolverine transport |
+| | `Princz.Outbox.Inbox.Wolverine` | The inbox around Wolverine handlers, over EF Core, without a fixed transport |
 | | `Princz.Outbox.Transport.Kafka` | Kafka via Confluent.Kafka (librdkafka) |
 | | `Princz.Outbox.Transport.KafkaDekaf` | Kafka via Dekaf, a pure C# client (opt-in) |
 | | `Princz.Outbox.Transport.Nats` | NATS JetStream |
