@@ -352,9 +352,9 @@ public sealed class TransactionOutboxTests(LayoutDatabases databases) : IClassFi
         await using var transaction = await connection.BeginTransactionAsync();
         var id = await outbox.For(connection, transaction).InsertAsync(new StockTaken(Guid.CreateVersion7(), 1));
         await SilenceAsync(proxy, connection, transaction);
+        var clock = Stopwatch.StartNew();
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(1));
 
-        var clock = Stopwatch.StartNew();
         var commit = outbox.CommitAsync(connection, transaction, cancel.Token).AsTask();
         var ended = await Task.WhenAny(commit, Task.Delay(TimeSpan.FromSeconds(20)));
 
