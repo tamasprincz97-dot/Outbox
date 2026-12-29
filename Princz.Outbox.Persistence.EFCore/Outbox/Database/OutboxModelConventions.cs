@@ -1,5 +1,4 @@
 ﻿using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Metadata.Conventions;
 
 namespace Princz.Outbox.Persistence.EFCore;
 
@@ -11,24 +10,16 @@ namespace Princz.Outbox.Persistence.EFCore;
 public static class OutboxModelConventions
 {
     /// <summary>
-    /// Applies the conventions the outbox schema needs: EF Core's <see cref="ForeignKeyIndexConvention"/> is removed
-    /// for the WHOLE model, so no foreign key gets an automatic index. This is deliberate and covers a consumer's own
-    /// entities in a derived or bring-your-own context too: index a foreign key explicitly (<c>HasIndex</c>) when
-    /// joins or cascading deletes on it need one.
-    /// <para>
-    /// A bring-your-own-DbContext consumer may call this from
-    /// <see cref="DbContext.ConfigureConventions(ModelConfigurationBuilder)"/> to get the same model rules as
-    /// <see cref="OutboxDbContext"/>, but does not have to: the outbox and inbox tables mapped by
-    /// <see cref="ModelBuilderExtensions.AddOutboxEntities"/> get the same indexes with and without it. The call only
-    /// removes the automatic foreign key indexes.
-    /// </para>
+    /// Applies the conventions of <see cref="OutboxDbContext"/>. There are none at present, so the call changes nothing and is
+    /// optional: the outbox and inbox tables mapped by <see cref="ModelBuilderExtensions.AddOutboxEntities(ModelBuilder)"/> need
+    /// none, and the application's own entities keep EF Core's, its automatic foreign key indexes included. Earlier versions
+    /// removed those indexes from the whole model (docs/guide.md, "Indexes on your own foreign keys").
     /// </summary>
     /// <param name="configurationBuilder">The convention configuration builder.</param>
     /// <returns>The same <see cref="ModelConfigurationBuilder"/> instance for chaining.</returns>
     public static ModelConfigurationBuilder AddOutboxConventions(this ModelConfigurationBuilder configurationBuilder)
     {
         ArgumentNullException.ThrowIfNull(configurationBuilder);
-        configurationBuilder.Conventions.Remove<ForeignKeyIndexConvention>();
         return configurationBuilder;
     }
 }

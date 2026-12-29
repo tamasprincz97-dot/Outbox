@@ -7,8 +7,7 @@ and two ready-made contexts. There are two layouts. `SingleTable` stores a messa
 `outbox.outbox_message_state`.
 
 An application either derives its context from `OutboxDbContext` (or `OutboxSplitDbContext`), or implements
-`IOutboxDbContext` on its own context and calls `AddOutboxEntities`, and `AddOutboxConventions` if it wants the same
-model rules as `OutboxDbContext`. The model must stay in
+`IOutboxDbContext` on its own context and calls `AddOutboxEntities`. The model must stay in
 step with the [migrations](../../Migrations/EGM.md) and with the SQL of the Npgsql store.
 
 ## Interface
@@ -21,8 +20,9 @@ step with the [migrations](../../Migrations/EGM.md) and with the SQL of the Npgs
 - `OutboxSplitDbContext` is a public, unsealed context for the split layout. [OutboxDbContext.cs:OutboxSplitDbContext]
 - `AddOutboxEntities(modelBuilder, layout)` is a public extension that applies the mappings of the outbox, type and
   inbox tables. The default layout is `SingleTable`. [ModelBuilderExtensions.cs:AddOutboxEntities]
-- `AddOutboxConventions(configurationBuilder)` is a public extension that applies the conventions of
-  `OutboxDbContext`: it removes EF Core's automatic foreign-key indexes. [OutboxModelConventions.cs:AddOutboxConventions]
+- `AddOutboxConventions(configurationBuilder)` is a public extension that changes nothing. Up to 0.2.0 it removed EF Core's
+  automatic foreign-key indexes from the whole model. It stays so that calls to it still compile.
+  [OutboxModelConventions.cs:AddOutboxConventions]
 - `OutboxMessageEntity` is public and sealed and represents an outbox row: the message data, and the dispatch state
   `ProcessedOnUtc`, `Error`, `RetryCount`, `NextRetryAt` and `FailedPermanentlyOnUtc`.
   [OutboxMessageEntity.cs:OutboxMessageEntity]
@@ -36,12 +36,11 @@ step with the [migrations](../../Migrations/EGM.md) and with the SQL of the Npgs
 ## Invariants
 - A derived context that overrides `OnModelCreating` must call `base.OnModelCreating`. Otherwise the entity is not
   mapped to the outbox tables, and the store fails when it is resolved. [OutboxDbContext.cs:OnModelCreating]
-- A context that does not derive from `OutboxDbContext` must call `AddOutboxEntities` from `OnModelCreating`. The call
-  of `AddOutboxConventions` from `ConfigureConventions` is optional: the outbox and inbox tables get the same indexes
-  with and without it, and it only removes the automatic foreign-key indexes. [OutboxModelConventions.cs:ConfigureConventions]
-- `AddOutboxConventions` removes the automatic foreign-key indexes from the whole model, including the application's
-  own entities. Declare an index with `HasIndex` where a foreign key needs one.
-  [OutboxModelConventions.cs:ForeignKeyIndexConvention]
+- A context that does not derive from `OutboxDbContext` must call `AddOutboxEntities` from `OnModelCreating`.
+  [ModelBuilderExtensions.cs:AddOutboxEntities]
+- The library must not change conventions of the whole model: the application's own entities share it. The outbox and
+  inbox tables have no foreign keys that need an index.
+  [Princz.Outbox.Test/TestCases/BringYourOwnDbContextTests.cs:AddOutboxConventions_KeepsTheForeignKeyIndexesOfTheApplication]
 - The layout must be a constant per context type, because EF caches one model per context type.
   [OutboxDbContext.cs:StorageLayout]
 - `OutboxModelLayout.Of` accepts only the schema `outbox` with the table `outbox_messages` or
@@ -58,6 +57,8 @@ step with the [migrations](../../Migrations/EGM.md) and with the SQL of the Npgs
   [OutboxMessageEntity.cs:Id]
 - `TraceParent` must be null or exactly 55 bytes long. A check constraint enforces this.
   [OutboxMessageEntity.cs:TraceParentCheck]
+- `Metadata` is `text`, null for a message without an outside id, and has no check constraint.
+  [OutboxMessageEntity.cs:Metadata]
 - `TypeId`, `Content`, `ContentFormat` and `ContentEncoding` have no column default, so every writer must set them.
   [OutboxMessageEntity.cs:ContentEncoding]
 - `TypeId` has no foreign key to `outbox_message_types`. Writers must store only registered ids.
