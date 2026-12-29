@@ -184,7 +184,7 @@ public sealed partial class OutboxSaveChangesInterceptor
     /// </summary>
     private void GiveStagedSignal(object? transaction, int due)
     {
-        OutboxInstrumentation.MessagesEnqueued.Add(due);
+        OutboxInstrumentation.CountEnqueued(due);
         if (_notifier is not { } notifier) return;
         switch (transaction)
         {
