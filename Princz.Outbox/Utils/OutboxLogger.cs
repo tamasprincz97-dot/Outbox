@@ -50,6 +50,9 @@ internal static partial class OutboxLogger
     [LoggerMessage(Level = LogLevel.Warning, Message = "Outbox rows with payload encoding {Encoding} were written by a newer version of the library than this process runs; they are released, or deferred for up to 15 minutes, without spending a retry (logged once per encoding, counted in outbox.unknown_type)")]
     internal static partial void LogUnknownEncoding(ILogger logger, short encoding);
 
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Outbox rows have metadata written by a newer version of the library than this process runs; they are released, or deferred for up to 15 minutes, without spending a retry (logged once, counted in outbox.unknown_type)")]
+    internal static partial void LogNewerMetadata(ILogger logger);
+
     [LoggerMessage(Level = LogLevel.Error, Message = "Outbox cleanup iteration failed")]
     internal static partial void LogCleanupFailed(ILogger logger, Exception exception);
 

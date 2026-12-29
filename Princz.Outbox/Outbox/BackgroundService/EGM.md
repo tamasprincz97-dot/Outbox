@@ -173,6 +173,10 @@ Public types are `OutboxServiceCollectionExtensions`, `OutboxDispatcher`, `Outbo
 - A row whose `OutboxContentEncoding` has no name is never handed to a publisher. Its result is `UnknownType`, so it spends no
   retry. A batch that holds one is published row by row, also with `BatchPublish`. [OutboxDispatcher.cs:KnowsEveryEncoding]
   [Princz.Outbox.Test/TestCases/OutboxDispatcherDetailTests.cs:UnknownEncoding_IsNeverHandedToAPublisher_AndSpendsNoRetry]
+- A row whose metadata has a higher version is treated in the same way. A row whose metadata is invalid is a dead letter at
+  once, without its retries; the rest of the batch goes on. A row without metadata costs one length check.
+  [OutboxDispatcher.cs:MetadataState]
+  [Princz.Outbox.Test/TestCases/OutboxDispatcherDetailTests.cs:MetadataOfANewerVersion_SpendsNoRetry_AndInvalidMetadata_IsADeadLetterAtOnce]
 - An `Interrupted` message is republished alone in the same batch. If it is interrupted again, the failure is charged to
   it. When a lone republish finds the broker unavailable or the publish limit passes, the remaining interrupted messages
   are not republished and are released without a charge. [OutboxDispatcher.cs:PublishAloneAsync]
