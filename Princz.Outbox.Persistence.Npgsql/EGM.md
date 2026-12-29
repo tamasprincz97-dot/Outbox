@@ -66,6 +66,7 @@ Subdirectories:
 - An inbox marker is unique per `message_id` and `consumer_id`. This key is what deduplicates deliveries.
   [outbox.sql:PK_inbox_messages]
 - `traceparent` is null or exactly 55 bytes long, enforced by a CHECK. [outbox.sql:CK_outbox_messages_traceparent]
+- `metadata` is nullable text without a CHECK; the dispatcher reads it. [outbox.sql:metadata]
 - The database does not check `type_id` against `outbox_message_types`, because there is no foreign key.
   [outbox.sql:type_id]
 - The finished Split schema has no foreign key between state and records. The first migration creates one and the second

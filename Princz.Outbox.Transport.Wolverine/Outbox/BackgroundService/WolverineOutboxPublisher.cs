@@ -122,7 +122,8 @@ public sealed class WolverineOutboxPublisher : IOutboxPublisher
 
     internal static ValueTask SendRaw(WolverineOutboxGuard.Route route, Type type, in OutboxStoredMessage message, out RawSend raw)
     {
-        var id = message.Id;
+        // Also the key of the stored parent, which is matched by the envelope id.
+        var id = message.WireId;
         raw = new RawSend(id, message.CorrelationId?.ToString("D"));
         var previousParent = t_storedParent;
         try

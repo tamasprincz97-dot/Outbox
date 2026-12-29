@@ -68,7 +68,7 @@ public sealed class MassTransitWireFormat
             AmqpContentType: _rawJson ? OutboxContentTypes.Json : OutboxWireFormats.MassTransitContentType,
             TypeName: null,
             AmqpHeaders: _rawJson && urns is not null ? [new("MT-MessageType", OutboxWireValue.Constant, string.Join(';', urns)), activity] : [activity],
-            KafkaHeaders: [new("MessageId", OutboxWireValue.RowId), new("CorrelationId", OutboxWireValue.CorrelationId), activity],
+            KafkaHeaders: [new("MessageId", OutboxWireValue.MessageId), new("CorrelationId", OutboxWireValue.CorrelationId), activity],
             NatsHeaders: null,
             UnsupportedOnKafka: null,
             UnsupportedOnNats: "MassTransit has no NATS transport",
@@ -161,7 +161,7 @@ public sealed class WolverineWireFormat
             return Registration(new MassTransitEnvelope(urns), OutboxWireFormats.MassTransitContentType, name,
                 [new("MT-Activity-Id", OutboxWireValue.TraceParent)], null, null, onRabbitMqOnly, destination);
         }
-        OutboxWireHeader[] headers = [new("message-type", OutboxWireValue.Constant, name), new("id", OutboxWireValue.RowId), new("parent-id", OutboxWireValue.TraceParent)];
+        OutboxWireHeader[] headers = [new("message-type", OutboxWireValue.Constant, name), new("id", OutboxWireValue.MessageId), new("parent-id", OutboxWireValue.TraceParent)];
         return Registration(null, OutboxContentTypes.Json, name, [new("parent-id", OutboxWireValue.TraceParent)], headers, headers, null, destination);
     }
 

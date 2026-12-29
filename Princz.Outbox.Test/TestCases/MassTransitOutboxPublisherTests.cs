@@ -111,6 +111,24 @@ namespace Princz.Outbox.Test.TestCases
             try { await bus.StopAsync(stop.Token); } catch (OperationCanceledException) { }
         }
 
+        [Fact]
+        public async Task TheConsumer_GetsTheOutsideIdOfTheRow_AsItsMessageId()
+        {
+            var received = new TaskCompletionSource<Guid?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var bus = Bus.Factory.CreateUsingInMemory(cfg => cfg.ReceiveEndpoint("outside-id", e =>
+                e.Handler<ProductAddedEvent>(context => { received.TrySetResult(context.MessageId); return Task.CompletedTask; })));
+            await bus.StartAsync();
+            try
+            {
+                var outside = Guid.NewGuid();
+                var result = await new MassTransitOutboxPublisher(bus, Serializer).PublishAsync(Row().WithOutsideId(outside));
+
+                Assert.Equal(OutboxPublishStatus.Published, result.Status);
+                Assert.Equal(outside, await received.Task.WaitAsync(Patience));
+            }
+            finally { await StopAsync(bus); }
+        }
+
         [Theory]
         [InlineData(false)]
         [InlineData(true)]

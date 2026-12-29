@@ -23,11 +23,11 @@ in BackgroundService connect the parts.
   register it with `TryAdd` and a factory, so their order does not matter. Its only state is the `NpgsqlOutboxWriter` of the
   handles, taken from the container at the first use, or built there for the registered layout (`SingleTable` without
   `AddOutboxStorageLayout`) when only EF Core is registered. [IOutbox.cs:CreateWriter]
-- `TransactionOutbox` is a public readonly struct with `InsertAsync(message, ct)`, `InsertAsync(message, eventId, ct)` and
-  `InsertManyAsync(messages, ct)`. It holds the writer, the connection, the transaction and, for `For(session)`, the Npgsql
+- `TransactionOutbox` is a public readonly struct with `InsertAsync(message, ct)`, `InsertAsync(message, eventId, ct)`,
+  `InsertAsync(message, options, ct)` and `InsertManyAsync(messages, ct)`. It holds the writer, the connection, the transaction and, for `For(session)`, the Npgsql
   inbox session, which then wakes the dispatcher after its commit. `default` refuses every call. [TransactionOutbox.cs:Writer]
 - `BatchOutbox` is a public readonly struct with `ExecuteAndInsertAsync(message, ct)`, `ExecuteAndInsertAsync(message,
-  eventId, ct)` and `ExecuteAndInsertManyAsync(messages, ct)`. It holds the writer, the caller's `NpgsqlBatch` and, for
+  eventId, ct)`, `ExecuteAndInsertAsync(message, options, ct)` and `ExecuteAndInsertManyAsync(messages, ct)`. It holds the writer, the caller's `NpgsqlBatch` and, for
   `For(session, batch)`, the Npgsql inbox session. Each call runs the batch's commands again and the insert after them, as
   `NpgsqlOutboxWriter.InsertAsync(batch, ...)` does; nothing refuses a second call. `default` refuses every call.
   [BatchOutbox.cs:Writer]

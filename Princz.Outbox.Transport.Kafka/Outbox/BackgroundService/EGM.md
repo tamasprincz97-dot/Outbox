@@ -157,7 +157,7 @@ Internal rules for changes to this code:
 ## Side Effects
 - Each publish sends one record to the topic of the wire format, of `TopicForType`, or `Topic`, with the partition left
   to the partitioner. [KafkaOutboxPublisher.cs:TryProduce]
-- Each record carries `message-id`, `type` and `content-type`. It carries `content-encoding`, `correlation-id` and
+- Each record carries `message-id` (the outside id, else the row id), `type` and `content-type`. It carries `content-encoding`, `correlation-id` and
   `traceparent` when the row has them, followed by the headers of the wire format. The `type` value is the type id as
   text, unless the wire format names a type. [KafkaDelivery.cs:HeaderSet]
 - The constructor starts a Confluent producer with a background poll thread. A fatal error leads to a new one, and the

@@ -16,13 +16,13 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPo
 {
     // ponytail: a slab above this is given back after its batch, so one oversized batch does not stay pinned in a pool.
     private const int RetainedPayloadBytes = 1 << 20;
-    // ponytail: the same for descriptors (60 bytes each on .NET 10 x64): a batch above 1024 messages rents a fresh array each time.
+    // ponytail: the same for descriptors (64 bytes each on .NET 10 x64): a batch above 1024 messages rents a fresh array each time.
     private const int RetainedDescriptors = 1024;
 
-    // The traceparent follows the payload. Offsets stay valid if the slab grows.
+    // The traceparent follows the payload, and the metadata follows the traceparent. Offsets stay valid if the slab grows.
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     private readonly record struct Descriptor(Guid Id, int TypeId, int Offset, int Length, int TraceParentLength,
-        int RetryCount, OutboxContentFormat Format, OutboxContentEncoding Encoding, Guid? CorrelationId);
+        int MetadataLength, int RetryCount, OutboxContentFormat Format, OutboxContentEncoding Encoding, Guid? CorrelationId);
 
     private Descriptor[] _messages;
     // A plain pooled slab: a buffer-writer object would cost about 184 B for every CopyFrom.
@@ -55,17 +55,19 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPo
         {
             // One slab for the whole copy, instead of doubling up from 128 bytes.
             long total = 0;
-            foreach (ref readonly var message in messages) total += (long)message.Content.Length + message.TraceParent.Length;
+            foreach (ref readonly var message in messages) 
+                total += (long)message.Content.Length + message.TraceParent.Length + message.Metadata.Length;
             if (total > 0) batch.ReservePayload(checked((int)total));
             foreach (ref readonly var message in messages)
             {
                 var contentLength = message.Content.Length;
                 var traceParentLength = message.TraceParent.Length;
-                var data = batch.ReservePayload(checked(contentLength + traceParentLength)).Span;
+                var data = batch.ReservePayload(checked(contentLength + traceParentLength + message.Metadata.Length)).Span;
                 message.Content.Span.CopyTo(data);
                 message.TraceParent.Span.CopyTo(data[contentLength..]);
+                message.Metadata.Span.CopyTo(data[(contentLength + traceParentLength)..]);
                 batch.Add(message.Id, message.TypeId, contentLength, message.RetryCount, message.Format, message.Encoding,
-                    traceParentLength, message.CorrelationId);
+                    traceParentLength, message.CorrelationId, message.Metadata.Length);
             }
             return batch;
         }
@@ -88,7 +90,10 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPo
             return new OutboxStoredMessage(message.Id, message.TypeId, _slab.AsMemory(message.Offset, message.Length),
                 message.RetryCount, message.Format, message.Encoding,
                 _slab.AsMemory(message.Offset + message.Length, message.TraceParentLength), message.CorrelationId,
-                (IOutboxContentLease?)_lease ?? this);
+                (IOutboxContentLease?)_lease ?? this)
+            {
+                Metadata = _slab.AsMemory(message.Offset + message.Length + message.TraceParentLength, message.MetadataLength),
+            };
         }
     }
 
@@ -160,12 +165,15 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPo
         return _slab.AsMemory(_written, length);
     }
 
-    /// <summary>Reserves the traceparent after a payload already read into the slab.</summary>
-    internal Memory<byte> ReserveTraceParent(int payloadLength, int traceParentLength)
+    /// <summary>
+    /// Reserves <paramref name="length"/> bytes after the <paramref name="pending"/> bytes of the same message that are already
+    /// in the slab: the traceparent after the payload, the metadata after both.
+    /// </summary>
+    internal Memory<byte> ReserveAfter(int pending, int length)
     {
-        var length = checked(payloadLength + traceParentLength);
-        if (length > _slab.Length - _written) GrowSlab(length, pending: payloadLength);
-        return _slab.AsMemory(_written + payloadLength, traceParentLength);
+        var total = checked(pending + length);
+        if (total > _slab.Length - _written) GrowSlab(total, pending);
+        return _slab.AsMemory(_written + pending, length);
     }
 
     private void GrowSlab(int length, int pending)
@@ -188,10 +196,10 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPo
 
     /// <summary>Count moves only after the payload is in place, so a failed read never exposes a partial message.</summary>
     internal void Add(Guid id, int typeId, int length, int retryCount, OutboxContentFormat format, OutboxContentEncoding encoding,
-        int traceParentLength = 0, Guid? correlationId = null)
+        int traceParentLength = 0, Guid? correlationId = null, int metadataLength = 0)
     {
-        _messages[Count] = new Descriptor(id, typeId, _written, length, traceParentLength, retryCount, format, encoding, correlationId);
-        _written += length + traceParentLength;
+        _messages[Count] = new Descriptor(id, typeId, _written, length, traceParentLength, metadataLength, retryCount, format, encoding, correlationId);
+        _written += length + traceParentLength + metadataLength;
         Count++;
     }
 

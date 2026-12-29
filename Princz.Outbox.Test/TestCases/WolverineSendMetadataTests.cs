@@ -1,4 +1,5 @@
 using System.Text;
+using Princz.Outbox.Test.TestUtils;
 using Princz.Outbox.Transport.Wolverine;
 using Wolverine;
 using Wolverine.Runtime.RemoteInvocation;
@@ -32,6 +33,19 @@ public sealed class WolverineSendMetadataTests
         Assert.Equal(second.Id, envelopes[1].Id);
         Assert.Equal(first.CorrelationId?.ToString("D"), envelopes[0].CorrelationId);
         Assert.Equal(second.CorrelationId?.ToString("D"), envelopes[1].CorrelationId);
+    }
+
+    [Fact]
+    public void AnOutsideId_IsTheEnvelopeId()
+    {
+        var endpoint = new DeferringEndpoint();
+        var outside = Guid.NewGuid();
+        _ = WolverineOutboxPublisher.SendRaw(new WolverineOutboxGuard.Route(new Uri("rabbitmq://exchange/orders"), endpoint),
+            typeof(WolverineBusOrder), Row().WithOutsideId(outside), out _);
+
+        var envelope = new Envelope();
+        Assert.Single(endpoint.Configure)(envelope);
+        Assert.Equal(outside, envelope.Id);
     }
 
     /// <summary>Keeps each envelope callback instead of calling it, as a Wolverine that calls it late would.</summary>

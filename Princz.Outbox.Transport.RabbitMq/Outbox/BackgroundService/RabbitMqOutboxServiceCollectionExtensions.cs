@@ -174,7 +174,7 @@ internal sealed class RabbitMqConnectingPublisher : IOutboxBatchPublisher, IAsyn
                 ?? throw new InvalidOperationException("The connect function returned no connection.");
             // A connection that arrived after disposal began opens no channel.
             token.ThrowIfCancellationRequested();
-            var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, _options, token);
+            var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, _options, _logger, token);
             lock (_gate)
             {
                 _attempt = null;

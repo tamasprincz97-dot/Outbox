@@ -8,7 +8,7 @@ public enum OutboxStorageLayout
     /// <summary>outbox.outbox_messages: state and payload in one row. Default.</summary>
     SingleTable = 0,
     /// <summary>outbox.outbox_message_records (written once: id, type_id, content_format, content_encoding, correlation_id,
-    /// traceparent, content) +
+    /// traceparent, metadata, content) +
     /// outbox.outbox_message_state (what dispatch updates).</summary>
     Split = 1,
 }
@@ -37,14 +37,15 @@ public enum OutboxCompletion
 /// <item>FreshRead/FreshReadFrom/DueRead: $1 = limit; FreshReadFrom also $2 = lower id bound uuid, inclusive (see
 /// <see cref="FreshClaimBound"/>); columns (id uuid, type_id int, retry_count int, octet_length int, content bytea,
 /// content_format smallint, content_encoding smallint, UTF-8 traceparent bytea NULL, correlation_id uuid NULL, pg_column_size int:
-/// the content's stored size, which DeleteInline reads), all but traceparent and correlation_id never NULL; only state rows
+/// the content's stored size, which DeleteInline reads, UTF-8 metadata bytea NULL), all but traceparent, correlation_id and
+/// metadata never NULL; only state rows
 /// are locked, FOR NO KEY UPDATE SKIP LOCKED.</item>
 /// <item>Complete/DeleteMessage/Retry: one statement each, positional, so the save sends each as a batch command:
 /// Complete/DeleteMessage $1 ids uuid[]; Retry $1 ids uuid[], $2 counts integer[], $3 errors text[], $4 delays interval[]
 /// (a NULL delay dead-letters the row); one row out; 1/CASE count guard -> SQLSTATE 22012 on mismatch.</item>
 /// <item>Insert (one batch command per message, one text for every row): $1 id uuid, $2 type_id int, $3 content_format
-/// smallint, $4 content_encoding smallint, $5 correlation_id uuid NULL, $6 traceparent text NULL, $7 content bytea.
-/// InsertUnnest: @ids @types @encodings @traceparents @correlations @contents, and the scalar @format.</item>
+/// smallint, $4 content_encoding smallint, $5 correlation_id uuid NULL, $6 traceparent text NULL, $7 content bytea, $8 metadata
+/// text NULL. InsertUnnest: @ids @types @encodings @traceparents @correlations @contents @metadata, and the scalar @format.</item>
 /// <item>Ordering: ids are time-ordered (ULID or UUIDv7, checked by every writer), so the fresh lane claims ORDER BY id and
 /// the due lane ORDER BY next_retry_at, id. No time column is stored: the enqueue time is <see cref="MessageTimeSql"/>.</item>
 /// <item>PurgeProcessed/PurgeFailed: $1 cutoff timestamptz, $2 limit int, $3 exclusive upper id bound uuid (all
@@ -84,7 +85,7 @@ internal sealed class OutboxLayoutSql
     internal required string Insert { get; init; }
     internal required string InsertUnnest { get; init; }
     /// <summary>InsertUnnest with positional parameters ($1 ids, $2 types, $3 encodings, $4 format, $5 traceparents,
-    /// $6 correlations, $7 contents), so a pooled command that moves to another connection is not re-parsed. One statement
+    /// $6 correlations, $7 contents, $8 metadata), so a pooled command that moves to another connection is not re-parsed. One statement
     /// only: positional parameters cannot span two.</summary>
     internal required string InsertUnnestPositional { get; init; }
     /// <summary>InsertUnnest with a format per row (<c>@formats smallint[]</c>, unnested last) in place of the scalar
@@ -103,8 +104,8 @@ internal sealed class OutboxLayoutSql
         : InsertUnnestPositional + "\nON CONFLICT (id) DO NOTHING";
 
     /// <summary>What the one-line call compares with a message whose id is stored. $1 = id; type_id int, content_format smallint,
-    /// content_encoding smallint, content bytea.</summary>
-    internal string StoredMessage => field ??= $"SELECT type_id, content_format, content_encoding, content FROM outbox.{Tables[0]} WHERE id = $1";
+    /// content_encoding smallint, content bytea, metadata text NULL.</summary>
+    internal string StoredMessage => field ??= $"SELECT type_id, content_format, content_encoding, content, metadata FROM outbox.{Tables[0]} WHERE id = $1";
 
     private static string PerRowFormat(string sql, string scalar, string lastArray, string formats) =>
         Once(Once(Once(sql, scalar + ",", "u.format,"), lastArray + ")", $"{lastArray}, {formats})"),
@@ -163,13 +164,13 @@ internal sealed class OutboxLayoutSql
     {
         Layout = OutboxStorageLayout.SingleTable,
         FreshRead = """
-            SELECT id, type_id, retry_count, octet_length(content), content, content_format, content_encoding, convert_to(traceparent, 'UTF8'), correlation_id, pg_column_size(content)
+            SELECT id, type_id, retry_count, octet_length(content), content, content_format, content_encoding, convert_to(traceparent, 'UTF8'), correlation_id, pg_column_size(content), convert_to(metadata, 'UTF8')
             FROM outbox.outbox_messages
             WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NULL
             ORDER BY id LIMIT $1 FOR NO KEY UPDATE SKIP LOCKED
             """,
         DueRead = """
-            SELECT id, type_id, retry_count, octet_length(content), content, content_format, content_encoding, convert_to(traceparent, 'UTF8'), correlation_id, pg_column_size(content)
+            SELECT id, type_id, retry_count, octet_length(content), content, content_format, content_encoding, convert_to(traceparent, 'UTF8'), correlation_id, pg_column_size(content), convert_to(metadata, 'UTF8')
             FROM outbox.outbox_messages
             WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL
               AND next_retry_at IS NOT NULL AND next_retry_at <= statement_timestamp()
@@ -237,23 +238,23 @@ internal sealed class OutboxLayoutSql
                 {PendingShareSql}
             """,
         Insert = "INSERT INTO outbox.outbox_messages " +
-            "(id, type_id, content_format, content_encoding, correlation_id, traceparent, content) " +
-            "VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            "(id, type_id, content_format, content_encoding, correlation_id, traceparent, metadata, content) " +
+            "VALUES ($1, $2, $3, $4, $5, $6, $8, $7)",
         InsertUnnest = """
-            INSERT INTO outbox.outbox_messages (id, type_id, content_format, content_encoding, correlation_id, traceparent, content)
-            SELECT u.id, u.type_id, @format::smallint, u.encoding, u.correlation_id, u.traceparent, u.content
-            FROM unnest(@ids::uuid[], @types::integer[], @encodings::smallint[], @traceparents::text[], @correlations::uuid[],
-                @contents::bytea[]) AS u(id, type_id, encoding, traceparent, correlation_id, content)
+            INSERT INTO outbox.outbox_messages (id, type_id, content_format, content_encoding, correlation_id, traceparent, metadata, content)
+            SELECT u.id, u.type_id, @format::smallint, u.encoding, u.correlation_id, u.traceparent, u.metadata, u.content
+            FROM unnest(@ids::uuid[], @types::integer[], @encodings::smallint[], @traceparents::text[], @metadata::text[], @correlations::uuid[],
+                @contents::bytea[]) AS u(id, type_id, encoding, traceparent, metadata, correlation_id, content)
             """,
         InsertUnnestPositional = """
-            INSERT INTO outbox.outbox_messages (id, type_id, content_format, content_encoding, correlation_id, traceparent, content)
-            SELECT u.id, u.type_id, $4::smallint, u.encoding, u.correlation_id, u.traceparent, u.content
-            FROM unnest($1::uuid[], $2::integer[], $3::smallint[], $5::text[], $6::uuid[],
-                $7::bytea[]) AS u(id, type_id, encoding, traceparent, correlation_id, content)
+            INSERT INTO outbox.outbox_messages (id, type_id, content_format, content_encoding, correlation_id, traceparent, metadata, content)
+            SELECT u.id, u.type_id, $4::smallint, u.encoding, u.correlation_id, u.traceparent, u.metadata, u.content
+            FROM unnest($1::uuid[], $2::integer[], $3::smallint[], $5::text[], $8::text[], $6::uuid[],
+                $7::bytea[]) AS u(id, type_id, encoding, traceparent, metadata, correlation_id, content)
             """,
         Copy =
         [
-            new("COPY outbox.outbox_messages (id, type_id, content_format, content_encoding, correlation_id, traceparent, content) " +
+            new("COPY outbox.outbox_messages (id, type_id, content_format, content_encoding, correlation_id, traceparent, metadata, content) " +
                 "FROM STDIN (FORMAT BINARY)", CopyColumns.Record),
         ],
         PurgeProcessed = Purge("outbox.outbox_messages", "processed_on_utc"),
@@ -278,9 +279,9 @@ internal sealed class OutboxLayoutSql
                 WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NULL
                 ORDER BY id LIMIT $1
                 FOR NO KEY UPDATE SKIP LOCKED)
-            SELECT c.id, r.type_id, c.retry_count, octet_length(r.content), r.content, r.content_format, r.content_encoding, convert_to(r.traceparent, 'UTF8'), r.correlation_id, pg_column_size(r.content)
+            SELECT c.id, r.type_id, c.retry_count, octet_length(r.content), r.content, r.content_format, r.content_encoding, convert_to(r.traceparent, 'UTF8'), r.correlation_id, pg_column_size(r.content), convert_to(r.metadata, 'UTF8')
             FROM c CROSS JOIN LATERAL (
-                SELECT r.type_id, r.content, r.content_format, r.content_encoding, r.traceparent, r.correlation_id
+                SELECT r.type_id, r.content, r.content_format, r.content_encoding, r.traceparent, r.correlation_id, r.metadata
                 FROM outbox.outbox_message_records r WHERE r.id = c.id LIMIT 1) r
             """,
         DueRead = """
@@ -290,9 +291,9 @@ internal sealed class OutboxLayoutSql
                   AND next_retry_at IS NOT NULL AND next_retry_at <= statement_timestamp()
                 ORDER BY next_retry_at, id LIMIT $1
                 FOR NO KEY UPDATE SKIP LOCKED)
-            SELECT c.id, r.type_id, c.retry_count, octet_length(r.content), r.content, r.content_format, r.content_encoding, convert_to(r.traceparent, 'UTF8'), r.correlation_id, pg_column_size(r.content)
+            SELECT c.id, r.type_id, c.retry_count, octet_length(r.content), r.content, r.content_format, r.content_encoding, convert_to(r.traceparent, 'UTF8'), r.correlation_id, pg_column_size(r.content), convert_to(r.metadata, 'UTF8')
             FROM c CROSS JOIN LATERAL (
-                SELECT r.type_id, r.content, r.content_format, r.content_encoding, r.traceparent, r.correlation_id
+                SELECT r.type_id, r.content, r.content_format, r.content_encoding, r.traceparent, r.correlation_id, r.metadata
                 FROM outbox.outbox_message_records r WHERE r.id = c.id LIMIT 1) r
             """,
         Complete = """
@@ -352,31 +353,31 @@ internal sealed class OutboxLayoutSql
             """,
         Insert = """
             WITH r AS (INSERT INTO outbox.outbox_message_records
-                    (id, type_id, content_format, content_encoding, correlation_id, traceparent, content)
-                VALUES ($1, $2, $3, $4, $5, $6, $7))
+                    (id, type_id, content_format, content_encoding, correlation_id, traceparent, metadata, content)
+                VALUES ($1, $2, $3, $4, $5, $6, $8, $7))
             INSERT INTO outbox.outbox_message_state (id) VALUES ($1)
             """,
         InsertUnnest = """
             WITH r AS (
                 INSERT INTO outbox.outbox_message_records
-                    (id, type_id, content_format, content_encoding, correlation_id, traceparent, content)
-                SELECT u.id, u.type_id, @format::smallint, u.encoding, u.correlation_id, u.traceparent, u.content
-                FROM unnest(@ids::uuid[], @types::integer[], @encodings::smallint[], @traceparents::text[], @correlations::uuid[],
-                    @contents::bytea[]) AS u(id, type_id, encoding, traceparent, correlation_id, content))
+                    (id, type_id, content_format, content_encoding, correlation_id, traceparent, metadata, content)
+                SELECT u.id, u.type_id, @format::smallint, u.encoding, u.correlation_id, u.traceparent, u.metadata, u.content
+                FROM unnest(@ids::uuid[], @types::integer[], @encodings::smallint[], @traceparents::text[], @metadata::text[], @correlations::uuid[],
+                    @contents::bytea[]) AS u(id, type_id, encoding, traceparent, metadata, correlation_id, content))
             INSERT INTO outbox.outbox_message_state (id) SELECT * FROM unnest(@ids::uuid[])
             """,
         InsertUnnestPositional = """
             WITH r AS (
                 INSERT INTO outbox.outbox_message_records
-                    (id, type_id, content_format, content_encoding, correlation_id, traceparent, content)
-                SELECT u.id, u.type_id, $4::smallint, u.encoding, u.correlation_id, u.traceparent, u.content
-                FROM unnest($1::uuid[], $2::integer[], $3::smallint[], $5::text[], $6::uuid[],
-                    $7::bytea[]) AS u(id, type_id, encoding, traceparent, correlation_id, content))
+                    (id, type_id, content_format, content_encoding, correlation_id, traceparent, metadata, content)
+                SELECT u.id, u.type_id, $4::smallint, u.encoding, u.correlation_id, u.traceparent, u.metadata, u.content
+                FROM unnest($1::uuid[], $2::integer[], $3::smallint[], $5::text[], $8::text[], $6::uuid[],
+                    $7::bytea[]) AS u(id, type_id, encoding, traceparent, metadata, correlation_id, content))
             INSERT INTO outbox.outbox_message_state (id) SELECT * FROM unnest($1::uuid[])
             """,
         Copy =
         [
-            new("COPY outbox.outbox_message_records (id, type_id, content_format, content_encoding, correlation_id, traceparent, content) " +
+            new("COPY outbox.outbox_message_records (id, type_id, content_format, content_encoding, correlation_id, traceparent, metadata, content) " +
                 "FROM STDIN (FORMAT BINARY)", CopyColumns.Record),
             new("COPY outbox.outbox_message_state (id) FROM STDIN (FORMAT BINARY)", CopyColumns.Id),
         ],
@@ -453,7 +454,7 @@ internal enum CopyColumns : byte
     /// <summary>The id alone: the Split state row.</summary>
     Id,
     /// <summary>Every immutable column, in this order: id, type_id, content_format, content_encoding, correlation_id,
-    /// traceparent, content. The whole single-table row, or the Split record.</summary>
+    /// traceparent, metadata, content. The whole single-table row, or the Split record.</summary>
     Record,
 }
 

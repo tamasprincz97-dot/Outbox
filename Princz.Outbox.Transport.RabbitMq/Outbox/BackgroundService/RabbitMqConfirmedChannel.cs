@@ -1,6 +1,8 @@
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Threading.Tasks.Sources;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
 using RabbitMQ.Client.Exceptions;
@@ -68,9 +70,17 @@ internal sealed class RabbitMqConfirmedChannel
     internal const int MaxUnanswered = 31;
     internal const int MaxAbandoned = 16;
 
-    internal RabbitMqConfirmedChannel(IChannel channel, bool zeroCopy)
+    // The publish number of a message with an outside id, as a signed 64-bit integer: the client refuses an unsigned one.
+    internal const string SequenceHeader = "MT-Outbox-Seq";
+    private static readonly Action<ILogger, string?, ulong?, string, string, Exception?> LogUnmatchedReturn =
+        LoggerMessage.Define<string?, ulong?, string, string>(LogLevel.Warning, new EventId(2, "RabbitMqUnmatchedReturn"),
+            "RabbitMQ returned a message (message-id {MessageId}, publish number {Sequence}) to exchange '{Exchange}' with routing key '{RoutingKey}' that fits no message in flight; it is counted in outbox.unmatched_returns.");
+    private readonly ILogger _logger;
+
+    internal RabbitMqConfirmedChannel(IChannel channel, bool zeroCopy, ILogger? logger = null)
     {
         Channel = channel;
+        _logger = logger ?? NullLogger.Instance;
         _zeroCopy = zeroCopy;
         channel.BasicAcksAsync += OnAckAsync;
         channel.BasicNacksAsync += OnNackAsync;
@@ -397,27 +407,64 @@ internal sealed class RabbitMqConfirmedChannel
     }
 
     /// <summary>
-    /// The broker sends basic.return before the ack of the same message, so the waiter is still pending here. A return names
-    /// the message by its id only, which a retry shares with an earlier try that passed its deadline unanswered: the return
-    /// marks the try still waited for, never an abandoned one, whose ack would otherwise leave the retry Published. A late
-    /// return of the earlier try can then mark the retry, which costs a retry and not the message.
+    /// The broker sends basic.return before the ack of the same message, so the waiter is still pending here, and a message
+    /// that is not marked becomes published. An outside id need not be unique, so its message carries its publish number:
+    /// the number together with the id names it. The number alone never decides, because a header can be an old copy. An
+    /// ordinary message is found by its row id, which a retry shares with an earlier try that passed its deadline
+    /// unanswered: the return marks the try still waited for, never an abandoned one, whose ack would otherwise leave the
+    /// retry Published. A late return of the earlier try can then mark the retry, which costs a retry and not the message.
     /// </summary>
+    /// <remarks>
+    /// Never throws: the client would swallow the exception, and the ack that follows would publish the message. So a return
+    /// that fits no message is counted and logged, and when its number names a waiting message with an outside id, that
+    /// message is not published either: it is tried again.
+    /// </remarks>
     private Task OnReturnAsync(object sender, BasicReturnEventArgs returned)
     {
-        if (!Guid.TryParse(returned.BasicProperties.MessageId, out var id)) return Task.CompletedTask;
+        Guid? id = Guid.TryParse(returned.BasicProperties.MessageId, out var parsed) ? parsed : null;
+        // Any other type is no number.
+        ulong? sequence = returned.BasicProperties.Headers is { } headers && headers.TryGetValue(SequenceHeader, out var value)
+            && value is long and > 0 ? (ulong)(long)value : null;
         lock (_gate)
         {
-            foreach (var waiter in Unsettled())
+            var numbered = sequence is { } number && Find(number) is { HasOutsideId: true } named ? named : null;
+            var fits = numbered is not null && numbered.WireId == id ? numbered : FindOrdinary(id);
+            // An abandoned one has nobody to tell, but its return is explained.
+            if (fits is not null)
             {
-                if (waiter.Abandoned || waiter.Id != id) continue;
                 // The exchange and routing key go into the text, which the row stores: they name the missing binding.
-                waiter.Returned = new PublishReturnException(waiter.Sequence,
+                fits.Returned = new PublishReturnException(fits.Sequence,
                     $"The broker returned an unroutable mandatory message (exchange '{returned.Exchange}', routing key '{returned.RoutingKey}').",
                     returned.Exchange, returned.RoutingKey, returned.ReplyCode, returned.ReplyText);
-                break;
+                return Task.CompletedTask;
             }
+            if (numbered is not null) numbered.Returned = new RabbitMqUnmatchedReturnException();
         }
+        // Outside the lock: a listener or a logger runs code of the application, which may throw.
+        try
+        {
+            OutboxInstrumentation.UnmatchedReturns.Add(1);
+            LogUnmatchedReturn(_logger, returned.BasicProperties.MessageId, sequence, returned.Exchange, returned.RoutingKey, null);
+        }
+        catch (Exception) { /* see the remarks */ }
         return Task.CompletedTask;
+    }
+
+    /// <summary>The unanswered send with this publish number, which stays pending. Under <see cref="_gate"/>.</summary>
+    private ConfirmWaiter? Find(ulong sequence) =>
+        _pending[sequence & (ulong)(_pending.Length - 1)] is { } waiter && waiter.Sequence == sequence ? waiter : _late?.GetValueOrDefault(sequence);
+
+    /// <summary>The unanswered send without an outside id of this row, one still waited for first. Under <see cref="_gate"/>.</summary>
+    private ConfirmWaiter? FindOrdinary(Guid? id)
+    {
+        ConfirmWaiter? abandoned = null;
+        foreach (var waiter in Unsettled())
+        {
+            if (waiter.HasOutsideId || waiter.WireId != id) continue;
+            if (!waiter.Abandoned) return waiter;
+            abandoned = waiter;
+        }
+        return abandoned;
     }
 
     private Task OnShutdownAsync(object sender, ShutdownEventArgs reason)
@@ -505,7 +552,10 @@ internal sealed class RabbitMqConfirmedChannel
         private int _envelopeLength;
 
         internal ulong Sequence { get; private set; }
-        internal Guid Id { get; private set; }
+        /// <summary>The id on the wire: the outside id when there is one, else the row id.</summary>
+        internal Guid WireId { get; private set; }
+        /// <summary>The wire id is not the row id, so other messages can have the same one.</summary>
+        internal bool HasOutsideId { get; private set; }
         internal Exception? Returned;
         // The send's destination, and whether its sender stopped waiting before the broker answered; under the channel's gate.
         internal Destination? Target;
@@ -526,16 +576,17 @@ internal sealed class RabbitMqConfirmedChannel
         {
             _core.Reset();
             Sequence = sequence;
-            var id = message.Id;
-            Id = id;
+            var id = message.WireId;
+            WireId = id;
+            HasOutsideId = id != message.Id;
             Properties.ContentType = contentType;
             // Null clears the previous message's value on the reused properties.
             Properties.ContentEncoding = contentEncoding;
             // A fresh string per message: the client, a logger or a tracing listener may keep it after the confirm.
             Properties.MessageId = id.ToString("D");
             Properties.Type = type;
-            // The enqueue time carried by the id, in seconds: a struct on the reused properties, so no allocation.
-            Properties.Timestamp = new AmqpTimestamp(OutboxMessageIds.GetUnixMilliseconds(id) / TimeSpan.MillisecondsPerSecond);
+            // The enqueue time carried by the row id, in seconds: a struct on the reused properties, so no allocation.
+            Properties.Timestamp = new AmqpTimestamp(OutboxMessageIds.GetUnixMilliseconds(message.Id) / TimeSpan.MillisecondsPerSecond);
             // One string per correlated message, like the message id: correlation ids are mostly unique, so a shared
             // string pool would miss and only add a lock. Null clears the previous message's value.
             Properties.CorrelationId = message.CorrelationId?.ToString("D");
@@ -568,13 +619,15 @@ internal sealed class RabbitMqConfirmedChannel
                     object? value = extra.Value switch
                     {
                         OutboxWireValue.Constant => extra.Constant,
-                        OutboxWireValue.RowId => Properties.MessageId,
+                        OutboxWireValue.MessageId => Properties.MessageId,
                         OutboxWireValue.CorrelationId => Properties.CorrelationId,
                         _ => header,
                     };
                     if (value is not null) (Properties.Headers ??= new Dictionary<string, object?>(4, StringComparer.Ordinal))[extra.Name] = value;
                 }
             }
+            // Written last, so no other header can take its name (OnReturnAsync).
+            if (HasOutsideId) (Properties.Headers ??= new Dictionary<string, object?>(4, StringComparer.Ordinal))[SequenceHeader] = (long)sequence;
             Returned = null;
             _settled = 0;
             _completion = 0;
@@ -712,4 +765,8 @@ internal sealed class RabbitMqConfirmedChannel
 // Internal and with one constructor, like RabbitMqFormatDestinationException: only this assembly throws and catches it.
 #pragma warning disable CA1032, CA1064, S3871
 internal sealed class RabbitMqDestinationStalledException(string message) : Exception(message);
+
+/// <summary>The broker returned a message that carries this message's publish number and another id, so its own fate is unknown.</summary>
+internal sealed class RabbitMqUnmatchedReturnException()
+    : Exception("RabbitMQ returned a message with this message's publish number and another message id, so it may not have been routed. It is sent again.");
 #pragma warning restore CA1032, CA1064, S3871

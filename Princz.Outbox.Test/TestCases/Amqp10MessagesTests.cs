@@ -1,4 +1,6 @@
+using Amqp.Framing;
 using Amqp.Types;
+using Princz.Outbox.Test.TestUtils;
 using Princz.Outbox.Transport.RabbitMqAmqp10;
 using RabbitMQ.AMQP.Client.Impl;
 using Xunit;
@@ -30,6 +32,23 @@ public sealed class Amqp10MessagesTests
         Assert.NotSame(first.Properties, second.Properties);
         Assert.Equal("9301", first.MessageAnnotations[BasicType]);
         Assert.Equal("9302", other.MessageAnnotations[BasicType]);
+    }
+
+    [Theory]
+    [InlineData(RabbitMqAmqp10IdFormat.Text)]
+    [InlineData(RabbitMqAmqp10IdFormat.Uuid)]
+    public void Create_WithAnOutsideId_SendsIt_WithTheCreationTimeOfTheRow(RabbitMqAmqp10IdFormat idFormat)
+    {
+        var row = new OutboxStoredMessage(OutboxMessageIds.New(), 9305, new byte[] { 1 }, 0, OutboxContentFormat.Json, OutboxContentEncoding.None);
+        var outside = Guid.NewGuid();
+        Properties PropertiesOf(OutboxStoredMessage message) =>
+            Amqp10Messages.Create(message, fixedContentType: null, serializer: null, "9305", idFormat, deliverAtUnixMilliseconds: null).NativeMessage.Properties;
+
+        var (with, without) = (PropertiesOf(row.WithOutsideId(outside)), PropertiesOf(row));
+
+        Assert.Equal((outside.ToString("D"), row.Id.ToString("D")), (with.GetMessageId().ToString(), without.GetMessageId().ToString()));
+        Assert.Equal(without.GetMessageId().GetType(), with.GetMessageId().GetType());
+        Assert.Equal(without.CreationTime, with.CreationTime);
     }
 
     /// <summary>A delivery time belongs to one message: written into the shared annotations it would delay every later message of the type.</summary>

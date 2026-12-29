@@ -54,6 +54,7 @@ internal static class ReadSplit
             insert.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = DBNull.Value });
             // Random, so a payload above 2 KB is stored out of line, as an incompressible one would be.
             insert.Parameters.Add(new NpgsqlParameter<byte[]> { TypedValue = RandomNumberGenerator.GetBytes(payloadBytes) });
+            insert.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = DBNull.Value });
             for (var i = 0; i < batchSize; i++)
             {
                 id.TypedValue = OutboxMessageIds.New();

@@ -44,7 +44,7 @@ public readonly struct BatchOutbox
     /// another command, or the type is not registered, for example a list: several messages go to
     /// <see cref="ExecuteAndInsertManyAsync"/>.</exception>
     public ValueTask<Guid> ExecuteAndInsertAsync<T>(T message, CancellationToken ct = default) where T : notnull =>
-        Writer.ExecuteAndInsertOneAsync(_batch!, _session, message, null, ct);
+        Writer.ExecuteAndInsertOneAsync(_batch!, _session, message, null, null, ct);
 
     /// <summary>
     /// Runs the batch's statements, then inserts <paramref name="message"/> under <paramref name="eventId"/>, for a caller that
@@ -54,7 +54,22 @@ public readonly struct BatchOutbox
     /// <exception cref="ArgumentException"><paramref name="eventId"/> is empty, out of range, or differs from the id of the
     /// message. Otherwise as <see cref="ExecuteAndInsertAsync{T}(T, CancellationToken)"/>.</exception>
     public ValueTask<Guid> ExecuteAndInsertAsync<T>(T message, Guid eventId, CancellationToken ct = default) where T : notnull =>
-        Writer.ExecuteAndInsertOneAsync(_batch!, _session, message, eventId, ct);
+        Writer.ExecuteAndInsertOneAsync(_batch!, _session, message, eventId, null, ct);
+
+    /// <summary>
+    /// Runs the batch's statements, then inserts <paramref name="message"/>, with <paramref name="options"/>: the event id, and the outside message id
+    /// that goes on the wire. Otherwise as <see cref="ExecuteAndInsertAsync{T}(T, CancellationToken)"/>; the call returns the event id. Write the
+    /// name of the argument, <c>options: new() { ... }</c>, because a bare <c>new()</c> does not tell which overload is meant.
+    /// </summary>
+    /// <exception cref="ArgumentNullException"><paramref name="message"/> or <paramref name="options"/> is null.</exception>
+    /// <exception cref="ArgumentException">The event id is empty, out of range, or differs from the id of the message; the message id is
+    /// empty, or the message is an <see cref="IOutboxEvent"/>, whose own id goes on the wire. Otherwise as
+    /// <see cref="ExecuteAndInsertAsync{T}(T, CancellationToken)"/>.</exception>
+    public ValueTask<Guid> ExecuteAndInsertAsync<T>(T message, OutboxPublishOptions options, CancellationToken ct = default) where T : notnull
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        return Writer.ExecuteAndInsertOneAsync(_batch!, _session, message, options.EventId, options.MessageId, ct);
+    }
 
     /// <summary>
     /// Runs the batch's statements, then inserts <paramref name="messages"/>, of any registered types, with one statement, in one

@@ -90,7 +90,7 @@ public class M04_PackedPublishResult : MicroBenchmark
     }
 }
 
-/// <summary>Audit item 6: enumerating 96-byte messages by value and by readonly reference.</summary>
+/// <summary>Audit item 6: enumerating 112-byte messages by value and by readonly reference.</summary>
 public class M06_RefReadonlyEnumeration : MicroBenchmark
 {
     private OutboxStoredMessage[] _messages = null!;
@@ -98,7 +98,7 @@ public class M06_RefReadonlyEnumeration : MicroBenchmark
     [GlobalSetup]
     public void Setup()
     {
-        Layout.Require<OutboxStoredMessage>(96);
+        Layout.Require<OutboxStoredMessage>(112);
         _messages = Messages(Rows);
     }
 

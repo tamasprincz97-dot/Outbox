@@ -163,7 +163,7 @@ internal sealed class KafkaMessageScratch
         // Confluent takes only a whole array and sends its full length, so the copy needs an array of exactly this length.
         var payload = _payload.Length == content.Length ? _payload : GetOrAllocatePayload(content.Length, reuseAlternatePayload);
         content.CopyTo(payload);
-        stored.Id.TryFormat(_id.Value, out _, "D");
+        stored.WireId.TryFormat(_id.Value, out _, "D");
         _type.Value = type;
         _contentType.Value = contentType;
         var set = 0;
@@ -228,7 +228,7 @@ internal sealed class KafkaMessageScratch
                     case OutboxWireValue.Constant:
                         if (header.Constant is { } value) headers.Add(header.Name, value);
                         break;
-                    case OutboxWireValue.RowId:
+                    case OutboxWireValue.MessageId:
                         headers.Add(new AliasedHeader(header.Name, _id));
                         break;
                     case OutboxWireValue.CorrelationId:

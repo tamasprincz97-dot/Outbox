@@ -1,6 +1,7 @@
 using System.Text;
 using Confluent.Kafka;
 using Princz.Outbox.Transport.Kafka;
+using Princz.Outbox.Test.TestUtils;
 using Xunit;
 
 namespace Princz.Outbox.Test.TestCases;
@@ -184,5 +185,23 @@ public sealed class KafkaWireFormatTests(KafkaPublisherFixture fixture)
         {
             Topic = "outbox-plain", WireFormats = new OutboxWireFormats().MassTransit<KafkaMassTransitOrder>(m => m.SendToQueue("rabbit-only")),
         }));
+    }
+
+    /// <summary>An outside id takes the place of the row id in the header of the library and of both formats.</summary>
+    [Fact]
+    public async Task AnOutsideId_IsTheMessageIdInEveryHeader()
+    {
+        var topic = await fixture.CreateTopicAsync();
+        var formats = new OutboxWireFormats().MassTransit<KafkaMassTransitOrder>(m => m.ToTopic(topic)).Wolverine<KafkaWolverineOrder>(w => w.ToTopic(topic));
+        await using var publisher = new KafkaOutboxPublisher(fixture.Producer(), new() { Topic = topic, WireFormats = formats });
+        int[] types = [MassTransitType, WolverineType, PlainType];
+        var outside = types.Select(_ => Guid.NewGuid().ToString("D")).ToArray();
+        for (var i = 0; i < types.Length; i++)
+            Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(Row(types[i]).WithOutsideId(Guid.Parse(outside[i])))).Status);
+
+        var received = fixture.Read(topic).ToDictionary(record => KafkaPublisherFixture.Header(record, "message-id")!);
+        Assert.Equal(outside.Order(), received.Keys.Order());
+        Assert.Equal(outside[0], KafkaPublisherFixture.Header(received[outside[0]], "MessageId"));
+        Assert.Equal(outside[1], KafkaPublisherFixture.Header(received[outside[1]], "id"));
     }
 }

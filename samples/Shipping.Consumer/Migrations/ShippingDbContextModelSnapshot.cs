@@ -90,6 +90,11 @@ namespace Samples.Shipping.Consumer.Migrations
                         .HasColumnName("failed_permanently_on_utc")
                         .HasColumnOrder(3);
 
+                    b.Property<string>("Metadata")
+                        .HasColumnType("text")
+                        .HasColumnName("metadata")
+                        .HasColumnOrder(12);
+
                     b.Property<DateTime?>("NextRetryAt")
                         .HasColumnType("timestamptz")
                         .HasColumnName("next_retry_at")

@@ -38,8 +38,8 @@ public interface IStandaloneOutbox
     /// Make the id with <see cref="OutboxMessageIds.New()"/> once, just before the first attempt, never from a planned time.
     /// </summary>
     /// <remarks>
-    /// <para>While the first message with this id is stored, a second call compares its type, its format and its content before
-    /// compression. The same message gives <see cref="OutboxStoreResult.AlreadyStored"/>, another one an error that says what
+    /// <para>While the first message with this id is stored, a second call compares its type, its format, its content before
+    /// compression and its outside message id. The same message gives <see cref="OutboxStoreResult.AlreadyStored"/>, another one an error that says what
     /// differs. The trace and the correlation id are not compared. After the first message was deleted, by the dispatcher or by
     /// the cleanup, the call stores the message again under the same id, and only the inbox of a consumer still drops the copy.</para>
     /// <para>The message must serialize to the same bytes at every attempt. A value that is computed while it is serialized (a time, a
@@ -55,6 +55,23 @@ public interface IStandaloneOutbox
     /// <exception cref="InvalidOperationException">As for the call without an id.</exception>
     /// <exception cref="OutboxCommitUnknownException">The outcome is unknown.</exception>
     Task<OutboxPublishReceipt> PublishInNewTransactionAsync<T>(T message, Guid eventId, CancellationToken ct = default) where T : notnull;
+
+    /// <summary>
+    /// Stores <paramref name="message"/> with <paramref name="options"/>: the event id, and the outside message id that goes on the
+    /// wire. With an event id it behaves as <see cref="PublishInNewTransactionAsync{T}(T, Guid, CancellationToken)"/>, and the
+    /// comparison also covers the message id; without one it always stores a new message. Write the name of the argument,
+    /// <c>options: new() { ... }</c>, because a bare <c>new()</c> does not tell which overload is meant.
+    /// </summary>
+    /// <param name="message">The message.</param>
+    /// <param name="options">The event id for a repeated call, and the message id that consumers see.</param>
+    /// <param name="ct">Cancels the call. A cancellation after the insert was sent leaves the outcome unknown.</param>
+    /// <returns>The event id, never the message id, and whether this call or an earlier one stored the message.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="message"/> or <paramref name="options"/> is null.</exception>
+    /// <exception cref="ArgumentException">The event id is empty, out of range, or differs from the id of the message; the message id
+    /// is empty, or the message is an <see cref="IOutboxEvent"/>, whose own id goes on the wire.</exception>
+    /// <exception cref="InvalidOperationException">As for the call without an id.</exception>
+    /// <exception cref="OutboxCommitUnknownException">The outcome is unknown.</exception>
+    Task<OutboxPublishReceipt> PublishInNewTransactionAsync<T>(T message, OutboxPublishOptions options, CancellationToken ct = default) where T : notnull;
 }
 
 /// <summary>What a call of <see cref="IStandaloneOutbox"/> did. Its transaction has committed.</summary>

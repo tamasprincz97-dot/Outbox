@@ -38,7 +38,7 @@ public readonly struct TransactionOutbox
     /// <exception cref="InvalidOperationException">The handle is empty, the transaction has ended, or the type is not registered,
     /// for example a list: several messages go to <see cref="InsertManyAsync"/>.</exception>
     public ValueTask<Guid> InsertAsync<T>(T message, CancellationToken ct = default) where T : notnull =>
-        Writer.InsertOneAsync(_connection!, _transaction!, _session, message, null, ct);
+        Writer.InsertOneAsync(_connection!, _transaction!, _session, message, null, null, ct);
 
     /// <summary>
     /// Inserts <paramref name="message"/> under <paramref name="eventId"/>, for a caller that made the id before a first attempt.
@@ -48,7 +48,22 @@ public readonly struct TransactionOutbox
     /// <exception cref="ArgumentException"><paramref name="eventId"/> is empty, out of range, or differs from the id of the
     /// message. Otherwise as <see cref="InsertAsync{T}(T, CancellationToken)"/>.</exception>
     public ValueTask<Guid> InsertAsync<T>(T message, Guid eventId, CancellationToken ct = default) where T : notnull =>
-        Writer.InsertOneAsync(_connection!, _transaction!, _session, message, eventId, ct);
+        Writer.InsertOneAsync(_connection!, _transaction!, _session, message, eventId, null, ct);
+
+    /// <summary>
+    /// Inserts <paramref name="message"/> with <paramref name="options"/>: the event id, and the outside message id
+    /// that goes on the wire. Otherwise as <see cref="InsertAsync{T}(T, CancellationToken)"/>; the call returns the event id. Write the
+    /// name of the argument, <c>options: new() { ... }</c>, because a bare <c>new()</c> does not tell which overload is meant.
+    /// </summary>
+    /// <exception cref="ArgumentNullException"><paramref name="message"/> or <paramref name="options"/> is null.</exception>
+    /// <exception cref="ArgumentException">The event id is empty, out of range, or differs from the id of the message; the message id is
+    /// empty, or the message is an <see cref="IOutboxEvent"/>, whose own id goes on the wire. Otherwise as
+    /// <see cref="InsertAsync{T}(T, CancellationToken)"/>.</exception>
+    public ValueTask<Guid> InsertAsync<T>(T message, OutboxPublishOptions options, CancellationToken ct = default) where T : notnull
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        return Writer.InsertOneAsync(_connection!, _transaction!, _session, message, options.EventId, options.MessageId, ct);
+    }
 
     /// <summary>
     /// Inserts <paramref name="messages"/>, of any registered types, with one statement and returns their event ids in the order

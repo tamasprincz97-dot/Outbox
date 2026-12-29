@@ -134,8 +134,8 @@ public class BringYourOwnDbContextTests(TestDbInDockerFixture testDbInDockerFixt
 
     /// <summary>
     /// A consumer's own entity (NOT part of the outbox schema) that carries a foreign key. Used to
-    /// prove that <see cref="OutboxModelConventions.AddOutboxConventions"/> creates no automatic FK
-    /// index on any entity, the consumer's own included.
+    /// prove that <see cref="OutboxModelConventions.AddOutboxConventions"/> leaves EF Core's automatic FK
+    /// index on the consumer's own entities.
     /// </summary>
     public sealed class ConsumerParent
     {
@@ -180,16 +180,17 @@ public class BringYourOwnDbContextTests(TestDbInDockerFixture testDbInDockerFixt
     }
 
     [Fact]
-    public void AddOutboxConventions_CreatesNoForeignKeyIndexAnywhereInTheModel()
+    public void AddOutboxConventions_KeepsTheForeignKeyIndexesOfTheApplication()
     {
-        // Owner decision: no automatic FK index on any entity, the consumer's own included.
         using var context = new ByoContextWithOwnForeignKey(
             new DbContextOptionsBuilder<ByoContextWithOwnForeignKey>()
                 .UseNpgsql("Host=localhost;Database=model_only;Username=x;Password=x").Options);
 
         var child = context.Model.FindEntityType(typeof(ConsumerChild))!;
         Assert.Single(child.GetForeignKeys());
-        Assert.Empty(child.GetIndexes());
+        var index = Assert.Single(child.GetIndexes());
+        Assert.Equal(nameof(ConsumerChild.ParentId), Assert.Single(index.Properties).Name);
+        Assert.False(index.IsUnique);
         Assert.DoesNotContain("type_id", string.Join(";", DescribeOutboxMessageIndexes(context)));
     }
 
@@ -231,7 +232,7 @@ public class BringYourOwnDbContextTests(TestDbInDockerFixture testDbInDockerFixt
     }
 
     [Fact]
-    public void DerivedOutboxDbContext_CreatesNoForeignKeyIndexOnItsOwnEntities()
+    public void DerivedOutboxDbContext_KeepsTheForeignKeyIndexesOfTheApplication()
     {
         using var context = new DerivedContextWithOwnForeignKey(
             new DbContextOptionsBuilder<DerivedContextWithOwnForeignKey>()
@@ -239,8 +240,30 @@ public class BringYourOwnDbContextTests(TestDbInDockerFixture testDbInDockerFixt
 
         var child = context.Model.FindEntityType(typeof(ConsumerChild))!;
         Assert.Single(child.GetForeignKeys());
-        Assert.Empty(child.GetIndexes());
+        var index = Assert.Single(child.GetIndexes());
+        Assert.Equal(nameof(ConsumerChild.ParentId), Assert.Single(index.Properties).Name);
+        Assert.False(index.IsUnique);
         Assert.DoesNotContain("type_id", string.Join(";", DescribeOutboxMessageIndexes(context)));
+    }
+
+    /// <summary>A one-to-one relation, whose automatic index is the unique one that refuses a second child.</summary>
+    public sealed class DerivedContextWithOneToOne(DbContextOptions<DerivedContextWithOneToOne> options) : OutboxDbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            base.OnModelCreating(modelBuilder);
+            modelBuilder.Entity<ConsumerChild>().HasOne(c => c.Parent).WithOne().HasForeignKey<ConsumerChild>(c => c.ParentId);
+        }
+    }
+
+    [Fact]
+    public void DerivedOutboxDbContext_OneToOneRelation_KeepsItsUniqueIndex()
+    {
+        using var context = new DerivedContextWithOneToOne(
+            new DbContextOptionsBuilder<DerivedContextWithOneToOne>()
+                .UseNpgsql("Host=localhost;Database=model_only;Username=x;Password=x").Options);
+
+        Assert.True(Assert.Single(context.Model.FindEntityType(typeof(ConsumerChild))!.GetIndexes()).IsUnique);
     }
 
     /// <summary>Overrides OnModelCreating without the base call, so EF maps the outbox entity by convention.</summary>

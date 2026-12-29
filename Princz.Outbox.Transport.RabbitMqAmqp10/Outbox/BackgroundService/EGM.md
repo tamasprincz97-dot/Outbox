@@ -202,7 +202,7 @@ Message shape and memory:
   and AMQPNetLite 2.5.5. [Amqp10Messages.cs:Body]
 - The header, the annotations of a type and the content type symbols are shared between messages, so nothing may write to
   them after creation. A message with a delivery time must get annotations of its own. [Amqp10Messages.cs:s_annotations]
-- Every message is durable and carries the message id, `content-type`, the subject and the annotation `x-basic-type`.
+- Every message is durable and carries the message id (the outside id, else the row id), `content-type`, the subject and the annotation `x-basic-type`.
   The subject and the annotation hold the type id as text, unless the wire format names a type. A wire format
   can also set its own content type. `content-encoding`,
   `correlation-id` and the application property `traceparent` are set only when the row has them. The headers of a wire

@@ -10,7 +10,7 @@ internal static class KafkaInteropInput
         Destination = "outbox-orders",
         Headers =
         [
-            new("MessageId", OutboxWireValue.RowId),
+            new("MessageId", OutboxWireValue.MessageId),
             new("CorrelationId", OutboxWireValue.CorrelationId),
             new("MT-Activity-Id", OutboxWireValue.TraceParent),
         ],

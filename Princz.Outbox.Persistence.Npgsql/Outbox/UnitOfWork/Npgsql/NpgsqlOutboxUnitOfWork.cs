@@ -157,6 +157,8 @@ public sealed class NpgsqlOutboxUnitOfWork(
                 else await importer.WriteNullAsync(ct);
                 if (message.TraceParent is { } traceParent) await importer.WriteAsync(traceParent, NpgsqlDbType.Text, ct);
                 else await importer.WriteNullAsync(ct);
+                if (message.Metadata is { } metadata) await importer.WriteAsync(metadata, NpgsqlDbType.Text, ct);
+                else await importer.WriteNullAsync(ct);
                 await importer.WriteAsync(content.Slice(message.Offset, message.Size), NpgsqlDbType.Bytea, ct);
             }
             await importer.CompleteAsync(ct);

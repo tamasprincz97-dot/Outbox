@@ -39,11 +39,12 @@ internal sealed class NpgsqlBatchWriteBuffer(OutboxLayoutSql sql) : IPooledReset
         internal readonly NpgsqlParameter<Guid?> Correlation = new() { NpgsqlDbType = NpgsqlDbType.Uuid };
         internal readonly NpgsqlParameter<string?> TraceParent = new() { NpgsqlDbType = NpgsqlDbType.Text };
         internal readonly NpgsqlParameter<ReadOnlyMemory<byte>> Content = new() { NpgsqlDbType = NpgsqlDbType.Bytea };
+        internal readonly NpgsqlParameter<string?> Metadata = new() { NpgsqlDbType = NpgsqlDbType.Text };
         internal readonly NpgsqlBatchCommand Command;
 
         internal Insert(string text) => Command = new(text)
         {
-            Parameters = { Id, Type, Format, Encoding, Correlation, TraceParent, Content },
+            Parameters = { Id, Type, Format, Encoding, Correlation, TraceParent, Content, Metadata },
         };
     }
 
@@ -81,6 +82,7 @@ internal sealed class NpgsqlBatchWriteBuffer(OutboxLayoutSql sql) : IPooledReset
             insert.Correlation.TypedValue = row.CorrelationId;
             insert.TraceParent.TypedValue = row.TraceParent;
             insert.Content.TypedValue = content.Slice(row.Offset, row.Size);
+            insert.Metadata.TypedValue = row.Metadata;
             commands.Add(Reset(insert.Command));
         }
         if (end) commands.Add(Reset(_commit));
@@ -91,7 +93,7 @@ internal sealed class NpgsqlBatchWriteBuffer(OutboxLayoutSql sql) : IPooledReset
 
     public bool TryReset()
     {
-        // Releases the connection, the payload slices and the traceparent strings.
+        // Releases the connection, the payload slices and the strings.
         _batch.BatchCommands.Clear();
         _batch.Transaction = null;
         _batch.Connection = null;
@@ -100,6 +102,7 @@ internal sealed class NpgsqlBatchWriteBuffer(OutboxLayoutSql sql) : IPooledReset
         {
             insert.Content.TypedValue = default;
             insert.TraceParent.TypedValue = null;
+            insert.Metadata.TypedValue = null;
         }
         _bound = 0;
         // Trimmed rather than dropped, so a larger unit builds only the inserts beyond these. Neither a batch command nor a

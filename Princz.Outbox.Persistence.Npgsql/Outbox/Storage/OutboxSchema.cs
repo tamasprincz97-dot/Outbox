@@ -5,7 +5,8 @@ namespace Princz.Outbox.Persistence.Npgsql;
 /// <summary>
 /// The part of the outbox schema EF cannot express in the model: the SQL functions, primary-key fillfactor 100, lz4 for the
 /// payload column, and under Split the fresh index on <c>(id)</c>, the state table's autovacuum parameters and the removal of
-/// EF's linking foreign key. Each migration set runs it in a hand-written migration. A database made by
+/// EF's linking foreign key. <see cref="MetadataColumnSql"/> is apart from it: a column that EF maps, added to a schema that is in
+/// use. Each migration set runs it in a hand-written migration. A database made by
 /// <c>EnsureCreated</c> must run <see cref="PostCreateSql"/> once afterwards, or it keeps EF's foreign key and lacks the
 /// Split fresh index. Idempotent.
 /// </summary>
@@ -142,6 +143,106 @@ public static class OutboxSchema
         $lz4$;
 
         """;
+
+    /// <summary>
+    /// Adds the nullable <c>metadata text</c> column to outbox_messages, or outbox_message_records under Split, and to every
+    /// partition, also one that is detached and waits for cleanup, which <c>ALTER TABLE ... ADD COLUMN</c> on the table alone
+    /// misses. The library's migrations run it; an application with its own <c>DbContext</c> puts it in its migration in place
+    /// of the generated <c>AddColumn</c>. Safe to run again: with nothing to add it takes no lock.
+    /// </summary>
+    /// <remarks>
+    /// <para>It takes ACCESS EXCLUSIVE locks, held until commit, and waits behind open transactions at most 5 s in all, table
+    /// and partitions together, or the caller's lock_timeout when that is shorter (restored afterwards). After that it fails
+    /// with 55P03. While the detach of a partition is not finished it fails with 55000. Both change nothing, so run it again.
+    /// The limit is per run: a retrying execution strategy runs it again.</para>
+    /// <para>No table is rewritten, and rows keep NULL. Contains no curly brackets, so <c>ExecuteSqlRaw</c> takes it as it is.</para>
+    /// </remarks>
+    /// <param name="layout">The table layout of the outbox schema.</param>
+    /// <param name="schema">The schema of the outbox tables: a lowercase identifier.</param>
+    /// <exception cref="ArgumentException"><paramref name="schema"/> is not an identifier of lowercase letters, digits and
+    /// underscores of at most 63 characters, or starts with <c>pg_</c>.</exception>
+    public static string MetadataColumnSql(OutboxStorageLayout layout, string schema = "outbox")
+    {
+        ArgumentNullException.ThrowIfNull(schema);
+        // The name goes into the text, so only what needs no escaping passes; format('%I') below quotes a reserved word.
+        if (schema.Length is 0 or > 63 || schema[0] is >= '0' and <= '9' || schema.StartsWith("pg_", StringComparison.Ordinal)
+            || schema.AsSpan().ContainsAnyExcept("abcdefghijklmnopqrstuvwxyz0123456789_"))
+        {
+            ThrowHelper.ThrowArgumentException(nameof(schema), $"'{schema}' is not a lowercase identifier of at most 63 characters "
+                + "(letters, digits, underscore; not a digit first, not pg_ first).");
+        }
+        var table = layout switch
+        {
+            OutboxStorageLayout.SingleTable => "outbox_messages",
+            OutboxStorageLayout.Split => "outbox_message_records",
+            _ => ThrowHelper.ThrowArgumentOutOfRangeException<string>(nameof(layout)),
+        };
+        // statement_timeout cannot be the limit: set inside a DO block it does not count for that block. So the block counts
+        // down one limit over all its locks. The table is locked first, which also stops partition maintenance, and the
+        // partitions in the order in which ALTER TABLE would lock them.
+        return $"""
+            DO $metadata$
+            DECLARE
+                v_table regclass := format('%I.%I', '{schema}', '{table}')::regclass;
+                v_lock_timeout text := current_setting('lock_timeout');
+                v_limit_ms int := (SELECT CASE WHEN setting::int BETWEEN 1 AND 5000 THEN setting::int ELSE 5000 END
+                    FROM pg_catalog.pg_settings WHERE name = 'lock_timeout');
+                v_start timestamptz := clock_timestamp();
+                v_left_ms int;
+                v_part regclass;
+                v_pending text;
+                v_detached regclass[];
+            BEGIN
+                -- A detached partition is a table of its own that carries the bounds of its time in the name and in a CHECK.
+                v_detached := ARRAY(SELECT c.oid::regclass FROM pg_catalog.pg_class c
+                    WHERE c.relnamespace = '{schema}'::regnamespace AND c.relkind = 'r' AND NOT c.relispartition
+                      AND c.relname ~ ('^{table}_p' || repeat('[0-9]', 14) || '$')
+                      AND EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k
+                          WHERE k.conrelid = c.oid AND k.contype = 'c' AND k.conname = c.relname || '_bounds')
+                    ORDER BY c.oid);
+                IF NOT EXISTS (SELECT 1 FROM unnest(v_detached || v_table) AS t(oid) WHERE NOT EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute a WHERE a.attrelid = t.oid AND a.attname = 'metadata' AND NOT a.attisdropped)) THEN
+                    RETURN;
+                END IF;
+
+                PERFORM set_config('lock_timeout', v_limit_ms::text, true);
+                EXECUTE format('LOCK TABLE ONLY %s IN ACCESS EXCLUSIVE MODE', v_table);
+                -- ADD COLUMN skips such a partition, and its detach could then not be finished on PostgreSQL 18.
+                SELECT string_agg(inhrelid::regclass::text, ', ') INTO v_pending
+                    FROM pg_catalog.pg_inherits WHERE inhparent = v_table AND inhdetachpending;
+                IF v_pending IS NOT NULL THEN
+                    RAISE EXCEPTION 'outbox: the detach of % is not finished, so the metadata column was not added', v_pending
+                        USING ERRCODE = '55000', HINT = 'Finish it with ALTER TABLE ... DETACH PARTITION ... FINALIZE, or let the '
+                            'cleanup of a running dispatcher do it, and run this again.';
+                END IF;
+                -- Read again under the lock: a detach may have finished, or cleanup dropped a table, while this waited.
+                FOR v_part IN
+                    SELECT c.oid::regclass FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_inherits i ON i.inhrelid = c.oid
+                    WHERE i.inhparent = v_table
+                       OR (c.relnamespace = '{schema}'::regnamespace AND c.relkind = 'r' AND NOT c.relispartition
+                           AND c.relname ~ ('^{table}_p' || repeat('[0-9]', 14) || '$')
+                           AND EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k
+                               WHERE k.conrelid = c.oid AND k.contype = 'c' AND k.conname = c.relname || '_bounds'))
+                    ORDER BY c.oid
+                LOOP
+                    v_left_ms := v_limit_ms - (extract(epoch FROM clock_timestamp() - v_start) * 1000)::int;
+                    IF v_left_ms < 1 THEN
+                        RAISE EXCEPTION 'outbox: the metadata column was not added, because its locks took longer than % ms', v_limit_ms
+                            USING ERRCODE = '55P03';
+                    END IF;
+                    PERFORM set_config('lock_timeout', v_left_ms::text, true);
+                    EXECUTE format('LOCK TABLE ONLY %s IN ACCESS EXCLUSIVE MODE', v_part);
+                    IF NOT (SELECT relispartition FROM pg_catalog.pg_class WHERE oid = v_part) THEN
+                        EXECUTE format('ALTER TABLE %s ADD COLUMN IF NOT EXISTS metadata text', v_part);
+                    END IF;
+                END LOOP;
+                EXECUTE format('ALTER TABLE %s ADD COLUMN IF NOT EXISTS metadata text', v_table);
+                PERFORM set_config('lock_timeout', v_lock_timeout, true);
+            END
+            $metadata$;
+
+            """;
+    }
 
     /// <summary>The statements that complete a schema EF created (migrations run it; run it after EnsureCreated). Idempotent.</summary>
     public static string PostCreateSql(OutboxStorageLayout layout) => layout switch
