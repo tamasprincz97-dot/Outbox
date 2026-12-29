@@ -1561,8 +1561,22 @@ has the measurement, the conditions, and which handlers join the dedicated conte
 The dedup key is the message's outbox id (uuid) plus the consumer's `ConsumerId`, a stable
 32-bit hash of its full type name. Renaming or moving a consumer class changes the id, so
 messages still inside the inbox retention window would be processed again; two consumers
-of one message whose names collide would share markers. Override `ConsumerId` with a fixed
-value in either case. `InboxConsumerId.Of(typeof(X))` is X's default `ConsumerId`, so a consumer
+of one message whose names collide would share markers. Give each consumer a fixed name at startup, before the bus
+starts:
+
+```csharp
+InboxConsumerId.Name(typeof(ShipOrderConsumer), "Shop.Shipping.ShipOrderConsumer");
+```
+
+For a consumer that already has markers, use the full type name that it has today: the id then stays the same, and so do
+the markers. For a closed generic class, `Type.FullName` is not that name, because it has the assembly versions of the type
+arguments. `Name` refuses it, and the error says the name to use. An `InboxConsumer<T>` without a name logs that name once, at its first message (`InboxBatchConsumer<T>` has no
+logger and does not). After that, rename or move the class and leave the name as it is. Every use of
+`InboxConsumerId.Of(typeof(X))` returns the id of the name, in an `InboxFilter<T>` or with another client too. The start fails with
+`InvalidOperationException` when two named consumers of one process have the same id, or when a name comes after the
+consumer's first use. A collision with a consumer without a name is found when both have been used, and two consumers without names
+are not compared. An override of `ConsumerId` with a fixed value still works, and the name does not change it.
+`InboxConsumerId.Of(typeof(X))` is X's default `ConsumerId`, so a consumer
 that moves between MassTransit and another client keeps its markers when it passes the old type's
 id, or the value of its override.
 
@@ -1933,7 +1947,8 @@ mapping such a message twice. It does that for a mapper of your own too, except 
 mapper of your own for Pulsar: those must not make up an id.
 
 **The consumer number** is `InboxConsumerId.Of(handlerType)`, as for the other consumers. It changes when the class is renamed or
-moved, and old messages would then run again. Give the old number for such a class, and null for a handler that stays outside:
+moved, and old messages would then run again. `InboxConsumerId.Name` keeps it, when you call it before the host starts. Or give
+the old number for such a class. Null is for a handler that stays outside:
 
 ```csharp
 opts.UseHandlerInbox<ShippingDbContext>(handler =>
@@ -2170,7 +2185,8 @@ flow of `InboxConsumer<T>` for any client (RabbitMQ.Client, Confluent.Kafka, NAT
   and never from the id: a random id can look like a time. The other calls read the time from the id.
 - **One scope per delivery.** The EF repository is scoped and the Npgsql one shared, so resolve
   `IInboxRepository` from a scope you create for the delivery.
-- **The consumer id** is a fixed value or `InboxConsumerId.Of(typeof(YourConsumer))`.
+- **The consumer id** is a fixed value or `InboxConsumerId.Of(typeof(YourConsumer))`, which `InboxConsumerId.Name` can fix
+  to a name.
 - **No closure.** Pass what the handler needs as `state` and make the handler a static lambda. The
   handler writes through `session.Transaction` (or `session.DbContext` for EF) and never commits.
 - **Acknowledge after the task completes**, a duplicate included (the handler did not run and the

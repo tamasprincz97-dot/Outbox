@@ -71,8 +71,8 @@ public abstract class InboxConsumer<T>(IInboxRepository inboxRepository, ILogger
     /// </summary>
     /// <remarks>
     /// Two consumers of the same message whose names hash alike would share markers, so one would skip what the other
-    /// processed. The odds are about n^2 / 2^33 for n consumers. Override this with a fixed value to resolve a
-    /// collision or to keep the id across a rename. The value is read once per consumer instance.
+    /// processed. The odds are about n^2 / 2^33 for n consumers. Call <see cref="InboxConsumerId.Name"/> at startup, or override
+    /// this with a fixed value, to resolve a collision or to keep the id across a rename. The value is read once per consumer instance.
     /// </remarks>
     protected virtual int ConsumerId
     {
@@ -81,7 +81,7 @@ public abstract class InboxConsumer<T>(IInboxRepository inboxRepository, ILogger
             var type = GetType();
             var first = Volatile.Read(ref _first);
             if (first is not null && ReferenceEquals(first.Type, type)) return first.Id;
-            var id = InboxConsumerId.Of(type);
+            var id = InboxConsumerId.Of(type, _logger);
             if (first is null) Interlocked.CompareExchange(ref _first, new FirstConsumer(type, id), null);
             return id;
         }
