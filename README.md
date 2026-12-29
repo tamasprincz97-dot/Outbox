@@ -145,6 +145,7 @@ Reference only what the host uses. All packages share one version.
 %%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
     EF[Persistence.EFCore] --> Npg[Persistence.Npgsql] --> Core
+    IW[Inbox.Wolverine] --> EF
     T[Transport.*<br/>RabbitMq, RabbitMqAmqp10,<br/>MassTransit, Wolverine,<br/>Kafka, KafkaDekaf, Nats] --> Core
     MSP[Serialization.MessagePack] --> Core
     Core[Princz.Outbox<br/>dispatcher, options,<br/>inbox processor] --> A[Abstractions<br/>interfaces, ids]
@@ -157,7 +158,7 @@ flowchart LR
     classDef codec fill:#ccfbf1,stroke:#0d9488,color:#042f2e
     class Core,A,H core
     class EF,Npg storage
-    class T transport
+    class T,IW transport
     class MSP,C codec
 ```
 
@@ -173,6 +174,7 @@ An arrow means "references". Purple is the core, blue storage, amber transports,
 | | `Princz.Outbox.Transport.RabbitMqAmqp10` | RabbitMQ over AMQP 1.0: broker refusal reasons, delayed delivery |
 | | `Princz.Outbox.Transport.MassTransit` | Publish through a MassTransit 8 bus; `InboxConsumer<T>` |
 | | `Princz.Outbox.Transport.Wolverine` | Publish through Wolverine RabbitMQ endpoints |
+| | `Princz.Outbox.Inbox.Wolverine` | The inbox around Wolverine handlers, over EF Core, for any Wolverine transport |
 | | `Princz.Outbox.Transport.Kafka` | Kafka via Confluent.Kafka (librdkafka) |
 | | `Princz.Outbox.Transport.KafkaDekaf` | Kafka via Dekaf, a pure C# client (opt-in) |
 | | `Princz.Outbox.Transport.Nats` | NATS JetStream |
@@ -497,7 +499,7 @@ builder.Host.UseWolverine(opts =>
 
 This needs `using Microsoft.EntityFrameworkCore;`, `using Npgsql;` and `using Wolverine.ErrorHandling;`. Without the rule, 20 of 20 messages that arrived while the database was away for 12 s went to the dead letter queue; with it all 20 were handled after the database came back (WolverineFx.RabbitMQ 6.59.1). Do not call `AutoPurgeOnStartup()` in a host that sends outbox events: at its start it can delete messages that wait in the queues, and the outbox already counts them as published.
 
-A Wolverine handler deduplicates with `InboxProcessor.ProcessAsync(inbox, message.OutboxMessageId, consumerId, handler, state, logger, ct)`; see [Consumers on other transports](docs/guide.md#consumers-on-other-transports).
+With EF Core, `opts.UseHandlerInbox<TContext>()` from `Princz.Outbox.Inbox.Wolverine` puts the inbox around every Wolverine handler; see [Wolverine handlers](docs/guide.md#wolverine-handlers) for the settings it needs. Without EF Core, a handler deduplicates with `InboxProcessor.ProcessAsync(inbox, message.OutboxMessageId, consumerId, handler, state, logger, ct)`; see [Consumers on other transports](docs/guide.md#consumers-on-other-transports).
 
 The same formats work on the AMQP 1.0 and Kafka publishers, and the Wolverine ones on NATS ([wire formats on Kafka and NATS](docs/guide.md#wire-formats-on-kafka-and-nats)).
 

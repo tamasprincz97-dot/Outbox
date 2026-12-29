@@ -4,7 +4,7 @@ The full reference: packages, guarantees, options, transports and their limits. 
 
 ## Packages
 
-The library is fifteen packages, named by what they do and then by the technology. A host references the ones it uses. They are built and versioned together, so upgrade them together.
+The library is sixteen packages, named by what they do and then by the technology. A host references the ones it uses. They are built and versioned together, so upgrade them together.
 
 | Package | Holds | Brings |
 |---|---|---|
@@ -14,6 +14,7 @@ The library is fifteen packages, named by what they do and then by the technolog
 | `Princz.Outbox.Persistence.EFCore` | `AddOutboxServices<TContext>`, `AddInboxServices`, `OutboxDbContext`, the mappings and migrations, the SaveChanges interceptor. PostgreSQL only | EF Core, the Npgsql EF provider and `Princz.Outbox.Persistence.Npgsql` |
 | `Princz.Outbox.Transport.RabbitMq` | `AddRabbitMqOutboxPublisher`, `RabbitMqOutboxPublisher` (AMQP 0.9.1) | RabbitMQ.Client |
 | `Princz.Outbox.Transport.Wolverine` | `WolverineOutboxPublisher` | WolverineFx.RabbitMQ |
+| `Princz.Outbox.Inbox.Wolverine` | `UseHandlerInbox<TContext>`: the inbox around Wolverine handlers ([Wolverine handlers](#wolverine-handlers)) | WolverineFx.EntityFrameworkCore and `Princz.Outbox.Persistence.EFCore`, no broker client |
 | `Princz.Outbox.Transport.RabbitMqAmqp10` | `RabbitMqAmqp10OutboxPublisher` (AMQP 1.0) | RabbitMQ.AMQP.Client |
 | `Princz.Outbox.Transport.MassTransit` | `AddMassTransitOutboxPublisher`, `MassTransitOutboxPublisher`, `InboxConsumer<T>` (a wrapper over `InboxProcessor`) | MassTransit 8 (`[8.3.6, 9.0)`; v9 needs a paid licence, and `OutboxWireFormats` reaches v9 consumers without this package) |
 | `Princz.Outbox.Transport.Kafka` | `KafkaOutboxPublisher` | Confluent.Kafka (librdkafka, a native library) |
@@ -30,7 +31,7 @@ Register a publisher yourself: the dispatcher has no default one. Call `AddMassT
 
 ## Projects
 
-- The fifteen package projects above, each in a folder named after its package
+- The sixteen package projects above, each in a folder named after its package
 - `Princz.Outbox.Test` — integration tests (Testcontainers: PostgreSQL, RabbitMQ, Kafka, NATS)
 - `Princz.Outbox.Benchmark` — BenchmarkDotNet benchmarks
 - [`samples/`](../samples/README.md) — four apps covering the library end to end: an orders API (EF interceptor and unit of work, dead-letter replay), a dispatcher worker (RabbitMQ, LISTEN/NOTIFY), a billing service (Npgsql writers, Split layout, partitioning, codecs, WAL watcher, MassTransit publisher, Npgsql inbox) and a shipping consumer (EF inbox), with a compose file and an end-to-end smoke script; built by `samples/Samples.sln`
@@ -1324,6 +1325,88 @@ its claim.
 
 **Do not use the filter beside MassTransit's own `UseEntityFrameworkOutbox` on the same context.** Both open a transaction
 on the context, so every delivery fails, because the connection is already in a transaction. Use one of the two.
+
+### Wolverine handlers
+
+`Princz.Outbox.Inbox.Wolverine` puts the inbox around the message handlers of a Wolverine host. One call does it, and the
+handlers stay as they are. It works over EF Core, with every Wolverine transport:
+
+```csharp
+builder.Services.AddOutboxWriter(o => o.Serializer = new SystemTextJsonOutboxSerializer(new(JsonSerializerDefaults.Web)));
+builder.Services.AddDbContext<ShippingDbContext>((sp, o) => o.UseNpgsql(connectionString).UseOutbox(sp)); // has the inbox table
+builder.Host.UseWolverine(opts =>
+{
+    opts.PersistMessagesWithPostgresql(connectionString, "wolverine"); // WolverineFx.Postgresql; Wolverine's transaction needs it
+    opts.UseEntityFrameworkCoreTransactions();                         // WolverineFx.EntityFrameworkCore, in its default Eager mode
+    opts.UseHandlerInbox<ShippingDbContext>();
+    opts.UseRabbitMq(new Uri(rabbitUri));
+    opts.ListenToRabbitQueue("shipments");
+});
+
+public static class ShipOrderHandler
+{
+    public static void Handle(OrderPlaced message, ShippingDbContext db)
+    {
+        var shipment = new Shipment(message.OrderId);
+        db.Add(shipment);
+        OutboxSaveChangesInterceptor.AddPendingMessage(db, new OrderShipped { OrderId = message.OrderId });
+    } // Wolverine saves and commits
+}
+```
+
+Wolverine opens a transaction on the context, the inbox claims its marker in it, and then the handler runs. The marker, the
+handler's changes and its staged events commit together or not at all. A second copy of the message is acknowledged and
+runs nothing. `UseHandlerInbox` also calls `AutoApplyTransactions()`, and it finds the right place itself, whatever other
+policies and middleware the host adds before or after it.
+
+**The message id.** For an event of this library (`IOutboxEvent`) the key is the id in its body. For any other message it is
+the id that the transport delivered. A message without a usable id fails before the handler runs and goes to the dead letter
+queue. On RabbitMQ that includes a message whose `message_id` is missing or not a GUID: Wolverine makes up a new id for it at
+each delivery, so a second copy would not be recognised. A mapper of your own that does not derive from Wolverine's
+`EnvelopeMapper` is not checked for that, so it must fail by itself when the id is missing.
+
+**The consumer number** is `InboxConsumerId.Of(handlerType)`, as for the other consumers. It changes when the class is renamed or
+moved, and old messages would then run again. Give the old number for such a class, and null for a handler that stays outside:
+
+```csharp
+opts.UseHandlerInbox<ShippingDbContext>(handler =>
+    handler == typeof(ShipOrderHandler) ? 1234567                 // the number it had under its old name
+    : handler == typeof(ShowStatusHandler) ? null                 // no inbox
+    : InboxConsumerId.Of(handler));
+```
+
+**A handler must not return a message.** Wolverine publishes a returned (cascading) message itself, not through this outbox.
+On an endpoint that is not durable it sends it only after the commit. In a test that stopped the handling right after the
+commit, the returned message was lost: the next delivery found the marker and skipped the handler. So a handler that
+returns a message, or `OutgoingMessages`, stops the start of the host. Stage it as an outbox event, as above. The same
+loss is possible for a message that a handler sends through an injected `IMessageBus` or `IMessageContext`. The start cannot
+see that, so do not do it.
+
+**The start of the host fails** with a message that names the handler and the way out for:
+
+- two handler classes with one consumer number
+- several handler classes that share one transaction. Set `MultipleHandlerBehavior.Separated`
+- separated handlers of a message that is not an `IOutboxEvent`. Wolverine relays the message to a local queue for each handler
+  and gives each copy a new id
+- two handlers that get the same message from two broker queues, while `opts.Durability.MessageIdentity` is `IdOnly`, the
+  default. Wolverine's own store then knows a message by its id alone and would refuse or drop the second one. Set
+  `MessageIdentity.IdAndDestination`; it changes the primary key of Wolverine's inbox table
+- a saga, a batch handler (`T[]`), `[NonTransactional]`, or a handler that uses another `DbContext`
+- Wolverine's Lightweight mode, a `DbContext` that Wolverine creates for each tenant, or no message store in the database. A context
+  with `EnableRetryOnFailure()` is refused by Wolverine itself
+
+**The handler must leave the transaction to Wolverine.** When it opens or ends one, or catches an SQL error and goes on, the
+delivery fails and nothing is stored ([An SQL error in an inbox handler](#an-sql-error-in-an-inbox-handler)).
+
+**Do not use `BufferedInMemory()` on the listener.** Wolverine then acknowledges a message before it runs the handler, and a
+process that stops loses it. The inbox cannot help. `ProcessInline()`, the default on RabbitMQ, and `UseDurableInbox()` are safe.
+
+**Without this inbox a Wolverine handler has no lasting protection against a second copy.** Wolverine's own durable inbox
+remembers a handled message for 5 minutes by default. A copy can come later than that, after a broker outage or when somebody
+sends events again.
+
+The inbox counts `inbox.messages_processed` and `inbox.duplicates_detected` for these handlers, but not `inbox.handler_duration` and
+`inbox.message_age_at_handler`. Wolverine has its own metric for the execution time.
 
 ### Claiming on your own transaction
 

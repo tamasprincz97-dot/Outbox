@@ -128,6 +128,14 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
 
 ## Changes since 0.2.0
 
+- New package `Princz.Outbox.Inbox.Wolverine`: the inbox around Wolverine handlers, over EF Core and for every Wolverine transport.
+  `opts.UseHandlerInbox<TContext>()` puts the claim into Wolverine's own transaction. The marker, the handler's changes and its
+  staged events commit together or not at all, and a second copy is acknowledged without running the handler. The call also makes
+  `AutoApplyTransactions()` and sets the order itself; in a wrong order every message failed. A message without a usable id goes to
+  the dead letter queue, also on RabbitMQ, where Wolverine makes up a new id at each delivery. The host does not start with a
+  handler that cannot be protected, for example one that returns a message: Wolverine sends that itself after the commit, and a
+  stop in between loses it. It needs WolverineFx 6.59.1 up to, not including, 7.0 and Wolverine's message store in PostgreSQL. No
+  database change. See [Wolverine handlers](../guide.md#wolverine-handlers).
 - Fixed: with `AddOutboxListenNotify`, a save inside a `TransactionScope` could abort the business transaction. The loop that
   sends `NOTIFY` started with the first save, and its connection could join the caller's transaction; the commit then failed
   with `TransactionAbortedException` and stored nothing. The loops of `NOTIFY`, `LISTEN` and the WAL watcher now start
