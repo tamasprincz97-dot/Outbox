@@ -179,12 +179,18 @@ namespace Interop.Capture
             // The serializer settings of the samples and the guide.
             var serializer = new SystemTextJsonOutboxSerializer(new JsonSerializerOptions(JsonSerializerDefaults.Web));
             await using var connection = await broker.Factory(virtualHost).CreateConnectionAsync();
+            // The opt-in for MassTransit's own content (part 3.3), with the row that a producer with these options and headers stores.
+            var native = SystemTextJsonOutboxSerializer.CreateMassTransit();
+            const string Metadata = """{"v":2,"headers":{"x-bool":true,"x-double":1.5,"x-guid":"99999999-8888-7777-6666-555555555555","x-long":42,"x-text":"text with ü","x-time":"2020-01-02T03:04:05.678+02:00"}}""";
+            var host = new Uri($"rabbitmq://{broker.Host}:{broker.Port}/{virtualHost.TrimStart('/')}");
             (string Name, int Deliveries, OutboxWireFormats Formats)[] variants =
             [
                 ("library-envelope", 3, new OutboxWireFormats().MassTransit<OrderPlaced>(m => m.Publish())),
                 ("library-raw-json", 3, new OutboxWireFormats().MassTransit<OrderPlaced>(m => m.Publish().RawJson())),
                 ("library-interface", 1, new OutboxWireFormats().MassTransit<OrderPlaced>(m =>
                     m.Publish().EntityName(Fixed.InterfaceExchange).Urns(Fixed.InterfaceUrn))),
+                ("native-content-envelope", 3, new OutboxWireFormats().MassTransit<OrderPlaced>(m => m.Publish().NativeContent(host, "orders"))),
+                ("native-content-raw-json", 3, new OutboxWireFormats().MassTransit<OrderPlaced>(m => m.Publish().RawJson().NativeContent(host, "orders"))),
             ];
             var publishers = new List<RabbitMqOutboxPublisher>();
             try
@@ -196,9 +202,11 @@ namespace Interop.Capture
                     publishers.Add(publisher);
                     cases.Add(new Case(name, deliveries, async () =>
                     {
-                        var content = serializer.Serialize(Fixed.Order(name)).Content;
-                        var result = await publisher.PublishAsync(new OutboxStoredMessage(OutboxMessageIds.New(), TypeId, content, 0,
-                            OutboxContentFormat.Json, OutboxContentEncoding.None));
+                        var isNative = name.StartsWith("native", StringComparison.Ordinal);
+                        var content = (isNative ? native : serializer).Serialize(Fixed.Order(name)).Content;
+                        var row = new OutboxStoredMessage(OutboxMessageIds.New(), TypeId, content, 0, OutboxContentFormat.Json, OutboxContentEncoding.None);
+                        if (isNative) row = row with { CorrelationId = Fixed.CorrelationId, Metadata = Encoding.UTF8.GetBytes(Metadata) };
+                        var result = await publisher.PublishAsync(row);
                         if (result.Status != OutboxPublishStatus.Published)
                             throw new InvalidOperationException($"{name}: {result.Status} {result.Error}");
                     }));
