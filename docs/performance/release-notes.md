@@ -172,6 +172,15 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   `OutboxCommitUnknownException` with the event id. It refuses to run inside a `TransactionScope`.
 - Added: `IOutboxSerializer.TryDecompress`, which that comparison uses. It has a default that knows only uncompressed content,
   so a serializer of your own still compiles; override it when that serializer compresses.
+- Added: `AddInboxServicesOnSharedContext<TContext>()` runs the EF Core inbox on the context of the scope, for any
+  `IOutboxDbContext`, so that what injected repositories write and stage commits with the marker
+  ([The inbox on the context of the scope](../guide.md#the-inbox-on-the-context-of-the-scope)). `AddInboxServices()` does the
+  same for `OutboxDbContext` and is unchanged. `AddInboxServices<TContext>()` keeps a context of its own.
+- Documentation: the guide has tested samples for a transaction under a retrying strategy, for
+  [a scheduled job that can run twice](../guide.md#a-scheduled-job-that-can-run-twice), for
+  [layered applications](../guide.md#layered-applications) and for
+  [tests of code that publishes](../guide.md#testing-code-that-publishes). The EF Core handler sample now uses
+  `session.GetDbContext` and `Stage`.
 - Changed: a commit with an unknown outcome throws the new `OutboxCommitUnknownException` (package
   Princz.Outbox.Abstractions), with the original error as its `InnerException`. It is not transient. This holds for
   `outbox.CommitAsync` and for the commits of the Npgsql units of work (`AddNpgsqlOutboxServices`, every writer mode, with
