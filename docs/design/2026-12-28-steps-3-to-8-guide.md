@@ -20,7 +20,7 @@ Words used here:
 | 3 Wire contract | An unchanged MassTransit consumer reads the messages of this library | Step 2, except for part 3.1 | Development |
 | 4 Proof | The promises about speed, memory and outages are measured | Steps 2 and 3 | Owner: machine and start of the runs |
 | 5 Switch | A team can move a running service and move it back | Step 3 | Development |
-| 6 Isolation | One hanging destination no longer slows the others | A design, which does not exist yet. It must work with one broker for each database and with a shared one (W23). | Development |
+| 6 Isolation | One hanging destination no longer slows the others | The [design](2026-12-29-step-6-isolation.md), which waits for the owner's decision. It must work with one broker for each database and with a shared one (W23). | Development |
 | 7 Comparison | A fair figure against MassTransit, Wolverine and CAP | Steps 3 and 4 | Owner: machine and start of the runs |
 | 8 Transparent integration | Existing publish calls stay as they are | Step 7 passed | Owner: whether it is still wanted |
 

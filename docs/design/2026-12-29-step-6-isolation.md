@@ -266,7 +266,7 @@ In T6 to T12 no row was stored as published without a confirmation.
 | Failed early claims reach the limit "after about 17 minutes with one channel, after about 2 hours with the default of 4" | Calculated before the repair. The publisher now refuses at 31 for a destination, or at 16 abandoned messages on a channel (read, `RabbitMqConfirmedChannel.cs:68`). With rule 7 they are not on the shared channels at all. |
 | A new connection "must be asked first" before an `Outage` on AMQP 0.9.1 | Only when both the path and an empty channel are silent. |
 | Dead letters "after about 15 minutes" | 12 min 35 s of waits, plus up to 30 s for each of 5 attempts (calculated from the present defaults): at most about 15 minutes. |
-| "There is no decided design", and "a design, which does not exist yet" in the overview | This document. It is not decided. |
+| "There is no decided design" | This document. It is not decided. The guide now links to it. |
 
 The line numbers that D4 of the adoption design gives for `RabbitMqConfirmedChannel.cs` are those of before the repairs.
 
