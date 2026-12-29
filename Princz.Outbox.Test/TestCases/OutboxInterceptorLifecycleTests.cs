@@ -1619,6 +1619,27 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
         Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
     }
 
+    // The first add on each context looks for the interceptor; with a new context per request that is once a message.
+#if DEBUG
+    [Fact(Skip = "Allocation bound is measured on Release builds only.")]
+#else
+    [Fact]
+#endif
+    public void FindInterceptor_AllocatesNothing()
+    {
+        var find = typeof(OutboxSaveChangesInterceptor)
+            .GetMethod("FindInterceptor", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
+            .CreateDelegate<Func<DbContext, OutboxSaveChangesInterceptor?>>();
+        using var context = CreateContext();
+        using var without = TestDbContextFactory.CreateDbContext(); // no outbox interceptor: both lists are searched
+        Assert.NotNull(find(context));
+        Assert.Null(find(without));
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < 100; i++) { find(context); find(without); }
+        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+    }
+
     // A save on a blocked context that fails for another reason keeps EF's own exception: an error that is not PostgreSQL's,
     // another SQLSTATE, and a NOT NULL violation on a column that is not the outbox content.
     [Theory]

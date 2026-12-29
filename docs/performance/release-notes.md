@@ -143,6 +143,15 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
 
 ## Changes since 0.2.0
 
+- Added: `outbox.For(db).Stage(message)` stages an event on an EF Core context as a tracked row, and the context's normal
+  save stores it with the business changes
+  ([Staging an event on an EF Core context](../guide.md#staging-an-event-on-an-ef-core-context)). `IOutbox` is the injected service; `AddOutboxWriter` and `AddNpgsqlOutboxServices` register it. The message can be any
+  registered type, and its runtime type counts. `OutboxWriterOptions.AddType<T>` now accepts any type, not only
+  `IOutboxEvent`; `AddPendingMessage` and the units of work are unchanged. The dispatcher is woken once a staged event is
+  committed, also in a `TransactionScope`, an enlisted transaction, or a transaction that a second context joined. A save
+  with staged events under `AutoTransactionBehavior.Never` without a transaction throws, also when another interceptor
+  stages the event while the save runs. `session.GetDbContext<TContext>()`
+  returns the context of an EF Core inbox session for a handler.
 - Fixed: `UseOutboxDispatchSettings` threw `MissingMethodException` with Npgsql 11, which removed the `Multiplexing`
   setting. It now turns multiplexing off by name, only where Npgsql knows the setting. A CI job runs the tests with
   Npgsql 11 against the library built with Npgsql 10.0.3, without the tests that need WolverineFx.Postgresql 6.
