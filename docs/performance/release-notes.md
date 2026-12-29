@@ -218,6 +218,18 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
 
 ## Changes since 0.2.0
 
+- Added: one setting for the schema of all library tables, so that several services can share a database. Without EF Core it is
+  `AddOutboxSchema("orders")`; with EF Core it is `UseOutboxSchema("orders")` in the options of an `OutboxDbContext`, or the
+  second argument of `AddOutboxEntities`. The store, the writers, the inbox, the cleanup, the partition maintenance and both
+  wake-ups follow it. `OutboxSchema.CreateSql(layout, schema)` returns the packed script for another schema. The default stays
+  `outbox`, and with it every SQL text, the scripts, the NOTIFY channel, the publication, the lock number and the migration
+  history table are as before. The setting moves no tables
+  ([Several services in one database](../guide.md#several-services-in-one-database)). Tests: `OutboxSchemaTests`,
+  `OutboxSchemaNameTests`.
+- Changed: a host with an Npgsql store, and a host with only an inbox, log the tables that they use with their schema once at the
+  start.
+- Changed: `AddOutboxListenNotify` and `AddOutboxWalWatcher` have `null` as the default of their name argument. It means the name
+  that belongs to the schema, which for `outbox` is the one of before.
 - Added: `RabbitMqMassTransitTopology.DeclareAsync(connection, types)` in `Princz.Outbox.Transport.RabbitMq`, an optional
   step that declares the exchanges and bindings MassTransit 8.5's own RabbitMQ publisher declares for the given types, and
   never deletes any. With it a MassTransit consumer of an interface or a base class receives what the direct publisher

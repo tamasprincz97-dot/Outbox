@@ -55,6 +55,9 @@ Measured (E12): Split pays off at 1-4 KiB with MarkProcessed or retries, where S
 
 ## Physical schema (both layouts)
 
+The schema `outbox` in this document is the default.
+[Several services in one database](guide.md#several-services-in-one-database) each have their own.
+
 - **No foreign keys.** Neither `outbox_message_types` nor (under Split) the records table is referenced. The library never reads or writes `outbox_message_types`; it stays in the schema (and on `IOutboxDbContext`) for compatibility and for operators who record type names there. Writers take type ids only from `MessageTypeHelper`, which throws for an unregistered type. Under Split the writers insert a record and its state row in one statement or transaction, and every statement that removes a message deletes both tables explicitly, state first. Delete a message through its state row, never by hand from records alone. EF's `ExecuteDelete` is not supported on the split entity; `ExecuteUpdate` works only when it touches one table.
 - **Indexes:** the primary keys (btree `fillfactor = 100`: ids arrive nearly in order), the fresh index `(id)`, the due index `(next_retry_at, id)` and the dead-letter index, all partial. No processed index: retention walks the primary key by id range (`id < outbox.id_upper_bound(cutoff)`; a message is processed after its id time), in id order, keyset-paged, so pending and dead-letter rows inside the range are read once per cleanup run.
 - **Storage parameters** on the churn table (`outbox_messages`, or `outbox_message_state` under Split): `vacuum_truncate = off`, and autovacuum by row count (`autovacuum_vacuum_scale_factor = 0`, `autovacuum_vacuum_threshold = 1000`, the same for insert and analyze, `autovacuum_vacuum_cost_delay = 0`). `outbox_message_records` has `vacuum_truncate = off` only. They are defaults (`OutboxSchema.ChurnStorageParameters`); tune them with `ALTER TABLE ... SET (...)`.
@@ -93,7 +96,12 @@ Every message id is a ULID or UUIDv7, so its first 48 bits are its enqueue time 
 
 ### What it does at run time
 
-Partition maintenance runs inside retention (`OutboxCleanupService`, once at start and then every cleanup period) on every instance that runs cleanup, serialised by one transaction-scoped advisory lock (key `OutboxPartitioning.PartitionLockKey`). It works through PgBouncer in transaction mode. After a stop, the first run creates every partition missing since the newest one in a single transaction. With a short `Interval` and a stop of weeks that is over a thousand partitions per table, which can exhaust the lock table (SQLSTATE 53200): raise `max_locks_per_transaction` for that run, or create a new database.
+Partition maintenance runs inside retention (`OutboxCleanupService`, once at start and then every cleanup period) on every
+instance that runs cleanup, serialised by one transaction-scoped advisory lock (key `OutboxPartitioning.PartitionLockKey`;
+[another schema](guide.md#several-services-in-one-database) has its own key). It works through PgBouncer in transaction mode.
+After a stop, the first run creates every partition missing since the newest one in a single transaction. With a short `Interval`
+and a stop of weeks that is over a thousand partitions per table, which can exhaust the lock table (SQLSTATE 53200): raise
+`max_locks_per_transaction` for that run, or create a new database.
 
 - **Ensure:** creates partitions contiguously from the newest bound to `now + Interval * Ahead`. A new partition is `CREATE TABLE ... (LIKE parent)` with its own `<name>_bounds` CHECK, then `ATTACH`, which the CHECK makes scanless. Changing `Interval` realigns from the next boundary.
 - **Retire:** a partition whose upper bound is older than the processed cutoff is detached (`DETACH ... CONCURRENTLY`, never blocking DML) and dropped only if every row in it would already be deleted by retention: no pending row (fresh, due or waiting retry), no processed row newer than the cutoff, no unexpired dead letter. Otherwise it stays, and its expired rows go by the normal row purge. Anything left standalone after a crash, a timeout or a replay racing the detach is re-checked and dropped or re-attached by the next cycle.
@@ -123,7 +131,7 @@ The defaults (1 day, 7 ahead, 7 days of processed retention) give about 15 parti
 
 ### Requirements and operations
 
-- The application role must own the outbox tables (or be a member of the owner role) and have CREATE on schema `outbox`.
+- The application role must own the outbox tables (or be a member of the owner role) and have CREATE on their schema.
 - There are no foreign keys between the partitioned outbox tables or to `outbox_message_types`, and never a DEFAULT partition.
 - Every new partition gets its table's storage parameters (above) and a fillfactor-100 primary key; tune them per partition with `ALTER TABLE outbox.<partition> SET (...)`. A partitioned parent takes no storage parameters.
 - `partition_guard` has no processed index to use: for each expired candidate partition under `MarkProcessed` it reads the partition's heap once per cleanup cycle until the partition goes, and once more before the drop. Under `DeleteMessage` an expired partition holds only dead letters and rows still to be published, so that read is short. Each read may take up to `DetachTimeout`, not the connection's command timeout. When it takes longer, a warning names the partition and the limit, its drop is skipped, and the cleanup goes on with the other partitions and the inbox purge. After a timeout of the first read the partition stays attached, so the row purge deletes its expired rows with `DELETE`, 1,000 at a time. After a timeout of the second read it is already detached: its rows stay in that table until a later cleanup finishes the scan, so raise `DetachTimeout`. Raise it too if the warning repeats. `DetachTimeout` is only the client's limit: a `statement_timeout` of the role, the database or the connection also limits each read. When the server ends a read that way, a warning names the partition and quotes PostgreSQL's message, and the drop is skipped in the same way; keep `statement_timeout` above `DetachTimeout` for the cleanup's role.
@@ -136,6 +144,9 @@ The defaults (1 day, 7 ahead, 7 days of processed retention) give about 15 parti
 When upgrading an existing partitioned database, execute the SQL in `OutboxPartitioning.FunctionsSql` from the updated
 package as the function owner. This refreshes `partition_guard` in place and can be repeated while tables contain data.
 Updating the application binaries alone leaves the installed functions unchanged.
+
+The functions are in the schema of the tables. `FunctionsSql` is the text for `outbox`;
+`FunctionsSqlFor(schema)` gives it for [another schema](guide.md#several-services-in-one-database).
 
 `EnableSql` and `OutboxPartitioning.FunctionsSql` (idempotent `CREATE OR REPLACE`) install, in schema `outbox`: `message_time(id)`, `id_upper_bound(t)` (the lowest uuid whose time is at or after `t`; partition bounds and retention use it), `uuid_constant` (reads a bound from the constraint's stored node text, an internal PostgreSQL format; it raises rather than return NULL when a new major version changes that format), `partition_tables(parent)` (every attached, pending or standalone table of a parent, with its bounds), `create_partitions`, `partition_guard`, `attach_standalone` and `finish_partition`.
 
