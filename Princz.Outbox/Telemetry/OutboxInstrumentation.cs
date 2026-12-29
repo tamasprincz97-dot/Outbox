@@ -149,6 +149,27 @@ public static class OutboxInstrumentation
     /// <summary>How long one batch held its connection and row locks, from before the connection was opened until it was returned.</summary>
     public static readonly Histogram<double> OutboxTransactionDuration = Meter.CreateHistogram<double>("outbox.transaction_duration", "ms");
 
+    /// <summary>
+    /// Messages the worker found because the poll woke it while it was idle, and not a commit's signal: the first batch after
+    /// such a wake. Tagged <c>outbox.id_age</c> with the time since the id was made: <c>under_1s</c>, <c>1s_to_10s</c> or
+    /// <c>over_10s</c>. Under steady load a poll often comes just before a signal, which counts young messages here. An older
+    /// one was not announced, or not in time, but is no proof of a lost signal: its transaction may have committed late, or it
+    /// may have waited behind a backlog. Messages found at startup, and the retry lane's, are not counted.
+    /// Instrument name: <c>outbox.messages_found_by_poll</c>.
+    /// </summary>
+    public static readonly Counter<long> MessagesFoundByPoll =
+        Meter.CreateCounter<long>("outbox.messages_found_by_poll", unit: MessagesUnit,
+            description: "Messages of the first batch after a poll woke an idle worker, by the age of their id.");
+
+    /// <summary>
+    /// 1 while the connection that hears commits is up, 0 while it is not and the worker only polls; tagged <c>kind</c> =
+    /// <c>listen_notify</c> or <c>wal</c>. With several in one process, 1 only when all of them are up. No sample when the
+    /// process has no such connection, as with the in-process notifier. Instrument name: <c>outbox.wake_connected</c>.
+    /// </summary>
+    public static readonly ObservableGauge<int> WakeConnected =
+        Meter.CreateObservableGauge("outbox.wake_connected", static () => OutboxWakeConnection.Read(),
+            description: "1 while the connection that hears commits is up, 0 while the worker only polls.");
+
     private sealed record OldestPending(DateTime Written, TimeProvider Clock);
 
     private static OldestPending? s_oldestPending;

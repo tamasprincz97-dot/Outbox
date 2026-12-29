@@ -103,4 +103,11 @@ internal static partial class OutboxLogger
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "The outbox WAL watcher on publication {Publication} failed; the worker polls until it reconnects in {Delay}")]
     internal static partial void LogWalWatchFailed(ILogger logger, Exception exception, string publication, TimeSpan delay);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "The outbox LISTEN connection on channel {Channel} is up again after {Failures} failed attempts")]
+    internal static partial void LogListenReconnected(ILogger logger, string channel, int failures);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "The outbox WAL watcher on publication {Publication} is up again after {Failures} failed attempts")]
+    internal static partial void LogWalWatchReconnected(ILogger logger, string publication, int failures);
+
 }

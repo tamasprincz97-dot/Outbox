@@ -140,7 +140,9 @@ Write-ahead log watcher:
   [NpgsqlWalOutboxNotifier.cs:PUBLICATION]
 - The watcher opens a separate connection without pooling before every connect, to look up the publication.
   [NpgsqlWalOutboxNotifier.cs:_setupConnectionString]
-- Connection and NOTIFY failures are logged at Warning. [NpgsqlOutboxNotifier.cs:LogListenFailed]
+- Connection and NOTIFY failures are logged at Warning, and each reconnect at Information. The gauge
+  `outbox.wake_connected` follows the connection. [NpgsqlOutboxNotifier.cs:LogListenFailed]
+  [NpgsqlOutboxNotifier.cs:LogListenReconnected] [NpgsqlWalOutboxNotifier.cs:LogWalWatchReconnected]
 - `AddNpgsqlOutboxServices` registers the hosted service `OutboxSchemaCheck`, which queries the database at startup and can
   stop the host from starting. [NpgsqlOutboxServiceCollectionExtensions.cs:OutboxSchemaCheck]
 - `AddOutboxPartitioning` also registers the cleanup service, unless `runCleanupService` is false.
