@@ -529,6 +529,16 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
                 var outcome = Amqp10Outcomes.Classify(result.Outcome, alone, IsOpen(link, sender), OnlyTarget,
                     _queueFullRetryDelay, out var linkDead, destination, ConnectionOpen(sender), abandonedBeside,
                     noSubscribersAllowed: link.Exchange.Length != 0 && MessageTypeHelper.AllowsNoSubscribers(message.TypeId));
+                // Published without a queue. RabbitMQ also releases the one message that finds its exchange deleted, and detaches
+                // the link right after it, so once the broker has answered a later request the state of the link tells the two apart.
+                if (result.Outcome.State == OutcomeState.Released && outcome.Status == OutboxPublishStatus.Published
+                    && await RefusedAfterAttachAsync(sender, ct) is { } gone)
+                {
+                    linkDead = true;
+                    var text = OutboxErrorText.Cap(gone.Message);
+                    outcome = !Amqp10Outcomes.SaysTargetGone(text) ? OutboxPublishResult.Unavailable(text)
+                        : destination?.Missing(text) ?? Amqp10Outcomes.TargetGone(text, OnlyTarget);
+                }
                 // Every message that was in flight on the dead link gets here; the first one drops the link, and the next send
                 // opens another.
                 if (linkDead) Drop(link, sender);
