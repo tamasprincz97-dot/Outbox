@@ -47,7 +47,9 @@ namespace Princz.Outbox.Test.TestCases
         RabbitMqPublisherFixture broker, ITestOutputHelper output)
         : IClassFixture<SwitchFromMassTransitGuideTests.OrderDatabases>, IClassFixture<RabbitMqPublisherFixture>
     {
-        private const string ConsumerName = "Shop.Shipping.ShipOrderConsumer";
+        // One number for each consumer class, message type and queue. Never change a number, and never use one twice.
+        public const int ShipOnPlaced = 101;
+        public const int ShipOnPaid = 102;
         private static readonly TimeSpan Patience = TimeSpan.FromSeconds(60);
 
         static SwitchFromMassTransitGuideTests()
@@ -55,7 +57,6 @@ namespace Princz.Outbox.Test.TestCases
             MessageTypeHelper.Add(9985, typeof(OrderPlaced));
             MessageTypeHelper.Add(9986, typeof(OrderPaid));
             MessageTypeHelper.Add(9987, typeof(OrderShipped));
-            InboxConsumerId.Name(typeof(ShipOrderConsumer), ConsumerName);
         }
 
         public static TheoryData<OutboxStorageLayout> Layouts() => [OutboxStorageLayout.SingleTable, OutboxStorageLayout.Split];
@@ -96,12 +97,12 @@ namespace Princz.Outbox.Test.TestCases
 
         // -------------------------------------------------------------- the samples
 
-        // The message types that this library sends. All others go through MassTransit.
+        // The message types that this library sends, by full class name. All others go through MassTransit.
         public sealed class SwitchedTypes(IEnumerable<string> names)
         {
             private readonly HashSet<string> _names = new(names, StringComparer.Ordinal);
 
-            public bool Contains<T>() => _names.Contains(typeof(T).Name);
+            public bool Contains<T>() => _names.Contains(typeof(T).FullName!);
         }
 
         public sealed class PlaceOrder(ShopDbContext db, SwitchedTypes switched, IOutbox outbox, IPublishEndpoint masstransit)
@@ -126,7 +127,8 @@ namespace Princz.Outbox.Test.TestCases
         private static void AddDispatch(IServiceCollection services, string connectionString, Uri broker, Uri hostAddress)
         {
             var formats = new OutboxWireFormats()
-                .MassTransit<OrderPlaced>(m => m.Publish().NativeContent(hostAddress, "order-service"));
+                .MassTransit<OrderPlaced>(m => m.Publish().NativeContent(hostAddress, "order-service"))
+                .MassTransit<OrderShipped>(m => m.Publish().NativeContent(hostAddress, "order-service"));
 
             services.AddOutboxWriter(o => o.Serializer = SystemTextJsonOutboxSerializer.CreateMassTransit());
             services.AddDbContextFactory<ShopDbContext>((sp, o) => o.UseNpgsql(connectionString).UseOutbox(sp));
@@ -171,7 +173,7 @@ namespace Princz.Outbox.Test.TestCases
 
             public Task Consume(ConsumeContext<OrderPaid> context)
             {
-                if (context.MessageId != context.Message.OutboxMessageId)
+                if (context.GetOriginalMessageId() != context.Message.OutboxMessageId)
                     script.DifferentIds.Enqueue(context.Message.OrderId);
                 db.Invoices.Add(new() { Number = context.Message.OrderId.ToString() });
                 return Task.CompletedTask;
@@ -199,9 +201,8 @@ namespace Princz.Outbox.Test.TestCases
         {
             x.AddConsumer<ShipOrderConsumer>((context, c) =>
             {
-                var consumerId = InboxConsumerId.Of(typeof(ShipOrderConsumer));
-                c.Message<OrderPlaced>(m => m.UseFilter(new InboxFilter<OrderPlaced>(context, consumerId)));
-                c.Message<OrderPaid>(m => m.UseFilter(new InboxFilter<OrderPaid>(context, consumerId)));
+                c.Message<OrderPlaced>(m => m.UseFilter(new InboxFilter<OrderPlaced>(context, ShipOnPlaced)));
+                c.Message<OrderPaid>(m => m.UseFilter(new InboxFilter<OrderPaid>(context, ShipOnPaid)));
             });
         }
 
@@ -217,9 +218,14 @@ namespace Princz.Outbox.Test.TestCases
             builder.Services.Configure<OutboxOptions>(o => o.PollInterval = o.RetryPollInterval = TimeSpan.FromMilliseconds(100));
             SetRetention(builder.Services);
             AddMassTransit(builder.Services, x => x.AddConsumer<UnchangedConsumer>().Endpoint(e => e.Name = queue), busOutbox: true);
-            var address = new Uri(broker.ConnectionString);
-            AddDispatch(builder.Services, databases[layout], address, new Uri($"rabbitmq://{address.Host}:{address.Port}/"));
+            AddDispatch(builder.Services, layout);
             return builder.Build();
+        }
+
+        private void AddDispatch(IServiceCollection services, OutboxStorageLayout layout)
+        {
+            var address = new Uri(broker.ConnectionString);
+            AddDispatch(services, databases[layout], address, new Uri($"rabbitmq://{address.Host}:{address.Port}/"));
         }
 
         private sealed class UnchangedConsumer(ShopDbContext db) : IConsumer<OrderPlaced>
@@ -249,9 +255,7 @@ namespace Princz.Outbox.Test.TestCases
         private IHost SwitchedConsumerHost(OutboxStorageLayout layout, Script script, string queue)
         {
             var builder = Builder(script);
-            var connectionString = databases[layout];
-            builder.Services.AddOutboxWriter(o => o.Serializer = SystemTextJsonOutboxSerializer.CreateMassTransit());
-            builder.Services.AddDbContext<ShopDbContext>((sp, o) => o.UseNpgsql(connectionString).UseOutbox(sp));
+            AddDispatch(builder.Services, layout);
             builder.Services.AddInboxServicesOnSharedContext<ShopDbContext>();
             AddMassTransit(builder.Services, AddSwitchedConsumer, busOutbox: true, queue);
             return builder.Build();
@@ -338,8 +342,8 @@ namespace Princz.Outbox.Test.TestCases
         [GeneratedRegex(@"^\\set (\w+) ", RegexOptions.Multiline)]
         private static partial Regex SetVariable();
 
-        private static (string, string)[] Mapping(int consumerId, params Guid[] native) =>
-            [("native", "{" + string.Join(',', native) + "}"), ("consumer", consumerId.ToString(System.Globalization.CultureInfo.InvariantCulture)), ("window", "30 minutes")];
+        private static (string, string)[] Mapping(int consumerId, Guid native) =>
+            [("native", native.ToString()), ("consumer", consumerId.ToString(System.Globalization.CultureInfo.InvariantCulture)), ("window", "30 minutes")];
 
         private async Task<long[]> RowAsync(OutboxStorageLayout layout, string sql)
         {
@@ -378,38 +382,53 @@ namespace Princz.Outbox.Test.TestCases
         [MemberData(nameof(Layouts))]
         public async Task Import_OfALargeInbox_TakesEveryFinishedMarkOfTheConsumer_AndNoOther(OutboxStorageLayout layout)
         {
-            // Two message types of the consumer that moves, and one consumer that stays.
-            Guid placed = Guid.NewGuid(), paid = Guid.NewGuid(), other = Guid.NewGuid();
+            // Two message types of the consumer that moves, and one consumer that stays. A mark was delivered an hour after it was consumed.
+            Guid placed = Guid.NewGuid(), paid = Guid.NewGuid(), other = Guid.NewGuid(), shared = Guid.NewGuid();
             var consumerId = Random.Shared.Next(1, int.MaxValue) * -1;
             await ExecuteAsync(layout, $"""
                 INSERT INTO "InboxState" ("MessageId", "ConsumerId", "LockId", "Received", "ReceiveCount", "Consumed", "Delivered")
                 SELECT gen_random_uuid(), c.id, gen_random_uuid(), t.at, 1,
-                    CASE WHEN c.state <> 'failed' THEN t.at END, CASE WHEN c.state = 'done' THEN t.at END
+                    CASE WHEN c.state <> 'failed' THEN t.at - interval '1 hour' END, CASE WHEN c.state = 'done' THEN t.at END
                 FROM (VALUES ('{placed}'::uuid, 'done', 80000), ('{paid}', 'done', 40000), ('{other}', 'done', 30000),
                              ('{placed}', 'owes', 300), ('{paid}', 'owes', 40), ('{placed}', 'failed', 200)) c(id, state, n),
-                     generate_series(1, c.n) i, LATERAL (SELECT clock_timestamp() - i * interval '10 milliseconds' AS at) t
+                     generate_series(1, c.n) i, LATERAL (SELECT clock_timestamp() - i * interval '10 milliseconds' AS at) t;
+                -- Two messages of different types with one id: the first was handled, the second was not.
+                INSERT INTO "InboxState" ("MessageId", "ConsumerId", "LockId", "Received", "ReceiveCount", "Consumed", "Delivered")
+                VALUES ('{shared}', '{placed}', gen_random_uuid(), now(), 1, now(), now()), ('{shared}', '{paid}', gen_random_uuid(), now(), 1, NULL, NULL);
                 """);
-            var mapping = Mapping(consumerId, placed, paid);
+            int placedNumber = consumerId, paidNumber = consumerId + 1;
+            var (ofPlaced, ofPaid) = (Mapping(placedNumber, placed), Mapping(paidNumber, paid));
 
-            await AssertRowAsync(layout, Sql(States, mapping), 120_000, 340, 200);
-            await AssertRowAsync(layout, Sql(Compare, mapping), 120_000, 0);
+            await AssertRowAsync(layout, Sql(States, ofPlaced), 80_001, 300, 200);
+            await AssertRowAsync(layout, Sql(States, ofPaid), 40_000, 40, 1);
+            await AssertRowAsync(layout, Sql(Compare, ofPlaced), 80_001, 0);
             var watch = Stopwatch.StartNew();
-            Assert.Equal(120_000, await ExecuteAsync(layout, Sql(Import, mapping)));
-            output.WriteLine($"{layout}: imported 120,000 marks in {watch.ElapsedMilliseconds} ms");
-            await AssertRowAsync(layout, Sql(Compare, mapping), 120_000, 120_000);
+            Assert.Equal(80_001, await ExecuteAsync(layout, Sql(Import, ofPlaced)));
+            await AssertRowAsync(layout, Sql(Compare, ofPaid), 40_000, 0);   // one type does not count for the other
+            Assert.Equal(40_000, await ExecuteAsync(layout, Sql(Import, ofPaid)));
+            output.WriteLine($"{layout}: imported 120,001 marks in {watch.ElapsedMilliseconds} ms");
+            await AssertRowAsync(layout, Sql(Compare, ofPlaced), 80_001, 80_001);
+            await AssertRowAsync(layout, Sql(Compare, ofPaid), 40_000, 40_000);
+            await AssertRowAsync(layout, $"SELECT consumer_id::bigint FROM outbox.inbox_messages WHERE message_id = '{shared}'", placedNumber);
 
             // The same message with the same time, and nothing of a row that is not finished or of the consumer that stays.
             await AssertRowAsync(layout, $"""
                 SELECT count(*), count(s."MessageId") FROM outbox.inbox_messages i
-                LEFT JOIN "InboxState" s ON s."MessageId" = i.message_id AND s."ConsumerId" IN ('{placed}', '{paid}')
-                    AND s."Consumed" = i.processed_on_utc AND s."Delivered" IS NOT NULL
-                WHERE i.consumer_id = {consumerId}
-                """, 120_000, 120_000);
+                LEFT JOIN "InboxState" s ON s."MessageId" = i.message_id AND s."Delivered" = i.processed_on_utc
+                    AND s."ConsumerId" = CASE i.consumer_id WHEN {placedNumber} THEN '{placed}'::uuid ELSE '{paid}' END
+                WHERE i.consumer_id IN ({placedNumber}, {paidNumber})
+                """, 120_001, 120_001);
             await AssertRowAsync(layout, $"""
                 SELECT count(*) FROM outbox.inbox_messages i JOIN "InboxState" s ON s."MessageId" = i.message_id
-                WHERE s."ConsumerId" = '{other}' OR s."Delivered" IS NULL
+                WHERE i.message_id <> '{shared}' AND (s."ConsumerId" = '{other}' OR s."Delivered" IS NULL)
                 """, 0);
-            Assert.Equal(0, await ExecuteAsync(layout, Sql(Import, mapping)));   // a second run adds nothing
+            Assert.Equal(0, await ExecuteAsync(layout, Sql(Import, ofPlaced)));   // a second run adds nothing
+
+            // The way back keeps the two types apart too: the second message still has to run.
+            await ExecuteAsync(layout, Sql(WriteBack, ofPlaced));
+            await ExecuteAsync(layout, Sql(WriteBack, ofPaid));
+            await AssertRowAsync(layout, Sql(CompareBack, ofPlaced), 0);
+            await AssertRowAsync(layout, Sql(States, ofPaid), 40_000, 40, 1);
         }
 
         // -------------------------------------------------------------- 2. the producer, forward and back
@@ -427,7 +446,7 @@ namespace Princz.Outbox.Test.TestCases
 
             // Nothing sends yet, so all of these wait: MassTransit, this library, MassTransit again.
             using var native = ProducerHost(layout, script, queue);
-            using var switched = ProducerHost(layout, script, queue, nameof(OrderPlaced));
+            using var switched = ProducerHost(layout, script, queue, typeof(OrderPlaced).FullName!);
             var first = await PlaceAsync(native, 5);
             var second = await PlaceAsync(switched, 7);
             var third = await PlaceAsync(native, 3);
@@ -530,12 +549,20 @@ namespace Princz.Outbox.Test.TestCases
             }
 
             // The pause: the numbers of the consumer, the counts, the import.
-            var (consumerId, placedId, paidId) = Ids(queue);
+            var (placedId, paidId) = Ids(queue);
             await AssertNativeIdsAsync(layout, before.Values.Select(MessageId).ToArray(), placedId, paidId);
-            var mapping = Mapping(consumerId, placedId, paidId);
-            await AssertRowAsync(layout, Sql(States, mapping), 3, 0, 1);
-            Assert.Equal(3, await ExecuteAsync(layout, Sql(Import, mapping)));
-            await AssertRowAsync(layout, Sql(Compare, mapping), 3, 3);
+            var (ofPlaced, ofPaid) = (Mapping(ShipOnPlaced, placedId), Mapping(ShipOnPaid, paidId));
+            await AssertRowAsync(layout, Sql(States, ofPlaced), 1, 0, 1);
+            await AssertRowAsync(layout, Sql(States, ofPaid), 2, 0, 0);
+            Assert.Equal(1, await ExecuteAsync(layout, Sql(Import, ofPlaced)));
+            Assert.Equal(2, await ExecuteAsync(layout, Sql(Import, ofPaid)));
+            await AssertRowAsync(layout, Sql(Compare, ofPlaced), 1, 1);
+            await AssertRowAsync(layout, Sql(Compare, ofPaid), 2, 2);
+
+            // An unchanged consumer of the answers.
+            await RabbitMqMassTransitTopology.DeclareAsync(connection, [typeof(OrderShipped)]);
+            var answers = (await channel.QueueDeclareAsync()).QueueName;
+            await channel.QueueBindAsync(answers, "Princz.Outbox.Test.SwitchContracts:" + nameof(OrderShipped), "");
 
             // After the switch every message from before arrives again.
             Guid fresh = Guid.CreateVersion7(), freshOtherId = Guid.CreateVersion7();
@@ -556,6 +583,15 @@ namespace Princz.Outbox.Test.TestCases
                 });
                 await SendStoredAsync(layout, producer);
                 await FinishedAsync(10);
+                // The answers reach that consumer in MassTransit's envelope.
+                var answered = new List<Guid>();
+                for (var i = 0; i < 2; i++)
+                {
+                    var answer = System.Text.Json.JsonDocument.Parse((await RabbitMqPublisherFixture.GetAsync(channel, answers, Patience)).Body).RootElement;
+                    Assert.Contains("urn:message:Princz.Outbox.Test.SwitchContracts:" + nameof(OrderShipped), answer.GetProperty("messageType").EnumerateArray().Select(t => t.GetString()));
+                    answered.Add(answer.GetProperty("message").GetProperty("orderId").GetGuid());
+                }
+                Assert.Equal(new[] { failed, fresh }.Order(), answered.Order());
                 await after.StopAsync();
             }
             await AssertCountsAsync([fresh, freshOtherId], 1, 1);
@@ -568,9 +604,12 @@ namespace Princz.Outbox.Test.TestCases
             }
 
             // The way back.
-            Assert.True((await RowAsync(layout, Sql(CompareBack, mapping)))[0] > 0);
-            await ExecuteAsync(layout, Sql(WriteBack, mapping));
-            await AssertRowAsync(layout, Sql(CompareBack, mapping), 0);
+            foreach (var mapping in new[] { ofPlaced, ofPaid })
+            {
+                Assert.True((await RowAsync(layout, Sql(CompareBack, mapping)))[0] > 0);
+                await ExecuteAsync(layout, Sql(WriteBack, mapping));
+                await AssertRowAsync(layout, Sql(CompareBack, mapping), 0);
+            }
             using (var native = NativeHost(layout, script, queue))
             {
                 await native.StartAsync();
@@ -607,8 +646,8 @@ namespace Princz.Outbox.Test.TestCases
             await RabbitMqMassTransitTopology.DeclareAsync(connection, [typeof(OrderShipped)]);
             var answers = (await channel.QueueDeclareAsync()).QueueName;
             await channel.QueueBindAsync(answers, "Princz.Outbox.Test.SwitchContracts:" + nameof(OrderShipped), "");
-            var (consumerId, placedId, paidId) = Ids(queue);
-            var mapping = Mapping(consumerId, placedId, paidId);
+            var (placedId, _) = Ids(queue);
+            var mapping = Mapping(ShipOnPlaced, placedId);
 
             using (var native = NativeHost(layout, script, queue))
             {
@@ -659,12 +698,11 @@ namespace Princz.Outbox.Test.TestCases
             await producer.StopAsync();
         }
 
-        private static (int Consumer, Guid Placed, Guid Paid) Ids(string queue)
+        private static (Guid Placed, Guid Paid) Ids(string queue)
         {
-            var consumer = InboxConsumerId.Name(typeof(ShipOrderConsumer), "Shop.Shipping.ShipOrderConsumer");
             var placed = JobMetadataCache<NativeShipOrderConsumer, OrderPlaced>.GenerateJobTypeId(queue);
             var paid = JobMetadataCache<NativeShipOrderConsumer, OrderPaid>.GenerateJobTypeId(queue);
-            return (consumer, placed, paid);
+            return (placed, paid);
         }
 
         /// <summary>MassTransit has a row for each message, under one of the ids that the guide calculates. A failure shows the rows.</summary>

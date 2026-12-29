@@ -46,6 +46,7 @@ MassTransit. Its table then grows with the window.
 | Case | What to do |
 |---|---|
 | Two services share a database | Wait. Both would share the schema `outbox`, its inbox table, its retention and its dispatcher. A setting for the schema is planned and is not in this version. Two services must never share an inbox table. |
+| A handler sends to an address that it calculates, answers with `RespondAsync`, or schedules a message | Leave the endpoint on MassTransit's outbox. The destination here is fixed for each type ([Check every message that leaves the handler](#check-every-message-that-leaves-the-handler)). |
 | A message type implements `IOutboxEvent` and its producer is still MassTransit | [Check the two ids first](#message-types-with-ioutboxevent). The endpoint may have to wait. |
 | The consumer gets many messages | [Calculate the size of the inbox table](#size-of-the-inbox-table) before phase 3. |
 | The consumer uses the MassTransit inbox with another database than PostgreSQL | The import below does not fit. Such an endpoint can stay as it is. |
@@ -57,14 +58,14 @@ Nothing changes for your messages in this phase.
 
 1. Add this library's tables to the service's database, beside MassTransit's tables: the script `outbox.sql` or
    `outbox-split.sql`, or a migration of your own context ([Durable processing](guide.md#durable-processing)).
-2. Let the context implement `IOutboxDbContext`, and call `AddOutboxEntities` and `AddOutboxConventions` in it. Keep
-   `AddTransactionalOutboxEntities()`.
+2. Let the context implement `IOutboxDbContext`, and call `AddOutboxEntities` in it. Keep `AddTransactionalOutboxEntities()`.
 3. Give every event type a number with `MessageTypeHelper.Add` ([Register message types](guide.md#register-message-types)).
 4. Register the writer, the dispatcher and the publisher:
 
 ```csharp
 var formats = new OutboxWireFormats()
-    .MassTransit<OrderPlaced>(m => m.Publish().NativeContent(hostAddress, "order-service"));
+    .MassTransit<OrderPlaced>(m => m.Publish().NativeContent(hostAddress, "order-service"))
+    .MassTransit<OrderShipped>(m => m.Publish().NativeContent(hostAddress, "order-service"));
 
 services.AddOutboxWriter(o => o.Serializer = SystemTextJsonOutboxSerializer.CreateMassTransit());
 services.AddDbContextFactory<ShopDbContext>((sp, o) => o.UseNpgsql(connectionString).UseOutbox(sp));
@@ -76,6 +77,10 @@ services.AddRabbitMqOutboxPublisher(
 services.AddOutboxProcessorBackgroundService();
 services.AddOutboxCleanupService();
 ```
+
+**Every type that this library will send needs its line in `formats`,** also a type that only a consumer publishes (`OrderShipped`
+here). A type without a line goes out in this library's own form to the publisher's default exchange, and an unchanged consumer does
+not get it. For a type that the code sends to a queue, write `SendToQueue("queue")` in place of `Publish()`.
 
 `broker` is the AMQP address with its user. `hostAddress` is `rabbitmq://host/virtual-host` without a user: it goes into every message.
 `CreateMassTransit()` and `NativeContent(...)` together write what an unchanged MassTransit consumer reads today
@@ -91,7 +96,7 @@ makes it a dead letter after its retries. Call `MessageTypeHelper.AllowNoSubscri
 **Checklist**
 
 - [ ] The tables exist in the database of the service.
-- [ ] Every event type has a number in every process that writes or sends it.
+- [ ] Every event type has a number in every process that writes or sends it, and a line in `formats` in every process that sends it.
 - [ ] The service runs with both outboxes registered, and still sends everything through MassTransit.
 - [ ] The dispatcher starts without an error, and [monitoring](monitoring.md) shows its metrics.
 - [ ] In a test system, a consumer has read one event of each type from this library.
@@ -107,12 +112,12 @@ marks that MassTransit still has. With the default of 30 minutes, a copy of an o
 Put one setting in front of the publish call. It is read once, when the process starts:
 
 ```csharp
-// The message types that this library sends. All others go through MassTransit.
+// The message types that this library sends, by full class name. All others go through MassTransit.
 public sealed class SwitchedTypes(IEnumerable<string> names)
 {
     private readonly HashSet<string> _names = new(names, StringComparer.Ordinal);
 
-    public bool Contains<T>() => _names.Contains(typeof(T).Name);
+    public bool Contains<T>() => _names.Contains(typeof(T).FullName!);
 }
 ```
 
@@ -141,7 +146,7 @@ Change only the calls of the producer here. A publish call inside a consumer bel
 ### Switch one type
 
 1. Deploy the code with an empty setting. Everything still goes through MassTransit.
-2. Add one type to `SwitchedTypes` and restart the instances one after another. There is no pause. While old and new instances run
+2. Add one type to `SwitchedTypes`, with its namespace (`Shop.Contracts.OrderPlaced`), and restart the instances one after another. There is no pause. While old and new instances run
    side by side, each event is stored by one of them, in one outbox.
 3. Keep MassTransit's bus and its outbox delivery running. They still send what they stored.
 4. Watch the type for a while, then switch the next one.
@@ -155,13 +160,19 @@ What still waits:
 SELECT count(*) FROM "OutboxMessage";
 
 -- What still waits in this library's outbox, SingleTable.
-SELECT count(*) FROM outbox.outbox_messages
-WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL;
+SELECT (SELECT count(*) FROM outbox.outbox_messages
+        WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NULL)
+     + (SELECT count(*) FROM outbox.outbox_messages
+        WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NOT NULL);
 
 -- What still waits in this library's outbox, Split.
-SELECT count(*) FROM outbox.outbox_message_state
-WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL;
+SELECT (SELECT count(*) FROM outbox.outbox_message_state
+        WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NULL)
+     + (SELECT count(*) FROM outbox.outbox_message_state
+        WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NOT NULL);
 ```
+
+The two counts for this library fit its two indexes. One count without `next_retry_at` would read the whole table.
 
 The table names are the ones that MassTransit's Entity Framework package creates. Change them when your context maps other names or
 a schema.
@@ -178,7 +189,7 @@ a schema.
 
 ### Message types with `IOutboxEvent`
 
-MassTransit's inbox marks the **message id of the envelope**. This library's inbox takes the same id for an ordinary message.
+MassTransit's inbox marks the **message id of the envelope**, and after a redelivery the original one. This library's inbox takes the same id for an ordinary message.
 For a type that implements `IOutboxEvent` it takes the **id in the body**. The two are equal when this library sent the message.
 They differ when MassTransit sent it and the producer did not set `MessageId`. An imported mark then does not match, and a second copy runs again.
 MassTransit's table does not hold the id in the body, so equal counts after the import do not show this.
@@ -186,7 +197,7 @@ MassTransit's table does not hold the id in the body, so equal counts after the 
 **Check it** in the consumer that runs today, and let it run through normal traffic:
 
 ```csharp
-if (context.MessageId != context.Message.OutboxMessageId)
+if (context.GetOriginalMessageId() != context.Message.OutboxMessageId)
 ```
 
 Log or count these messages. If there are any, do one of these two things:
@@ -200,12 +211,17 @@ await masstransit.Publish(paid, c => c.MessageId = paid.OutboxMessageId, ct);
 await db.SaveChangesAsync(ct);
 ```
 
-Then **wait**. Messages from before that change still have two ids. Move the endpoint only when both are true:
+Then **wait**. Messages from before that change still have two ids, and a copy of one can wait in several places. Move the endpoint
+only when all of this is true, in this order:
 
-- the longest delayed redelivery of the endpoint has passed since the change;
-- the error queue of the endpoint is empty.
+1. Every instance of every producer of the type runs the change.
+2. After that, MassTransit's outbox of each producer was empty once (the first statement of phase 2).
+3. After that, the queue of the endpoint was empty once, unacknowledged messages included.
+4. After that, the longest delayed redelivery of the endpoint has passed, and the queue was empty once more.
+5. The error queue of the endpoint is empty, and nobody keeps old messages elsewhere to send them again.
 
-A copy that somebody sends again by hand after that wait is not covered.
+An outage of the broker makes each of these steps longer: a fixed time alone is not enough. A copy that somebody sends again by hand
+after that wait is not covered.
 
 ### Change the consumer
 
@@ -215,12 +231,12 @@ context do not work: each opens a transaction, and every delivery fails.
 ```csharp
 x.AddConsumer<ShipOrderConsumer>((context, c) =>
 {
-    var consumerId = InboxConsumerId.Of(typeof(ShipOrderConsumer));
-    c.Message<OrderPlaced>(m => m.UseFilter(new InboxFilter<OrderPlaced>(context, consumerId)));
-    c.Message<OrderPaid>(m => m.UseFilter(new InboxFilter<OrderPaid>(context, consumerId)));
+    c.Message<OrderPlaced>(m => m.UseFilter(new InboxFilter<OrderPlaced>(context, ShipOnPlaced)));
+    c.Message<OrderPaid>(m => m.UseFilter(new InboxFilter<OrderPaid>(context, ShipOnPaid)));
 });
 ```
 
+- `ShipOnPlaced` and `ShipOnPaid` are [the numbers of the next section](#the-numbers-of-a-consumer).
 - Register `AddInboxServicesOnSharedContext<ShopDbContext>()` and attach `UseOutbox(sp)` to the context
   ([A MassTransit filter](guide.md#a-masstransit-filter-instead-of-the-base-class)).
 - **Change every publish and send call in the handler.** A native `context.Publish` is no longer part of the transaction: when the
@@ -233,34 +249,55 @@ x.AddConsumer<ShipOrderConsumer>((context, c) =>
 - Keep retries on the endpoint, never on the consumer.
 - A handler that opens its own transaction must stop doing that.
 
-### The two numbers of a consumer
+### Check every message that leaves the handler
 
-MassTransit identifies a consumer by a GUID, made from the consumer class, **the message type** and the queue name. This library
-uses one integer for the class, made from a fixed name. Print both in the same setup as the running service, before you rename or
-move the class. A class that handles two message types has two GUIDs:
+`Stage` names no destination. The line of the type in `formats` (phase 1) decides where the message goes, and it is the same for every
+message of the type. So make a list of what each handler publishes and sends before you change it:
+
+- A type that is published gets `Publish()`. A type that always goes to one queue gets `SendToQueue("queue")`.
+- An address that the code calculates, `RespondAsync` and scheduled messages have no equal here. Leave such an endpoint on
+  MassTransit's outbox.
+- In a test system, let an unchanged consumer read one message of each type that the changed handler stored.
+
+### The numbers of a consumer
+
+MassTransit keeps its marks under a GUID, made from the consumer class, **the message type** and **the queue name**. This library
+keeps them under an integer. **Give each GUID an integer of its own,** so that a mark means the same on both sides:
 
 ```csharp
-var consumer = InboxConsumerId.Name(typeof(ShipOrderConsumer), "Shop.Shipping.ShipOrderConsumer");
+// One number for each consumer class, message type and queue. Never change a number, and never use one twice.
+public const int ShipOnPlaced = 101;
+public const int ShipOnPaid = 102;
+```
+
+The usual number of a class, `InboxConsumerId.Of(typeof(ShipOrderConsumer))`, is the same for all its message types and queues. With it,
+the mark of one type or queue can hide a message of another that never ran. That happens when one class reads the same event from
+two queues, handles one message under two types, or gets two messages with the same id. If the class stands on two queues, set the
+filters where each queue is configured, in `e.ConfigureConsumer<ShipOrderConsumer>(context, c => ...)`, with different numbers.
+
+Print the GUIDs in the same setup as the running service, before you rename or move the class:
+
+```csharp
 var placed = JobMetadataCache<NativeShipOrderConsumer, OrderPlaced>.GenerateJobTypeId(queue);
 var paid = JobMetadataCache<NativeShipOrderConsumer, OrderPaid>.GenerateJobTypeId(queue);
 ```
 
 `NativeShipOrderConsumer` stands for the class as MassTransit runs it today. In your service it is probably the same class as the new
-one. `JobMetadataCache` is in the namespace `MassTransit.JobService`. Call `InboxConsumerId.Name` with the same name at every start,
-before the bus starts. Compare the GUIDs with `SELECT DISTINCT "ConsumerId" FROM "InboxState";`.
+one. `JobMetadataCache` is in the namespace `MassTransit.JobService`. Compare the GUIDs with
+`SELECT DISTINCT "ConsumerId" FROM "InboxState";`. Write the pairs of GUID and number down: the way back needs the same ones.
 
 ### The pause
 
-Do this once for each consumer class of the endpoint, in one pause. Rehearse it once with a copy of the production tables.
+Do steps 2 to 5 for each GUID of the endpoint, all in one pause. Rehearse it once with a copy of the production tables.
 
 **1. Stop the endpoint in every instance.** Let the running deliveries end.
 
-**2. Set the values** in psql, connected to the consumer's database. `native` holds all GUIDs of the class on this endpoint:
+**2. Set the values** in psql, connected to the consumer's database: one GUID and its number.
 
 ```sql
 \set ON_ERROR_STOP on
-\set native '{0b0f6a0e-6d0c-4d0b-9f57-2f5c1b7d1a11,5e0c3f4b-1f0d-4a53-8f0e-9a7d1c2b3e22}'
-\set consumer '-1234567890'
+\set native '0b0f6a0e-6d0c-4d0b-9f57-2f5c1b7d1a11'
+\set consumer '101'
 ```
 
 **3. Count.** Do this at once after the stop. MassTransit's cleanup goes on in every host that still runs, and deletes marks that
@@ -271,7 +308,7 @@ are older than its window. After a long pause nothing may be left to import.
 SELECT count(*) FILTER (WHERE "Consumed" IS NOT NULL AND "Delivered" IS NOT NULL) AS finished,
        count(*) FILTER (WHERE "Consumed" IS NOT NULL AND "Delivered" IS NULL) AS owes_messages,
        count(*) FILTER (WHERE "Consumed" IS NULL) AS not_consumed
-FROM "InboxState" WHERE "ConsumerId" = ANY (:'native'::uuid[]);
+FROM "InboxState" WHERE "ConsumerId" = :'native'::uuid;
 ```
 
 - `finished`: these marks are imported.
@@ -287,13 +324,14 @@ FROM "InboxState" WHERE "ConsumerId" = ANY (:'native'::uuid[]);
 ```sql
 -- Import the marks.
 INSERT INTO outbox.inbox_messages (message_id, consumer_id, processed_on_utc)
-SELECT "MessageId", :'consumer'::integer, "Consumed"
+SELECT "MessageId", :'consumer'::integer, "Delivered"
 FROM "InboxState"
-WHERE "ConsumerId" = ANY (:'native'::uuid[]) AND "Consumed" IS NOT NULL AND "Delivered" IS NOT NULL
+WHERE "ConsumerId" = :'native'::uuid AND "Consumed" IS NOT NULL AND "Delivered" IS NOT NULL
 ON CONFLICT (message_id, consumer_id) DO NOTHING;
 ```
 
-You can run it again. A second run adds only what is missing.
+You can run it again. A second run adds only what is missing. The mark gets the time of `"Delivered"`, from which MassTransit also counts
+its window. `"Consumed"` can be much older when the messages of a handler waited, and the new cleanup would delete such a mark too early.
 
 **5. Compare** before you start anything:
 
@@ -302,24 +340,25 @@ You can run it again. A second run adds only what is missing.
 SELECT count(*) AS finished, count(i.message_id) AS imported
 FROM "InboxState" s
 LEFT JOIN outbox.inbox_messages i ON i.message_id = s."MessageId" AND i.consumer_id = :'consumer'::integer
-WHERE s."ConsumerId" = ANY (:'native'::uuid[]) AND s."Consumed" IS NOT NULL AND s."Delivered" IS NOT NULL;
+WHERE s."ConsumerId" = :'native'::uuid AND s."Consumed" IS NOT NULL AND s."Delivered" IS NOT NULL;
 ```
 
 **6. Start the endpoint** with the new consumer.
 
-If the count of `finished` in step 3 is far below what the endpoint handles in 30 minutes, find out why before you start. A wrong
-GUID gives 0 and equal numbers in step 5.
+If the count of `finished` in step 3 is far below what the endpoint handles of this message type in 30 minutes, find out why before you
+start. A wrong GUID gives 0 and equal numbers in step 5.
 
 **Checklist for each endpoint**
 
-- [ ] No message type of the endpoint has two different ids, or the wait is over and the error queue is empty.
-- [ ] Every publish and send call in the handlers goes through `IOutbox`.
+- [ ] No message type of the endpoint has two different ids, or every point of the wait is true.
+- [ ] Every publish and send call in the handlers goes through `IOutbox`, and every type has its line in `formats`.
+- [ ] Every GUID of the endpoint has a number of its own.
 - [ ] `UseEntityFrameworkOutbox` is gone from this endpoint. Retries are on the endpoint.
 - [ ] A host sends this library's outbox, if the handlers publish.
 - [ ] A host runs `AddOutboxCleanupService()` for this database, with [the retention values](#retention-values).
 - [ ] Every instance of the endpoint is stopped.
 - [ ] `finished` is a number that you expect, and `owes_messages` is 0.
-- [ ] The two numbers of step 5 are equal, for every consumer class of the endpoint.
+- [ ] The two numbers of step 5 are equal, for every GUID of the endpoint.
 - [ ] After the start: the queue gets shorter, and the error queue stays empty.
 
 ## Phase 4: remove MassTransit's tables
@@ -351,7 +390,7 @@ The rule for types with `IOutboxEvent` holds here too. If a producer sends such 
 and you need the same change and the same wait first.
 
 1. Stop the endpoint in every instance.
-2. Set the values as in phase 3, and MassTransit's `DuplicateDetectionWindow`:
+2. For each GUID, set the values as in phase 3, and MassTransit's `DuplicateDetectionWindow`:
 
 ```sql
 \set window '30 minutes'
@@ -362,16 +401,15 @@ and you need the same change and the same wait first.
 ```sql
 -- Write the marks back.
 INSERT INTO "InboxState" ("MessageId", "ConsumerId", "LockId", "Received", "ReceiveCount", "Consumed", "Delivered")
-SELECT i.message_id, n.id, gen_random_uuid(), i.processed_on_utc, 1, i.processed_on_utc, i.processed_on_utc
-FROM outbox.inbox_messages i CROSS JOIN unnest(:'native'::uuid[]) AS n(id)
-WHERE i.consumer_id = :'consumer'::integer AND i.processed_on_utc > clock_timestamp() - :'window'::interval
+SELECT i.message_id, :'native'::uuid, gen_random_uuid(), i.processed_on_utc, 1, i.processed_on_utc, i.processed_on_utc
+FROM outbox.inbox_messages i
+WHERE i.consumer_id = :'consumer'::integer AND i.processed_on_utc > statement_timestamp() - :'window'::interval
 ON CONFLICT ("MessageId", "ConsumerId") DO UPDATE
 SET "Consumed" = excluded."Consumed", "Delivered" = excluded."Delivered"
 WHERE "InboxState"."Consumed" IS NULL;
 ```
 
-The marks here do not say which message type they belong to, so each one is written for every GUID of the class. The extra rows do no
-harm, and the cleanup deletes them. The `DO UPDATE` matters: MassTransit keeps a row for a message whose handler failed. If the new
+The `DO UPDATE` matters: MassTransit keeps a row for a message whose handler failed. If the new
 consumer handled that message later, the row must say so, or the old consumer runs it again.
 
 4. Compare:
@@ -379,10 +417,10 @@ consumer handled that message later, the row must say so, or the old consumer ru
 ```sql
 -- Compare. The number must be 0.
 SELECT count(*) AS missing
-FROM outbox.inbox_messages i CROSS JOIN unnest(:'native'::uuid[]) AS n(id)
-WHERE i.consumer_id = :'consumer'::integer AND i.processed_on_utc > clock_timestamp() - :'window'::interval
+FROM outbox.inbox_messages i
+WHERE i.consumer_id = :'consumer'::integer AND i.processed_on_utc > statement_timestamp() - :'window'::interval
   AND NOT EXISTS (SELECT FROM "InboxState" s
-                  WHERE s."MessageId" = i.message_id AND s."ConsumerId" = n.id AND s."Consumed" IS NOT NULL);
+                  WHERE s."MessageId" = i.message_id AND s."ConsumerId" = :'native'::uuid AND s."Consumed" IS NOT NULL);
 ```
 
 5. Start the endpoint with the old consumer. Keep this library's dispatcher running until the events of the new consumer are sent.
@@ -391,7 +429,7 @@ WHERE i.consumer_id = :'consumer'::integer AND i.processed_on_utc > clock_timest
 
 - [ ] The old version of the consumer is ready, with the same class name and queue name as before. Another name gives another GUID.
 - [ ] Every instance is stopped before the marks are written back.
-- [ ] `missing` is 0 for every consumer class of the endpoint.
+- [ ] `missing` is 0 for every GUID of the endpoint.
 - [ ] This library's dispatcher still runs.
 - [ ] When you switch forward again, you do all of phase 3 again, the import included.
 
@@ -417,7 +455,7 @@ services.Configure<OutboxOptions>(o =>
 - The 2 days between the last two columns cover an outage, the retries and a delayed redelivery of up to 24 hours. A consumer that can
   stand still for longer, for example over a long weekend, needs a longer retention.
 - The start checks the values of one process only. When producer and consumer are different services, compare them yourself.
-- Imported marks keep the time at which MassTransit handled the message.
+- Imported marks count from the time at which MassTransit had handled the message and sent what its handler published.
 
 ## Size of the inbox table
 
@@ -437,6 +475,5 @@ A consumer whose effect is safe to repeat, for example because of a unique busin
 
 - **Several services in one database,** until the setting for the schema exists.
 - **Sagas and batch consumers behind MassTransit's outbox.** Their marks were not tested here. Leave these endpoints on MassTransit.
-- **One consumer class that handles the same message under two types,** for example a class and its interface. MassTransit keeps a mark
-  for each type. This inbox keeps one for the class, so the second handler would be skipped. Split the class first.
+- **Handlers whose messages have no fixed destination:** a calculated address, `RespondAsync`, scheduled messages.
 - **MassTransit's MongoDB outbox and other databases than PostgreSQL.**
