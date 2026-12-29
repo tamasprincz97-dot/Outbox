@@ -229,8 +229,11 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   queue takes it: AMQP 0.9.1 sends it without the `mandatory` flag, AMQP 1.0 counts a released message on an open link as
   published, and MassTransit publishes it without `Mandatory`. Only for a named exchange: a missing exchange stays a failure,
   and a publisher that sends such a type to a queue refuses to start. On AMQP 1.0 a link whose exchange was deleted releases
-  one message before it fails, and for such a type that message counts as published. Kafka and NATS do not change
+  one message before it fails, so for a released message of such a type the publisher asks the broker once more, and the
+  event waits when the exchange is gone. Kafka and NATS do not change
   ([Events that nobody reads yet](../guide.md#events-that-nobody-reads-yet)).
+- Changed: `MassTransitOutboxPublisher` reports `Unavailable` while 128 earlier sends that passed their deadline are still
+  with the bus. Before, their number had no limit during an outage.
 - Changed: the Wolverine bus publisher reports a send that failed with reply code 404 (a missing exchange) as `Unavailable`
   with `DestinationMissing`, also when Wolverine reports the endpoint as disconnected after it. When RabbitMQ closes the
   whole connection over it, the sends fail without the code for a few seconds and stay `Unavailable`.

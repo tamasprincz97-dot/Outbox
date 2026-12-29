@@ -177,6 +177,28 @@ public sealed class NoSubscribersTests : IClassFixture<RabbitMqPublisherFixture>
         AssertMix(rows, await Task.WhenAll(rows.Select(row => publisher.PublishAloneAsync(row).AsTask())));
     }
 
+    // RabbitMQ releases the message that finds the exchange deleted, as it does one that no queue takes.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(20)]
+    public async Task Amqp10_AnExemptType_IsNotPublished_OnceTheExchangeIsDeletedUnderTheOpenLink(int inFlight)
+    {
+        await using var broker = await Amqp10TestBroker.OpenAsync(_fixture.ConnectionString);
+        var exchange = await broker.DeclareExchangeAsync();
+        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(broker.Settings,
+            new RabbitMqAmqp10OutboxPublisherOptions { Exchange = exchange, RoutingKey = "nobody" });
+        Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(Row(Exempt))).Status);
+        await broker.Channel.ExchangeDeleteAsync(exchange);
+
+        var results = await Task.WhenAll(Enumerable.Range(0, inFlight).Select(_ => publisher.PublishAsync(Row(Exempt)).AsTask()));
+
+        foreach (var result in results) _output.WriteLine(result.ToString());
+        Assert.DoesNotContain(results, static result => result.Status == OutboxPublishStatus.Published);
+        await broker.Channel.ExchangeDeclareAsync(exchange, RabbitMQ.Client.ExchangeType.Direct, durable: true, autoDelete: false);
+        await Polling.WaitUntil(() => publisher.PublishAsync(Row(Exempt)).AsTask().GetAwaiter().GetResult().Status == OutboxPublishStatus.Published,
+            "the same publisher sends to the exchange again");
+    }
+
     [Fact]
     public async Task Amqp10_AnExemptTypeWithABoundQueue_StillArrives()
     {

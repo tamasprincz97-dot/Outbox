@@ -2447,8 +2447,8 @@ Such a message then counts as published when no queue takes it. The exception co
 bound": a missing exchange stays a failure. A destination that names a queue (an empty `Exchange`, or `SendToQueue` in a wire
 format) is refused when the publisher is created, because RabbitMQ confirms a message to a queue that does not exist when the
 `mandatory` flag is off. The rule sees only "no queue at all": when one of several subscribers is missing, nobody notices. On
-AMQP 1.0 a link whose exchange was deleted releases one message before it fails, and for such a type that message counts as
-published. Kafka, NATS, the other MassTransit transports and the Wolverine bus publisher do not change.
+AMQP 1.0 RabbitMQ gives the same answer for a deleted exchange, so the publisher asks the broker once more for each such message
+that no queue took. Kafka, NATS, the other MassTransit transports and the Wolverine bus publisher do not change.
 Broker-closed channels are recreated on the next attempt, so a repaired exchange or
 binding can recover through the same publisher instance.
 
