@@ -717,19 +717,6 @@ def short_version(text):
     return (text or '').split('+')[0]
 
 
-# This library's broker row cannot run in the Wolverine 7 build until the Npgsql 11 repair; it is listed, not counted.
-KNOWN_FAILURES = {('w7', 'broker-control')}
-
-
-def known(folder, run):
-    """Only a process of that row that ran and died of it: exit 134 and MissingMethodException in its log. A failed reset or
-    build, a time-out or another exception is not the known failure. quiet-run.sh known_failure asks the same."""
-    if (run['build'], run['lane']) not in KNOWN_FAILURES or run['exit'] != '134' or not run.get('log'):
-        return False
-    log = folder / run['log']
-    return log.is_file() and 'MissingMethodException' in log.read_text(encoding='utf-8', errors='replace')
-
-
 def frameworks(folder, runs, stat_samples=(), wsl=False):
     """Per lane, row and cell: each build's per-process median by round, the processes that failed, the versions each
     build really loaded, and the processes the host disturbed. Only a process with exit 0, the requested Wolverine loaded
@@ -780,8 +767,7 @@ def frameworks(folder, runs, stat_samples=(), wsl=False):
             if short:
                 problems.append(f'row {row}, ' + ', '.join(short))
         if problems:
-            failed.append(f"{name}: {'; '.join(problems)}; its figures are left out"
-                          + (' (known failure until the Npgsql 11 repair)' if known(folder, run) else ''))
+            failed.append(f"{name}: {'; '.join(problems)}; its figures are left out")
             continue
         reasons = host_reasons(run, stat_samples, wsl)
         if reasons:
@@ -797,7 +783,7 @@ def frameworks(folder, runs, stat_samples=(), wsl=False):
 
 
 CONTROL_ROWS = {'producer': 'PrinczArray', 'broker': 'PrinczDispatcher-p16'}
-# When this library's broker row cannot run in one build, the row that ran in both builds stands in, and the summary says so.
+# When this library's broker row has no figures in one build, the row that ran in both builds stands in, and the summary says so.
 SUBSTITUTE_ROWS = {'broker': 'MassTransit'}
 
 

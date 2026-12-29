@@ -36,8 +36,7 @@
 # verdicts are informative and stop nothing.
 #
 # Exit codes:
-#   0    everything planned ran and passed (the known failure of this library's broker row in the Wolverine 7 build is
-#        listed but does not count: only that process, ended with exit 134 and MissingMethodException in its log)
+#   0    everything planned ran and passed
 #   2    wrong arguments, a missing tool, Docker does not answer, or RESULTS already holds files
 #   3    another session holds the lock or the names on the Docker daemon, or the machine is not quiet (full run)
 #   4    the services did not start or were not ready in time
@@ -327,12 +326,8 @@ sampler=$!
 
 record() { # phase name build lane exit started ended stat_before stat_after report log rows version payloads batches samples notes
   local IFS=$'\t' values=("${@//$'\t'/ }"); echo "${values[*]}" >> "$runs"
-  [ "$5" = 0 ] || known_failure "$1/$3/$4" "$5" "${11}" || unexpected=1
+  [ "$5" = 0 ] || unexpected=1
 }
-# The known failure: this library's broker row in the Wolverine 7 build, until the Npgsql 11 repair. Only a process that
-# ran and died of it is excused; a failed reset or build, a time-out or another exception of that row counts.
-# quiet_run.py known() asks the same.
-known_failure() { [ "$1/$2" = frameworks/w7/broker-control/134 ] && grep -q MissingMethodException "$results/$3" 2> /dev/null; }
 
 # Phases 2 to 6 run twice: first with planning=1, which only writes the name of each run to planned.txt, so the summary of
 # an unfinished session can list what did not take place; then for real.

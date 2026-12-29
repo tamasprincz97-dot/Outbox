@@ -644,22 +644,6 @@ class Frameworks(unittest.TestCase):
         cells, _, _, _ = q.frameworks(self.folder, runs_of(lines))
         self.assertEqual(q.control_drift(cells, 'PrinczArray', 'producer'), [1.1])
 
-    def test_only_the_real_known_failure_is_marked_known(self):
-        f = self.folder
-        lines = [framework_run(f, 'r1-w7-broker-control', 'w7', '7.4.3', 'broker-control', 'PrinczDispatcher-p16', [],
-                               exit_code=134, batches='1', environment=False)]
-        logs = {'r2-w7-broker-control': ('reset-failed', 'Error: vhost'), 'r3-w7-broker-control': ('build-failed', 'error CS0246'),
-                'r4-w7-broker-control': ('1', 'Unhandled exception. Npgsql.NpgsqlException: Failed to connect'),
-                'r5-w7-broker-control': ('134', 'Unhandled exception. System.InvalidOperationException: boom'),
-                'r6-w7-broker-control': ('124', '')}
-        for name, (code, text) in logs.items():
-            (f / 'frameworks' / f'{name}.log').write_text(text + '\n')
-            lines.append(row(phase='frameworks', name=name, build='w7', lane='broker-control', exit=code,
-                             report=f'frameworks/{name}', log=f'frameworks/{name}.log', rows='PrinczDispatcher-p16', version='7.4.3'))
-        _, failed, _, _ = q.frameworks(f, runs_of(lines))
-        self.assertEqual(len(failed), 6)
-        self.assertEqual([item.split(':')[0] for item in failed if 'known failure' in item], ['r1-w7-broker-control'])
-
     def test_steal_or_foreign_load_in_a_framework_process_leaves_it_out_visibly(self):
         lines = [framework_run(self.folder, 'r1-w6-producer', 'w6', '6.59.1', 'producer', 'PrinczArray',
                                [('PrinczArray', 512, 1, 100.0)], batches='1', stat_before=stat(100, 700, 0),
@@ -721,9 +705,7 @@ class Summary(unittest.TestCase):
         self.assertIn('MassTransit', text.split('no control in the broker lane')[1].split('\n')[0])
         self.assertIn('Npgsql 11.0.0', text)
         self.assertIn('classic queues', text)
-        # The known failure is listed, and marked as known.
         self.assertIn('r1-w7-broker-control', self.failed_part(text))
-        self.assertIn('known failure', self.failed_part(text))
         self.assertEqual(unexpected, 0)
 
     def test_summary_lists_every_failure(self):
@@ -961,8 +943,7 @@ out = value('--output')
 if env.get('STUB_HANG', '').startswith('r') and out.endswith('/' + env['STUB_HANG']): hang('framework')
 if version.startswith('7') and rows == ['PrinczDispatcher-p16']:
     if env.get('STUB_W7_ERROR'):
-        print('Unhandled exception. Npgsql.NpgsqlException: Failed to connect to 127.0.0.1:26432'); sys.exit(1)
-    print('Unhandled exception. System.MissingMethodException: Npgsql'); sys.exit(134)
+        print('Unhandled exception. System.MissingMethodException: Npgsql'); sys.exit(134)
 lane = 'BROKER' if broker else 'PRODUCER'
 payloads = env[f'OUTBOX_COMPARISON_{lane}_PAYLOADS'].split(',')
 batches = env[f'OUTBOX_COMPARISON_{lane}_BATCH_SIZES'].split(',')
@@ -1125,7 +1106,8 @@ class Shell(unittest.TestCase):
         self.assertTrue(e2e and all('--separate-connection 1' in line for line in e2e))
         self.assertEqual(sum('--poll-ms 1000' in line for line in e2e), 1)
         summary = (home / 'results' / 'summary.md').read_text()
-        self.assertIn('known failure', summary)
+        self.assertNotIn('- r1-w7-broker-control: exit', summary)
+        self.assertRegex((home / 'results' / 'runs.tsv').read_text(), r'\tr1-w7-broker-control\tw7\tbroker-control\t0\t')
         samples = (home / 'results' / 'stat-samples.tsv').read_text().splitlines()
         self.assertGreater(len(samples), 1)
         last_run = (home / 'results' / 'runs.tsv').read_text().splitlines()[-1].split('\t')
@@ -1204,8 +1186,7 @@ class Shell(unittest.TestCase):
             leftover.kill()
             leftover.wait()
 
-    def test_only_the_real_known_failure_is_excused(self):
-        # A failed reset, another exception and a failed build of that row are failures of the session.
+    def test_no_failure_of_this_librarys_broker_row_is_excused(self):
         for name, env in (('reset', dict(STUB_RESET_FAIL_AT='5')), ('other', dict(STUB_W7_ERROR='1')),
                           ('build', dict(STUB_BUILD_FAIL='7.4.3'))):
             (self.stubs / 'drops').unlink(missing_ok=True)
@@ -1213,9 +1194,8 @@ class Shell(unittest.TestCase):
             self.assertEqual(code, 6, f'{name}: {text}')
             results = self.root / name / 'results'
             runs = {r['name']: r for r in csv.DictReader((results / 'runs.tsv').read_text().splitlines(), delimiter='\t')}
-            self.assertEqual(runs['r1-w7-broker-control']['exit'], dict(reset='reset-failed', other='1', build='build-failed')[name])
-            line = next(x for x in (results / 'summary.md').read_text().splitlines() if x.startswith('- r1-w7-broker-control:'))
-            self.assertNotIn('known failure', line, name)
+            self.assertEqual(runs['r1-w7-broker-control']['exit'], dict(reset='reset-failed', other='134', build='build-failed')[name])
+            self.assertIn('\n- r1-w7-broker-control: ', (results / 'summary.md').read_text(), name)
 
     def test_failed_facts_count(self):
         code, text = self.finish(self.start(STUB_DOCKER_FAIL='pg_test_fsync,pg_settings'))
