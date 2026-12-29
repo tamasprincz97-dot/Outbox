@@ -264,7 +264,8 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(report["workloadDeadline"], {"phase": "drain", "seconds": 4, "settled": 16, "unfinished": 1})
 
     def test_the_run_deadline_with_unfinished_events(self):
-        report = self.run_case(messages=1000, extra=["--run-timeout-seconds", "12"])
+        # 10 s of load, and the last half batch waits 10 s more: the run ends at 12 s, before the drain limit of 4 s.
+        report = self.run_case(messages=500, extra=["--run-timeout-seconds", "12"])
         self.assertEqual(report["workloadDeadline"]["phase"], "run")
         self.assertGreater(report["workloadDeadline"]["unfinished"], 0)
 
