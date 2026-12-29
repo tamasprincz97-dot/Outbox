@@ -1470,9 +1470,7 @@ replaces the transaction, the delivery fails and Wolverine saves nothing more
 - What a handler writes itself after it ended the transaction is stored without a marker, and each repeated delivery stores it again.
 - A `ROLLBACK` or `COMMIT` that the handler sends as SQL text goes past EF Core and Npgsql. When it also sends a `BEGIN`, nothing fails.
 
-**Code that was generated in advance** (`TypeLoadMode.Static` or `Auto`, `codegen write`) must be generated again after you add the
-inbox, change a consumer number or change the context. The names of the generated classes contain both, so old code is not used:
-with `Static` the start fails and names the missing classes, and with `Auto` Wolverine generates them while it runs.
+**Code that was generated in advance** (`TypeLoadMode.Static` or `Auto`, `dotnet run -- codegen write`, for which `Program` ends with `return await app.RunJasperFxCommands(args);`) must be generated again after you add the inbox, change a consumer number or change the context. The names of the generated classes contain both, so old code is not used. With `Static` the start fails and names the message and its handler. With `Auto` Wolverine generates the code while it runs, which needs `WolverineFx.RuntimeCompilation`; without that package the messages go to the error queue. Before you rename or remove the context, delete the old files with `dotnet run -- codegen delete`, because they no longer compile afterwards.
 
 **Do not use `BufferedInMemory()` on the listener.** Wolverine then acknowledges a message before it runs the handler, and a
 process that stops loses it. The inbox cannot help. `ProcessInline()`, the default on RabbitMQ, and `UseDurableInbox()` are safe.
