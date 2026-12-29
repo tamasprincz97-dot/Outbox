@@ -1,5 +1,8 @@
 # Adoption design: review of the plans and answers to questions Q5 to Q30
 
+> **Newer version:** [the design, version 2](2026-12-29-design-v2.md) counts where the two differ.
+> This document stays for the reasons, the test results and the review history.
+
 **Status:** Decided, except for the points in [section 12](#12-what-only-the-owner-can-decide). The owner decided Q5.1, a rule for
 Q6, Q7 and Q9 first, then accepted 22 answers after two outside reviews (A1 to A22), and then answered the open questions (C1 to
 C23). [Section 3](#3-decisions-that-stay-fixed) lists all of them with the alternatives. A recommendation without such an entry

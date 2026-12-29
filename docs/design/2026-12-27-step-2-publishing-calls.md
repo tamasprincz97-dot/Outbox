@@ -1,5 +1,8 @@
 # Step 2: the publishing calls
 
+> **Newer version:** [the design, version 2](2026-12-29-design-v2.md) counts where the two differ.
+> This document stays for the code samples, the signatures and the table of mistakes.
+
 State on 2026-12-29: **names decided by the owner, all four parts are built.** An outside review was checked and its valid
 points are included ([section 7](#7-the-outside-review-of-2026-12-28)). This document turns the decisions of the
 [adoption design](2026-12-26-adoption-questions-q5-q30.md) (Q5 to Q11, Q13) into calls that can be read and judged. The

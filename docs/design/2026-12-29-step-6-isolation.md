@@ -1,5 +1,8 @@
 # Step 6: isolation of a destination that hangs
 
+> **Newer version:** [the design, version 2](2026-12-29-design-v2.md) counts where the two differ.
+> This document stays for the full design of step 6, which is still not decided.
+
 State on 2026-12-29: **a design, not decided, and nothing is built.** Written against `main` at `48d560e`. It answers
 [section 5 of the guide](2026-12-28-steps-3-to-8-guide.md#5-step-6-isolation), which step 6 starts with (W24 in the
 [adoption design](2026-12-26-adoption-questions-q5-q30.md)).
