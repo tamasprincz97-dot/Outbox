@@ -123,6 +123,47 @@ public abstract class OutboxDispatchTargetCheckTests(LayoutDatabases databases, 
 
     private static void AssertSilent(LogSink log) => Assert.DoesNotContain(log.Entries, e => e.Level >= LogLevel.Warning);
 
+    /// <summary>One entry per host with the settings that decide how it wakes, publishes and cleans up.</summary>
+    [Fact]
+    public async Task StartedHost_LogsItsActiveSettingsOnce()
+    {
+        var log = new LogSink();
+        await using var source = NpgsqlDataSource.Create(A);
+        var services = Services(log);
+        services.AddOutboxStorageLayout(Layout);
+        services.AddOutboxCompletion(OutboxCompletion.DeleteMessage);
+        services.AddNpgsqlOutboxServices(source);
+        services.AddOutboxListenNotify(source);
+        services.AddOutboxCleanupService();
+        services.Configure<OutboxOptions>(o => o.ProcessedRetentionDuration = TimeSpan.FromDays(3));
+        await using var provider = services.BuildServiceProvider();
+        await StartAsync(provider);
+        Assert.DoesNotContain(log.Entries, e => e.Message.StartsWith("Outbox settings:", StringComparison.Ordinal));
+        await provider.GetServices<IHostedService>().OfType<IHostedLifecycleService>().Single(s => s.GetType().Name == nameof(OutboxSchemaCheck)).StartedAsync(default);
+
+        var entry = Assert.Single(log.Entries, e => e.Message.StartsWith("Outbox settings:", StringComparison.Ordinal));
+        Assert.Equal(LogLevel.Information, entry.Level);
+        foreach (var expected in new[] { nameof(NpgsqlOutboxNotifier), "poll 00:00:05", "worker True", "cleanup True", "processed 3.00:00:00",
+            "failed 30.00:00:00", "inbox 32.00:00:00", nameof(NoPublisher), "DeleteMessage", $"{Layout}", "partitioned False" })
+            Assert.Contains(expected, entry.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>The entry must not stop a host whose publisher cannot be built: the worker already logs that and retries.</summary>
+    [Fact]
+    public async Task StartedHost_WithAPublisherThatCannotBeBuilt_StillLogsItsSettings()
+    {
+        var log = new LogSink();
+        await using var source = NpgsqlDataSource.Create(A);
+        var services = Services(log);
+        services.AddSingleton<IOutboxPublisher>(_ => throw new InvalidOperationException("no broker settings"));
+        services.AddOutboxStorageLayout(Layout);
+        services.AddNpgsqlOutboxServices(source);
+        await using var provider = services.BuildServiceProvider();
+        await provider.GetServices<IHostedService>().OfType<IHostedLifecycleService>().Single(s => s.GetType().Name == nameof(OutboxSchemaCheck)).StartedAsync(default);
+
+        Assert.Contains("publisher not available", Assert.Single(log.Entries).Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task TwoContexts_OnTwoDatabases_LogOneError()
     {
