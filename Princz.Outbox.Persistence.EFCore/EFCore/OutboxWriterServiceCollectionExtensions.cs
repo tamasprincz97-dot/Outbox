@@ -17,9 +17,11 @@ public sealed class OutboxWriterOptions
 
     /// <summary>
     /// Registers <typeparamref name="T"/> under <paramref name="id"/> in <see cref="MessageTypeHelper"/> at once. The same pair
-    /// again is a no-op; a different pairing throws, so a conflict fails at startup.
+    /// again is a no-op; a different pairing throws, so a conflict fails at startup. Any type can be registered: a message staged
+    /// with <c>outbox.For(db).Stage</c> needs no interface of this library. <c>AddPendingMessage</c> and the units of work still
+    /// take only <see cref="IOutboxEvent"/>.
     /// </summary>
-    public OutboxWriterOptions AddType<T>(int id) where T : IOutboxEvent
+    public OutboxWriterOptions AddType<T>(int id) where T : notnull
     {
         MessageTypeHelper.Add(id, typeof(T));
         return this;
@@ -32,6 +34,7 @@ public static class OutboxWriterServiceCollectionExtensions
     /// <summary>
     /// Registers a singleton <see cref="OutboxSaveChangesInterceptor"/> built from the registered <see cref="IOutboxSerializer"/>,
     /// <see cref="TimeProvider"/>, <see cref="OutboxOptions"/> id checks and, when one is registered, <see cref="IOutboxNotifier"/>.
+    /// Also registers <see cref="Npgsql.IOutbox"/>, as <c>AddNpgsqlOutboxServices</c> does; the order of the two does not matter.
     /// Attach it to each context with <see cref="UseOutbox"/>. A context-bound add on a context without it throws; an ambient
     /// message that only such contexts save is dropped silently.
     /// </summary>
@@ -51,6 +54,7 @@ public static class OutboxWriterServiceCollectionExtensions
         }
 
         services.TryAddSingleton(TimeProvider.System);
+        services.TryAddSingleton<Npgsql.IOutbox, Npgsql.OutboxService>();
         services.TryAddSingleton(sp =>
         {
             var serializer = sp.GetRequiredService<IOutboxSerializer>();

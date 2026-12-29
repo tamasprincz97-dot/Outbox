@@ -6,20 +6,30 @@ events with `OutboxSaveChangesInterceptor.AddPendingMessage`. When an outbox-ena
 serializes the buffered events and adds them as outbox rows to that save, so the rows and the business changes are
 written together.
 
+A newer call stages an event as a tracked row at once: `outbox.For(db).Stage(message)`. The save stores the row like any
+other entity; the interceptor only wakes the dispatcher once it is committed. See
+[Staged rows and their signal](#staged-rows-and-their-signal).
+
 There are two ways to buffer. A context-bound message belongs to one `DbContext`. An ambient message belongs to the
 current async flow and is taken by the next outbox-enabled context saved in that flow. A save attempt tracks which
 messages the context claimed and which rows it added. Nested saves can replace an attempt before EF writes its rows.
 
 ## Interface
-- `AddOutboxWriter(services, configure)` is a public extension that registers the singleton interceptor.
-  [OutboxWriterServiceCollectionExtensions.cs:AddOutboxWriter]
+- `AddOutboxWriter(services, configure)` is a public extension that registers the singleton interceptor, and `IOutbox`
+  with `TryAdd`. [OutboxWriterServiceCollectionExtensions.cs:AddOutboxWriter]
+- `For(outbox, db)` is a public extension of `IOutbox`. It returns a `DbContextOutbox` for a context with `IOutboxDbContext`
+  and an outbox interceptor, and throws otherwise. [DbContextOutbox.cs:For]
+- `DbContextOutbox` is a public readonly struct. `Stage<T>(message)` and `Stage<T>(message, eventId)` add the message as a
+  tracked `OutboxMessageEntity` and return its event id. An empty handle refuses every call, and so does a handle whose
+  pooled context went back. [DbContextOutbox.cs:Stage]
 - `UseOutbox(builder, serviceProvider)` is a public extension that attaches the registered interceptor to the options
   of one context. [OutboxWriterServiceCollectionExtensions.cs:UseOutbox]
 - `UseCommitWithInsert(builder)` is a public extension, off unless called and independent of `UseOutbox`. It replaces
   EF's `IModificationCommandBatchFactory` with `CommitWithInsertBatchFactory`, which derives from Npgsql's
   provider-internal factory and batch. [OutboxWriterServiceCollectionExtensions.cs:UseCommitWithInsert]
 - `OutboxWriterOptions` is public and sealed. `Serializer` sets an explicit serializer, where null uses the one from
-  DI. `AddType<T>(id)` registers a message type id. [OutboxWriterServiceCollectionExtensions.cs:OutboxWriterOptions]
+  DI. `AddType<T>(id)` registers a message type id for any type; `AddPendingMessage` still takes only `IOutboxEvent`.
+  [OutboxWriterServiceCollectionExtensions.cs:OutboxWriterOptions]
 - `OutboxSaveChangesInterceptor` is public and sealed. It derives from `SaveChangesInterceptor` and implements
   `IDbTransactionInterceptor`. It can also be constructed directly and passed to `AddInterceptors`.
   [OutboxSaveChangesInterceptor.cs:OutboxSaveChangesInterceptor]
@@ -210,7 +220,8 @@ changes now. [OutboxSaveChangesInterceptor.cs:AddPendingMessages] [OutboxSaveCha
 
 ### Save-time callbacks and nested save limits
 - A swallowed nested failure that leaves an event without a row fails the save around it, whether or not that save
-  has events of its own, and inside a transaction that the application commits nothing is stored.
+  has events of its own, and inside a transaction that the application commits nothing is stored. With Npgsql 11 a
+  completed `TransactionScope` then throws `TransactionAbortedException` when it ends; with Npgsql 10 it ends silently.
   [Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs:NestedSaveFailsAndIsSwallowed_InATransactionThatIsCommitted_NothingIsStored]
 - A nested save that fails before it reaches the outbox interceptor (in an earlier interceptor's `SavingChanges`) is
   not seen. Its events wait for the next save, and the save around it can write the nested code's business changes
@@ -295,6 +306,43 @@ changes now. [OutboxSaveChangesInterceptor.cs:AddPendingMessages] [OutboxSaveCha
 - One id belongs to one type. Repeating the same pair in `AddType` is allowed, and a different pairing throws
   `InvalidOperationException`. [OutboxWriterServiceCollectionExtensions.cs:AddType]
 
+### Staged rows and their signal
+The rule is Q5 of `docs/design/2026-12-26-adoption-questions-q5-q30.md`. [OutboxSaveChangesInterceptor.Stage.cs]
+- `Stage` reads the content, the trace and the correlation id at the call. The runtime type of the message decides the type id
+  and the serializer, and must be registered; `Serialize<T>` is used only when `T` is that type. It refuses an event id that
+  the context already holds, as a tracked row or as an unsaved `AddPendingMessage` entry, before it adds the row, so the
+  context stays usable. [OutboxSaveChangesInterceptor.Stage.cs:Stage]
+- `FindInterceptor` allocates nothing: it runs at the first add or stage on each context, so once a message with a new
+  context per request. [OutboxSaveChangesInterceptor.cs:FindInterceptor]
+- `For(db)` and `Stage` take the context's `StagedRows` lock; the first look for the interceptor is made under it, because EF
+  sets up a new context without a lock. Parallel `Stage` calls on one context are safe with each other, not beside other
+  work on the context. [OutboxSaveChangesInterceptor.Stage.cs:StagedRowsOf]
+- The list beside the context decides only about the signal and `outbox.messages_enqueued`, never about what is stored. Each
+  listed row has one flag, "signal open", which `Stage` opens. The rows are looked at at the start of a save, after it, and
+  when it fails or is canceled, by id with `Local.FindEntry` and change detection off; only the same row object counts. Not
+  found: forgotten. `Added` at a start: opened. `Unchanged` and open: closed, and a signal is due. Rows still `Added` after a
+  save count only when no earlier interceptor answered it and it returned at least their number.
+  [OutboxSaveChangesInterceptor.Stage.cs:LookAtStaged]
+- A due signal is given at once without a transaction. In a `DbTransaction` it is kept for that object in a process-wide
+  table, for every context and interceptor, given at its commit and dropped at a rollback or a new start of the same object.
+  In a System.Transactions transaction it uses the `TransactionCompleted` handler of the notifier described below. The
+  transaction is read when the save begins, or at its end when its first row was staged after that. A nested save that ends
+  gives the save around it its own transaction back. One that throws before EF's own work gets no callback, so the save
+  around it can then signal by the nested save's transaction: too early, or not until the next poll.
+  [OutboxSaveChangesInterceptor.Stage.cs:GiveStagedSignal]
+- A save that holds staged rows is refused when `AutoTransactionBehavior` is `Never` and there is no explicit, enlisted or
+  ambient transaction, before EF writes anything. Such a save without staged rows is marked, on every context with the
+  interceptor, and `Stage` throws while it runs: a later interceptor cannot add an event that would commit apart. After a
+  save that threw before EF's own work the mark can stay; `Stage` then works again inside a transaction or after the context
+  is replaced. [OutboxSaveChangesInterceptor.Stage.cs:StartStagedSave] [OutboxSaveChangesInterceptor.Stage.cs:Stage]
+- `outbox.commit_duration` gets one value for a save that EF committed itself and that stored a staged row, from the start of
+  the save. A save that also writes `AddPendingMessage` events records only theirs. No value when the context staged its
+  first row while the save ran. [OutboxSaveChangesInterceptor.Stage.cs:LookAtStaged]
+- `outbox.messages_enqueued` counts a staged row when its signal becomes due, so a needless signal counts it too.
+  [OutboxSaveChangesInterceptor.Stage.cs:GiveStagedSignal]
+- What the rule does not see is listed in Q5: a needless wake in eight cases, a late signal in three, and none when the
+  transaction belongs to a context without the outbox interceptor. `StageWakeRuleTests` pins all twelve.
+
 ### One round trip for insert-only saves
 - With `UseCommitWithInsert`, a batch whose every command inserts reports that it needs no transaction, so EF sends it
   without `BEGIN` and `COMMIT`. PostgreSQL runs a batch with one Sync as one implicit transaction: a refused row leaves
@@ -360,11 +408,14 @@ changes now. [OutboxSaveChangesInterceptor.cs:AddPendingMessages] [OutboxSaveCha
   ends. [OutboxSaveChangesInterceptor.cs:OnSaveChangesFailed]
 - `AddOutboxWriter` registers the interceptor, `TimeProvider.System` and an explicit serializer as singletons, each
   only if it is not registered yet. [OutboxWriterServiceCollectionExtensions.cs:TryAddSingleton]
+- Staged rows add one `StagedRows` object to a process-wide `ConditionalWeakTable` per context, and one `StagedRow` per
+  event. A context that never staged pays one table lookup per save and per commit. Saved rows stay tracked, as with
+  `AddPendingMessage`. [OutboxSaveChangesInterceptor.Stage.cs:Staged]
 - `AddType` writes to the process-wide `MessageTypeHelper` registry at once, independent of the service collection.
   [OutboxWriterServiceCollectionExtensions.cs:MessageTypeHelper]
 
 ## Verification
 - Run:
-  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~OutboxInterceptorLifecycleTests|FullyQualifiedName~OutboxInterceptorPresenceTests|FullyQualifiedName~OutboxWriterRegistrationTests|FullyQualifiedName~OutboxWriterOptionsTests|FullyQualifiedName~OutboxWriterPerformanceContractTests|FullyQualifiedName~MessageIdentityTests|FullyQualifiedName~OutboxMessageIdTimeTests|FullyQualifiedName~EFCoreCommitWithInsertTests"`
+  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~OutboxInterceptorLifecycleTests|FullyQualifiedName~OutboxInterceptorPresenceTests|FullyQualifiedName~OutboxWriterRegistrationTests|FullyQualifiedName~OutboxWriterOptionsTests|FullyQualifiedName~OutboxWriterPerformanceContractTests|FullyQualifiedName~MessageIdentityTests|FullyQualifiedName~OutboxMessageIdTimeTests|FullyQualifiedName~EFCoreCommitWithInsertTests|FullyQualifiedName~StageWakeRuleTests|FullyQualifiedName~DbContextOutboxTests"`
 - Full suite: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release`
 - Run both from the repository root. They need Docker (Testcontainers).
