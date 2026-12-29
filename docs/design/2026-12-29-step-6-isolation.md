@@ -106,8 +106,14 @@ one marked row early, in a batch and a transaction of its own, over the side con
 
 - Confirmed: the pause ends. The process claims the marked rows in batches of 1, 10, then 100 until a claim comes back short, and
   looks again for 35 s, because a batch that was open can still add rows. The answer time feeds rule 1.
-- No answer or a refusal: the row is put off again by rule 5, without an attempt spent. It is now the last in the waiting room, so
-  the next probe takes another row.
+- No answer, while the broker answers: the row is put off again by rule 5, without an attempt spent. It is now the last in the
+  waiting room, so the next probe takes another row.
+- A definite refusal (a negative confirmation, or a returned message because no queue is bound): **the destination has
+  answered**, so the pause ends as after a confirmation. The probe row and each released row get the result that they get
+  today. A `Failed` row spends an attempt, waits by the normal delays and becomes a dead letter, as decided for a missing binding
+  (W7). A refusal that spends no attempt today, such as a full queue or a missing exchange, spends none here either.
+- A rejection that no retry can change (an unknown type, a message that is too large): the row is handled as today. It says
+  nothing about the destination, so the pause goes on and the next probe takes another row at once.
 - The broker is silent: nothing changes, and the next probe comes after 1 s.
 - No marked row is found: the pause goes on. The next message of the destination is put off and becomes the probe.
 
@@ -155,6 +161,16 @@ Rules for the publishers in detail:
   disturb the main connection (run, T1). The publisher replaces a side channel before the 32nd.
 - **A held channel does not close.** The broker did not answer the close within 5 s (run, T1), so the publisher must replace it
   without waiting.
+- **Replaced channels have a limit.** A replaced channel stays open at the broker until the hang ends. At most 4 of them may be
+  open on one connection (proposed, as many as the default of shared channels). At the next one the publisher replaces the whole
+  connection, and the old one takes its channels and all its unanswered messages with it. The healthy messages in flight on it are
+  sent again, at most 16 for each lane. A connection is replaced at most once in 5 s, and until then the sends give `Outage`.
+- **Abandoned confirmations have a limit too:** the present one of 16 on a channel (read, `RabbitMqConfirmedChannel.cs:68`). A
+  channel that reaches it counts as held. So one connection holds at most 4 x 16 of them on replaced channels (calculated).
+- **Each channel and link has a generation number, and each send keeps the one it was sent on.** The delivery tags of a new channel
+  start at 1 again, so a confirmation counts only for a send of its own generation. One of an older generation can still
+  complete its own row while the batch of that row is open. Later it changes no row, ends no pause and gives no answer time for
+  rule 1. It only makes the next probe start at once.
 - **Batch paths are not used while isolation is on.** `BatchPublish` and `IOutboxBatchPublisher` have one limit for the whole
   batch (read), so one hanging message would mark all others.
 
@@ -291,7 +307,9 @@ All on both layouts, unless a line says otherwise.
 | 13 | A paused destination with 300,000 waiting rows of another one, pages counted | An early claim that reads all waiting rows each time |
 | 14 | Isolation on with a bus publisher | A setting that is silently ignored |
 | 15 | An older version beside the new one, during a pause (one layout) | Rows that the older version sends early or never |
-| 16 | No fault, isolation on and off, in the harness of step 4 | A speed loss above the noise |
+| 16 | No fault, isolation on and off, in the harness of step 4, judged by the rule under O1 | A speed loss above the noise |
+| 17 | Rule 7: the first probe gets silence, a missing binding, a full queue, a message that is too large | A missing binding that stays paused for ever, or a silent destination that spends attempts |
+| 18 | More held paths than the limit, one after the other; then late confirmations of the old channels | Channels or messages in flight that grow without a limit; a row completed by the confirmation of another one |
 
 ## 12. Parts
 
@@ -300,9 +318,9 @@ Each part is a change of its own and leaves a library that works. Sizes are prop
 
 | | Part | Needs | Size |
 |---|---|---|---|
-| 6.1 | Dispatcher: limit, pause, put off, early claim, sweep. Store: the early claim in both layouts. Tests 1 to 8, 13 and 15 with an imitated publisher. | nothing | L |
+| 6.1 | Dispatcher: limit, pause, put off, early claim, sweep. Store: the early claim in both layouts. Tests 1 to 8, 13, 15 and 17 with an imitated publisher. | nothing | L |
 | 6.2 | Metrics, logs, health, texts for the operator, the alert | 6.1 | S |
-| 6.3 | RabbitMQ 0.9.1: path question, side connection, replaced channels, at most 31. Tests 9 to 11 on three nodes. | 6.1 | L |
+| 6.3 | RabbitMQ 0.9.1: path question, side connection, replaced channels, at most 31. Tests 9 to 11 on three nodes, and test 18. | 6.1 | L |
 | 6.4 | RabbitMQ AMQP 1.0: check link, side connection. Test 12. | 6.3 | M |
 | 6.5 | NATS and both Kafka clients. Test 12. The start fails for the buses (test 14). | 6.1 | M |
 | 6.6 | Ten-minute hang in the harness of step 4, and test 16 | 6.3 and step 4 | M |
@@ -312,11 +330,106 @@ release (W22).
 
 ## 13. Questions for the owner
 
-| | Question | Options | Recommendation |
-|---|---|---|---|
-| O1 | On or off by default? | **Off:** nobody is surprised, but the full stop stays the default. **On for publishers that support it:** solves the problem for everybody, but changes the sending of every application, and the cost is not measured. | Off until test 16 has run. If it shows no loss, on for RabbitMQ, before the release. |
-| O2 | The limit | **1 s:** quick, and the pause starts with few messages in flight. A change of a queue's leader can start a short pause, which costs one update for each row and no attempt. **5 s:** fewer such pauses, but every hang delays healthy messages in the batch for 5 s. | 1 s |
-| O3 | Must several routing keys on one queue be named by the user? | **Yes, `DestinationForType`:** simple, but a user who does not know it keeps the stop of the connection. **Ask the broker for the bindings:** needs the management interface and its rights. | Yes, named by the user, with a warning in the guide |
-| O4 | MassTransit and Wolverine bus publishers | **Not supported, the start fails:** honest, and a user must choose. **Pause without a question to the broker:** pauses wrongly in 3 to 9 of 20 total stops (run, guide). **Ignore the setting with a warning:** easy to miss. | Not supported, the start fails |
-| O5 | One Kafka partition without a leader | **Leave it as today:** its messages can become dead letters after about 13 minutes. **The partition is part of the key:** the library must know the partition before the send, which the clients decide. | Leave it, and say so in the guide |
-| O6 | How long is a row put off? | **15 minutes:** one update for each 15 minutes of pause. **1 hour:** fewer updates in a long outage, but a row that nobody looks for waits that long. | 15 minutes |
+Each question first says what happens, then what the numbers assume. "Now" is the behaviour of today. The recommendation comes last.
+
+### O1. Is isolation on or off when nobody sets it?
+
+**What happens.** An application updates the library and changes no setting. Later one queue stops confirming, and the broker is
+otherwise healthy.
+
+**Assumed.** One dispatcher, the default of 16 sends at once, about 1,000 waiting rows, the hanging ones in front. The figures are
+from runs on a loaded developer machine, with an imitated broker for the second one.
+
+| Option | Effect |
+|---|---|
+| **Off** (now) | The lane stops: none of 980 healthy messages was sent in 18 s (run, guide). Nobody's sending changes with the update. |
+| **On for each publisher that supports it** | All 800 healthy messages were sent after 1.7 s (run, T8). The sending of every such application changes, each process takes one more connection to the database and one to the broker, and the cost without a fault is not measured. |
+| **Off, with a warning in the log at the start** | As off, but the operator learns of the setting. One more line for everybody who is content. |
+
+**The rule for test 16**, written before it runs (proposed): a quiet Linux machine, both layouts, RabbitMQ 0.9.1 and AMQP 1.0, the
+runs with and without isolation in turn, at least 5 pairs for each cell, and the order swapped in every second pair. *No loss*
+means in every cell: the 95% bound of the loss of speed is at most 3%, the 95% bound of the extra p99 from commit to handler is at
+most 5 ms (the limit of the harness for two equal builds), and there was no pause and no spent attempt. A bound above a limit is a
+loss when the mean is above it too. Otherwise the test is undecided: run more pairs, and the default stays off until then.
+
+**Recommended:** off until test 16 has run. With no loss, on for RabbitMQ before the release. With a loss, off with the warning.
+
+### O2. After how long does a send without an answer lead to the questions?
+
+**What happens.** The dispatcher sends a message and gets no confirmation. After this time it asks the path and the broker, and
+the destination may be paused.
+
+**Assumed.** Batches of 100, one hanging row in a batch before the pause starts. How long a healthy quorum queue is silent while it
+changes its leader is not measured.
+
+| Option | Effect |
+|---|---|
+| **No such limit** (now) | Each batch with a hanging row lasts 30 s, about 3 messages per second (calculated) |
+| **1 s** | The batch lasts about 1 s longer, once for each pause. A change of the leader that takes longer starts a pause of about 5 s, which costs one update for each row and no attempt. |
+| **5 s** | The batch lasts about 5 s longer, once for each pause. Fewer pauses by a change of the leader. |
+
+**Recommended:** 1 s.
+
+### O3. Several routes lead to one queue: who says so?
+
+**What happens.** Types A, B and C have a route each, and all three routes end in the same queue. The queue hangs. The library
+sees three destinations and counts up to 31 unanswered messages for each. The connection stands still after 33 on one channel.
+
+**Assumed.** RabbitMQ, a quorum queue without a majority. The 33 are from a run (run, guide); three routes together were not run.
+With the MassTransit and Wolverine wire formats this is the normal case: each type has an exchange of its own and the routing key
+is empty, so the *exchange* tells the routes apart and not the key. Therefore the function takes the type and not the key.
+
+| Option | Effect |
+|---|---|
+| **Nobody** (now, there are no destinations) | Three routes can put 93 messages on one queue, and the connection can stand still |
+| **The user names it with `DestinationForType`** | One pause for all three. A user who does not know the setting has the effect of the first line. |
+| **The library asks the broker for the bindings** | Nothing to set. Needs the management interface, its address and its rights, and the bindings can change later. |
+| **Count the limit of 31 for the whole channel** | The connection cannot stand still, whatever is bound. With 4 channels at most 124 messages are in flight, and three routes are found and paused one after the other. |
+
+**Recommended:** the user names it, with a warning in the guide.
+
+### O4. What does isolation do with the MassTransit and Wolverine bus publishers?
+
+**What happens.** An application sends through the bus of MassTransit or Wolverine and switches isolation on. The bus shows neither
+the channel nor the destination, so no question can be asked.
+
+**Assumed.** The figures for the second option are from 20 short total stops of a broker (run, guide).
+
+| Option | Effect |
+|---|---|
+| **The setting does not exist** (now) | A hanging queue stops the lane; alternative A is the only help |
+| **The start fails with a clear text** | Nobody believes in a protection that is not there. The user must remove the setting or change the publisher. |
+| **Pause without a question to the broker** | Pauses wrongly in 3 to 9 of 20 total stops |
+| **Ignore the setting and log a warning** | The application runs, and the warning is easy to miss |
+
+**Recommended:** the start fails.
+
+### O5. One Kafka partition has no leader
+
+**What happens.** A topic has several partitions, and one of them takes no messages for minutes. The others answer, so the topic is
+not paused.
+
+**Assumed.** Isolation is on, the present retry delays and 5 attempts. Not run on Kafka.
+
+| Option | Effect |
+|---|---|
+| **As now** | The messages for that partition spend attempts and are dead letters after about 13 minutes (calculated). They must be replayed by hand. |
+| **The partition is part of the destination** | They wait as in every other pause. The library must know the partition before the send, but the clients choose it, so the library would have to choose it for them. |
+
+**Recommended:** as now, and the guide says so.
+
+### O6. For how long is a row of a paused destination put off?
+
+**What happens.** A destination is paused, and each new row for it gets a time in the future. Normally the early claim fetches it
+when the pause ends. The time counts only when nobody looks for the row, or when the pause lasts longer.
+
+**Assumed.** 3,000 paused messages per second, as in section 8, and a pause of one hour, so 10.8 million rows. The updates are
+calculated, not measured.
+
+| Option | Effect |
+|---|---|
+| **There is no pause** (now) | With `ChargeUnavailableAfter` each row is tried 5 times and is then a dead letter |
+| **15 minutes** | A row of the first minutes is updated 4 times in that hour. A row that nobody looks for is late by 15 minutes. |
+| **1 hour** | Each row is updated about once. A row that nobody looks for is late by an hour. |
+
+**Recommended:** 15 minutes.
