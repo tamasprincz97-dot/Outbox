@@ -169,7 +169,7 @@ The statements choose messages by the time in their id, which is the time the pr
 it was published. `id >= outbox.id_upper_bound(from) AND id < outbox.id_upper_bound(to)` selects the events created from
 `from` up to, but not including, `to`. It is a range of the primary key, so the statement reads only that range, and on
 partitioned tables only the partitions in it. They take only published rows (`processed_on_utc` set) that are not
-dead-lettered; dead letters have `ReplayAsync`. The type filter is optional.
+dead-lettered; dead letters have `ReplayAsync` and [`ReplayManyAsync`](#sending-many-dead-letters-again). The type filter is optional.
 
 When the broker lost messages, the loss is bounded by the time they were published, not the time they were created: a
 backlog sent after an outage, and retries, carry older ids. Set `from` at or before the creation time of the oldest
@@ -304,6 +304,51 @@ Before you start, know what it does:
   its end, and none of these rows would be sent before it. With `synchronous_commit = on` (the default) a run that has
   returned is on disk; with `off`, a crash right after it can undo it. The dry run shows what is left.
 - The statements were tested with PostgreSQL 17 in both layouts, on plain and partitioned tables.
+
+### Sending many dead letters again
+
+`IOutboxStore.ReplayAsync(id)` sends one dead letter again. For many, describe them with an `OutboxDeadLetterFilter`: the
+time of the failure (`FailedFrom`, `FailedBefore`), the type id and a part of the error text. `GetDeadLettersAsync` lists the
+oldest dead letters with these values. `CountDeadLettersAsync` is the dry run and `ReplayManyAsync` is one run, which takes at
+most 1,000 rows, the oldest failure first:
+
+```csharp
+var letters = new OutboxDeadLetterFilter { FailedBefore = DateTime.UtcNow, TypeId = 42, ErrorContains = "timeout" };
+var count = await store.CountDeadLettersAsync(letters, ct);
+// Look at count.Replayable, count.TooOld and count.AttemptsLeft before you go on.
+while (count.Replayable > 0)
+{
+    if (!count.RetriesDue) await store.ReplayManyAsync(letters, ct);
+    await Task.Delay(TimeSpan.FromSeconds(1), ct);
+    count = await store.CountDeadLettersAsync(letters, ct);
+}
+```
+
+- **Set `FailedBefore` once, before the first run.** A message that fails again during the job has a later failure time, so the
+  job does not take it again. With a new time in each run it would be sent without end. Write the value down: a stopped job goes
+  on with the same filter. `ReplayManyAsync` refuses a time in the future. PostgreSQL writes the failure times, so when the clock of
+  your process runs ahead of it, a message that fails again within that difference is taken again. If you do not trust the clocks,
+  use an earlier time, or the result of `SELECT now()`.
+- **Split a very large job by time.** Each dry run reads every letter of the filter, so with hundreds of thousands of them the loop
+  above reads far more than it sends. Go through the failure times in parts, for example ten minutes each, with `FailedFrom` and
+  `FailedBefore`. All parts end before the start of the job.
+- **A run that returns 0 is not the end.** It passes over rows that cleanup or a second operator holds. The dry run takes no locks and
+  counts them, so the job is done when it reports `Replayable` 0. That does not show that every letter was sent: cleanup may have deleted
+  some. Compare the first `Replayable` with the sum of the runs.
+- **Start the next run when `RetriesDue` is false.** The rows go out through the retry lane, one batch at a time beside new
+  messages. Ordinary retries that fall due later wait behind them, so several runs in a row hold those up. `RetriesDue` looks at
+  every retry, not only at the rows of the last run. So a service that always has retries due holds the job up for as long, and the
+  value does not coordinate two operators: run one job at a time for each database.
+- **A letter older than `ReplayWindow` stays a dead letter** and is counted in `TooOld`. The age is that of the message, as for
+  `ReplayAsync`, and every run looks at it again, so a letter can become too old during the job.
+- **A letter starts with one attempt spent** (`retry_count = 1`), unlike with `ReplayAsync`, so that a message whose destination is still
+  missing becomes a dead letter again instead of being put off again and again. `AttemptsLeft` is `MaxAttempts` - 1, and
+  at least 1, by the `RetryIntervals` of the process that calls it. If the dispatcher runs in another process, configure both
+  alike. It is null for a store that you build yourself. Repair the cause first: while the broker hangs, these attempts can be
+  used up.
+- Each run commits on its own and waits for the disk, also when the data source turns `synchronous_commit` off.
+- Consumers get these messages again: what [the previous section](#sending-published-events-again) says about inbox markers
+  and message ages holds here too.
 
 ## Synchronization context
 
@@ -586,7 +631,8 @@ valid until batch disposal, after every publisher finishes. The `CancellationTok
 publisher or store call is valid until that call returns: the dispatcher reuses it for later
 phases and batches, so do not keep it for work that outlives the call. Await pooled `ValueTask`
 results exactly once. `GetDeadLettersAsync` and `ReplayAsync` support terminal failures;
-replay preserves identity/content while resetting retry state.
+replay preserves identity/content while resetting retry state. `CountDeadLettersAsync` and `ReplayManyAsync` do so for
+[many dead letters](#sending-many-dead-letters-again); a custom store that does not implement them throws `NotSupportedException`.
 
 Npgsql producer units of work signal the worker after successful commit. Periodic
 polling recovers missed notifications and externally written rows. The EF interceptor signals after a save that EF
@@ -1575,7 +1621,8 @@ committed; the redelivery then finds the marker and skips the handler.
 Inbox rows are the deduplication record, so `InboxRetentionDuration` must cover every way a
 message can arrive again. `ReplayAsync` resends a dead letter whose id is at most `ReplayWindow` old (by default
 `FailedRetentionDuration`, 30 days). An older one fails with `OutboxReplayTooOldException` and stays stored. The age is that
-of the message and not of its failure, because a replay cannot reset it. If the consumer's inbox row was already
+of the message and not of its failure, because a replay cannot reset it. `ReplayManyAsync` has the same limit and leaves older
+ones stored. If the consumer's inbox row was already
 deleted, the replayed message is processed a second time. `InboxRetentionDuration` therefore defaults to 32 days, which
 leaves 2 days of margin. Validation rejects a value below `ReplayWindow`, and the cleanup service logs a warning at its
 start when the margin is less than 2 days. When

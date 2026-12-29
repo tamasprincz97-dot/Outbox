@@ -157,8 +157,10 @@ public abstract class OutboxDispatchDataSourceTests(LayoutDatabases databases, O
         Assert.Equal(5, publisher.Ids.Distinct().Count());
     }
 
-    [Fact]
-    public async Task Replay_OverAnUnsynchronizedSource_WaitsForTheDisk()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Replay_OverAnUnsynchronizedSource_WaitsForTheDisk(bool many)
     {
         await using var main = Source(Main);
         await using var dispatch = Source(Dispatch, synchronousCommit: false);
@@ -172,7 +174,7 @@ public abstract class OutboxDispatchDataSourceTests(LayoutDatabases databases, O
             id = batch.Messages.Single().Id;
             Assert.Equal(1, (await batch.SaveAsync(default, new OutboxRetry[] { new(id, 0, "terminal", null) })).Retried);
         }
-        Assert.Equal(1, await store.ReplayAsync(id));
+        Assert.Equal(1, many ? await store.ReplayManyAsync(new OutboxDeadLetterFilter { FailedBefore = DateTime.UtcNow }) : await store.ReplayAsync(id));
 
         var writes = await WritesAsync();
         Assert.Equal($"UPDATE {Dispatch} off", writes[^2]);

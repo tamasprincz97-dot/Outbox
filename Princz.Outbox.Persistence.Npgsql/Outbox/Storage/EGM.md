@@ -8,7 +8,7 @@ committing ends the batch. If the process dies in between, PostgreSQL releases t
 same messages, so delivery is at least once.
 
 Messages are read through two lanes: Fresh for messages that wait for no retry (never tried, released without an outcome,
-or replayed), and Due for retries whose time has come.
+or replayed alone), and Due for retries whose time has come and for dead letters replayed in bulk.
 `NpgsqlOutboxStore` contains the shared behaviour. `NpgsqlPooledOutboxStore` takes a connection from the Npgsql pool for
 each batch, and `NpgsqlLaneOutboxStore` keeps a few connections open. Every statement that depends on the table layout is
 in `OutboxLayoutSql`, which has one instance for the SingleTable layout and one for the Split layout. The remaining files
@@ -26,6 +26,9 @@ Stores:
 - `GetDeadLettersAsync(limit, ct)`, `ReplayAsync(id, ct)` and `GetBacklogAsync(ct)` are the administrative calls. Replay
   returns the number of rows it reset. The store's `ReplayWindow` limits the age of the id, by the clock of PostgreSQL.
   [NpgsqlOutboxStore.cs:ReplayAsync] [NpgsqlOutboxStore.cs:ReplayWindow]
+- `CountDeadLettersAsync(filter, ct)` and `ReplayManyAsync(filter, ct)` are the dry run and one run of a replay of many. `AttemptsLeft`
+  is `MaxAttempts` - 1, at least 1; a store built by hand reports null, because it has no options.
+  [NpgsqlOutboxStore.cs:CountDeadLettersAsync] [NpgsqlOutboxStore.cs:ReplayManyAsync]
 - `PurgeAsync(processedBefore, failedBefore, inboxBefore, batchSize, ct)` deletes old outbox and inbox rows, and maintains
   partitions on partitioned tables. [NpgsqlOutboxStore.cs:PurgeAsync]
 - The init-only properties `Completion`, `Layout`, `Partitioning`, `TimeProvider` and `Logger` configure a store that is
@@ -219,6 +222,16 @@ SQL text and schema:
   [Princz.Outbox.Test/TestCases/OutboxPhysicalSchemaTests.cs:PayloadCompressionSql_Blocked_KeepsAShorterLockTimeoutOfTheCaller]
 - `ReplayAsync` commits with `synchronous_commit = on` even when the data source turns it off, because a lost replay would
   leave the message dead-lettered without a trace. [NpgsqlOutboxStore.cs:synchronous_commit]
+- `ReplayManyAsync` commits the same way. It throws `ArgumentOutOfRangeException` for a `FailedBefore` after the store's
+  `TimeProvider`, because letters that fail again would then be replayed without end. [NpgsqlOutboxStore.cs:FailedBefore]
+- A replay of many takes at most 1,000 rows, ordered by failure time, with `FOR NO KEY UPDATE SKIP LOCKED`, and sets `retry_count` to
+  1 and `next_retry_at` to the current time. The due lane has no lower bound, so it does not clear the fresh claim bound.
+  [OutboxStorageLayout.cs:ReplayManySql]
+- The filter's times select by `failed_permanently_on_utc` over the dead-letter index, never by id, because a message can be much older
+  than its failure. The replay window is a bound on the id, computed again in every statement. The dry run counts the letters
+  below it apart. Under Split the type is read with one primary key probe of the records for each letter left.
+  [OutboxStorageLayout.cs:FilterSql] [OutboxStorageLayout.cs:SplitTypeId]
+  [Princz.Outbox.Test/TestCases/OutboxLayoutTests.cs:ReplayMany_AndItsDryRun_ReadTheDeadLetterIndex]
 - The dead-letter count in the backlog stops at 10,001. [OutboxStorageLayout.cs:DeadLetterCountCap]
 - `OldestPending` returns the fresh time, the due time, the dead-letter count and the statistics' share of pending rows as
   four columns; the store reports the earlier time, and only the fresh time and the share move the bound. The share comes

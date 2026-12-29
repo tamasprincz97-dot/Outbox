@@ -27,7 +27,7 @@ A transactional outbox and inbox for .NET 10 on PostgreSQL. Messages are written
 - You need scheduled delivery. The only delay is per type, on the AMQP 1.0 publisher with quorum queues on RabbitMQ 4.4.
 - You need request and response, or messages that expire. [Headers of your own](docs/guide.md#message-headers) and [an id from outside](docs/guide.md#a-message-id-from-outside) are sent.
 - You need Azure Service Bus, Amazon SQS or another broker not listed above.
-- You want a service bus: sagas, handler routing, a dead-letter UI. Dead letters are reached through `IOutboxStore.GetDeadLettersAsync` and `ReplayAsync`. Liveness and readiness checks come from `Princz.Outbox.Diagnostics.HealthChecks` ([health checks](docs/guide.md#health-checks)).
+- You want a service bus: sagas, handler routing, a dead-letter UI. Dead letters are reached through `IOutboxStore.GetDeadLettersAsync` and `ReplayAsync`, or for many at once `CountDeadLettersAsync` and `ReplayManyAsync` ([how](docs/guide.md#sending-many-dead-letters-again)). Liveness and readiness checks come from `Princz.Outbox.Diagnostics.HealthChecks` ([health checks](docs/guide.md#health-checks)).
 
 | Read this | For |
 |---|---|
@@ -122,6 +122,7 @@ stateDiagram-v2
     WaitingRetry --> DeadLetter: last attempt failed, or Rejected
     Pending --> DeadLetter: Rejected
     DeadLetter --> Pending: ReplayAsync
+    DeadLetter --> WaitingRetry: ReplayManyAsync
     Published --> [*]: deleted after retention (MarkProcessed, the default), or at once with DeleteMessage
     DeadLetter --> [*]: deleted after FailedRetentionDuration
 

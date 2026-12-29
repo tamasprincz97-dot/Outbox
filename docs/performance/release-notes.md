@@ -307,6 +307,14 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   than 2 days. The SQL statements that send rows again, in the guide and in monitoring.md, have the same limit. A store that you
   build yourself has a window of 30 days: set `NpgsqlOutboxStore.ReplayWindow` for another one. Tests: `OutboxLayoutTests`,
   `OutboxOptionsValidatorTests`, `ResendPublishedEventsTests`.
+- Added: `IOutboxStore.CountDeadLettersAsync(filter)` and `ReplayManyAsync(filter)` count and send again the dead letters of a type,
+  of a failure time range or with a text in their error, without SQL. The count also says how many letters are older than
+  `ReplayWindow`, how many attempts each one gets, and whether retries are still due. A run takes at most 1,000 rows, the oldest
+  failure first, skips locked rows and sends them through the retry lane with one attempt spent. `FailedBefore` of the filter is
+  required and stays the same for the whole job, so a message that fails again is not sent without end
+  ([Sending many dead letters again](../guide.md#sending-many-dead-letters-again)). `ReplayAsync` is unchanged. Both are default interface
+  members, so a custom store compiles as before; it throws `NotSupportedException` until it implements them. No database change.
+  Tests: `OutboxLayoutTests`, `OutboxDispatchDataSourceTests`.
 - Added: `IStandaloneOutbox.PublishInNewTransactionAsync(message)` stores one message without business data in a transaction
   of its own and wakes the dispatcher
   ([One message without business data](../guide.md#one-message-without-business-data)). Register it with

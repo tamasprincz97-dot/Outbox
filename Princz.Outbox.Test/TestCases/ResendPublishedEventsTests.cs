@@ -395,6 +395,14 @@ public abstract partial class ResendPublishedEventsTests(LayoutDatabases databas
             Assert.Equal(0, await ExecuteAsync(source, sql.Resend));
             Assert.Equal(10L, await ScalarAsync<long>(source,
                 $"SELECT count(*) FROM outbox.{state} WHERE id = ANY($1) AND processed_on_utc IS NULL AND next_retry_at IS NOT NULL", ids[10..]));
+
+            // ReplayManyAsync on the same tables, with dead letters in two partitions.
+            await ExecuteAsync(source, $"UPDATE outbox.{state} SET processed_on_utc = NULL, next_retry_at = NULL, failed_permanently_on_utc = now() - interval '1 minute'");
+            using var store = PooledStore(source);
+            var letters = new OutboxDeadLetterFilter { FailedBefore = DateTime.UtcNow, TypeId = 1 };
+            Assert.Equal(20, (await store.CountDeadLettersAsync(letters)).Replayable);
+            Assert.Equal(20, await store.ReplayManyAsync(letters));
+            Assert.Equal(0, (await store.CountDeadLettersAsync(letters)).Replayable);
         }
         finally
         {
