@@ -298,13 +298,18 @@ while (count.Replayable > 0)
 - **Set `FailedBefore` once, before the first run.** A message that fails again during the job has a later failure time, so the
   job does not take it again. With a new time in each run it would be sent without end. Write the value down: a stopped job goes
   on with the same filter. `ReplayManyAsync` refuses a time in the future. PostgreSQL writes the failure times, so when the clock of
-  your process runs ahead of it, a message that fails again within that difference can be taken once more.
+  your process runs ahead of it, a message that fails again within that difference is taken again. If you do not trust the clocks,
+  use an earlier time, or the result of `SELECT now()`.
+- **Split a very large job by time.** Each dry run reads every letter of the filter, so with hundreds of thousands of them the loop
+  above reads far more than it sends. Go through the failure times in parts, for example ten minutes each, with `FailedFrom` and
+  `FailedBefore`. All parts end before the start of the job.
 - **A run that returns 0 is not the end.** It passes over rows that cleanup or a second operator holds. The dry run takes no locks and
   counts them, so the job is done when it reports `Replayable` 0. That does not show that every letter was sent: cleanup may have deleted
   some. Compare the first `Replayable` with the sum of the runs.
 - **Start the next run when `RetriesDue` is false.** The rows go out through the retry lane, one batch at a time beside new
   messages. Ordinary retries that fall due later wait behind them, so several runs in a row hold those up. `RetriesDue` looks at
-  every retry, not only at the rows of the last run.
+  every retry, not only at the rows of the last run. So a service that always has retries due holds the job up for as long, and the
+  value does not coordinate two operators: run one job at a time for each database.
 - **A letter older than `ReplayWindow` stays a dead letter** and is counted in `TooOld`. The age is that of the message, as for
   `ReplayAsync`, and every run looks at it again, so a letter can become too old during the job.
 - **A letter starts with one attempt spent** (`retry_count = 1`), unlike with `ReplayAsync`, so that a message whose destination is still
