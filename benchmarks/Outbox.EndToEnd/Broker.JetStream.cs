@@ -62,7 +62,7 @@ internal static partial class Program
                         {
                             delivery.EnsureSuccess();
                             if (!Guid.TryParse(JetStreamHeader(delivery.Headers, NatsOutboxHeaders.MessageId), out var id))
-                                throw new InvalidDataException("JetStream delivery did not carry an outbox message id.");
+                                throw new EffectException("JetStream delivery did not carry an outbox message id.");
 
                             var row = workload.Validate(id, JetStreamHeader(delivery.Headers, NatsOutboxHeaders.ContentType),
                                 delivery.Data);

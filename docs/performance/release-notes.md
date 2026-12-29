@@ -31,6 +31,9 @@ watches. Each one has its details under [Changes since 0.2.0](#changes-since-020
 - **Events added to a shared context before the inbox claim** are dropped when the session ends without a commit. Add them
   in the handler.
 
+- **`ReplayAsync` of a dead letter whose message is older than `ReplayWindow`** (30 days by default) throws
+  `OutboxReplayTooOldException`. Set a longer window only when every consumer keeps its inbox rows for longer than that.
+
 **Start.** A host that runs the worker no longer starts while an outbox table is missing, unless it cannot reach the database. Create the schema before the
 host starts, not in a hosted service. Where another application creates it, let the container restart. With partitioned
 tables, a `DetachTimeout` above 4,294,967 s, which made every cleanup fail, now fails the start, and so does one of zero
@@ -105,7 +108,7 @@ string; set `NpgsqlDataSourceBuilder.Name` to tell several apart.
   `outbox.type_id`. Sum over it in dashboards and alerts. A series appears only with its first failure, so alert on the
   gauge `outbox.dead_letters` for the first dead letter.
 - `outbox.unknown_type` also counts rows with an unknown payload encoding.
-- `outbox.commit_duration` is new.
+- `outbox.commit_duration`, `outbox.wake_connected` and `outbox.messages_found_by_poll` are new.
 - Npgsql's traces and command metrics count one more command for each inbox delivery on the Npgsql repository.
 - While the database is away, each worker lane logs an error about every 5 s instead of every 30 s.
 - A new error at the start names an outbox that this host writes but does not dispatch. New warnings name Wolverine
@@ -182,6 +185,14 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
 - Changed: the Wolverine bus publisher reports a send that failed with reply code 404 (a missing exchange) as `Unavailable`
   with `DestinationMissing`, also when Wolverine reports the endpoint as disconnected after it. When RabbitMQ closes the
   whole connection over it, the sends fail without the code for a few seconds and stay `Unavailable`.
+- New package `Princz.Outbox.Inbox.Wolverine`: the inbox around Wolverine handlers, over EF Core and without a fixed transport.
+  `opts.UseHandlerInbox<TContext>()` puts the claim into Wolverine's own transaction. The marker, the handler's changes and its
+  staged events commit together or not at all, and a second copy is acknowledged without running the handler. The call also makes
+  `AutoApplyTransactions()` and sets the order itself; in a wrong order every message failed. A message without a usable id goes to
+  the dead letter queue, also where Wolverine makes up a new id at each delivery. The host does not start with a
+  handler that cannot be protected, for example one that returns a message: Wolverine sends that itself after the commit, and a
+  stop in between loses it. It needs WolverineFx 6.59.1 up to, not including, 7.0 and Wolverine's message store in PostgreSQL. No
+  database change. See [Wolverine handlers](../guide.md#wolverine-handlers).
 - Added: `outbox.For(db).Stage(message)` stages an event on an EF Core context as a tracked row, and the context's normal
   save stores it with the business changes
   ([Staging an event on an EF Core context](../guide.md#staging-an-event-on-an-ef-core-context)). `IOutbox` is the injected service; `AddOutboxWriter` and `AddNpgsqlOutboxServices` register it. The message can be any
@@ -203,6 +214,34 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   after them in one round trip, and `ExecuteAndInsertManyAsync` does so for several messages. `outbox.For(session, batch)`
   does the same in an Npgsql inbox handler and sets the connection and the transaction of the session on the batch for the
   call. Nothing is committed. Every call runs the commands again, so a second call on one batch runs them twice.
+- Added: `OutboxOptions.ReplayWindow`, how old a message may be, by the creation time in its id, for `ReplayAsync` to send it
+  again. The default is `FailedRetentionDuration` (30 days). An older dead letter now fails with the new
+  `OutboxReplayTooOldException` and stays stored; before, a dead letter of an old message that waited long before it failed could
+  be sent when the consumers had already deleted their markers, and its effect ran twice. `ReplayAsync` still returns 0 for an id
+  that is not a dead letter. `InboxRetentionDuration` must now be at least `ReplayWindow` instead of `FailedRetentionDuration`,
+  which is the same until you set the window, and the cleanup service logs a warning at its start when the difference is less
+  than 2 days. The SQL statements that send rows again, in the guide and in monitoring.md, have the same limit. A store that you
+  build yourself has a window of 30 days: set `NpgsqlOutboxStore.ReplayWindow` for another one. Tests: `OutboxLayoutTests`,
+  `OutboxOptionsValidatorTests`, `ResendPublishedEventsTests`.
+- Added: `IStandaloneOutbox.PublishInNewTransactionAsync(message)` stores one message without business data in a transaction
+  of its own and wakes the dispatcher
+  ([One message without business data](../guide.md#one-message-without-business-data)). Register it with
+  `AddStandaloneOutbox(dataSource)` or `AddStandaloneOutbox<TContext>()`. With an event id a repeated call returns
+  `AlreadyStored` after a comparison with the stored message, and fails when that is another message. A lost answer throws
+  `OutboxCommitUnknownException` with the event id. It refuses to run inside a `TransactionScope`.
+- Added: `IOutboxSerializer.TryDecompress`, which that comparison uses. It has a default that knows only uncompressed content,
+  so a serializer of your own still compiles; override it when that serializer compresses.
+- Added: `AddInboxServicesOnSharedContext<TContext>()` runs the EF Core inbox on the context of the scope, for any
+  `IOutboxDbContext`, so that what injected repositories write and stage commits with the marker
+  ([The inbox on the context of the scope](../guide.md#the-inbox-on-the-context-of-the-scope)). The new call
+  refuses a transient context, and a context that already tracks entities or holds events before the claim.
+  `AddInboxServices()` shares `OutboxDbContext` without these checks and is unchanged. `AddInboxServices<TContext>()` keeps a
+  context of its own.
+- Documentation: the guide has tested samples for a transaction under a retrying strategy, for
+  [a scheduled job that can run twice](../guide.md#a-scheduled-job-that-can-run-twice), for
+  [layered applications](../guide.md#layered-applications) and for
+  [tests of code that publishes](../guide.md#testing-code-that-publishes). The EF Core handler sample now uses
+  `session.GetDbContext` and `Stage`.
 - Changed: a commit with an unknown outcome throws the new `OutboxCommitUnknownException` (package
   Princz.Outbox.Abstractions), with the original error as its `InnerException`. It is not transient. This holds for
   `outbox.CommitAsync` and for the commits of the Npgsql units of work (`AddNpgsqlOutboxServices`, every writer mode, with
@@ -559,6 +598,13 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   `OutboxPartitioningTests.FreshClaimBound_FollowsEachLargePartitionsOwnStatistics` and
   `OutboxPartitioningTests.Plans_FreshIsAnOrderedAppend_DueIsAMergeAppend_SplitProbesOneRecordsPartition_AndCustomPlansLockOnlyTouchedPartitions`.
 
+- Added: the gauge `outbox.wake_connected`, tagged `kind` = `listen_notify` or `wal`. It is 1 while the connection that
+  hears commits is up and 0 while the worker only polls. The notifiers log one Information line for each reconnect.
+- Added: the counter `outbox.messages_found_by_poll`, tagged `outbox.id_age`. It counts the messages of the first batch
+  after a poll woke an idle worker. An old one is no proof of a lost signal; [monitoring](../monitoring.md) says how to
+  read it.
+- Added: a host with an Npgsql store logs one Information entry after its start, `Outbox settings: ...`, with the library
+  version, worker, wake, poll interval, publisher, completion mode, layout, partitioning, cleanup and retention times. It builds no service and cannot stop the host.
 - Added: the histogram `outbox.commit_duration` (seconds), one value per successful producer commit that saved at least
   one message. It shows the commit's part of a limit such as a p99 of 100 ms from request to commit: a p99 above the
   limit breaks it, a p99 below it does not prove the whole time is under it. A unit of work (every Npgsql writer mode,

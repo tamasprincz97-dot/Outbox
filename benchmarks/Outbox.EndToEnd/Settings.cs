@@ -39,7 +39,18 @@ internal static partial class Program
                 written to <output>.producer-ops.csv, .producer-samples.csv and .producer-waits.csv)
               --event-ids admitted|upfront  (paced runs: admitted gives each event a new id when its request is admitted, so
                 the id carries that time; upfront keeps the ids made before the warm-up, the old behaviour, for a control run)
+              --path outbox|direct  (direct: commit the business row, then send without an outbox or an inbox marker; not
+                crash-safe; for the difference to the outbox path; RabbitMQ 0.9.1 and --inbox npgsql only)
+              --plant-delay-ms 0 --plant-stall-ms 0  (paced runs, faults that a verdict must see: a delay before every producer
+                commit; all producers standing still once for N ms from the middle of the window on)
+              --cleanup 0|1 --cleanup-interval-ms 300000  (run the cleanup service with retention processed 1 day, failed 14
+                days, inbox 16 days; the report then lists each cleanup and the memory before and after)
+              --seed-rows 0 --seed-lead-seconds N  (paced runs with --cleanup 1 and --outbox-layout single: N old published
+                messages and as many inbox markers whose age runs out evenly in the window. The window opens after the lead,
+                by default 60 s and 1 s for every 1,500 rows)
+              --result-rows 0|1  (0 leaves the row per message out of --output, for runs of a million messages)
               --output path
+            Checks without services: --check-counters, --check-event-ids, --check-allocations
             """;
 
         public required string Broker { get; init; }
@@ -47,6 +58,15 @@ internal static partial class Program
         public required string Inbox { get; init; }
         public bool EmptyHandler => Inbox is "ef-empty" or "ef-pooled-empty";
         public required string RabbitQueue { get; init; }
+        public required string Path { get; init; }
+        public bool Direct => Path == "direct";
+        public required int PlantDelayMilliseconds { get; init; }
+        public required int PlantStallMilliseconds { get; init; }
+        public required bool Cleanup { get; init; }
+        public required int CleanupIntervalMilliseconds { get; init; }
+        public required int SeedRows { get; init; }
+        public required int SeedLeadSeconds { get; init; }
+        public required bool ResultRows { get; init; }
         public required string OutboxLayout { get; init; }
         public required string OutboxCompletionMode { get; init; }
         public OutboxCompletion Completion => OutboxCompletionMode switch
@@ -153,8 +173,17 @@ internal static partial class Program
             var producerQueueMs = Number("--producer-queue-ms", 0, 0, 60_000);
             if (payloadFile is not null && values.ContainsKey("--bytes"))
                 throw new ArgumentException("Choose either --bytes or --payload-file.");
+            var seedRows = Number("--seed-rows", 0, 0, 10_000_000);
             var settings = new Settings
             {
+                Path = Choice("--path", "outbox", "outbox", "direct"),
+                PlantDelayMilliseconds = Number("--plant-delay-ms", 0, 0, 10_000),
+                PlantStallMilliseconds = Number("--plant-stall-ms", 0, 0, 60_000),
+                Cleanup = Number("--cleanup", 0, 0, 1) == 1,
+                CleanupIntervalMilliseconds = Number("--cleanup-interval-ms", 300_000, 1, int.MaxValue),
+                SeedRows = seedRows,
+                SeedLeadSeconds = Number("--seed-lead-seconds", 60 + seedRows / 1500, 1, 86_400),
+                ResultRows = Number("--result-rows", 1, 0, 1) == 1,
                 Broker = broker,
                 Codec = Choice("--codec", kafka ? "messagepack" : "json", "json", "messagepack"),
                 Inbox = Choice("--inbox", "npgsql", "npgsql", "ef", "ef-pooled", "ef-raw", "ef-pooled-raw", "ef-empty", "ef-pooled-empty"),
@@ -164,7 +193,7 @@ internal static partial class Program
                 OutboxWriter = writer switch { "batch" => OutboxWriterMode.Batch, "copy" => OutboxWriterMode.Copy, _ => OutboxWriterMode.Array },
                 Bytes = Number("--bytes", kafka ? 4096 : 8192, MinBodyBytes, MaxBodyBytes),
                 PayloadFile = payloadFile,
-                Messages = Number("--messages", 1000, 1, 1_000_000),
+                Messages = Number("--messages", 1000, 1, 5_000_000),
                 Warmup = Number("--warmup", 100, 0, 10_000),
                 ProducerBatch = Number("--producer-batch", 100, 1, 1000),
                 ProducerBusinessMode = Choice("--producer-business-mode", "per-message", "per-message", "per-operation"),
@@ -235,6 +264,14 @@ internal static partial class Program
                 throw new ArgumentException("--dispatch-no-reset 1 and --async-dispatch-commit 1 require --dispatch-data-source dedicated.");
             if (settings.CommitWithInsert && settings.OutboxWriter == OutboxWriterMode.Copy)
                 throw new ArgumentException("--commit-with-insert 1 requires --outbox-writer array or batch.");
+            if (settings.Direct && (settings.Broker != "rabbitmq" || settings.Inbox != "npgsql" || settings.OneInboxWritePerGroup
+                || settings.Cleanup || settings.ProducerDiagnostics || settings.ProbeProducerRollback || settings.ProbeInboxReplay
+                || settings.ProbeBrokerRedelivery))
+                throw new ArgumentException("--path direct requires --broker rabbitmq and --inbox npgsql, and has no cleanup, probes, producer diagnostics or per-group inbox write.");
+            if (settings.PlantDelayMilliseconds + settings.PlantStallMilliseconds > 0 && settings.OfferedRate == 0)
+                throw new ArgumentException("--plant-delay-ms and --plant-stall-ms require a paced run (--offered-rate).");
+            if (settings.SeedRows > 0 && (!settings.Cleanup || settings.OfferedRate == 0 || settings.OutboxLayout != "single"))
+                throw new ArgumentException("--seed-rows requires --cleanup 1, a paced run (--offered-rate) and --outbox-layout single.");
             // EF saves tracked rows in one batch already, and an empty handler writes none.
             if (settings.OneInboxWritePerGroup && settings.Inbox is not ("npgsql" or "ef-raw" or "ef-pooled-raw"))
                 throw new ArgumentException("--inbox-business-mode per-group requires --inbox npgsql, ef-raw or ef-pooled-raw.");

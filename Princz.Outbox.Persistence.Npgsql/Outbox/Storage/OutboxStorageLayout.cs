@@ -78,6 +78,8 @@ internal sealed class OutboxLayoutSql
     internal required string Retry { get; init; }
     internal required string DeadLetters { get; init; }
     internal required string Replay { get; init; }
+    /// <summary>Whether $1 is a dead letter, whatever its age.</summary>
+    internal required string IsDeadLetter { get; init; }
     internal required string OldestPending { get; init; }
     internal required string Insert { get; init; }
     internal required string InsertUnnest { get; init; }
@@ -90,6 +92,19 @@ internal sealed class OutboxLayoutSql
     internal string InsertUnnestFormats => field ??= PerRowFormat(InsertUnnest, "@format::smallint", "@contents::bytea[]", "@formats::smallint[]");
     /// <summary>InsertUnnestPositional with a format per row: <c>$4</c> becomes a <c>smallint[]</c>, unnested last.</summary>
     internal string InsertUnnestFormatsPositional => field ??= PerRowFormat(InsertUnnestPositional, "$4::smallint", "$7::bytea[]", "$4::smallint[]");
+
+    /// <summary>
+    /// InsertUnnestPositional that does nothing for an id that is stored, for the one-line call; its row count says which. Under
+    /// Split the state row follows the record that was inserted.
+    /// </summary>
+    internal string InsertIfAbsent => field ??= Layout == OutboxStorageLayout.Split
+        ? Once(Once(InsertUnnestPositional, "correlation_id, content))", "correlation_id, content)\n    ON CONFLICT (id) DO NOTHING RETURNING id)"),
+            "SELECT * FROM unnest($1::uuid[])", "SELECT id FROM r")
+        : InsertUnnestPositional + "\nON CONFLICT (id) DO NOTHING";
+
+    /// <summary>What the one-line call compares with a message whose id is stored. $1 = id; type_id int, content_format smallint,
+    /// content_encoding smallint, content bytea.</summary>
+    internal string StoredMessage => field ??= $"SELECT type_id, content_format, content_encoding, content FROM outbox.{Tables[0]} WHERE id = $1";
 
     private static string PerRowFormat(string sql, string scalar, string lastArray, string formats) =>
         Once(Once(Once(sql, scalar + ",", "u.format,"), lastArray + ")", $"{lastArray}, {formats})"),
@@ -194,10 +209,12 @@ internal sealed class OutboxLayoutSql
             FROM outbox.outbox_messages WHERE failed_permanently_on_utc IS NOT NULL
             ORDER BY failed_permanently_on_utc, id LIMIT $1
             """,
-        Replay = """
+        IsDeadLetter = "SELECT EXISTS (SELECT FROM outbox.outbox_messages WHERE id = $1 AND failed_permanently_on_utc IS NOT NULL AND processed_on_utc IS NULL)",
+        Replay = $"""
             UPDATE outbox.outbox_messages SET retry_count = 0, error = NULL, next_retry_at = NULL,
                 failed_permanently_on_utc = NULL
             WHERE id = $1 AND failed_permanently_on_utc IS NOT NULL AND processed_on_utc IS NULL
+                AND id >= {OutboxSchema.IdUpperBoundSql("(statement_timestamp() - $2)")}
             """,
         // Two index probes, one column each (the store takes the earlier; the fresh one also sets the fresh claim's bound).
         // Fresh: the first entry of IX_outbox_messages_fresh. Due: the first entry of IX_outbox_messages_due, the retry due
@@ -312,9 +329,11 @@ internal sealed class OutboxLayoutSql
             WHERE s.failed_permanently_on_utc IS NOT NULL
             ORDER BY s.failed_permanently_on_utc, s.id LIMIT $1
             """,
-        Replay = """
+        IsDeadLetter = "SELECT EXISTS (SELECT FROM outbox.outbox_message_state WHERE id = $1 AND failed_permanently_on_utc IS NOT NULL AND processed_on_utc IS NULL)",
+        Replay = $"""
             UPDATE outbox.outbox_message_state SET retry_count = 0, error = NULL, next_retry_at = NULL, failed_permanently_on_utc = NULL
             WHERE id = $1 AND failed_permanently_on_utc IS NOT NULL AND processed_on_utc IS NULL
+                AND id >= {OutboxSchema.IdUpperBoundSql("(statement_timestamp() - $2)")}
             """,
         // The time of the first entry of each lane index, one column each: no join, no column read (the same shape as
         // SingleTable's). The third column counts dead letters over IX_outbox_message_state_dead_letters, capped like

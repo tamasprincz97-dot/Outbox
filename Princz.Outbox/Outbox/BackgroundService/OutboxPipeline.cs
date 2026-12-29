@@ -137,6 +137,12 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
         a.Acquired + b.Acquired, a.Acknowledged + b.Acknowledged, a.Retried + b.Retried,
         a.Released + b.Released, a.PublisherUnavailable || b.PublisherUnavailable);
 
+    /// <summary>Marks the next fresh read as caused by the poll. The startup drain resolves the dispatcher; before that there is no poll to mark.</summary>
+    internal void WokenByPoll()
+    {
+        if (_dispatcher.IsValueCreated) _dispatcher.Value.WokenByPoll();
+    }
+
     /// <summary>Dispatches one batch with the singleton dispatcher.</summary>
     internal ValueTask<OutboxDispatchResult> RunBatchAsync(OutboxReadLane lane, CancellationToken ct) =>
         (lane == OutboxReadLane.Fresh ? StartFreshBatch() : _dispatcher.Value).DispatchAsync(lane, ct);

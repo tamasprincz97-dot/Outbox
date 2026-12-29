@@ -4,6 +4,8 @@
 #   bash benchmarks/quiet-run.sh            the full run, under four hours (see --plan); checks first that the machine is quiet
 #   bash benchmarks/quiet-run.sh --smoke    every phase with tiny sizes, in some minutes, to prove that all of it works
 #   bash benchmarks/quiet-run.sh --plan     prints the phases, the counts and the calculated duration, and measures nothing
+#   bash benchmarks/quiet-run.sh --step4 [--smoke | --plan]
+#                                           the pairs with and without the outbox and their controls instead of phases 3 to 6
 #
 # Results go to $RESULTS, by default $HOME/results/quiet-<UTC time>. Every raw report is kept, a failed run is recorded and
 # the rest goes on, and an interruption keeps what is finished. summary.md is written at the end, also after an error or
@@ -23,17 +25,27 @@
 # Phases: 1 facts and pg_test_fsync, 2 counter checks, 3 checkpoint pilot (Q22), 4 first one control run with the old
 # event ids, then the sparse and steady cells (Q21) in turns, with two sparse runs that poll every 1 s, then a short
 # classic-queue pair, 5 capacity at 3,000/s, 6 frameworks (benchmarks/Outbox.Comparisons built against Wolverine 6.59.1
-# and 7.4.3). The analysis is in benchmarks/quiet_run.py. Steps 4 and 7 of the plan add their arms here later.
+# and 7.4.3). The analysis is in benchmarks/quiet_run.py. Step 7 of the plan adds its arms here later.
+#
+# With --step4 (Q22, Q23): 1 and 2 as above, then 3 the checkpoint pilot and a direct run of the same length, 4 the controls
+# (the same build against itself, a planted delay of 35 ms, a producer that stands still for 1.5 s), 5 the series of pairs in
+# the sparse and the steady cell and a short one on classic queues, 6 the allocation pairs, 7 capacity, 8 the soak with
+# cleanup. A pair is void only for foreign database activity, CPU steal of 1% or more, or a harness error. A void pair is run
+# again at the end of its group, at most three times in a group. A full session ends before the pairs when the pilot does not
+# hold, and before the series when a control does not pass, because the series would then prove nothing. With --smoke the
+# verdicts are informative and stop nothing.
 #
 # Exit codes:
-#   0    everything planned ran and passed (the known failure of this library's broker row in the Wolverine 7 build is
-#        listed but does not count: only that process, ended with exit 134 and MissingMethodException in its log)
+#   0    everything planned ran and passed
 #   2    wrong arguments, a missing tool, Docker does not answer, or RESULTS already holds files
 #   3    another session holds the lock or the names on the Docker daemon, or the machine is not quiet (full run)
 #   4    the services did not start or were not ready in time
 #   5    the build of Outbox.EndToEnd failed
 #   6    the session ran to its end, but a run (also one that hit its time limit, exit 124 or 137), a reset, pg_test_fsync, the
 #        settings query, the counter check, the summary or the removal of the services failed
+#   7    --step4: the checkpoint pilot did not hold, so the pairs were not started (Q22)
+#   8    --step4 without --smoke: a verdict failed or is undecided (series, controls, allocation pairs, soak), also when a run
+#        failed too; or a control did not pass, so the series was not started. summary.md names the verdicts
 #   130  interrupted
 #
 # A framework process may take three times its calculated time plus 5 minutes; then it is ended, recorded with exit 124
@@ -41,19 +53,23 @@
 # for the tests only.
 set -uo pipefail
 
-mode=full
-[ $# -le 1 ] || { echo "usage: quiet-run.sh [--smoke | --plan]" >&2; exit 2; }
-case "${1:-}" in
-  "") ;;
-  --smoke) mode=smoke ;;
-  --plan) mode=plan ;;
-  *) echo "usage: quiet-run.sh [--smoke | --plan]" >&2; exit 2 ;;
-esac
+mode=full; step4=0
+usage() { echo "usage: quiet-run.sh [--step4] [--smoke | --plan]" >&2; exit 2; }
+for argument in "$@"; do
+  case "$argument" in
+    "") ;;
+    --step4) step4=1 ;;
+    --smoke | --plan) [ "$mode" = full ] || usage; mode=${argument#--} ;;
+    *) usage ;;
+  esac
+done
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 bench="$repo/benchmarks"
 [ -x "$HOME/.dotnet/dotnet" ] && export PATH="$HOME/.dotnet:$PATH" DOTNET_ROOT="${DOTNET_ROOT:-$HOME/.dotnet}"
 export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
+# As in a service on ASP.NET Core and in check-reports.py. A console program gets the workstation GC without it.
+export DOTNET_gcServer=1
 project=outbox-quiet-run
 compose=(docker compose -p "$project" -f "$bench/quiet-run.compose.yml")
 pg_port=${QR_PG_PORT:-26432}
@@ -72,6 +88,8 @@ if [ "$mode" = smoke ]; then
   classic_sparse_seconds=10; classic_steady_seconds=10; control_rate=10; control_seconds=15
   capacity_runs=1; capacity_seconds=5
   fw_rounds=2; fw_samples=1; fw_producer_iterations=2; fw_broker_iterations=2; fw_payloads=512; fw_batches=1
+  same_pairs=2; series_pairs=2; classic_pairs=1; memory_pairs=1; memory_seconds=5; planted_seconds=10; stall_seconds=6
+  soak_seconds=30; soak_rows=3000; soak_cleanup_ms=5000
 else
   checkpoint_timeout=5min; warmup=10000; fsync_seconds=5; quiet_seconds=60
   # The pilot must hold one whole checkpoint: after the CHECKPOINT before the run the next one starts at 5 min and, with a
@@ -83,6 +101,10 @@ else
   capacity_runs=3; capacity_seconds=60
   # Six rounds, so each build goes first three times; five samples a cell (benchmark-rules.md).
   fw_rounds=6; fw_samples=5; fw_producer_iterations=200; fw_broker_iterations=30; fw_payloads=512,8192; fw_batches=1,100
+  # Step 4 (Q22): eight pairs of the same build and ten of the series, in both cells; two on classic queues; the allocation
+  # pairs are steady runs of 60 s. The soak's cleanup runs every 5 min, the library's default.
+  same_pairs=8; series_pairs=10; classic_pairs=2; memory_pairs=10; memory_seconds=60; planted_seconds=300; stall_seconds=30
+  soak_seconds=1800; soak_rows=900000; soak_cleanup_ms=300000
 fi
 capacity_rate=3000
 fw_producer_rows=PrinczArray,CAP,MassTransit,Wolverine-native-publish,Wolverine-native-publish-batched,Wolverine-native-store-batch
@@ -113,15 +135,49 @@ fw_round_seconds=$(( $(fw_process_seconds producer "$(count_rows "$fw_producer_r
   + $(fw_process_seconds broker "$(count_rows "$fw_broker_rows")" "$fw_broker_iterations") ))
 fw_seconds=$((fw_rounds * ${#builds[@]} * fw_round_seconds))
 setup_seconds=$([ "$mode" = smoke ] && echo 240 || echo 600)
+if [ "$step4" = 1 ]; then
+  fw_seconds=0
+  e2e_runs=$((2 + 4 * same_pairs + 2 + 1 + 4 * series_pairs + 4 * classic_pairs + 2 * memory_pairs + capacity_runs + 1))
+  # The soak stores its old rows first, at 1,500 rows a second and 60 s more (--seed-lead-seconds of the harness).
+  e2e_seconds=$((2 * pilot_seconds + 2 * (same_pairs + series_pairs) * (sparse_seconds + steady_seconds) + 2 * planted_seconds
+    + stall_seconds + 2 * classic_pairs * (classic_sparse_seconds + classic_steady_seconds) + 2 * memory_pairs * memory_seconds
+    + capacity_runs * capacity_seconds + soak_seconds + 60 + soak_rows / 1500 + 60 * e2e_runs))
+fi
 total=$((setup_seconds + e2e_seconds + fw_seconds))
+label=$mode; [ "$step4" = 1 ] && label="step4 $mode"
+
+print_step4_plan() {
+  cat <<EOF
+Mode: $label. Results: ${RESULTS:-\$HOME/results/quiet-<UTC time>}
+Services: PostgreSQL 17.11 (postgresql.conf, checkpoint_timeout $checkpoint_timeout) on 127.0.0.1:$pg_port, RabbitMQ 4.4
+  cluster r1 r2 r3 on one machine, reached through r1 on 127.0.0.1:$amqp_port.
+1 facts: as in the run without --step4, pg_test_fsync -s $fsync_seconds
+2 counters: Outbox.EndToEnd --check-counters, --check-event-ids and --check-allocations
+3 pilot: ${pilot_rate}/s for ${pilot_seconds} s in windows of 60 s. A full session ends here (exit 7) unless a whole checkpoint ran and
+  the limits held. Then a direct run of the same length: the longer pair, published and not counted
+4 controls: the same build against itself, $([ "$same_pairs" = 8 ] && echo eight || echo "$same_pairs") pairs in the sparse and in the steady cell; one sparse pair with a planted
+  delay of 35 ms, ${planted_seconds} s; one run at 500/s whose producer stands still for 1.5 s, ${stall_seconds} s. A full session
+  ends here (exit 8) unless all of them pass
+5 series: $([ "$series_pairs" = 10 ] && echo ten || echo "$series_pairs") pairs, direct and full, in the sparse (10/s, ${sparse_seconds} s) and in the steady cell (${steady_rate}/s, ${steady_seconds} s),
+  the order alternating; then $classic_pairs pair(s) in each cell on classic queues, without a verdict
+6 allocation pairs: $memory_pairs, steady, ${memory_seconds} s, with a fixed number of GC heaps
+7 capacity: ${capacity_rate}/s, 5 events per commit, ${capacity_seconds} s x $capacity_runs
+8 soak: ${steady_rate}/s for ${soak_seconds} s with cleanup every $((soak_cleanup_ms / 1000)) s and $soak_rows old messages and inbox markers whose age runs out in it
+End-to-end runs: $e2e_runs, with the CHECKPOINT, the steal readings and --separate-connection 1 of every run of this script. A void
+  pair is run again, at most three times in a group; the duration below does not contain that.
+Calculated duration: about $((total / 60)) minutes (setup $((setup_seconds / 60)), end to end $((e2e_seconds / 60))). It assumes 60 s beside each window.
+Not in it: the broker outages, the edge runs and the second soak with other vacuum settings (guide of steps 3 to 8).
+EOF
+}
 
 print_plan() {
+  if [ "$step4" = 1 ]; then print_step4_plan; return; fi
   cat <<EOF
 Mode: $mode. Results: ${RESULTS:-\$HOME/results/quiet-<UTC time>}
 Services: PostgreSQL 17.11 (postgresql.conf, checkpoint_timeout $checkpoint_timeout) on 127.0.0.1:$pg_port, RabbitMQ 4.4
   cluster r1 r2 r3 on one machine, reached through r1 on 127.0.0.1:$amqp_port. Everything is built before the first run.
 1 facts: commit, CPU, memory, kernel, WSL, clock source, Docker, file systems, PostgreSQL settings; pg_test_fsync -s $fsync_seconds
-2 counters: Outbox.EndToEnd --check-counters and --check-event-ids
+2 counters: Outbox.EndToEnd --check-counters, --check-event-ids and --check-allocations
 3 pilot: ${pilot_rate}/s, 1 event per commit, 8 KB, quorum queue, poll 5 s, ${pilot_seconds} s, warm-up $warmup; 60 s windows
 4 cells: first the control with the old ids (--event-ids upfront): ${control_rate}/s for ${control_seconds} s;
   then in turns sparse 10/s for ${sparse_seconds} s x $sparse_runs (poll 5 s), sparse-poll1 the same with poll 1 s x $poll1_runs,
@@ -256,7 +312,7 @@ quiet_check
 mkdir -p "$results/facts" "$results/e2e" "$results/frameworks" "$results/build"
 logging=1
 print_plan > "$results/plan.txt"
-say "mode $mode, results in $results"
+say "mode $label, results in $results"
 say "$quiet_note"
 for w in "${warnings[@]+"${warnings[@]}"}"; do say "warning: $w"; done
 runs="$results/runs.tsv"
@@ -272,12 +328,8 @@ sampler=$!
 
 record() { # phase name build lane exit started ended stat_before stat_after report log rows version payloads batches samples notes
   local IFS=$'\t' values=("${@//$'\t'/ }"); echo "${values[*]}" >> "$runs"
-  [ "$5" = 0 ] || known_failure "$1/$3/$4" "$5" "${11}" || unexpected=1
+  [ "$5" = 0 ] || unexpected=1
 }
-# The known failure: this library's broker row in the Wolverine 7 build, until the Npgsql 11 repair. Only a process that
-# ran and died of it is excused; a failed reset or build, a time-out or another exception of that row counts.
-# quiet_run.py known() asks the same.
-known_failure() { [ "$1/$2" = frameworks/w7/broker-control/134 ] && grep -q MissingMethodException "$results/$3" 2> /dev/null; }
 
 # Phases 2 to 6 run twice: first with planning=1, which only writes the name of each run to planned.txt, so the summary of
 # an unfinished session can list what did not take place; then for real.
@@ -290,7 +342,8 @@ counters() {
   local start code
   start=$(date -u +%FT%TZ)
   run_child dotnet "$e2e_dll" --check-counters > "$results/e2e/counters.log" 2>&1 \
-    && run_child dotnet "$e2e_dll" --check-event-ids >> "$results/e2e/counters.log" 2>&1
+    && run_child dotnet "$e2e_dll" --check-event-ids >> "$results/e2e/counters.log" 2>&1 \
+    && DOTNET_GCDynamicAdaptationMode=0 run_child dotnet "$e2e_dll" --check-allocations >> "$results/e2e/counters.log" 2>&1
   code=$?
   # A step cut short by Ctrl+C took place: it is recorded with exit 130, so the summary does not call it missing.
   record counters counters "" "" "$code" "$start" "$(date -u +%FT%TZ)" "" "" "" e2e/counters.log "" "" "" "" "" ""
@@ -298,7 +351,7 @@ counters() {
 }
 
 # One end-to-end run: a CHECKPOINT, then the harness. A failure is recorded and the session goes on. $poll_ms is 5000
-# unless the caller sets it.
+# unless the caller sets it, and $run_limit the window plus 600 s.
 e2e() { # phase name rate seconds events_per_commit queue extra...
   local phase=$1 name=$2 rate=$3 seconds=$4 batch=$5 queue=$6; shift 6
   planned "$name" && return 0
@@ -316,7 +369,7 @@ e2e() { # phase name rate seconds events_per_commit queue extra...
   OUTBOX_COMPARISON_CONNECTION=$e2e_connection run_child dotnet "$e2e_dll" --broker rabbitmq --rabbit-queue "$queue" \
     --separate-connection 1 --codec json --bytes 8192 --inbox npgsql --poll-ms "${poll_ms:-5000}" --offered-rate "$rate" \
     --messages $((rate * seconds)) --warmup "$warmup" --producer-batch "$batch" "${shape[@]}" --producer-queue 256 \
-    --p99-budget-ms 100 --durable-p99-budget-ms 100 --run-timeout-seconds $((seconds + 600)) --drain-timeout-seconds 120 \
+    --p99-budget-ms 100 --durable-p99-budget-ms 100 --run-timeout-seconds "${run_limit:-$((seconds + 600))}" --drain-timeout-seconds 120 \
     "$@" --output "$stem.json" > "$stem.log" 2>&1
   code=$?; after=$(head -1 /proc/stat)
   [ "$interrupted" = 1 ] || notes+=$(disturbance after)
@@ -378,9 +431,91 @@ framework() { # round build version lane rows args...
   [ "$code" = 0 ] || say "$name failed with exit $code; see frameworks/$name.log"
 }
 
+# One pair: both arms with the same load, the first arm first in odd pairs. quiet_run.py reads the names.
+pair() { # group number "arm arm" phase rate seconds events_per_commit queue [extra options of arm b]
+  local group=$1 number=$2 phase=$4 load=("${@:5:4}") planted=("${@:9}") order arm options
+  read -ra order <<< "$3"
+  [ $((number % 2)) = 0 ] && order=("${order[1]}" "${order[0]}")
+  for arm in "${order[@]}"; do
+    options=()
+    [ "$arm" = direct ] && options=(--path direct)
+    [ "$arm" = b ] && options=("${planted[@]+"${planted[@]}"}")
+    e2e "$phase" "$(printf '%s-p%02d-%s' "$group" "$number" "$arm")" "${load[@]}" "${options[@]+"${options[@]}"}"
+  done
+}
+# Both cells in turns, then the void pairs again. quiet_run.py says which, and stops at three in a group.
+both_cells() { # group pairs "arm arm" queue sparse_seconds steady_seconds
+  local group=$1 count=$2 arms=$3 queue=$4 i
+  for i in $(seq 1 "$count"); do
+    pair "$group-sparse" "$i" "$arms" sparse 10 "$5" 1 "$queue"
+    pair "$group-steady" "$i" "$arms" steady "$steady_rate" "$6" 1 "$queue"
+  done
+  again "$group-sparse" "$count" "$arms" sparse 10 "$5" 1 "$queue"
+  again "$group-steady" "$count" "$arms" steady "$steady_rate" "$6" 1 "$queue"
+}
+again() { # group pairs "arm arm" and the load, as pair
+  [ "$planning" = 1 ] && return 0
+  local group=$1 count=$2 numbers number; shift 2
+  while numbers=$(python3 "$bench/quiet_run.py" replacements "$results" "$group" "$count") && [ -n "$numbers" ]; do
+    for number in $numbers; do say "$group: a pair is void, pair $number replaces it"; pair "$group" "$number" "$@"; done
+  done
+}
+pilot_holds() {
+  [ "$planning" = 1 ] && return 0
+  timeout 60 docker logs qr-pg > "$results/pg.log" 2>&1
+  local verdict
+  verdict=$(python3 "$bench/quiet_run.py" pilot "$results")
+  say "pilot: $verdict"
+  [ "$verdict" = holds ] || [ "$mode" = smoke ] \
+    || fail 7 "the checkpoint pilot did not hold ($verdict), so the pairs were not started; Q22 asks the owner first"
+}
+controls_hold() {
+  [ "$planning" = 1 ] && return 0
+  local open
+  open=$(python3 "$bench/quiet_run.py" controls "$results") || open="they could not be judged"
+  say "controls: ${open:-passed}"
+  [ -z "$open" ] || [ "$mode" = smoke ] \
+    || fail 8 "the controls did not pass ($open), so the series was not started: its pairs would prove nothing"
+}
+
+run_step4_phases() {
+  phase "phase 3: checkpoint pilot and its direct run"
+  e2e pilot pilot "$pilot_rate" "$pilot_seconds" 1 quorum
+  pilot_holds
+  e2e pilot-direct pilot-direct "$pilot_rate" "$pilot_seconds" 1 quorum --path direct
+
+  phase "phase 4: controls"
+  both_cells same "$same_pairs" "a b" quorum "$sparse_seconds" "$steady_seconds"
+  # At 10/s only: at 500/s a sleep of 35 ms needs more producers than the harness has here (Q22).
+  pair planted-sparse 1 "a b" sparse 10 "$planted_seconds" 1 quorum --plant-delay-ms 35
+  again planted-sparse 1 "a b" sparse 10 "$planted_seconds" 1 quorum --plant-delay-ms 35
+  e2e planted planted-stall 500 "$stall_seconds" 1 quorum --plant-stall-ms 1500
+  controls_hold
+
+  phase "phase 5: series"
+  both_cells series "$series_pairs" "direct full" quorum "$sparse_seconds" "$steady_seconds"
+  both_cells classic "$classic_pairs" "direct full" classic "$classic_sparse_seconds" "$classic_steady_seconds"
+
+  phase "phase 6: allocation pairs"
+  # .NET 10 can count allocated bytes wrongly when the garbage collector changes its number of heaps, so these runs fix it.
+  export DOTNET_GCDynamicAdaptationMode=0
+  local i memory=(memory "$steady_rate" "$memory_seconds" 1 quorum)
+  for i in $(seq 1 "$memory_pairs"); do pair memory-steady "$i" "direct full" "${memory[@]}"; done
+  again memory-steady "$memory_pairs" "direct full" "${memory[@]}"
+  unset DOTNET_GCDynamicAdaptationMode
+
+  phase "phase 7: capacity"
+  for i in $(seq 1 "$capacity_runs"); do e2e capacity "capacity-$i" "$capacity_rate" "$capacity_seconds" 5 quorum; done
+
+  phase "phase 8: soak"
+  run_limit=$((soak_seconds + 3600)) e2e soak soak "$steady_rate" "$soak_seconds" 1 quorum --cleanup 1 \
+    --cleanup-interval-ms "$soak_cleanup_ms" --seed-rows "$soak_rows" --result-rows 0
+}
+
 run_phases() {
   phase "phase 2: counter checks"
   counters
+  if [ "$step4" = 1 ]; then run_step4_phases; return; fi
 
   phase "phase 3: checkpoint pilot"
   e2e pilot pilot "$pilot_rate" "$pilot_seconds" 1 quorum
@@ -416,7 +551,7 @@ run_phases() {
 planning=1; run_phases; planning=0
 
 write_session() {
-  MODE=$mode STARTED=$stamp COMMIT=$commit DIRTY=$dirty WARN="$(printf '%s\n' "${warnings[@]+"${warnings[@]}"}")" \
+  MODE=$label STARTED=$stamp COMMIT=$commit DIRTY=$dirty WARN="$(printf '%s\n' "${warnings[@]+"${warnings[@]}"}")" \
   MACHINE="$(machine_line)" WAL="$(pg_show wal_sync_method)" MAXWAL="$(pg_show max_wal_size)" \
   CPT="$(pg_show checkpoint_timeout)" CPC="$(pg_show checkpoint_completion_target)" \
   END="${1:-}" INTERRUPTED="$interrupted" LAST="$last_message" \
@@ -497,6 +632,10 @@ finish() {
   rc=$?
   if [ "$rc" = 3 ]; then
     say "some runs ended with exit 0 but left a missing or damaged file; summary.md lists them"
+  elif [ "$rc" = 4 ]; then
+    say "a verdict failed or is undecided; summary.md names them under Failed or disturbed"
+    # A session that stopped early keeps the code of its reason.
+    case "$status" in 0 | 6) status=8 ;; esac
   elif [ "$rc" != 0 ]; then
     say "the summary could not be written; see session.log"
   fi
@@ -614,7 +753,8 @@ build() {
 build e2e "$bench/Outbox.EndToEnd" --artifacts-path "$artifacts/e2e" || fail 5 "the build of Outbox.EndToEnd failed; see build/e2e.log"
 e2e_dll="$artifacts/e2e/bin/Outbox.EndToEnd/release/Outbox.EndToEnd.dll"
 failed_builds=""
-for entry in "${builds[@]}"; do
+[ "$step4" = 1 ] && builds=() # no framework phase
+for entry in "${builds[@]+"${builds[@]}"}"; do
   if ! build "comparisons-${entry%%:*}" "$bench/Outbox.Comparisons" -p:WolverineVersion="${entry#*:}" \
       --artifacts-path "$artifacts/cmp-${entry#*:}"; then
     failed_builds+=" ${entry%%:*}"

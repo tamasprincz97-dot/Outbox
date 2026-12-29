@@ -2,6 +2,7 @@ using System.Net.Sockets;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Npgsql;
 
 namespace Princz.Outbox.Persistence.Npgsql;
@@ -13,16 +14,22 @@ namespace Princz.Outbox.Persistence.Npgsql;
 /// that nobody maintains, or whose newest partition is less than one Interval ahead, log Critical. An unreachable database
 /// logs a warning and lets the host start; the check then runs when the database answers, and logs Critical what would have
 /// failed the start. In a host that runs the worker, a check that passed is followed by one that compares every outbox registration
-/// with the outbox the store reads (<see cref="OutboxRegistration"/>).
+/// with the outbox the store reads (<see cref="OutboxRegistration"/>). Once the host has started, one Information entry names
+/// the settings it runs with.
 /// </summary>
-internal sealed class OutboxSchemaCheck(IServiceProvider services, ILogger<OutboxSchemaCheck> logger)
-    : Microsoft.Extensions.Hosting.BackgroundService
+internal sealed class OutboxSchemaCheck(IServiceProvider services, ILogger<OutboxSchemaCheck> logger, OutboxSchemaCheck.Registrations registrations)
+    : Microsoft.Extensions.Hosting.BackgroundService, IHostedLifecycleService
 {
     private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(5);
+    private NpgsqlOutboxStore? _store;
+
+    /// <summary>The host's registrations, so that the settings entry can name a service without building it.</summary>
+    internal sealed record Registrations(IServiceCollection Services);
 
     public override async Task StartAsync(CancellationToken cancellationToken)
     {
         if (services.GetService<IOutboxStore>() is not NpgsqlOutboxStore store) return;
+        _store = store;
         if (await store.CheckSchemaAsync(MaintainedOrDeclared, logger, cancellationToken)) await CheckRegistrationsAsync(store, cancellationToken);
         else await base.StartAsync(cancellationToken);
     }
@@ -33,6 +40,45 @@ internal sealed class OutboxSchemaCheck(IServiceProvider services, ILogger<Outbo
 
     private bool MaintainedOrDeclared => services.GetService<OutboxCleanupMarker>() is not null
         || services.GetService<OutboxPartitioningMarker>() is not null;
+
+    /// <summary>
+    /// Logs the active settings. The host waits for this method and stops when it throws, so it builds no service, because a
+    /// factory can block or throw, and it lets no exception out.
+    /// </summary>
+    public Task StartedAsync(CancellationToken cancellationToken)
+    {
+        try { if (_store is { } store && logger.IsEnabled(LogLevel.Information)) LogSettings(store); }
+        catch (Exception) { } // a log entry is not worth a host
+        return Task.CompletedTask;
+    }
+
+    private void LogSettings(NpgsqlOutboxStore store)
+    {
+        var worker = services.GetService<OutboxWorkerMarker>() is not null;
+        var cleanup = services.GetService<OutboxCleanupMarker>() is not null;
+        // The worker and the cleanup have read the options already. In another host with a store of its own, the first read would
+        // run the application's configuration and validation here, for values that nothing uses.
+        var options = worker || cleanup ? services.GetRequiredService<IOptions<OutboxOptions>>().Value : null;
+        OutboxLogger.LogSettings(logger, typeof(OutboxOptions).Assembly.GetName().Version?.ToString(3) ?? "unknown", worker,
+            Registered(typeof(IOutboxNotifier)), Used(options?.PollInterval), worker ? Registered(typeof(IOutboxPublisher)) : "not used",
+            $"{store.Completion}", $"{store.Layout}", store.Partitioning is not null, cleanup, Used(options?.CleanupInterval),
+            Used(options?.ProcessedRetentionDuration), Used(options?.FailedRetentionDuration), Used(options?.InboxRetentionDuration));
+
+        static string Used(TimeSpan? value) => value?.ToString() ?? "not used";
+    }
+
+    /// <summary>The type a service is registered with. A factory is known by its return type, which can be the interface only.</summary>
+    private string Registered(Type service)
+    {
+        var last = registrations.Services.LastOrDefault(d => d.ServiceType == service && !d.IsKeyedService);
+        if (last is null) return "none";
+        var type = last.ImplementationInstance?.GetType() ?? last.ImplementationType ?? last.ImplementationFactory!.GetType().GenericTypeArguments[1];
+        return type.IsInterface || type == typeof(object) ? "from a factory" : type.Name;
+    }
+
+    public Task StartingAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+    public Task StoppingAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+    public Task StoppedAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 
     /// <summary>Runs only when the start could not reach the database, until the check has run once.</summary>
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)

@@ -46,6 +46,7 @@
     <ProjectReference Include="..\Princz.Outbox.Persistence.EFCore\Princz.Outbox.Persistence.EFCore.csproj" />
     <ProjectReference Include="..\Princz.Outbox.Transport.RabbitMq\Princz.Outbox.Transport.RabbitMq.csproj" />
     <ProjectReference Include="..\Princz.Outbox.Transport.MassTransit\Princz.Outbox.Transport.MassTransit.csproj" />
+    <ProjectReference Include="..\Princz.Outbox.Inbox.Wolverine\Princz.Outbox.Inbox.Wolverine.csproj" />
     <ProjectReference Include="..\Princz.Outbox.Transport.Wolverine\Princz.Outbox.Transport.Wolverine.csproj" />
     <ProjectReference Include="..\Princz.Outbox.Transport.Kafka\Princz.Outbox.Transport.Kafka.csproj" />
     <ProjectReference Include="..\Princz.Outbox.Transport.Nats\Princz.Outbox.Transport.Nats.csproj" />

@@ -131,6 +131,9 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
     /// <see cref="TimeProvider.System"/>.</summary>
     public TimeProvider TimeProvider { get => _timeProvider; init => _timeProvider = value; }
 
+    /// <summary>How old a dead letter may be for <see cref="ReplayAsync"/> (<c>OutboxOptions.ReplayWindow</c>). Default: 30 days.</summary>
+    public TimeSpan ReplayWindow { get => _replayWindow; init => _replayWindow = value; }
+
     /// <summary>Partition maintenance logs here. Default: nothing is logged.</summary>
     public ILogger? Logger { get => _logger; init => _logger = value; }
 #pragma warning restore S2292
@@ -140,14 +143,16 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
     private OutboxPartitioning? _partitioning;
     private TimeProvider _timeProvider = TimeProvider.System;
     private ILogger? _logger;
+    private TimeSpan _replayWindow = new OutboxOptions().EffectiveReplayWindow;
 
     /// <summary>Whether read batches give their messages strict content leases (<see cref="OutboxOptions.StrictContentLeases"/>).</summary>
     internal bool StrictContentLeases { get; private set; }
 
     /// <summary>The registrations' one place that sets what the initializers set, before the store is first used.</summary>
     internal NpgsqlOutboxStore Configure(OutboxCompletion completion, OutboxStorageLayout layout, OutboxPartitioning? partitioning,
-        TimeProvider timeProvider, ILogger? logger, bool strictContentLeases = false)
+        TimeProvider timeProvider, ILogger? logger, bool strictContentLeases, TimeSpan replayWindow)
     {
+        _replayWindow = replayWindow;
         StrictContentLeases = strictContentLeases;
         _completion = completion;
         _layout = layout;
@@ -314,7 +319,14 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
         await using var command = connection.CreateCommand();
         command.CommandText = Sql.Replay;
         command.Parameters.Add(new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = id });
+        command.Parameters.Add(new NpgsqlParameter<TimeSpan> { NpgsqlDbType = NpgsqlDbType.Interval, TypedValue = ReplayWindow });
         var replayed = await command.ExecuteNonQueryAsync(ct);
+        if (replayed == 0)
+        {
+            command.CommandText = Sql.IsDeadLetter;
+            command.Parameters.RemoveAt(1);
+            if (await command.ExecuteScalarAsync(ct) is true) throw new OutboxReplayTooOldException(id, ReplayWindow);
+        }
         await transaction.CommitAsync(ct);
         // The replayed row's id may be below the fresh claim's bound.
         if (replayed > 0) _freshBound.Clear(TimeProvider.GetUtcNow().ToUnixTimeMilliseconds());

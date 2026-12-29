@@ -123,6 +123,71 @@ public abstract class OutboxDispatchTargetCheckTests(LayoutDatabases databases, 
 
     private static void AssertSilent(LogSink log) => Assert.DoesNotContain(log.Entries, e => e.Level >= LogLevel.Warning);
 
+    /// <summary>One entry per host with the settings that decide how it wakes, publishes and cleans up.</summary>
+    [Fact]
+    public async Task StartedHost_LogsItsActiveSettingsOnce()
+    {
+        var log = new LogSink();
+        await using var source = NpgsqlDataSource.Create(A);
+        var services = Services(log);
+        services.AddOutboxStorageLayout(Layout);
+        services.AddOutboxCompletion(OutboxCompletion.DeleteMessage);
+        services.AddNpgsqlOutboxServices(source);
+        services.AddOutboxListenNotify(source);
+        services.AddOutboxCleanupService();
+        services.Configure<OutboxOptions>(o => o.ProcessedRetentionDuration = TimeSpan.FromDays(3));
+        await using var provider = services.BuildServiceProvider();
+        await StartAsync(provider);
+        Assert.DoesNotContain(log.Entries, e => e.Message.StartsWith("Outbox settings:", StringComparison.Ordinal));
+        await provider.GetServices<IHostedService>().OfType<IHostedLifecycleService>().Single(s => s.GetType().Name == nameof(OutboxSchemaCheck)).StartedAsync(default);
+
+        var entry = Assert.Single(log.Entries, e => e.Message.StartsWith("Outbox settings:", StringComparison.Ordinal));
+        Assert.Equal(LogLevel.Information, entry.Level);
+        foreach (var expected in new[] { nameof(NpgsqlOutboxNotifier), "poll 00:00:05", "worker True", "cleanup True", "processed 3.00:00:00",
+            "failed 30.00:00:00", "inbox 32.00:00:00", nameof(NoPublisher), "DeleteMessage", $"{Layout}", "partitioned False" })
+            Assert.Contains(expected, entry.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>The entry names what is registered and builds none of it: a factory can block, or throw and stop the host.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task StartedHost_NamesItsRegistrations_AndBuildsNoneOfThem(bool worker)
+    {
+        var built = 0;
+        var log = new LogSink();
+        await using var source = NpgsqlDataSource.Create(A);
+        var services = Services(log);
+        services.AddOutboxStorageLayout(Layout);
+        services.AddNpgsqlOutboxServices(source);
+        services.Replace(ServiceDescriptor.Singleton<IOutboxPublisher>(_ => Fail<IOutboxPublisher>()));
+        if (!worker)
+        {
+            // With a store of its own, nothing in this host reads the notifier or the options before the entry does.
+            services.Replace(ServiceDescriptor.Singleton<IOutboxStore>(new NpgsqlPooledOutboxStore(source) { Layout = Layout }));
+            foreach (var hosted in services.Where(static d => d.ImplementationType == typeof(OutboxBackgroundService)
+                || d.ImplementationType == typeof(OutboxRetryService) || d.ServiceType == typeof(OutboxWorkerMarker)).ToArray())
+                services.Remove(hosted);
+            services.Replace(ServiceDescriptor.Singleton<IOutboxNotifier>(_ => Fail<IOutboxNotifier>()));
+            services.Configure<OutboxOptions>(_ => Fail<OutboxOptions>());
+        }
+
+        await using var provider = services.BuildServiceProvider();
+        await StartAsync(provider);
+        await provider.GetServices<IHostedService>().OfType<OutboxSchemaCheck>().Single().StartedAsync(default);
+
+        var entry = Assert.Single(log.Entries, e => e.Message.StartsWith("Outbox settings:", StringComparison.Ordinal)).Message;
+        Assert.Contains(worker ? $"wake {nameof(OutboxNotifier)}, poll 00:00:05, publisher from a factory"
+            : "wake from a factory, poll not used, publisher not used", entry, StringComparison.Ordinal);
+        Assert.Equal(0, built);
+
+        T Fail<T>()
+        {
+            built++;
+            throw new InvalidOperationException("must not be built for a log entry");
+        }
+    }
+
     [Fact]
     public async Task TwoContexts_OnTwoDatabases_LogOneError()
     {
@@ -155,6 +220,34 @@ public abstract class OutboxDispatchTargetCheckTests(LayoutDatabases databases, 
         await StartAsync(provider);
 
         Assert.Contains(nameof(IOutboxUnitOfWorkProvider), AssertOneError(log, A, b, user, password).Message);
+    }
+
+    // The one-line call saves on its own: to another database, its messages would never be sent.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StandaloneOutbox_OnAnotherDatabase_LogsOneError_AndOnTheSameNone(bool context)
+    {
+        var (b, user, password) = await OtherDatabaseAsync();
+        foreach (var target in new[] { b, A })
+        {
+            await using var source = NpgsqlDataSource.Create(target);
+            var log = new LogSink();
+            var services = Services(log);
+            AddEf(services, Layout, A);
+            services.AddOutboxStorageLayout(Layout);
+            if (!context) services.AddStandaloneOutbox(source);
+            else if (Layout == OutboxStorageLayout.Split)
+                services.AddDbContext<SecondSplitDbContext>(o => o.UseNpgsql(target)).AddStandaloneOutbox<SecondSplitDbContext>();
+            else
+                services.AddDbContext<SecondSingleTableDbContext>(o => o.UseNpgsql(target)).AddStandaloneOutbox<SecondSingleTableDbContext>();
+            await using var provider = services.BuildServiceProvider();
+
+            await StartAsync(provider);
+
+            if (target == A) AssertSilent(log);
+            else Assert.Contains("AddStandaloneOutbox", AssertOneError(log, A, b, user, password).Message);
+        }
     }
 
     [Fact]

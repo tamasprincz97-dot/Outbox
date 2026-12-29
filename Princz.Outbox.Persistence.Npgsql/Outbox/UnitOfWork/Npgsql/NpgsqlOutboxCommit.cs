@@ -3,9 +3,9 @@ using Npgsql;
 namespace Princz.Outbox.Persistence.Npgsql;
 
 /// <summary>
-/// The commits that the library sends through Npgsql for the units of work and <c>outbox.CommitAsync</c>, and what their errors
-/// mean (Q10 of the adoption design). A commit that may have succeeded throws <see cref="OutboxCommitUnknownException"/>; one that
-/// surely stored nothing throws its own error.
+/// The commits that the library sends through Npgsql for the units of work, <c>outbox.CommitAsync</c> and the one-line call
+/// (<see cref="StandaloneOutbox"/>), and what their errors mean (Q10 of the adoption design). A commit that may have succeeded
+/// throws <see cref="OutboxCommitUnknownException"/>; one that surely stored nothing throws its own error.
 /// </summary>
 /// <remarks>
 /// <para>Once a statement that can commit was sent: an error of severity ERROR from PostgreSQL other than 57014 stored nothing,
@@ -37,19 +37,26 @@ internal static class NpgsqlOutboxCommit
         // A transaction that the application ended is a certain error, not an unknown outcome.
         _ = transaction.IsolationLevel;
         // ! An active transaction has its connection.
-        var timeout = transaction.Connection!.CommandTimeout is > 0 and var seconds ? seconds : DefaultTimeoutSeconds;
-        return NpgsqlCheckedCommit.CommitAsync(transaction, ct, timeout, reportUnknown: true);
+        return NpgsqlCheckedCommit.CommitAsync(transaction, ct, TimeoutSeconds(transaction.Connection!), reportUnknown: true);
     }
+
+    /// <summary>The time limit of a round trip that carries a commit: the command timeout of the connection, or
+    /// <see cref="DefaultTimeoutSeconds"/> when that is 0.</summary>
+    internal static int TimeoutSeconds(NpgsqlConnection connection) =>
+        connection.CommandTimeout is > 0 and var seconds ? seconds : DefaultTimeoutSeconds;
 
     /// <summary>
     /// Whether <paramref name="ex"/>, thrown by a round trip that carried a COMMIT for <paramref name="transaction"/>, leaves the
-    /// outcome unknown.
+    /// outcome unknown. Null for a statement that PostgreSQL commits by itself: there is no state to ask then, so everything but an
+    /// ERROR other than 57014 is unknown.
     /// </summary>
-    internal static bool IsUnknown(Exception ex, NpgsqlTransaction transaction)
+    internal static bool IsUnknown(Exception ex, NpgsqlTransaction? transaction)
     {
         var postgres = ex as PostgresException ?? ex.InnerException as PostgresException;
         if (postgres is { InvariantSeverity: "ERROR" } && postgres.SqlState != PostgresErrorCodes.QueryCanceled)
             return false;
+        if (transaction is null)
+            return true;
         // Npgsql reads the state from the server's last answer, and throws once the transaction or the connection has ended.
         try
         {
