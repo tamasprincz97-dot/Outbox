@@ -386,7 +386,7 @@ The rule is Q5 of `docs/design/2026-12-26-adoption-questions-q5-q30.md`. [Outbox
   tracked as `Added` without content, or adds one, until the context's next save or lease.
   [OutboxSaveChangesInterceptor.cs:Detached] [OutboxSaveChangesInterceptor.cs:Block]
 - The counter `outbox.messages_enqueued` grows by the number of messages when a save succeeds, which can be before the
-  enclosing transaction commits or rolls back. [OutboxSaveChangesInterceptor.cs:MessagesEnqueued]
+  enclosing transaction commits or rolls back. [OutboxSaveChangesInterceptor.cs:CountEnqueued]
 - `outbox.commit_duration` records, for a save with messages that EF committed itself (no current transaction, no
   `TransactionScope` or enlisted transaction that its connection joined when the save began), the time from the start of the interceptor's SavingChanges work to the
   end of the save, which includes the wait for a pooled connection when EF opens the connection for the save. A save

@@ -81,7 +81,7 @@ internal sealed class OutboxWriterLifetime
             return;
         // Before the notifier, so the time ends with COMMIT.
         OutboxInstrumentation.RecordCommit(commitStarted);
-        OutboxInstrumentation.MessagesEnqueued.Add(messages);
+        OutboxInstrumentation.CountEnqueued(messages);
         if (notifier is null)
             return;
         try { notifier.SignalNewMessages(); }

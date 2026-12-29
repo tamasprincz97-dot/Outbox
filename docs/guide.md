@@ -703,6 +703,11 @@ they add the event, or the transaction id from `RETURNING`.
 With `INpgsqlOutboxUnitOfWork` the retry loop is yours. Fix the business ids and the event's id before the first attempt,
 run the business SQL on `unit.Connection` and `unit.Transaction`, and after a lost connection find out how the attempt
 ended, on a new connection, before you repeat it. Wait between attempts, since a restart or a failover takes a while.
+A lost answer to the unit's own `COMMIT` arrives as `OutboxCommitUnknownException`, which is not transient, so both loops
+name it beside a transient `NpgsqlException`. Both may repeat after it: the first finds an order that was saved, and the
+second asks how the transaction ended. A loop that names only a transient `NpgsqlException` lets it through to the caller.
+Until a later attempt or check has settled it, both loops keep that exception: a cancellation or another error that comes
+later throws it again, because a plain `OperationCanceledException` would say that nothing was stored.
 After an exception from a recipe below the outcome can be unknown. Call the first one (the business key) again with the
 same ids, never with new ones: it finds an order that was saved. Do not call the second one (the transaction status)
 again after a `TimeoutException`, an unknown outcome or a cancellation. The transaction id is lost with the call, so a new
@@ -738,10 +743,15 @@ await PlaceOrderAsync(provider, orderId, customer, messageId, ct);
 static async Task PlaceOrderAsync(IOutboxUnitOfWorkProvider provider, Guid orderId, string customer,
     Guid messageId, CancellationToken ct)
 {
+    // using System.Runtime.ExceptionServices;
+    OutboxCommitUnknownException? unknown = null;
     for (var attempt = 1; ; attempt++)
     {
         try
         {
+            // A restart or a failover takes a while; the next attempt is the check.
+            if (attempt > 1)
+                await Task.Delay(TimeSpan.FromSeconds(attempt - 1), ct);
             await using var unit = (INpgsqlOutboxUnitOfWork)await provider.CreateUnitOfWorkAsync(ct);
             await using var insert = new NpgsqlCommand(
                 "INSERT INTO orders (id, customer) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING",
@@ -752,14 +762,18 @@ static async Task PlaceOrderAsync(IOutboxUnitOfWorkProvider provider, Guid order
             // waits for it.
             if (await insert.ExecuteNonQueryAsync(ct) == 0)
                 return;
+            unknown = null; // A row: no earlier attempt saved anything.
             unit.AddOutboxMessage(new OrderPlaced { OutboxMessageId = messageId, OrderId = orderId });
             await unit.CommitAsync(ct);
             return;
         }
-        catch (NpgsqlException e) when (e.IsTransient && attempt < 3)
+        // A lost answer to the unit's own COMMIT arrives as OutboxCommitUnknownException, which is not transient.
+        catch (OutboxCommitUnknownException e) when (attempt < 3) { unknown = e; }
+        catch (NpgsqlException e) when (e.IsTransient && attempt < 3) { }
+        // A later cancellation or error must not hide that an earlier attempt may have saved the order.
+        catch (Exception e) when (unknown is not null && e is not OutboxCommitUnknownException)
         {
-            // A restart or a failover takes a while; the next attempt is the check.
-            await Task.Delay(TimeSpan.FromSeconds(attempt), ct);
+            ExceptionDispatchInfo.Throw(unknown); // keeps its stack trace
         }
     }
 }
@@ -771,34 +785,48 @@ The transaction status:
 static async Task TakeFromStockAsync(NpgsqlDataSource dataSource, IOutboxUnitOfWorkProvider provider,
     string product, int quantity, Guid messageId, CancellationToken ct)
 {
-    for (var attempt = 1; ; attempt++)
+    // using System.Runtime.ExceptionServices;
+    OutboxCommitUnknownException? unknown = null;
+    try
     {
-        string? transactionId = null;
-        try
+        for (var attempt = 1; ; attempt++)
         {
-            await using var unit = (INpgsqlOutboxUnitOfWork)await provider.CreateUnitOfWorkAsync(ct);
-            // RETURNING reads the transaction id in the business statement's round trip.
-            await using var take = new NpgsqlCommand(
-                "UPDATE stock SET quantity = quantity - $2 WHERE product = $1 RETURNING pg_current_xact_id()::text",
-                unit.Connection, unit.Transaction);
-            take.Parameters.AddWithValue(product);
-            take.Parameters.AddWithValue(quantity);
-            // No row: nothing was taken, so no event either.
-            transactionId = (string?)await take.ExecuteScalarAsync(ct)
-                ?? throw new InvalidOperationException($"No stock row for {product}.");
-            unit.AddOutboxMessage(new StockTaken { OutboxMessageId = messageId, Product = product, Quantity = quantity });
-            await unit.CommitAsync(ct);
-            return;
-        }
-        catch (NpgsqlException e) when (e.IsTransient)
-        {
-            // Asked after the last attempt too: its COMMIT may have reached the server.
-            if (await CommittedAsync(dataSource, transactionId, ct))
+            string? transactionId = null;
+            try
+            {
+                // A restart or a failover takes a while.
+                if (attempt > 1)
+                    await Task.Delay(TimeSpan.FromSeconds(attempt - 1), ct);
+                await using var unit = (INpgsqlOutboxUnitOfWork)await provider.CreateUnitOfWorkAsync(ct);
+                // RETURNING reads the transaction id in the business statement's round trip.
+                await using var take = new NpgsqlCommand(
+                    "UPDATE stock SET quantity = quantity - $2 WHERE product = $1 RETURNING pg_current_xact_id()::text",
+                    unit.Connection, unit.Transaction);
+                take.Parameters.AddWithValue(product);
+                take.Parameters.AddWithValue(quantity);
+                // No row: nothing was taken, so no event either.
+                transactionId = (string?)await take.ExecuteScalarAsync(ct)
+                    ?? throw new InvalidOperationException($"No stock row for {product}.");
+                unit.AddOutboxMessage(new StockTaken { OutboxMessageId = messageId, Product = product, Quantity = quantity });
+                await unit.CommitAsync(ct);
                 return;
-            if (attempt == 3)
-                throw;
-            await Task.Delay(TimeSpan.FromSeconds(attempt), ct);
+            }
+            catch (Exception e) when (e is OutboxCommitUnknownException or NpgsqlException { IsTransient: true })
+            {
+                unknown = e as OutboxCommitUnknownException;
+                // Asked after the last attempt too: its COMMIT may have reached the server.
+                if (await CommittedAsync(dataSource, transactionId, ct))
+                    return;
+                unknown = null; // "aborted", or the attempt failed before its COMMIT: it stored nothing.
+                if (attempt == 3)
+                    throw;
+            }
         }
+    }
+    // A cancellation or an error of the check must not hide that the attempt may have stored the event.
+    catch (Exception e) when (unknown is not null && e != unknown)
+    {
+        ExceptionDispatchInfo.Throw(unknown); // keeps its stack trace
     }
 }
 
@@ -838,7 +866,8 @@ cuts the first connection while its insert waits for a table lock; the first tra
 back. Every case ends with one order, or one stock decrement, and one event, also when the proxy then refuses new
 connections for 500 ms. A product without a stock row throws and stores no event. Without the check, the second attempt
 took the stock again, and only the event's reused id stopped it: the caller got a duplicate key error (23505) although
-the first attempt had saved everything.
+the first attempt had saved everything. When the token is canceled while a recipe retries or checks after that cut, the
+caller gets `OutboxCommitUnknownException`, and the first attempt's order and event are stored.
 
 ### Events in your own transaction
 
@@ -1006,6 +1035,100 @@ injected one: `outbox.For(session.GetDbContext<ShopDbContext>()).Stage(message)`
 - **One thread at a time.** Parallel `Stage` calls on one context are safe with each other, but not beside other work on the
   same context: an event can be lost. Do not keep the handle beyond the unit of work; after a pooled context went back,
   the handle throws.
+
+### Inserting an event in an Npgsql transaction
+
+`IOutbox` also inserts events in an Npgsql transaction that your code opened, for Npgsql and Dapper code and for inbox
+handlers on the Npgsql repository. The message can be any registered type, as with `Stage`.
+
+```csharp
+// outbox: the injected IOutbox
+await using var connection = await dataSource.OpenConnectionAsync(ct);
+await using var transaction = await connection.BeginTransactionAsync(ct);
+// ... your own statements on this transaction ...
+await outbox.For(connection, transaction).InsertAsync(new OrderPlaced(id, total), ct);
+await outbox.CommitAsync(connection, transaction, ct);   // commits, then wakes the dispatcher
+```
+
+- **The handle.** `For(connection, transaction)` returns a struct and allocates nothing. Use it only for this transaction.
+  `InsertAsync(message)` returns the id the event has if the transaction commits: the id of an `IOutboxEvent`, a new one, or
+  the one you pass with `InsertAsync(message, eventId)`. `InsertManyAsync([a, b])` inserts messages of any registered types
+  with one statement and returns their ids in order; a list of structs or a query goes in as `[.. items]`. Each ordinary
+  message gets a new id there, so a retry that depends on event ids uses `InsertAsync` with an id for each message, or a
+  unique business key. The content, the trace and the correlation id are read at the call.
+- **Mistakes are thrown by the call,** before there is a task, so they show also when the `await` is forgotten: a type that
+  is not registered (a list passed as one message names `InsertManyAsync`), an empty or wrong event id, an ended
+  transaction, a transaction of another connection, an empty handle. The transaction stays usable. A failed insert, and a
+  cancellation while it runs, abort the transaction: roll it back.
+- **`outbox.CommitAsync`** commits with one round trip and fails on a transaction that PostgreSQL has aborted after an error
+  you caught, where Npgsql's own commit rolls back without an error. It wakes the dispatcher after every successful commit,
+  also without an event. The token cancels only what comes before the `COMMIT`: on a new physical connection the commit
+  statements are prepared first, in a round trip of their own. Both round trips have the command timeout of the
+  connection as their time limit, or 30 s when that is 0, and a failure of the preparation stored nothing. After a
+  timeout Npgsql still tries to cancel, as configured. It refuses to run
+  inside a `TransactionScope`: complete the scope, then call `outbox.NotifyCommitted()`. Do not use it on a transaction that
+  EF Core uses, because EF Core does not see the commit, or on the transaction of an inbox session.
+- **A commit that the library does not see** wakes nobody: an event from `InsertAsync` that EF Core or
+  `transaction.CommitAsync` commits, or an event staged on a context whose transaction your code commits itself. Call
+  `outbox.NotifyCommitted()` after it, or the event waits for the next poll.
+- **Inbox handlers.** `await outbox.For(session).InsertAsync(message, ct)` inserts in the transaction of the session, for one
+  delivery or a group. The inbox commits the event with its marker and wakes the dispatcher once after that commit; a failed
+  delivery stores and wakes nothing. The EF Core session is refused with a message that names `GetDbContext`.
+- **The table layout** comes from `AddOutboxStorageLayout`, also in an application that otherwise uses only EF Core. Without
+  that registration the handle writes `SingleTable`, and on `Split` tables the insert fails with `42P01`.
+
+Your own statements and the event can share one round trip. `outbox.For(batch)` runs the commands of an `NpgsqlBatch` and
+inserts the event after them, in the batch's transaction:
+
+```csharp
+await using var batch = new NpgsqlBatch(connection, transaction);
+var takeStock = new NpgsqlBatchCommand("UPDATE stock SET quantity = quantity - $1 WHERE product = $2 AND quantity >= $1")
+{
+    Parameters = { new() { Value = pieces }, new() { Value = product } },
+};
+batch.BatchCommands.Add(takeStock);
+await outbox.For(batch).ExecuteAndInsertAsync(new StockTaken(product, pieces), ct);
+if (takeStock.RecordsAffected == 0)
+    return false;   // no commit: the event is rolled back with the transaction
+await outbox.CommitAsync(connection, transaction, ct);
+return true;
+```
+
+In an inbox handler on the Npgsql repository, create the batch without a connection. `outbox.For(session, batch)` sets the
+connection and the transaction of the session for the call and unsets them afterwards, so one batch serves every delivery:
+
+```csharp
+await outbox.For(session, batch).ExecuteAndInsertAsync(new StockTaken(product, pieces), ct);
+if (takeStock.RecordsAffected == 0)
+    throw new InvalidOperationException("The stock changed.");   // returning would commit the event; throwing rolls it back
+```
+
+- **Every call runs the statements again.** Nothing stops a second call on the same batch, and its statements then run twice.
+  For several events use `ExecuteAndInsertManyAsync([a, b])`, which also runs the statements with an empty list, or add the
+  others with `outbox.For(connection, transaction).InsertAsync`. The batch may be used again in a new transaction.
+- **The rest is as for `NpgsqlOutboxWriter.InsertAsync(batch, ...)`** in [Your statements in the insert's round
+  trip](#your-statements-in-the-inserts-round-trip): the insert runs last, the statements are prepared, so keep their texts
+  constant, and the batch holds only its own commands when the call ends. A message can be any registered type, the ids are
+  as for `InsertAsync`, and the mistakes are thrown by the call before there is a task, among them a batch without a
+  connection or a transaction for `For(batch)`, and a batch of another connection for `For(session, batch)`. A failed
+  statement aborts the transaction: roll it back.
+- **In a handler, returning means commit.** When a refusal is an expected result, run your statement first, look at its
+  result, and then insert the event that fits.
+
+What `outbox.CommitAsync` means:
+
+| Result | Meaning |
+|---|---|
+| Returns | Committed |
+| `OperationCanceledException` | The token was canceled before the `COMMIT`. Nothing is committed. |
+| `OutboxCommitUnknownException` | The answer was lost, the server stayed silent until the time limit, the connection was ended, or the `COMMIT` was canceled on the server after the transaction had ended. It may have committed. `EventIds` is empty here. |
+| `InvalidOperationException` | PostgreSQL had aborted the transaction, or it had ended. Nothing is committed. |
+| Another error from PostgreSQL, also `40001` or a deferred `23505` at the `COMMIT` | Nothing is committed |
+
+`OutboxCommitUnknownException` is not transient on purpose: a loop that repeats transient errors would repeat work that
+may be stored. Repeat it only when a unique business key or the event ids stop a second effect. The original error is its
+`InnerException`. The units of work of `AddNpgsqlOutboxServices` follow the same rules for their own commits (see the
+release notes); the EF Core unit of work and the inbox sessions keep their errors.
 
 ### EF Core save rules
 
