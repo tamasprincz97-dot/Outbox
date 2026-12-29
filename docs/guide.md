@@ -1425,8 +1425,8 @@ recognised:
 - With `InteropWithCloudEvents()`, an event whose `id` in the body is not a GUID. A GUID there is the key, whatever `message_id` says.
 
 On Amazon SQS Wolverine derives a lasting id from the one of the broker, so nothing is refused. The listener finds a made-up id by
-mapping such a message twice. It does that for a mapper of your own too, except for one that implements `ISqsEnvelopeMapper`: that
-one must not make up an id.
+mapping such a message twice. It does that for a mapper of your own too, except for one that implements `ISqsEnvelopeMapper` or a
+mapper of your own for Pulsar: those must not make up an id.
 
 **The consumer number** is `InboxConsumerId.Of(handlerType)`, as for the other consumers. It changes when the class is renamed or
 moved, and old messages would then run again. Give the old number for such a class, and null for a handler that stays outside:
@@ -1441,7 +1441,8 @@ opts.UseHandlerInbox<ShippingDbContext>(handler =>
 **A handler must not return a message.** Wolverine publishes a returned (cascading) message itself, not through this outbox.
 On an endpoint that is not durable it sends it only after the commit. In a test that stopped the handling right after the
 commit, the returned message was lost: the next delivery found the marker and skipped the handler. So a handler that
-returns a message, or `OutgoingMessages`, stops the start of the host. Stage it as an outbox event, as above. The same
+returns a message, or `OutgoingMessages`, stops the start of the host, also when only its `Before` or `OnException` method
+returns `OutgoingMessages`. Stage it as an outbox event, as above. The same
 loss is possible for a message that a handler sends through an injected `IMessageBus` or `IMessageContext`, or through a returned
 `ISideEffect` that publishes. The start cannot see that, so do not do it.
 
@@ -1451,12 +1452,14 @@ loss is possible for a message that a handler sends through an injected `IMessag
 - several handler classes that share one transaction. Set `MultipleHandlerBehavior.Separated`
 - separated handlers of a message that is not an `IOutboxEvent`. Wolverine relays the message to a local queue for each handler
   and gives each copy a new id
-- two handlers that get the same message from two broker queues, while `opts.Durability.MessageIdentity` is `IdOnly`, the
-  default. Wolverine's own store then knows a message by its id alone and would refuse or drop the second one. Set
-  `MessageIdentity.IdAndDestination`; it changes the primary key of Wolverine's inbox table
+- two handlers that get the same message from two broker queues, also when only one of them has the inbox, while
+  `opts.Durability.MessageIdentity` is `IdOnly`, the default. Wolverine's own store then knows a message by its id alone and
+  would refuse or drop the second one. Set `MessageIdentity.IdAndDestination`; it changes the primary key of Wolverine's inbox table
 - a message of a global partitioning (`MessagePartitioning.GlobalPartitioned`) that is not an `IOutboxEvent`. Wolverine publishes it
   again with a new id when it arrives on a queue outside the partitioning
 - a handler object added with `AddMessageHandler` or `AddStickyHandler(messageType, handler)`, which Wolverine calls without middleware
+- domain events that Wolverine publishes (`PublishDomainEventsFromEntityFrameworkCore`). It sends them after the save and not through
+  this outbox, so a stop after the commit loses them
 - a saga, a batch handler (`T[]`, or the type of your own batcher), `[NonTransactional]`, or a handler that uses another `DbContext`.
   A context that only the factory of a registration resolves (`AddScoped(sp => ...)`) is not found
 - Wolverine's Lightweight mode, a `DbContext` that Wolverine creates for each tenant, or no message store in the database. A context
@@ -1468,7 +1471,8 @@ replaces the transaction, the delivery fails and Wolverine saves nothing more
 
 - A handler that commits keeps its effect and the marker. The delivery still fails, and a repeated one is skipped as a duplicate.
 - What a handler writes itself after it ended the transaction is stored without a marker, and each repeated delivery stores it again.
-- A `ROLLBACK` or `COMMIT` that the handler sends as SQL text goes past EF Core and Npgsql. When it also sends a `BEGIN`, nothing fails.
+- A `ROLLBACK` or `COMMIT` that the handler sends as SQL text goes past EF Core. The delivery fails, but when the handler also sends
+  a `BEGIN`, nothing fails.
 
 **Code that was generated in advance** (`TypeLoadMode.Static` or `Auto`, `dotnet run -- codegen write`, for which `Program` ends with `return await app.RunJasperFxCommands(args);`) must be generated again after you add the inbox, change a consumer number or change the context. The names of the generated classes contain both, so old code is not used. With `Static` the start fails and names the message and its handler. With `Auto` Wolverine generates the code while it runs, which needs `WolverineFx.RuntimeCompilation`; without that package the messages go to the error queue. Before you rename or remove the context, delete the old files with `dotnet run -- codegen delete`, because they no longer compile afterwards.
 

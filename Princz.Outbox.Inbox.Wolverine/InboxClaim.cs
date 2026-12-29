@@ -71,7 +71,13 @@ public static class InboxClaim<TDbContext> where TDbContext : DbContext
 
     private static bool IsOpen(TDbContext context, IDbContextTransaction transaction)
     {
-        try { return transaction.GetDbTransaction().Connection == context.Database.GetDbConnection(); }
-        catch (ObjectDisposedException) { return false; }
+        try
+        {
+            var inner = transaction.GetDbTransaction();
+            // Npgsql throws here when the transaction has ended, also by its own Rollback or by SQL text, and keeps Connection.
+            _ = inner.IsolationLevel;
+            return inner.Connection == context.Database.GetDbConnection();
+        }
+        catch (InvalidOperationException) { return false; }
     }
 }

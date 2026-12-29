@@ -115,6 +115,14 @@ public sealed class WolverineInboxTests(TestDbInDockerFixture database, RabbitMq
             recorder.HandleAsync(message.Name, db);
     }
 
+    public static class ReplyingOnExceptionHandler
+    {
+        public static Task Handle(WolverineInboxOrder message, FirstMicroserviceDbContext db, Recorder recorder) =>
+            recorder.HandleAsync(message.Name, db);
+
+        public static OutgoingMessages OnException(InvalidOperationException error, WolverineInboxOrder message) => [new Reply(message.Name)];
+    }
+
     public interface IOrderStore
     {
         Task SaveAsync(string name);
@@ -311,6 +319,8 @@ public sealed class WolverineInboxTests(TestDbInDockerFixture database, RabbitMq
     [InlineData("close the connection itself")]
     [InlineData("close and open the connection itself")]
     [InlineData("dispose the transaction")]
+    [InlineData("roll back below EF")]
+    [InlineData("roll back by SQL")]
     public async Task HandlerGivesUpTheTransaction_TheDeliveryFails_AndStoresNoEffectWithoutAMarker(string how)
     {
         var id = Guid.NewGuid();
@@ -342,6 +352,8 @@ public sealed class WolverineInboxTests(TestDbInDockerFixture database, RabbitMq
                     await connection.OpenAsync();
                     break;
                 case "dispose the transaction": await db.Database.CurrentTransaction!.GetDbTransaction().DisposeAsync(); break;
+                case "roll back below EF": await db.Database.CurrentTransaction!.GetDbTransaction().RollbackAsync(); break;
+                case "roll back by SQL": await db.Database.ExecuteSqlRawAsync("ROLLBACK"); break;
                 default: throw new ArgumentOutOfRangeException(nameof(how));
             }
         });
@@ -815,6 +827,23 @@ public sealed class WolverineInboxTests(TestDbInDockerFixture database, RabbitMq
             AddStickyQueues(options);
         });
 
+    // The handler without the inbox still makes Wolverine store the id, and the other one's delivery would then be dropped.
+    [Theory]
+    [InlineData(typeof(OrderHandler))]
+    [InlineData(typeof(NoContextHandler))]
+    public async Task TwoQueues_OneHandlerWithoutTheInbox_FailTheStart_WhenWolverineIdentifiesByTheIdAlone(Type excluded) =>
+        await AssertRefusedAsync([typeof(OrderHandler), typeof(NoContextHandler)], "IdAndDestination",
+            consumerId: type => type == excluded ? null : InboxConsumerId.Of(type), after: static options =>
+            {
+                options.UseRabbitMq();
+                AddStickyQueues(options);
+            });
+
+    [Fact]
+    public async Task DomainEventsThatWolverinePublishes_FailTheStart() =>
+        await AssertRefusedAsync([typeof(OrderHandler)], "domain events",
+            before: static options => options.PublishDomainEventsFromEntityFrameworkCore<Product>(static _ => []));
+
     private const string StickyQueue = "wolverine-inbox-sticky";
 
     private static void AddStickyQueues(WolverineOptions options)
@@ -857,6 +886,7 @@ public sealed class WolverineInboxTests(TestDbInDockerFixture database, RabbitMq
     [InlineData(typeof(ReplyingHandler), "returns a message")]
     [InlineData(typeof(OutgoingHandler), "returns a message")]
     [InlineData(typeof(ReplyingBeforeHandler), "returns a message")]
+    [InlineData(typeof(ReplyingOnExceptionHandler), "returns a message")]
     [InlineData(typeof(NonTransactionalHandler), "[NonTransactional]")]
     [InlineData(typeof(BatchHandler), "batch")]
     [InlineData(typeof(OtherContextHandler), "Both must be one context")]

@@ -11,6 +11,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Wolverine;
 using Wolverine.Attributes;
 using Wolverine.Configuration;
+using Wolverine.EntityFrameworkCore;
 using Wolverine.Middleware;
 using Wolverine.Persistence.Durability;
 using Wolverine.Persistence.Sagas;
@@ -36,7 +37,8 @@ internal sealed class InboxHandlerPolicy<TDbContext>(Func<Type, int?> consumerId
         var seen = new HashSet<(int, Type)>();
         // Wolverine writes the id of a handled message to its own store in the same transaction, also for an inline listener.
         var byId = container.Services.GetRequiredService<WolverineOptions>().Durability.MessageIdentity == MessageIdentity.IdOnly;
-        var direct = new HashSet<Type>();
+        // The value says whether the handler has the inbox. One without it matters too: Wolverine stores the id for it first.
+        var direct = new Dictionary<Type, bool>();
         foreach (var chain in chains)
         {
             // Empty for the chain that only relays a message to separated handlers; those have chains of their own.
@@ -45,6 +47,11 @@ internal sealed class InboxHandlerPolicy<TDbContext>(Func<Type, int?> consumerId
             if (handlers.Length > 1 && numbers.Any(static number => number is not null))
                 throw Refuse(chain, "several handler classes share one transaction, so they would share one marker. Set " +
                     "MultipleHandlerBehavior.Separated, or handle the message in one class.");
+            var hasInbox = numbers is [not null];
+            if (byId && handlers.Length > 0 && !IsRelayed(chain) && !direct.TryAdd(chain.MessageType, hasInbox)
+                && (hasInbox || direct[chain.MessageType]))
+                throw Refuse(chain, "another handler gets the same message from another queue, and Wolverine's message store knows a message by its " +
+                    "id alone, so it would refuse or drop the second one. Set Durability.MessageIdentity = MessageIdentity.IdAndDestination.");
             if (numbers is not [{ } number]) continue;
 
             if (!handlerOf.TryAdd(number, handlers[0]) && handlerOf[number] != handlers[0])
@@ -53,9 +60,6 @@ internal sealed class InboxHandlerPolicy<TDbContext>(Func<Type, int?> consumerId
             if (!seen.Add((number, chain.MessageType)))
                 throw Refuse(chain, "its class handles this message in two separate transactions with one consumer number, so the second would " +
                     "be skipped. Use one class for each.");
-            if (byId && !IsRelayed(chain) && !direct.Add(chain.MessageType))
-                throw Refuse(chain, "another handler gets the same message from another queue, and Wolverine's message store knows a message by its " +
-                    "id alone, so it would refuse or drop the second one. Set Durability.MessageIdentity = MessageIdentity.IdAndDestination.");
 
             // Wolverine runs these after all policies, so the rest sees what a later policy and the host's own settings did.
             graph.ConfigureHandlerForMessage(chain.MessageType, configured =>
@@ -118,12 +122,18 @@ internal sealed class InboxHandlerPolicy<TDbContext>(Func<Type, int?> consumerId
             throw Refuse(chain, "its message is in a global partitioning, and Wolverine publishes such a message again with a new id when it " +
                 $"arrives on another queue, so a repeated message would run again. Implement {nameof(IOutboxEvent)} on the message.");
         if (chain.Handlers.SelectMany(static call => call.Creates).SelectMany(variable => variable.ReturnAction(chain).Frames())
-            .Concat(chain.Middleware).Any(static frame => frame is CaptureCascadingMessages))
+            .Concat(chain.Middleware).Concat(chain.Postprocessors)
+            .Concat(chain.Middleware.OfType<TryCatchFinallyFrame>().SelectMany(static frame => frame.CatchBlocks).SelectMany(static block => block.Frames))
+            // By name: the frame for a message that OnException returns is internal.
+            .Any(static frame => frame.GetType().Name.StartsWith(nameof(CaptureCascadingMessages), StringComparison.Ordinal)))
         {
             throw Refuse(chain, "it returns a message. Wolverine publishes that itself and not through the outbox: a stop after the " +
                 "commit loses it, and the marker then skips the repeated delivery. Stage it as an outbox event on the DbContext and return nothing.");
         }
 
+        if (container.Services.GetRequiredService<IServiceProviderIsService>().IsService(typeof(IDomainEventScraper)))
+            throw Refuse(chain, "Wolverine publishes the domain events of the entities itself (PublishDomainEventsFromEntityFrameworkCore), after " +
+                "the save and not through the outbox, so a stop after the commit loses them. Stage them as outbox events on the DbContext.");
         if (chain.HasAttribute<NonTransactionalAttribute>())
             throw Refuse(chain, "[NonTransactional] leaves no transaction for the marker. Remove the attribute.");
         if (chain.ServiceDependencies(container, Type.EmptyTypes).FirstOrDefault(static type =>
