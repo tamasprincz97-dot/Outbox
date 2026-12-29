@@ -75,10 +75,22 @@ the dispatcher after its commit.
 - A token that is already cancelled throws before the commit is claimed and leaves the unit active. Cancellation after
   that point ends the unit: it cannot be committed again, but the transaction may have committed.
   [NpgsqlOutboxUnitOfWork.cs:ThrowIfCancellationRequested]
-- An exception from `CommitAsync` caused by cancellation, a timeout or a lost connection does not prove a rollback,
-  because `COMMIT` may already have reached the server. With `commitWithInsert` this window covers the whole insert, so
-  use it only where a retry by the caller is idempotent. See [Options](../../../../Princz.Outbox/Outbox/Options/EGM.md).
-  The check is the caller's: docs/guide.md, "Retrying with the Npgsql writer".
+- Every commit that a unit sends goes through `NpgsqlOutboxCommit` (decision A6 of the adoption design). Once a round trip
+  that carries the `COMMIT` fails, an error of severity `ERROR` from PostgreSQL other than `57014` is thrown as it is: nothing
+  is stored, also after `40001` or a deferred `23505` at the `COMMIT`. Any other error is thrown as it is while Npgsql still
+  sees the transaction open, because the `COMMIT` has not run. Otherwise the outcome is unknown and the unit throws
+  `OutboxCommitUnknownException` with the original error inside: a lost connection, a timeout, a `FATAL` error, or `57014`
+  after the transaction has ended. With `commitWithInsert` this window covers the whole insert, so use it only where a retry
+  by the caller is idempotent. See [Options](../../../../Princz.Outbox/Outbox/Options/EGM.md). The check is the caller's:
+  docs/guide.md, "Retrying with the Npgsql writer". [NpgsqlOutboxCommit.cs:IsUnknown]
+  [Princz.Outbox.Test/TestCases/NpgsqlUnitOfWorkCommitOutcomeTests.cs:ConnectionLostDuringTheCommit_IsUnknown_AndTheEventIsStored]
+- A separate `COMMIT` (without `commitWithInsert`, or without messages) goes through `NpgsqlCheckedCommit` without the
+  caller's token, and with the command timeout of the connection as its time limit, or
+  `NpgsqlOutboxCommit.DefaultTimeoutSeconds` (30) when that is 0. The preparation of the check, a round trip of its own on a
+  new physical connection, takes the token and the same time limit, and is not classified, because no `COMMIT` was sent
+  then: its cancellation is an `OperationCanceledException`, its timeout an `NpgsqlException` with a `TimeoutException`.
+  [NpgsqlOutboxCommit.cs:CommitAsync]
+  [Princz.Outbox.Test/TestCases/TransactionOutboxTests.cs:CommitAsync_SilentServerBeforeThePreparation_WithoutACommandTimeout_FailsAfterTheOwnTimeLimit]
   [NpgsqlArrayOutboxUnitOfWork.cs:CommitWithInsert] [Princz.Outbox.Test/TestCases/NpgsqlRetryTests.cs:BusinessKey_SavesOnce]
 - A dispose that arrives during a commit waits for the commit to end, because the commit still uses the payloads. Only the
   first dispose releases resources. [OutboxWriterLifetime.cs:BeginDisposeAsync]
@@ -89,9 +101,9 @@ the dispatcher after its commit.
 - `commitWithInsert` sends `COMMIT` in the insert's round trip. Combined with Copy mode it throws
   `InvalidOperationException` when the provider is built, because COPY has no batch to carry the `COMMIT`.
   [NpgsqlOutboxUnitOfWorkProvider.cs:SelectMode]
-- With `CommitWithInsert` and at least one message, `CommitAsync(ct)` does not call `transaction.CommitAsync`. A unit
-  without messages always commits through `NpgsqlCheckedCommit`, in every writer mode: it sends a check in front of the
-  `COMMIT`, in the same round trip, and throws when PostgreSQL has aborted the transaction.
+- With `CommitWithInsert` and at least one message, the insert's batch carries the `COMMIT`. Every other commit goes through
+  `NpgsqlCheckedCommit`, in every writer mode and also in `CommitAsync(business, expectedRows, ct)`: it sends a check in front
+  of the `COMMIT`, in the same round trip, and throws when PostgreSQL has aborted the transaction.
   [NpgsqlArrayOutboxUnitOfWork.cs:CommitWithInsert]
   [Princz.Outbox.Persistence.Npgsql/Inbox/Repository/Npgsql/NpgsqlCheckedCommit.cs:CommitAsync]
 - `CommitAsync(business, expectedRows, ct)` assigns the business command's `CommandText` to itself before it prepares the
@@ -130,6 +142,13 @@ the dispatcher after its commit.
   [Princz.Outbox.Test/TestCases/NpgsqlOutboxWriterTests.cs:DisposedTransactionReusedByAnotherCaller_IsRefused]
   [Princz.Outbox.Test/TestCases/NpgsqlOutboxWriterTests.cs:CanceledWhileTheInsertRuns_AbortsTheTransaction_AndASavepointBeforeItKeepsIt]
   [Princz.Outbox.Test/TestCases/NpgsqlOutboxWriterTests.cs:RefusedOrEmptyCall_SendsNothing_AndTheTransactionStaysUsable]
+- `InsertOneAsync` and `InsertManyAsync` (internal) serve `TransactionOutbox`: any registered type, the runtime type for the
+  type id and the serializer, `Serialize<T>` only when `T` is the runtime type, so a struct is not boxed. They check and
+  serialize synchronously and return the task of the insert only after that. [NpgsqlOutboxWriter.cs:InsertOneAsync]
+- `ExecuteAndInsertOneAsync` and `ExecuteAndInsertManyAsync` (internal) serve `BatchOutbox` in the same way: the checks of
+  the batch overloads (`EnsureBatch`) and the serialization run before there is a task. They and
+  `InsertAsync(batch, ...)` send through one method, `ExecuteBatchAsync`, which appends the insert, sends, and leaves the
+  batch with only its own commands, unprepared, and, after a session, without a connection. [NpgsqlOutboxWriter.cs:ExecuteBatchAsync]
 - The writer rents a buffer per call and returns it in a `finally` block after the command has finished, so concurrent
   calls never share payloads. The transaction must be on the database the dispatcher reads; this is not checked.
   [NpgsqlOutboxWriter.cs:_buffers]
@@ -177,10 +196,10 @@ the dispatcher after its commit.
   `outbox.outbox_message_records` and `outbox.outbox_message_state` under the Split layout, and commits.
   [NpgsqlOutboxUnitOfWork.cs:CommitAsync]
 - After a commit with messages it adds the message count to the `outbox.messages_enqueued` counter.
-  [OutboxWriterLifetime.cs:MessagesEnqueued]
+  [OutboxWriterLifetime.cs:CountEnqueued]
 - `NpgsqlOutboxWriter.InsertAsync` adds to the same counter at the insert, before the caller commits, so a rollback leaves
   its messages counted. The first call on a physical connection prepares the insert there, and the first call whose events
-  differ in serializer format prepares its second form. [NpgsqlOutboxWriter.cs:MessagesEnqueued]
+  differ in serializer format prepares its second form. [NpgsqlOutboxWriter.cs:CountEnqueued]
 - The batch overloads prepare the caller's commands too. Each distinct command text stays prepared on the physical
   connection, and rows the commands return are discarded. [NpgsqlOutboxWriter.cs:PrepareAsync]
 - After a commit with messages it records `outbox.commit_duration`, from the start of `CommitAsync` (`BeginCommit`

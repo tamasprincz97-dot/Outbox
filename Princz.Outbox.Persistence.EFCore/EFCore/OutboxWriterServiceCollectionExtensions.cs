@@ -54,7 +54,7 @@ public static class OutboxWriterServiceCollectionExtensions
         }
 
         services.TryAddSingleton(TimeProvider.System);
-        services.TryAddSingleton<Npgsql.IOutbox, Npgsql.OutboxService>();
+        services.TryAddSingleton<Npgsql.IOutbox>(static sp => new Npgsql.OutboxService(sp));
         services.TryAddSingleton(sp =>
         {
             var serializer = sp.GetRequiredService<IOutboxSerializer>();
