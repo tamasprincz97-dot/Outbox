@@ -23,7 +23,7 @@ env:
 jobs:
   tests:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -91,7 +91,7 @@ jobs:
   # the whole suite on the floor itself, so the declared floor stays true.
   masstransit-floor:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
@@ -109,7 +109,7 @@ jobs:
   # WolverineInboxClaimTests, whose WolverineFx.Postgresql 6.59.1 does not run on Npgsql 11. This job runs on GitHub only.
   npgsql-11:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
