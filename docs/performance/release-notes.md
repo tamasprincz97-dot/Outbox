@@ -4,10 +4,64 @@ Changes after 0.2.0.
 
 ## Upgrading from 0.2.0
 
-Update all `Princz.Outbox.*` packages together; they require each other in exactly the same version. The database needs no
-change: the tables, functions and scripts are those of 0.2.0, and old and new instances can run side by side. No public
-type or member was removed. The points below can still stop a start or a delivery, or change a number that somebody
+Update all `Princz.Outbox.*` packages together; they require each other in exactly the same version. **The database needs a
+new column before the first new process starts** ([Upgrading the database](#upgrading-the-database)). After that, old and new
+instances can run side by side. No public type or member was removed. The points below can still stop a start or a delivery, or change a number that somebody
 watches. Each one has its details under [Changes since 0.2.0](#changes-since-020).
+
+### Upgrading the database
+
+The outbox table (`outbox_messages`, or `outbox_message_records` under Split) gets a nullable column `metadata` of type
+`text`. The new version reads and writes it in every statement; 0.2.0 does not know it and works with it present. So the
+order is: first the schema, then the dispatchers, then the producers.
+
+A dispatcher without the column does not start and names it. A host with only `AddOutboxWriter()` has no such check: its first
+event fails with 42703 and its transaction rolls back.
+
+- **Migrations of the library:** run the new one, `OutboxMetadataColumn` or `OutboxSplitMetadataColumn`.
+- **Scripts:** run `outbox.sql` or `outbox-split.sql` again, with `psql -v ON_ERROR_STOP=1`.
+- **Your own `DbContext`:** the next migration contains a generated `AddColumn` for `metadata`. Replace it with
+
+  ```csharp
+  migrationBuilder.Sql(OutboxSchema.MetadataColumnSql(OutboxStorageLayout.SingleTable)); // or Split
+  ```
+
+  and leave its `Down` empty. EF Core's `AddColumn` waits for its lock without a limit, and every insert and claim waits
+  behind it: one open transaction held them up for 11.6 s in a test. It also misses a partition that is detached and not
+  yet dropped. If your outbox tables are in another schema, pass its name as the second argument.
+- **A database made with `EnsureCreated`:** run `db.Database.ExecuteSqlRaw(OutboxSchema.MetadataColumnSql(layout))` once.
+
+The statement waits at most 5 s for its locks, all partitions together. After that it fails with 55P03, changes nothing, and
+you run it again. It also fails without a change (55000) while the detach of a partition is not finished; the cleanup of a
+running dispatcher finishes it, or you do with `ALTER TABLE ... DETACH PARTITION ... FINALIZE`. It reaches detached
+partitions too. Use a `DbContext` without `EnableRetryOnFailure()` for it, which would repeat the wait several times.
+
+**Two migrations, not one.** If your context derives from `OutboxDbContext` or calls `AddOutboxConventions()`, the same
+generated migration also holds `CreateIndex` for your own foreign keys, which the library no longer removes, and sometimes
+`DropIndex`. Create a second, empty migration and move these calls there by hand. In one migration the outbox stays
+locked while the indexes are built. For large tables write `HasIndex(...).IsCreatedConcurrently()` in the model. For a
+one-to-one relation look for double rows first
+([Indexes on your own foreign keys](../guide.md#indexes-on-your-own-foreign-keys)).
+
+**Before you use outside message ids** (`OutboxPublishOptions.MessageId`), every process that dispatches must run the new
+version: 0.2.0 sends such a row with its event id and without an error. An application that produces and dispatches in one
+process therefore needs two deployments: the new version everywhere, then the code that sets `MessageId`.
+
+**The way back.** The column stays; 0.2.0 ignores it. Without outside ids, deploy the old version. With them:
+
+1. Stop the producers that set `MessageId`, and wait until their open transactions have ended.
+2. Wait until no row with metadata is left to send. Rows that wait for a retry count, dead letters do not:
+
+   ```sql
+   SELECT count(*) FROM outbox.outbox_messages
+   WHERE metadata IS NOT NULL AND processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL;
+   ```
+
+   Under Split use `outbox.outbox_message_records r JOIN outbox.outbox_message_state s USING (id)`.
+3. Deploy the old dispatchers. They send a row with metadata without its outside id and without an error, so do not replay a
+   dead letter that has metadata, and do not send such an event again, while they run.
+
+### Code and configuration
 
 **Code: work that was lost without an error now fails.** Look at these places before you deploy:
 
@@ -100,7 +154,8 @@ RabbitMQ publishers paused, put such rows off or charged them depending on the r
 - `outbox.messages_retried`, `outbox.messages_failed_permanently` and `outbox.messages_deferred` carry the tag
   `outbox.type_id`. Sum over it in dashboards and alerts. A series appears only with its first failure, so alert on the
   gauge `outbox.dead_letters` for the first dead letter.
-- `outbox.unknown_type` also counts rows with an unknown payload encoding.
+- `outbox.unknown_type` also counts rows with an unknown payload encoding or a newer metadata version.
+- `outbox.unmatched_returns` is new: messages that RabbitMQ returned and that fit no message in flight. Expected 0.
 - `outbox.commit_duration` is new.
 - Npgsql's traces and command metrics count one more command for each inbox delivery on the Npgsql repository.
 - While the database is away, each worker lane logs an error about every 5 s instead of every 30 s.
@@ -175,6 +230,23 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
 - Changed: the Wolverine bus publisher reports a send that failed with reply code 404 (a missing exchange) as `Unavailable`
   with `DestinationMissing`, also when Wolverine reports the endpoint as disconnected after it. When RabbitMQ closes the
   whole connection over it, the sends fail without the code for a few seconds and stay `Unavailable`.
+- Added: a message id from outside. `InsertAsync(message, options)`, `ExecuteAndInsertAsync(message, options)` and
+  `Stage(message, options)` take an `OutboxPublishOptions` with `EventId` and `MessageId`. Consumers see `MessageId` as the
+  message id on every transport, and the outbox keeps its event id for order, retries, age and replay
+  ([A message id from outside](../guide.md#a-message-id-from-outside)). It is stored in the new column `metadata`. Without it
+  every wire format is byte for byte as before. Tests: `OutsideMessageIdTests`, `OutboxMetadataTests`,
+  `OutboxMetadataSchemaTests`.
+- Added: `OutboxSchema.MetadataColumnSql(layout, schema)`, the statement that adds the column within 5 s or changes nothing.
+  The start of a dispatcher checks for the column.
+- Added: `OutboxStoredMessage.Metadata` and `OutboxStoredMessage.WireId`. A publisher of your own sends `WireId` as the message
+  id. A store of your own that reads the column sets `Metadata`.
+- Added: a row with metadata of a higher version waits without spending a retry, as one of an unknown type does; a row with
+  invalid metadata is a dead letter at once.
+- Changed: the RabbitMQ publisher (AMQP 0.9.1) finds a returned message by its publish number and its id when it has an
+  outside id, and by its row id otherwise. A return that fits no message in flight is counted in `outbox.unmatched_returns`
+  and, with `AddRabbitMqOutboxPublisher`, logged. Before, it was ignored. Tests: `RabbitMqReturnMatchingTests`.
+- Changed: `OutboxDbContext` and `AddOutboxConventions()` no longer remove EF Core's automatic foreign key indexes from the
+  application's own tables. The outbox tables did not change. Tests: `BringYourOwnDbContextTests`.
 - Added: `outbox.For(db).Stage(message)` stages an event on an EF Core context as a tracked row, and the context's normal
   save stores it with the business changes
   ([Staging an event on an EF Core context](../guide.md#staging-an-event-on-an-ef-core-context)). `IOutbox` is the injected service; `AddOutboxWriter` and `AddNpgsqlOutboxServices` register it. The message can be any
@@ -408,11 +480,11 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   - Dropping late events by a version is right only for events that carry the full state, not for changes such as "3 taken".
 
   Missing until now, and each of these can lose or change data:
-  - A context that derives from `OutboxDbContext`, or calls `AddOutboxConventions()`, gets no automatic index on any foreign
-    key, also not on the application's own tables. For a one-to-one relation the database then accepts a second row for
-    the same parent. Write the indexes with `HasIndex(...)`, and `HasIndex(...).IsUnique()` for a one-to-one relation
-    ([Indexes on your own foreign keys](../guide.md#indexes-on-your-own-foreign-keys)). A migration that brings these
-    indexes back is planned.
+  - A context that derives from `OutboxDbContext`, or calls `AddOutboxConventions()`, got no automatic index on any foreign
+    key up to 0.2.0, also not on the application's own tables. For a one-to-one relation the database then accepted a second
+    row for the same parent. The indexes are back: the next migration of such an application creates them, and a one-to-one
+    relation needs a look for double rows first
+    ([Indexes on your own foreign keys](../guide.md#indexes-on-your-own-foreign-keys)).
   - Kafka groups (`ProcessBatchAsync`): set `EnableAutoOffsetStore = false`, store the offsets after the commit, and `Seek`
     back after a failed group. With the client's defaults 16 of 32 messages were lost.
   - A NATS PubAck does not mean that a consumer will get the message. A stream with interest retention drops it when no
