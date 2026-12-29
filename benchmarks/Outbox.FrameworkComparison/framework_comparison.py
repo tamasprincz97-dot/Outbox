@@ -624,10 +624,10 @@ def measure(servers, folder, arm, rate, seconds, **mode):
         def cpu():
             return {p.name.split('-')[0]: p.cpu_ms() for p in roles} | servers.cpu_ms()
         producer.wait_for('measuring', WARMUP_SECONDS + 60)
-        before = cpu()
+        before, before_at = cpu(), time.monotonic_ns()  # the clock of Stopwatch on Linux, so it compares with the ledger
         producer.wait_for('done', seconds + 60)
         time.sleep(1)  # what is under way. Only then come the queries of this script, which cost the servers time too
-        after = cpu()
+        after_at, after = time.monotonic_ns(), cpu()
         broker = broker_view(run)
         problems = run.settle(quiet=60, longest=DRAIN_SECONDS)
         left = [{**o, 'left': run.number(o['database'], o['left']), 'total': run.number(o['database'], o['total'])} for o in old]
@@ -640,13 +640,15 @@ def measure(servers, folder, arm, rate, seconds, **mode):
             done.setdefault(*line.split())
         active = {p.name.split('-')[0]: json.loads((folder / f'{p.name}.active.json').read_text()) for p in roles}
     ended, notes = datetime.now(timezone.utc), notes + [n for n in disturbance() if n not in notes]
-    rows = rules.latencies(events, effects, {k: int(v) for k, v in done.items()}, active['producer']['stopwatchFrequency'], warmup)
+    done, frequency = {k: int(v) for k, v in done.items()}, active['producer']['stopwatchFrequency']
+    rows = rules.latencies(events, effects, done, frequency, warmup)
+    carried_in, ended_after = rules.outside_cpu_window(events, effects, done, warmup, *(at * frequency / 1e9 for at in (before_at, after_at)))
     dropped = sum(e['state'] in ('dropped', 'unknown') for e in events.values())
     void = host_reasons(dict(stat_before=stat, stat_after=Path('/proc/stat').read_text().splitlines()[0], notes='; '.join(notes)), [],
                         'microsoft' in os.uname().release.lower())
     result = dict(arm=arm, rate=rate, seconds=seconds, mode=mode, started=started.isoformat(), ended=ended.isoformat(),
                   **rules.judge_run(rate, count, rows, dropped, problems, void, run.late),
-                  cpuMsPerEvent={k: (after[k] - before[k]) / count for k in after},
+                  cpuMsPerEvent={k: (after[k] - before[k]) / count for k in after}, cpuWindow=dict(carriedIn=carried_in, endedAfter=ended_after),
                   activeSettings=active, broker=broker, persistentMessages=sorted({e['persistent'] for e in effects}), oldRows=left)
     write(folder / 'run.json', result)
     print(f"{datetime.now():%H:%M:%S} {folder.name}: {result['status']} {'; '.join(result['reasons'])}", flush=True)
@@ -731,7 +733,7 @@ def session(folder, options):
 def measured(servers, folder, options, allowed, say):
     # One run of each row in turn, so a slow hour of the machine meets all of them.
     searching = {row: {} for row in SEARCHED if allowed[row.split(',')[0]]}
-    highest, count, voids = {}, 0, {}
+    highest, count, voids, failures = {}, 0, {}, []
     while len(highest) < len(searching):
         for row, runs in searching.items():
             if row in highest:
@@ -743,6 +745,8 @@ def measured(servers, folder, options, allowed, say):
             count += 1
             result = attempt(servers, folder, f'rate-{count:03}-{file_name(row)}', row.split(',')[0], rules.GRID[value[0]], options.seconds, SEARCHED[row])
             runs.setdefault(value[0], []).append(result['status'])
+            if result['status'] == 'failed':
+                failures.append(f"- {row}, {rules.GRID[value[0]]:g} per second: {'; '.join(result['reasons'])}")
             if result['status'] == 'void':
                 highest[row] = (None, None)
                 voids[row] = f'{MAX_VOID + 1} void runs in a row: ' + '; '.join(result['reasons'])
@@ -750,6 +754,9 @@ def measured(servers, folder, options, allowed, say):
     say('|---|---:|---:|')
     for row, (passed, failed) in highest.items():
         say(f'| {row} | {rate_text(passed)} | {rate_text(failed)} | {voids.get(row, "")}'.rstrip(' |') + ' |')
+    say('\nWhy a rate failed:\n')
+    for line in failures:
+        say(line)
     say('')
     for row, (passed, _) in highest.items():
         if row.startswith('library'):
@@ -768,11 +775,12 @@ def measured(servers, folder, options, allowed, say):
                 found[arm].append(attempt(servers, folder, f'pair-{cell}-{number + 1:02}-{arm}', arm, rate, seconds, {}))
         say(f'\n## Pairs, {cell}: {rate:g} events per second\n')
         for arm in compared[1:]:
-            both = [(n, o) for n, o in zip(found['native-tuned'], found[arm]) if 'void' not in (n['status'], o['status']) and n['meanMs'] and o['meanMs']]
+            both = [(n, o) for n, o in zip(found['native-tuned'], found[arm]) if n['status'] == o['status'] == 'passed']
             for number, (n, o) in enumerate(zip(found['native-tuned'], found[arm]), 1):
                 say(f"- pair {number}: native {pair_text(n)}, {arm} {pair_text(o)}")
             say(f"- **{arm}, schedule to the consumer's commit:** " + ': '.join(rules.faster([(n['meanMs'], o['meanMs']) for n, o in both])))
-            say(f'- **{arm}, CPU time:** ' + ': '.join(rules.cpu_claim([(cpu_parts(n), cpu_parts(o)) for n, o in both])))
+            say(f'- **{arm}, CPU time:** ' + ': '.join(rules.cpu_claim([(cpu_parts(n), cpu_parts(o)) for n, o in both
+                                                                               if not n['cpuWindow']['endedAfter'] and not o['cpuWindow']['endedAfter']])))
     say('\nEvery run has a folder with its run.json: status, reasons, limits, CPU time by process, and the settings that were active.')
 
 
@@ -786,7 +794,9 @@ def rate_text(index):
 
 def pair_text(result):
     mean = f"{result['meanMs']:.2f} ms" if result.get('meanMs') is not None else 'no mean'
-    return f"{mean} ({result['status']}{': ' if result['reasons'] else ''}{'; '.join(result['reasons'])})"
+    late = result.get('cpuWindow', {}).get('endedAfter')
+    tail = f', no CPU figure: {late} events ended after its last reading' if late else ''
+    return f"{mean} ({result['status']}{': ' if result['reasons'] else ''}{'; '.join(result['reasons'])}{tail})"
 
 
 def cpu_parts(result):

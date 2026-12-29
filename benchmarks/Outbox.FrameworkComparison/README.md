@@ -109,14 +109,20 @@ the harness finds exactly the planted fault. A session stops when the control fa
 - **Arms that count.** An arm needs every fault test passed, else it gets no speed result and the summary says why. `direct` is
   the exception: it is a reference.
 - **Limits.** p99 from the schedule to the commit and from the commit to the handler, each at most 100 ms, in the run and in each
-  half of it, no dropped event, no wrong effect and no backlog that outlives the run by two minutes. Below 100 events per second the halves are not judged.
+  half of it, no dropped event, no wrong effect and no backlog that outlives the run by two minutes. Below 100 events per second
+  the halves are not judged.
 - **Highest rate.** The grid is fixed: 100 per second and then steps of 10%. A step passes when three runs pass. The arms take
   turns, one run each. The search halves the grid, so it takes a higher rate to be harder than a lower one.
-- **Main result.** At least 1.5 times the highest rate of `native-tuned`.
+- **Main result.** At least 1.5 times the highest rate of `native-tuned`. A side that passes the last rate of the grid may hold
+  more: it is then undecided, unless this library already has 1.5 times.
 - **Pairs.** At a sparse and at a steady rate, ten rounds in alternating order. "Faster" needs nine of ten pairs and a median gain
-  of 5% in the mean time from the schedule to the consumer's commit.
-- **CPU time.** Producer, dispatcher and consumer together, and beside it PostgreSQL and the broker. The claim needs 30% less, and
-  is not made when the servers rise by more than was saved.
+  of 5% in the mean time from the schedule to the consumer's commit. **Only pairs in which both runs passed count,** and all ten
+  must, else the cell is undecided: the mean of a run with lost, dropped or late events says nothing.
+- **CPU time.** Producer, dispatcher and consumer together, and beside it PostgreSQL and the broker. The claim needs 30% less in
+  the median of the ten pairs, and is not made when in the median pair the servers rise by more than was saved. The time is read
+  when the first measured event is due and one second after the producer's last commit. A run in which a measured event ended after
+  that gives no CPU figure. `cpuWindow` in `run.json` has that number and the number of warm-up events that were still under way at
+  the first reading, whose rest is in the figure.
 - **Void runs.** Disturbance of the host (`host_reasons` of `quiet_run.py`: CPU steal), containers of others, builds or
   tests at the same time, or missing times. A void run is repeated up to three times. All failed and void runs stay in the results
   with their reason.
@@ -131,7 +137,7 @@ and whether the messages arrived as persistent.
 
 ## Another framework
 
-One executable that takes the settings file (`Shared/RoleSettings.cs`), prints `ready`, `measuring` and `done`, and writes the ledger
-and the consumer's times (`Shared/ProducerLoop.cs`), and the tables `orders` and `effects` (`MassTransit/AppDb.cs`). `ARMS` in
-`framework_comparison.py` gets a row for each arm, and `WAITING` the query for its unsent messages. Projects of different major
+One executable that takes the settings file (`Shared/RoleSettings.cs`), prints `ready`, `measuring` and `done`, and writes the
+ledger and the consumer's times (`Shared/ProducerLoop.cs`), and the tables `orders` and `effects` (`MassTransit/AppDb.cs`). `ARMS`
+in `framework_comparison.py` gets a row for each arm, and `WAITING` the query for its unsent messages. Projects of different major
 versions stay apart, because each is an executable of its own.

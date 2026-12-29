@@ -180,6 +180,13 @@ class HighestRate(unittest.TestCase):
         self.assertIn('1.36 to 1.65', rules.rate_claim(1500, 1000)[1])
         self.assertEqual('undecided', rules.rate_claim(1500, None)[0])
 
+    def test_the_end_of_the_grid_is_no_highest_rate(self):
+        top = rules.GRID[-1]
+        self.assertEqual('undecided', rules.rate_claim(top, top)[0])          # the native path may hold more
+        self.assertEqual('undecided', rules.rate_claim(top, top / 1.2)[0])    # this library may hold more
+        self.assertEqual('reached', rules.rate_claim(top, top / 2)[0])
+        self.assertIn('at least', rules.rate_claim(top, top / 2)[1])
+
 
 class Pairs(unittest.TestCase):
     def test_nine_of_ten_and_five_percent(self):
@@ -195,22 +202,37 @@ class Pairs(unittest.TestCase):
         self.assertTrue(rules.cpu_claim([((1.0, 0.5), (0.6, 1.0))] * 10)[0].startswith('no claim'))
         self.assertEqual('undecided', rules.cpu_claim([((1.0, 0.5), (0.5, 0.5))] * 9)[0])
 
+    def test_cpu_time_is_judged_by_pair(self):
+        # The medians of the columns say 40% less. The median pair saves 25%.
+        verdict, text = rules.cpu_claim([((1, 1), (0.9, 1))] * 5 + [((100, 1), (60, 1))] * 5)
+        self.assertEqual('missed', verdict)
+        self.assertIn('25%', text)
+
+    def test_cpu_time_of_events_that_end_after_the_reading(self):
+        events = rules.read_ledger(['b 0 a F h', 'c 0 100 200', 'b 1 b F h', 'c 1 300 400', 'b 2 c F h', 'c 2 500 600'])
+        effects = [effect(order, 'F', 'h', message=order) for order in 'abc']
+        done = {'a': 350, 'b': 450, 'c': 700}
+        self.assertEqual((1, 0), rules.outside_cpu_window(events, effects, done, 1, 300, 800))   # the warm-up event ended inside
+        self.assertEqual((0, 1), rules.outside_cpu_window(events, effects, done, 1, 360, 650))   # a late tail
+        self.assertEqual((0, 1), rules.outside_cpu_window(events, effects, {'a': 350, 'b': 450}, 1, 360, 800))   # no time at all
+
 
 class Session(unittest.TestCase):
-    LIMITS = {'direct': 1000, 'native-default': 0, 'native-tuned': 400, 'library-native': 900, 'library-library': 900}
+    LIMITS = {'direct': 1000, 'native-default': 0, 'native-tuned': 500, 'library-native': 900, 'library-library': 900}
 
-    def summary(self, faults=None, control=True, void=()):
+    def summary(self, faults=None, control=True, void=(), limits=None, cpu_late=()):
         """The summary of a session whose runs are made up: an arm holds every rate up to its limit."""
         statuses = {a: {f: dict(status='passed', reason='') for f in runner.FAULTS} for a in runner.ARMS}
         statuses['direct']['stop-after-commit']['status'] = 'failed'
         for (arm, fault), status in (faults or {}).items():
             statuses[arm][fault] = dict(status=status, reason='planted')
-        self.runs = []
+        self.runs, limits = [], self.LIMITS | (limits or {})
 
         def measure(servers, folder, arm, rate, seconds, **mode):
             self.runs.append(arm)
-            status = 'void' if arm in void else 'passed' if rate <= self.LIMITS[arm] else 'failed'
+            status = 'void' if arm in void else 'passed' if rate <= limits[arm] else 'failed'
             return dict(status=status, reasons=[] if status == 'passed' else ['made up'], meanMs=10 if arm.startswith('library') else 20,
+                        cpuWindow=dict(carriedIn=0, endedAfter=int(arm in cpu_late)),
                         cpuMsPerEvent=dict(producer=1, dispatcher=0.2 if arm.startswith('library') else 1, consumer=1, postgresql=1, broker=1))
 
         options = mock.Mock(seconds=120, sparse_seconds=300, steady_rate=500)
@@ -226,6 +248,23 @@ class Session(unittest.TestCase):
         self.assertIn("**library-library, schedule to the consumer's commit:** library faster", text)
         self.assertIn('| native-default | none | 100 |', text)
         self.assertIn('Version 9 was not run', text)
+
+    def test_failed_runs_give_no_claim(self):
+        # Failed runs look faster here: 10 ms against 20 ms, and less CPU time.
+        for limits in ({'library-library': 450}, {'native-tuned': 450}):
+            steady = self.summary(limits=limits).split('## Pairs, steady')[1]
+            self.assertIn("**library-library, schedule to the consumer's commit:** undecided: 0 of 10", steady)
+            self.assertIn('**library-library, CPU time:** undecided: 0 of 10', steady)
+            self.assertIn('(failed: made up)', steady)
+
+    def test_a_late_tail_takes_only_the_cpu_claim(self):
+        text = self.summary(cpu_late=('library-library',))
+        self.assertIn("**library-library, schedule to the consumer's commit:** library faster", text)
+        self.assertIn('**library-library, CPU time:** undecided: 0 of 10', text)
+        self.assertIn('**library-native, CPU time:** missed: 27% less', text)  # the other arm still gets its result
+
+    def test_the_summary_says_why_a_rate_failed(self):
+        self.assertIn('- native-default, 100 per second: made up', self.summary())
 
     def test_an_arm_that_failed_a_fault_gets_no_run(self):
         text = self.summary({('library-native', 'no-route'): 'failed'})

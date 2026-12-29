@@ -131,6 +131,17 @@ def latencies(events, effects, done, frequency, warmup):
     return found
 
 
+def outside_cpu_window(events, effects, done, warmup, before, after):
+    """(warm-up events that ended after the first reading of the CPU time, measured events that did not end before the second).
+    The first add their rest to the figure. The second are missing in it, so with one of them the figure decides nothing."""
+    message = {}
+    for effect in effects:
+        message.setdefault(effect['order_id'], effect['message_id'])
+    ends = {s: done.get(message.get(e['id'])) for s, e in events.items() if e['state'] == 'committed'}
+    return (sum(s < warmup and (end is None or end > before) for s, end in ends.items()),
+            sum(s >= warmup and (end is None or end > after) for s, end in ends.items()))
+
+
 def judge_run(rate, expected, rows, dropped, problems, void, late=0):
     """status, reasons and figures of one measured run. A void run decides nothing, also when it looks good. With `late` events
     still on their way when the waiting ended the run failed, but nobody knows of a loss."""
@@ -176,10 +187,16 @@ def next_step(runs):
 
 
 def rate_claim(library, native):
-    """The main result (Q24), from the highest rates that passed. With steps of 10% each a factor of 1.5 can stand for 1.36 to 1.65."""
+    """The main result (Q24), from the highest rates that passed. With steps of 10% each a factor of 1.5 can stand for 1.36 to 1.65.
+    A side that passed the last rate of the grid may hold more."""
     if library is None or native is None:
         return 'undecided', 'one side has no rate that passed'
     factor = library / native
+    if native >= GRID[-1]:
+        return 'undecided', f'the tuned native path passed {native:g} per second, the last rate of the grid'
+    if library >= GRID[-1]:
+        text = f'at least {library:g}, the last rate of the grid, against {native:g} per second, a factor of at least {factor / STEP:.2f}'
+        return ('reached' if factor >= RATE_FACTOR else 'undecided'), text
     text = f'{library:g} against {native:g} per second, a factor of {factor:.2f} ({factor / STEP:.2f} to {factor * STEP:.2f} with steps of 10%)'
     return ('reached' if factor >= RATE_FACTOR else 'missed'), text
 
@@ -187,9 +204,10 @@ def rate_claim(library, native):
 # ---------------------------------------------------------------------- pairs
 
 def faster(pairs):
-    """'Faster' needs nine of ten pairs and a median gain of 5%. `pairs` are (native ms, library ms), only the valid ones."""
+    """'Faster' needs nine of ten pairs and a median gain of 5%. `pairs` are (native ms, library ms), only those
+    in which both runs passed: a failed run has lost, dropped or late events, so its mean decides nothing."""
     if len(pairs) < PAIRS:
-        return 'undecided', f'{len(pairs)} of {PAIRS} valid pairs'
+        return 'undecided', f'{len(pairs)} of {PAIRS} pairs count'
     gains = [1 - library / native for native, library in pairs]
     ahead, median = sum(g > 0 for g in gains), statistics.median(gains)
     text = f'ahead in {ahead} of {len(gains)} pairs, median gain {median:.1%}'
@@ -202,15 +220,16 @@ def faster(pairs):
 
 
 def cpu_claim(pairs):
-    """30% less CPU time per event in producer, dispatcher and consumer together, the median over the pairs, and no claim when
-    PostgreSQL and the broker rise by more than was saved. `pairs` are ((roles, servers) native, (roles, servers) library)."""
+    """30% less CPU time per event in producer, dispatcher and consumer together: the median of what each pair saved. No claim
+    when in the median pair PostgreSQL and the broker rise by more than was saved. Only pairs in which both runs passed. `pairs` are ((roles, servers) native, (roles, servers) library)."""
     if len(pairs) < PAIRS:
-        return 'undecided', f'{len(pairs)} of {PAIRS} valid pairs'
+        return 'undecided', f'{len(pairs)} of {PAIRS} pairs count'
     native_roles, native_servers, library_roles, library_servers = (
         statistics.median(p[side][part] for p in pairs) for side in (0, 1) for part in (0, 1))
-    saved, rise = native_roles - library_roles, library_servers - native_servers
-    text = (f'{library_roles:.3f} against {native_roles:.3f} ms per event ({saved / native_roles:.0%} less), '
+    saved = statistics.median((native[0] - library[0]) / native[0] for native, library in pairs)
+    net = statistics.median(sum(native) - sum(library) for native, library in pairs)
+    text = (f'{saved:.0%} less in the median pair, {library_roles:.3f} against {native_roles:.3f} ms per event, '
             f'PostgreSQL and broker {library_servers:.3f} against {native_servers:.3f} ms')
-    if saved < CPU_SAVING * native_roles:
+    if saved < CPU_SAVING:
         return 'missed', text
-    return ('no claim, the servers rose by more than was saved' if rise > saved else 'reached'), text
+    return ('no claim, the servers rose by more than was saved' if net < 0 else 'reached'), text
