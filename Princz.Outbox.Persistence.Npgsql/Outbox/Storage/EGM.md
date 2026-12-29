@@ -88,6 +88,7 @@ Schema and partitioning:
   [OutboxPartitioning.cs:FunctionsSql]
 - `OutboxLayoutSql` (internal) holds the SQL text. `For(layout)` returns the shared instance. The stores, the writers and the
   write-ahead log watcher use it. [OutboxStorageLayout.cs:OutboxLayoutSql]
+  `InsertIfAbsent` and `StoredMessage` are the two statements of the one-line call. [OutboxStorageLayout.cs:InsertIfAbsent]
 - `OutboxSchemaCheck` (internal hosted service) compares the store's configuration with the database at startup.
   [OutboxSchemaCheck.cs:OutboxSchemaCheck]
 - `OutboxRegistration` (internal record) is where an `AddOutboxServices` context or the unit-of-work provider saves: a name

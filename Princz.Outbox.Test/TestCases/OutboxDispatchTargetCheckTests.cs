@@ -157,6 +157,34 @@ public abstract class OutboxDispatchTargetCheckTests(LayoutDatabases databases, 
         Assert.Contains(nameof(IOutboxUnitOfWorkProvider), AssertOneError(log, A, b, user, password).Message);
     }
 
+    // The one-line call saves on its own: to another database, its messages would never be sent.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StandaloneOutbox_OnAnotherDatabase_LogsOneError_AndOnTheSameNone(bool context)
+    {
+        var (b, user, password) = await OtherDatabaseAsync();
+        foreach (var target in new[] { b, A })
+        {
+            await using var source = NpgsqlDataSource.Create(target);
+            var log = new LogSink();
+            var services = Services(log);
+            AddEf(services, Layout, A);
+            services.AddOutboxStorageLayout(Layout);
+            if (!context) services.AddStandaloneOutbox(source);
+            else if (Layout == OutboxStorageLayout.Split)
+                services.AddDbContext<SecondSplitDbContext>(o => o.UseNpgsql(target)).AddStandaloneOutbox<SecondSplitDbContext>();
+            else
+                services.AddDbContext<SecondSingleTableDbContext>(o => o.UseNpgsql(target)).AddStandaloneOutbox<SecondSingleTableDbContext>();
+            await using var provider = services.BuildServiceProvider();
+
+            await StartAsync(provider);
+
+            if (target == A) AssertSilent(log);
+            else Assert.Contains("AddStandaloneOutbox", AssertOneError(log, A, b, user, password).Message);
+        }
+    }
+
     [Fact]
     public async Task NpgsqlDispatcherOnA_EfContextOnB_LogsOneError()
     {

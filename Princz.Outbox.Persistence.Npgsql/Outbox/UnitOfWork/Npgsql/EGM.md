@@ -149,6 +149,15 @@ the dispatcher after its commit.
   the batch overloads (`EnsureBatch`) and the serialization run before there is a task. They and
   `InsertAsync(batch, ...)` send through one method, `ExecuteBatchAsync`, which appends the insert, sends, and leaves the
   batch with only its own commands, unprepared, and, after a session, without a connection. [NpgsqlOutboxWriter.cs:ExecuteBatchAsync]
+- `StoreStandaloneAsync` (internal) serves `StandaloneOutbox`: one prepared insert with `ON CONFLICT (id) DO NOTHING` outside
+  any transaction, which PostgreSQL commits by itself. `Stored` needs a row count above 0 after the whole answer;
+  `AlreadyStored` needs a comparison with the stored row, and only `IsStoredAsync` says what is compared: type, format, and
+  content before compression. When the row is gone by then, the insert runs again, at most `MaxStandaloneInserts` times.
+  `40001` is repeated once. The preparation is not classified as unknown, because the insert was not sent; after that
+  `NpgsqlOutboxCommit.IsUnknown` without a transaction decides. [NpgsqlOutboxWriter.Standalone.cs:StoreStandaloneAsync]
+  [NpgsqlOutboxWriter.Standalone.cs:IsStoredAsync]
+  [Princz.Outbox.Test/TestCases/StandaloneOutboxTests.cs:ARowDeletedBeforeTheComparison_IsStoredAgain]
+  [Princz.Outbox.Test/TestCases/StandaloneOutboxTests.cs:ALostAnswer_IsUnknownWithTheId_AndTheRepeatIsAlreadyStored]
 - The writer rents a buffer per call and returns it in a `finally` block after the command has finished, so concurrent
   calls never share payloads. The transaction must be on the database the dispatcher reads; this is not checked.
   [NpgsqlOutboxWriter.cs:_buffers]
