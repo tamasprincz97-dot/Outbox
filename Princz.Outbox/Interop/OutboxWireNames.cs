@@ -38,6 +38,29 @@ internal static class OutboxWireNames
         return $"{type.Namespace}:{type.Name}";
     }
 
+    /// <summary>MassTransit's RabbitMQ entity name of any message type, nested and generic ones too.</summary>
+    internal static string MassTransitTopologyEntityName(Type type)
+    {
+        if (NamingAttribute(type, s_massTransitNameAttributes) is { } attribute)
+            ThrowHelper.ThrowArgumentException($"{type} carries {attribute}, so its exchange name is not computed here.");
+        return RabbitMqName(type);
+    }
+
+    // MassTransit's RabbitMqMessageNameFormatter: Ns:Outer-Name, and Name--Arg1::Other.Ns:Arg2-- for a generic type, where an
+    // argument leaves out the namespace it shares with the type directly around it. A type nested in a generic type has
+    // inherited arguments and a name MassTransit forms differently, so it is refused.
+    private static string RabbitMqName(Type type, string? scope = null)
+    {
+        if (type.DeclaringType is { IsGenericType: true })
+            ThrowHelper.ThrowArgumentException($"{type} is nested in a generic type, so its exchange name is not computed here.");
+        var name = type.Name;
+        if (type.IsGenericType)
+            name = name[..name.IndexOf('`')] + "--"
+                + string.Join("::", type.GetGenericArguments().Select(a => RabbitMqName(a, type.Namespace))) + "--";
+        for (var outer = type.DeclaringType; outer is not null; outer = outer.DeclaringType) name = outer.Name + "-" + name;
+        return (scope is not null && type.Namespace == scope ? "" : type.Namespace + ":") + name;
+    }
+
     /// <summary>Wolverine's message type name of <paramref name="type"/>: its full name.</summary>
     internal static string WolverineTypeName(Type type)
     {
@@ -52,17 +75,27 @@ internal static class OutboxWireNames
     internal static string[] MassTransitUrns(Type type)
     {
         List<string> urns = [MassTransitUrn(type)];
+        foreach (var implemented in MassTransitImplementedTypes(type)) urns.Add(MassTransitUrn(implemented));
+        return [.. urns];
+    }
+
+    /// <summary>
+    /// The base classes of <paramref name="type"/> up to the first that is not a valid message type, then its valid
+    /// interfaces: the rest of the URN list, and the types whose exchanges MassTransit's RabbitMQ publisher binds the type's
+    /// own exchange to (run).
+    /// </summary>
+    internal static IEnumerable<Type> MassTransitImplementedTypes(Type type)
+    {
         for (var baseType = type.BaseType; baseType is not null && IsValidMassTransitMessageType(baseType); baseType = baseType.BaseType)
-            urns.Add(MassTransitUrn(baseType));
+            yield return baseType;
         foreach (var contract in type.GetInterfaces())
             if (IsValidMassTransitMessageType(contract))
-                urns.Add(MassTransitUrn(contract));
-        return [.. urns];
+                yield return contract;
     }
 
     // MessageTypeCache.CheckIfValidMessageType: a namespace, outside System and the core library, not a context, and not one
     // of MassTransit's saga or correlation interfaces. A valid generic type then fails RequirePlain and asks for the list.
-    private static bool IsValidMassTransitMessageType(Type type)
+    internal static bool IsValidMassTransitMessageType(Type type)
     {
         var ns = type.Namespace;
         if (ns is null || ns == "System" || ns.StartsWith("System.", StringComparison.Ordinal)) return false;

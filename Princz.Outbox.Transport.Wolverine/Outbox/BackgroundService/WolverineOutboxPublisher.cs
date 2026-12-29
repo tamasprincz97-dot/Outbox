@@ -1,6 +1,8 @@
 using System.Runtime.CompilerServices;
 using System.Text;
 using Princz.Outbox.Threading;
+using RabbitMQ.Client;
+using RabbitMQ.Client.Exceptions;
 using Wolverine;
 
 namespace Princz.Outbox.Transport.Wolverine;
@@ -64,15 +66,30 @@ public sealed class WolverineOutboxPublisher : IOutboxPublisher
         catch (Exception ex)
         {
             var error = OutboxErrorText.Describe(ex);
-            return ex is ScheduledSendException ? OutboxPublishResult.Failed(error) : Failure(route, error);
+            return ex is ScheduledSendException ? OutboxPublishResult.Failed(error) : Failure(route, error, IsNotFound(ex));
         }
     }
 
     /// <summary>A failed send is the message's own failure only while Wolverine runs and has its connection.</summary>
-    private OutboxPublishResult Failure(WolverineOutboxGuard.Route route, string error) =>
+    private OutboxPublishResult Failure(WolverineOutboxGuard.Route route, string error) => Failure(route, error, notFound: false);
+
+    /// <summary>
+    /// With <paramref name="notFound"/> (reply code 404: the exchange is missing) a missing destination. Asked before the
+    /// connection, because Wolverine reports the endpoint as disconnected after a 404.
+    /// </summary>
+    private OutboxPublishResult Failure(WolverineOutboxGuard.Route route, string error, bool notFound) =>
         _guard.IsStopping ? OutboxPublishResult.Outage(error)
+        : notFound ? OutboxPublishResult.MissingDestination(error)
         : _guard.IsDisconnected(route.Uri) ? OutboxPublishResult.Unavailable(error)
         : OutboxPublishResult.Failed(error);
+
+    /// <summary>Whether RabbitMQ closed the channel with reply code 404, anywhere in the exception's chain.</summary>
+    internal static bool IsNotFound(Exception? ex)
+    {
+        for (; ex is not null; ex = ex.InnerException)
+            if (ex is OperationInterruptedException { ShutdownReason.ReplyCode: Constants.NotFound }) return true;
+        return false;
+    }
 
     private OutboxPublishResult Hidden(WolverineOutboxGuard.Route route) => Failure(route,
         $"A send to the Wolverine endpoint {route.Uri} failed at least once, and a sending failure rule of this host can hide "

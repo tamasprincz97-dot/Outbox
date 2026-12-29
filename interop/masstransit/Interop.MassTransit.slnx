@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="Capture/Interop.Capture.csproj" />
+  <Project Path="Consumer/Interop.Consumer.csproj" />
+  <Project Path="Contracts/Interop.Contracts.csproj" />
+</Solution>

@@ -143,9 +143,15 @@ Sending, isolation and disposal:
   [RabbitMqAmqp10OutboxPublisher.cs:DisposeCoreAsync]
 
 Outcomes:
-- Accepted is `Published`. Released on an open link is `Unavailable`, or `Failed` with the format's retry delay when a wire
-  format chose the address. With `RoutingKeyForType` or wire formats set, a release whose address no format chose is
-  `Unavailable` with `DestinationMissing`. [Amqp10Outcomes.cs:Released]
+- Accepted is `Published`. Released on an open link means that no queue took the message: `Failed` (W7), with the
+  format's retry delay when a wire format chose the address. For a type with `MessageTypeHelper.AllowNoSubscribers` on a
+  link to a named exchange it is `Published`. A link whose exchange was deleted releases one message before its
+  `amqp:not-found`, so for such a type each released message costs one management request on the connection, after which
+  a detached link shows the missing exchange. When another message dropped the link meanwhile, that can no longer be read, and
+  the message is `Interrupted`, alone `Unavailable`. [Amqp10Outcomes.cs:Released] [RabbitMqAmqp10OutboxPublisher.cs:LinkReplaced]
+  [RabbitMqAmqp10OutboxPublisher.cs:RefusedAfterAttachAsync]
+- `CreateAsync` refuses a type with `AllowNoSubscribers` whose address is a queue (an empty exchange, or a wire format
+  that sends to a queue) with `InvalidOperationException`, before it connects. [MessageTypeHelper.cs:RefuseNoSubscribersToAQueue]
 - A full queue (`maxlen`) is `Failed` with `QueueFullRetryDelay`, and an unavailable queue is `Unavailable`. Both hold
   whether or not the link is still open. [Amqp10Outcomes.cs:ReasonQueueFull]
 - Other outcomes are `Outage` while the connection or the link is not open, so that no message is charged. One

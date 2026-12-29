@@ -63,7 +63,7 @@ public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqPublisherFixture 
     }
 
     [Fact]
-    public async Task Publish_WithNoBinding_IsUnavailable_AndSaysItWasReleased()
+    public async Task Publish_WithNoBinding_IsFailed_AndSaysItWasReleased()
     {
         await using var broker = await OpenAsync();
         var exchange = await broker.DeclareExchangeAsync();
@@ -72,7 +72,7 @@ public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqPublisherFixture 
 
         var result = await publisher.PublishAsync(Message());
 
-        AssertStatus(OutboxPublishStatus.Unavailable, result);
+        AssertStatus(OutboxPublishStatus.Failed, result);
         Assert.Contains("released", result.Error, StringComparison.Ordinal);
     }
 
@@ -1020,7 +1020,7 @@ public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqPublisherFixture 
         Assert.StartsWith("amqp:not-found: ", result.Error, StringComparison.Ordinal);
         // Observed: exactly one.
         Assert.True(beforeTheOutage.Count <= 1, $"{beforeTheOutage.Count} results came before the outage.");
-        Assert.All(beforeTheOutage, released => Assert.Equal(OutboxPublishResult.Unavailable("The message was released: no queue is bound for it, or its link was closed before the broker answered."), released));
+        Assert.All(beforeTheOutage, released => Assert.Equal(OutboxPublishResult.Failed("The message was released: no queue is bound for it, or its link was closed before the broker answered."), released));
         // The dead link was dropped, and no new one can be opened while the exchange is missing.
         Assert.Equal(0, publisher.LinkCount);
         var reopening = await publisher.PublishAsync(Message());
@@ -1649,7 +1649,7 @@ public sealed class RabbitMqAmqp10DispatchTests(TestDbInDockerFixture database, 
     }
 
     [Fact]
-    public async Task Dispatch_WithNoBindingAtAll_SpendsNoRetries()
+    public async Task Dispatch_WithNoBindingAtAll_ChargesEveryRow_AndDoesNotPause()
     {
         const int Rows = 20;
         await using var session = await Amqp10TestBroker.OpenAsync(broker.ConnectionString);
@@ -1662,12 +1662,16 @@ public sealed class RabbitMqAmqp10DispatchTests(TestDbInDockerFixture database, 
 
         var result = await Dispatcher(store, publisher, PublishTimeout).DispatchAsync();
 
-        // A batch in which nothing was confirmed is an outage.
-        Assert.True(result.PublisherUnavailable, result.ToString());
+        // The broker released each message, so each is the message's own failure and is charged (W7). With the one retry
+        // interval of this dispatcher that charge is the last one, so each row is a dead letter.
+        Assert.False(result.PublisherUnavailable, result.ToString());
         Assert.Equal(0, result.Acknowledged);
-        Assert.Equal(0, result.Retried);
+        Assert.Equal(Rows, result.Retried);
         await using var db = TestDbContextFactory.CreateDbContext();
-        Assert.Equal(Rows, await db.OutboxMessages.CountAsync(message => message.RetryCount == 0 && message.ProcessedOnUtc == null
-            && message.FailedPermanentlyOnUtc == null && message.Error == null));
+        var rows = await db.OutboxMessages.ToListAsync();
+        Assert.Equal(Rows, rows.Count);
+        Assert.All(rows, m => Assert.True(m.RetryCount == 1 && m.ProcessedOnUtc == null && m.FailedPermanentlyOnUtc != null
+            && m.Error!.Contains("released", StringComparison.Ordinal),
+            $"retries={m.RetryCount} processed={m.ProcessedOnUtc} failed={m.FailedPermanentlyOnUtc} error={m.Error}"));
     }
 }

@@ -209,9 +209,17 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(options.MissingExchangeRetryDelay, TimeSpan.Zero);
     }
 
-    /// <summary>The resolved wire formats, or null without a registry. Throws for a registry this transport cannot send, and freezes it.</summary>
-    internal static OutboxWireCache<RabbitMqWireFormat>? WireCache(RabbitMqOutboxPublisherOptions options) => options.WireFormats is { } formats
-        ? new OutboxWireCache<RabbitMqWireFormat>(formats, static format => new RabbitMqWireFormat(format)) : null;
+    /// <summary>
+    /// The resolved wire formats, or null without a registry. Throws for a registry this transport cannot send, and freezes it.
+    /// Also throws for a type with <see cref="MessageTypeHelper.AllowNoSubscribers{T}"/> that this publisher sends to a queue.
+    /// </summary>
+    internal static OutboxWireCache<RabbitMqWireFormat>? WireCache(RabbitMqOutboxPublisherOptions options)
+    {
+        var wire = options.WireFormats is { } formats
+            ? new OutboxWireCache<RabbitMqWireFormat>(formats, static format => new RabbitMqWireFormat(format)) : null;
+        MessageTypeHelper.RefuseNoSubscribersToAQueue(options.Exchange, options.WireFormats);
+        return wire;
+    }
 
     /// <summary>Publishes one message and completes with its outcome once the broker has confirmed it.</summary>
     /// <remarks>
@@ -769,16 +777,13 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                 result = wire.Missing(OutboxErrorText.Describe(
                     "The broker returned the message as unroutable: its queue does not exist, or nothing is bound to its exchange. ", ex));
                 return true;
-            // Beside a confirmed message, and on the retry lane outside an outage, the dispatcher charges a return as
-            // Unavailable. With a fixed exchange and routing key a missing binding returns every message: an outage.
-            // With a routing key per type or wire formats, other messages may have a route: the destination is missing, and
-            // the dispatcher puts such rows off instead of letting them hold back the others.
+            // No queue took it on the publisher's own exchange: the broker answered, so this is the message's failure, charged
+            // and a dead letter after the last retry (W7). A type with AllowNoSubscribers is sent without the flag and never
+            // returned.
             case PublishReturnException:
-            {
-                var text = OutboxErrorText.Describe("The broker returned the message as unroutable. ", ex);
-                result = _routingKeyForType is null && _wire is null ? OutboxPublishResult.Unavailable(text) : OutboxPublishResult.MissingDestination(text);
+                result = OutboxPublishResult.Failed(OutboxErrorText.Describe(
+                    "The broker returned the message as unroutable: no queue is bound for it. ", ex));
                 return true;
-            }
             // The broker has not answered this destination's earlier messages on the channel: nothing was sent. Plain Unavailable,
             // not a missing destination: the queue exists, and when no destination answers the dispatcher must see an outage.
             case RabbitMqDestinationStalledException:

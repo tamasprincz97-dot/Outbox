@@ -18,6 +18,7 @@ Everything here is optional. The library never calls an extension, and the queri
 - `outbox.message_age_at_publish` (histogram, seconds): from enqueue (the time in the id) to the saved completion, per message. It includes the offset of the producer's clock ([Producer clocks](guide.md#guarantees-ordering-tracing-and-correlation)).
 - `inbox.messages_processed` (counter): the new messages of each inbox attempt that started its handler, failed attempts included: one per delivery, the new ids of a group. Divided by the count of `inbox.handler_duration`, which records one value per such attempt, it gives the mean group size. Handlers under `UseHandlerInbox` (Wolverine) count here without a duration, so the quotient is too high for a process that has them. Duplicates are counted in `inbox.duplicates_detected` instead.
 - `inbox.message_age_at_handler` (histogram, seconds): from the time in the message id to just before its handler starts, one value per new message, also in a group. It includes the producer's transaction and the time on the broker, so it is an upper bound for the end-to-end time, apart from the offset between the producer's and the consumer's clocks. Ids whose time is before 2020 or more than a minute ahead record nothing; an id up to a minute ahead records 0. Almost all random ids (UUIDv4) from other systems are skipped this way, but about 0.08% of them fall between 2020 and now and record a meaningless age of up to several years, which distorts the sum and the mean: read percentiles when consumers receive such ids. Recorded only while something listens to it.
+- `inbox.message_age_unknown` (counter): new messages whose time is not known, one per message just before its handler starts. They record nothing in `inbox.message_age_at_handler`. Expected for ordinary messages without a sent time or with random ids; a rise for messages of this library points to a clock that is more than a minute ahead.
 - Bucket limits of the two age histograms: both advise the limits 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300 and 1800 seconds, so a 100 ms target can be read; OpenTelemetry's default limits (0, 5, 10, 25 and so on) would put every age up to 5 s into one bucket. The OpenTelemetry .NET SDK honours this advice from version 1.10; a view that sets its own bucket limits or another aggregation replaces it, a view that only renames the metric or limits its tags keeps these limits, and collectors that ignore advice keep their defaults. Existing charts of `outbox.message_age_at_publish` change with the new buckets, and each series gets about one more bucket. Queries and alerts that name a former limit, such as `le="25"`, must be changed, and ages above 1800 s now share the last bucket (the defaults went up to 10,000 s); for long outages use `outbox.oldest_pending_age`. The histograms in milliseconds keep the defaults.
 - `outbox.messages_purged` (counter, tagged `kind` = processed, failed or inbox): what retention removed. Flat while the tables grow means cleanup has stalled.
 - Processed counts come from these counters, not the tables: under `OutboxCompletion.DeleteMessage` (opt-in since 0.1.1) no processed row exists, and `outbox.messages_purged` with `kind` = processed stays at zero.
@@ -214,11 +215,14 @@ ORDER BY failed_permanently_on_utc, id LIMIT 50;
 
 Two kinds of row cannot be sent by a process even though the broker works: a row whose type id the process does not
 know (`outbox.unknown_type`; the RabbitMQ, Kafka and NATS publishers report it only with `WireFormats`, and without it
-send every type id), and a row whose destination the transport reports missing, such as a queue with no binding
-for its routing key, a topic that does not exist or is closed to the client, or a subject no stream captures. The second
-kind is reported only by publishers with more than one destination: RabbitMQ (AMQP 0.9.1 and 1.0) with `RoutingKeyForType`,
-the Confluent and Dekaf Kafka publishers with `TopicForType`, NATS with `SubjectForType`, and each of them with
-`WireFormats`. With one destination nothing behind such a row could be sent either, so it counts as an outage.
+send every type id), and a row whose destination the transport reports missing, such as a queue or exchange that does
+not exist, a topic that does not exist or is closed to the client, or a subject no stream captures. The second kind is
+reported only by publishers with more than one destination: RabbitMQ AMQP 1.0 with `RoutingKeyForType`, the Confluent and
+Dekaf Kafka publishers with `TopicForType`, NATS with `SubjectForType`, each of them with `WireFormats`, and the Wolverine
+bus publisher for a missing exchange (reply code 404). With one destination nothing behind such a row could be sent
+either, so it counts as an outage. A RabbitMQ message that reaches its exchange but no queue is neither: the broker
+answered, so it is `Failed`, charged and a dead letter after its last retry, unless its type has
+`MessageTypeHelper.AllowNoSubscribers` ([guide](guide.md#events-that-nobody-reads-yet)).
 
 The rule, in one place:
 

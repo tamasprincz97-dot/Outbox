@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using MassTransit;
@@ -54,6 +55,54 @@ namespace Princz.Outbox.Test.TestCases
             });
             return new OutboxStoredMessage(id, TestDataFactory.ProductAddedEventTypeId, content, 0, OutboxContentFormat.Json,
                 OutboxContentEncoding.None, traceParent is null ? default : Encoding.UTF8.GetBytes(traceParent));
+        }
+
+        /// <summary>
+        /// MassTransit declares the topology of a type at its first publish, and that step ignores the token when the broker stops
+        /// in the middle of it. The dispatcher's timeout must still end the wait, or its lane would stand still.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ASendThatIgnoresItsToken_DoesNotHoldThePublish(bool failsLater)
+        {
+            var endpoint = DispatchProxy.Create<IPublishEndpoint, DeafEndpoint>();
+            var send = ((DeafEndpoint)(object)endpoint).Send;
+            var publisher = new MassTransitOutboxPublisher(endpoint, Serializer);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+
+            var publish = publisher.PublishAsync(Row(), timeout.Token).AsTask();
+
+            Assert.Same(publish, await Task.WhenAny(publish, Task.Delay(Patience)));
+            var ex = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => publish);
+            Assert.Equal(timeout.Token, ex.CancellationToken);
+            if (failsLater) send.SetException(new InvalidOperationException("late")); else send.SetResult();
+        }
+
+        [Fact]
+        public async Task SendsThatNeverEnd_AreBounded_AndTheirEndMakesRoomAgain()
+        {
+            var endpoint = DispatchProxy.Create<IPublishEndpoint, DeafEndpoint>();
+            var send = ((DeafEndpoint)(object)endpoint).Send;
+            var publisher = new MassTransitOutboxPublisher(endpoint, Serializer);
+            using var timeout = new CancellationTokenSource();
+            var sends = Enumerable.Range(0, MassTransitOutboxPublisher.MaxAbandonedSends)
+                .Select(_ => publisher.PublishAsync(Row(), timeout.Token).AsTask()).ToArray();
+            await timeout.CancelAsync();
+            foreach (var publish in sends) await Assert.ThrowsAnyAsync<OperationCanceledException>(() => publish);
+
+            Assert.Equal(OutboxPublishStatus.Unavailable, (await publisher.PublishAsync(Row())).Status);
+
+            send.SetResult();
+            await Polling.WaitUntil(() => publisher.PublishAsync(Row()).AsTask() is { IsCompletedSuccessfully: true, Result.Status: OutboxPublishStatus.Published },
+                "the ended sends made room");
+        }
+
+        public class DeafEndpoint : DispatchProxy
+        {
+            public TaskCompletionSource Send { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            protected override object? Invoke(MethodInfo? method, object?[]? args) => Send.Task;
         }
 
         private static async Task StopAsync(IBusControl bus)
@@ -177,7 +226,12 @@ namespace Princz.Outbox.Test.TestCases
             var uri = new Uri(broker.GetConnectionString());
             // The proxy holds back what the bus sends, so the publish is certain to be waiting when the broker stops.
             await using var proxy = PausableTcpProxy.Start(uri.Host, uri.Port);
-            var bus = Bus.Factory.CreateUsingRabbitMq(cfg => cfg.Host(new UriBuilder(uri) { Host = "127.0.0.1", Port = proxy.Port }.Uri));
+            var bus = Bus.Factory.CreateUsingRabbitMq(cfg =>
+            {
+                cfg.Host(new UriBuilder(uri) { Host = "127.0.0.1", Port = proxy.Port }.Uri);
+                // A queue for the type: the publisher sets Mandatory, so a message that no queue takes would be Failed.
+                cfg.ReceiveEndpoint($"mt-publisher-stopped-{Guid.NewGuid():N}", e => e.Handler<ProductAddedEvent>(_ => Task.CompletedTask));
+            });
             await bus.StartAsync();
             try
             {

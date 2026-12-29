@@ -1829,6 +1829,35 @@ as for `InboxConsumer<T>`. Two things differ from `InboxConsumer<T>`:
   MassTransit's `UseMessageRetry` with the filter instead: it holds back the faults of the attempts it retries and
   publishes one only when the last attempt fails. For an outage, use [the policy above](#a-database-restart-on-a-masstransit-endpoint).
 
+#### Ordinary messages
+
+`InboxFilter<T>`, `InboxConsumer<T>` and `InboxBatchConsumer<T>` take any message class, not only one with
+`IOutboxEvent`. The key's message half then is MassTransit's original message id: the header `MT-OriginalMessageId`, else
+the message id (`GetOriginalMessageId()`). A message with `IOutboxEvent` keeps its `OutboxMessageId` as the key, so the
+markers it already has stay valid.
+
+- **Redeliveries are duplicates.** `UseScheduledRedelivery` sends each redelivery with a new message id and the first one
+  in `MT-OriginalMessageId`. `UseDelayedRedelivery` (without `ReplaceMessageId`) and a message moved back from the error
+  queue keep the id. Once the first delivery committed, all three are skipped, also when another consumer of the same
+  endpoint failed and caused the redelivery (`InboxOrdinaryMessageTests`, RabbitMQ 4.4, both table layouts).
+- **A message without an id fails.** With neither a message id nor the header, the delivery fails with
+  `InboxMessageIdMissingException`, an `ArgumentException`, before any database work. In a batch, it fails the whole
+  batch. Give such a producer a message id.
+- **Redelivery must ignore that exception.** `UseScheduledRedelivery`, and `UseDelayedRedelivery` with `ReplaceMessageId`,
+  send the redelivery with a new message id and, when there was no first id, without `MT-OriginalMessageId`. The inbox
+  would take that new id as the key, and each delivery of the same bytes would run the effect. Add
+  `r.Ignore<InboxMessageIdMissingException>()` to such a redelivery; the message then goes to the error queue. For the
+  envelope, the inbox also refuses a scheduled redelivery (`MT-Redelivery-Count` and `MT-Scheduling-TokenId`) without
+  `MT-OriginalMessageId`; raw JSON carries no such sign, so there only the `Ignore` protects the effect. `UseDelayedRedelivery`
+  without `ReplaceMessageId` keeps the missing id and fails again. (`InboxOrdinaryMessageTests`.)
+- **The key must stay the same for every delivery.** A producer that makes a new id for each attempt of one message lets
+  every attempt through. Random ids are accepted, but a random id costs the inbox index more than a time-ordered one.
+- **The age.** `inbox.message_age_at_handler` uses MassTransit's sent time for an ordinary message and counts a message
+  without a sent time in `inbox.message_age_unknown`. For raw JSON, MassTransit reads the sent time from the message id, so
+  the age is known only for NewId ids: other ids, UUIDv7 among them, normally count as unknown, and a few random ids record
+  an age without meaning. A scheduled redelivery has the time it was sent again; a delayed redelivery of the envelope keeps
+  the first sent time, so its age includes the redelivery delay.
+
 **Configure retries and redelivery on the receive endpoint, never on the consumer.** On the endpoint the retry is outside the filter: a
 failed attempt rolls back, and the next one claims the marker again in a new scope and transaction.
 
@@ -2135,6 +2164,10 @@ flow of `InboxConsumer<T>` for any client (RabbitMQ.Client, Confluent.Kafka, NAT
   before you parse the id: the handlers below do not, and would reject every such message.
   A missing or empty id is poison, and so is a body that does not decode: reject either without
   requeueing. `ProcessAsync` throws `ArgumentException` for `Guid.Empty` before any database work.
+- **An id from another producer.** For an id that this library did not make, call the overload that takes the transport's
+  sent time, `ProcessAsync(repository, messageId, sentTime, consumerId, handler, state, logger, ct)` (pass null when the
+  message has none), or `ProcessBatchAsync(repository, messageIds, sentTimes, ...)`. The age then comes from the sent time
+  and never from the id: a random id can look like a time. The other calls read the time from the id.
 - **One scope per delivery.** The EF repository is scoped and the Npgsql one shared, so resolve
   `IInboxRepository` from a scope you create for the delivery.
 - **The consumer id** is a fixed value or `InboxConsumerId.Of(typeof(YourConsumer))`.
@@ -2730,11 +2763,9 @@ reads the confirmations together; a message that closes that channel then interr
 publishes each batch has in flight on either path; with `ConcurrentBatches` above one, the batches add up. 16 is about 2x faster than 4 (confirm p99 0.85 -> 1.21 ms on localhost), but a broker
 stall charges a retry only to the messages still in flight in a fresh batch that had a confirmed publish,
 so up to 16 messages per stalled batch rather than 4. See [the measurements](performance/experiments-2026-11-08.md#e3-publish-parallelism). Mandatory returns and nacks fail only
-their own publish, except that a fresh batch where nothing was confirmed and messages came back returned
-(a missing binding) counts as an outage and spends no retries; on the retry lane such
-messages are charged unless the fresh lane is in an outage. With `RoutingKeyForType` or wire formats, a returned
-message is a missing destination instead: charged beside a confirmed one, otherwise deferred when such rows fill half of
-a full read, so one type without a binding does not stop the others. A closed channel fails everything in flight on it (a batch shares one channel, so up to `PublishParallelism` of its messages): those messages
+their own publish: a message that the broker returned because no queue took it is `Failed`, charged and a dead letter after
+its last retry, in every batch and on both lanes, unless its type has `AllowNoSubscribers()`
+([Events that nobody reads yet](#events-that-nobody-reads-yet)). A closed channel fails everything in flight on it (a batch shares one channel, so up to `PublishParallelism` of its messages): those messages
 are republished one at a time, which can produce duplicates, and only a message that
 closes a channel while alone spends a retry. A closed connection, or a missing or
 forbidden exchange, counts as an outage and pauses dispatch until it is fixed, even if
@@ -2746,6 +2777,24 @@ progress when the alarm starts still holds its transaction until `PublishBatchTi
 then count as `Outage` too and spend no retry. A connection that was already blocked before the publisher was
 created is noticed only at the broker's next notice. It sends stored bytes without deserializing and serializing again. The
 application owns topology declarations/bindings and supplies a valid routing key.
+
+#### Events that nobody reads yet
+
+A RabbitMQ message that reaches its exchange but no queue is `Failed`: it is charged, retried, and a dead letter after the
+last retry (about 12.5 minutes with the default `RetryIntervals`). This holds for both direct RabbitMQ publishers, on their own
+exchange and on one that a wire format names, and for `MassTransitOutboxPublisher` on RabbitMQ, which sets `Mandatory` for
+this. For an event type that may have no subscriber yet, say so once at startup, in every process that dispatches:
+
+```csharp
+MessageTypeHelper.AllowNoSubscribers<OrderArchived>();
+```
+
+Such a message then counts as published when no queue takes it. The exception covers only "the exchange exists and nothing is
+bound": a missing exchange stays a failure. A destination that names a queue (an empty `Exchange`, or `SendToQueue` in a wire
+format) is refused when the publisher is created, because RabbitMQ confirms a message to a queue that does not exist when the
+`mandatory` flag is off. The rule sees only "no queue at all": when one of several subscribers is missing, nobody notices. On
+AMQP 1.0 RabbitMQ gives the same answer for a deleted exchange, so the publisher asks the broker once more for each such message
+that no queue took. Kafka, NATS, the other MassTransit transports and the Wolverine bus publisher do not change.
 Broker-closed channels are recreated on the next attempt, so a repaired exchange or
 binding can recover through the same publisher instance.
 
@@ -2840,12 +2889,13 @@ remove them.
 An envelope mapper of your own may throw any exception; the send is then reported as failed. Without the library's wrapper
 Wolverine ignores a `NotSupportedException` on an endpoint with telemetry, and sends nothing.
 
-Neither this publisher nor `MassTransitOutboxPublisher` reports a missing destination
-(`OutboxPublishResult.DestinationMissing`). Wolverine reports a missing exchange as an error, which this publisher returns as
-`Unavailable`. It gives no sign of a missing queue or binding. A registered type without an endpoint and without a default route is
-`UnknownType` on this publisher, so its rows are released or deferred like those of a type no version knows. When no queue is
-bound, MassTransit's publish succeeds, and Wolverine without `mandatory` gets a confirm, so the row is completed and the
-message is gone.
+Wolverine reports a missing exchange as an error with reply code 404, which this publisher returns as a missing destination
+(`Unavailable` with `OutboxPublishResult.DestinationMissing`). In some runs RabbitMQ closed Wolverine's whole connection over
+it; the sends then fail without the code for about 5 seconds and stay plain `Unavailable`. Wolverine gives no sign of a missing
+queue or binding: without `mandatory` it gets a confirm, so the row is completed and the message is gone. A registered type
+without an endpoint and without a default route is `UnknownType` on this publisher, so its rows are released or deferred like
+those of a type no version knows. `MassTransitOutboxPublisher` on RabbitMQ reports a message that no queue takes as `Failed`
+([Events that nobody reads yet](#events-that-nobody-reads-yet)); on other MassTransit transports the publish succeeds.
 
 ### MassTransit and Wolverine consumers
 
@@ -2881,6 +2931,18 @@ var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new() { Wi
   `UseRawJsonDeserializer()` on the endpoint, and MassTransit then decodes
   `SentTime` from the message id, which is wrong for outbox ids. `MassTransitInterop()` needs `UseMassTransitInterop()` on
   the Wolverine listener, and `RawJson()` needs `DefaultIncomingMessage<T>()`.
+- **Declaring MassTransit's publish topology (optional).** `RabbitMqMassTransitTopology.DeclareAsync(connection, types)`
+  declares what MassTransit 8.5's own publisher declares for each type: a durable fanout exchange named as MassTransit
+  names it (nested and generic types included; a type nested in a generic type throws `ArgumentException`), and a binding from it straight to the exchange of each base class and
+  interface that MassTransit counts as a message type. A consumer of an interface then receives the direct publisher's
+  messages without changes on the consuming bus; without the binding the message does not reach it. A type marked
+  `[ExcludeFromTopology]` gets no exchange, and the types around it still do. The step never deletes anything and can run
+  again. Call it in `connect` before you return the connection, or from your own entry point as a command in the
+  deployment, for installations where the producer's user may not create exchanges. When the broker refuses a
+  declaration, for an exchange that exists with other settings or for a missing configure right, it throws
+  `InvalidOperationException` with the broker's error, what it declared before (that stays), and the names of all its
+  exchanges; repair the cause and run it again. A type with `[EntityName]` or `[MessageUrn]` throws, because its name is
+  not computed. It was compared with MassTransit 8.5.12 on RabbitMQ 4.4; MassTransit 9 was not run.
 - **The stored JSON.** The bytes reach the consumer unchanged, so they must be what it reads. Both frameworks read
   property names in any case and enums as numbers: a string enum converter in the outbox's `JsonSerializerOptions` makes
   every message fault in the consumer (MassTransit's `_error`, Wolverine's dead-letter queue) while the outbox reports
@@ -2894,7 +2956,7 @@ var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new() { Wi
   retry, because the publisher cannot tell which format it needs. When such rows fill half of a full read and this
   process reads them a second time, they are deferred for one to fifteen minutes, so the rows behind them are still
   published; they are retried until a version that knows the type takes them, and never dead-lettered. Alert on the `outbox.unknown_type` counter.
-- **A missing destination is the message's failure.** The library declares no topology. A format's queue that does not
+- **A missing destination is the message's failure.** The publisher declares no topology (only the optional step above does). A format's queue that does not
   exist, a format's exchange that does not exist, and a format's exchange with nothing bound to it (including a
   `Publish()` before the first subscriber, where MassTransit's own publish succeeds silently) are `Failed`: charged,
   retried, and dead-lettered (replayable) when the retries run out. The publisher's own exchange keeps its rules above.
@@ -2982,7 +3044,8 @@ a password.
 
 **What it gives.**
 
-- The broker's reason on every refusal. An unroutable message is released (`Unavailable`, as a `basic.return` is on 0.9.1). A full
+- The broker's reason on every refusal. An unroutable message is released (`Failed`, as a `basic.return` is on 0.9.1; `Published` for a type with
+  `AllowNoSubscribers()`). A full
   queue (overflow `reject-publish`) refuses with its name, stored as the row's error: `Queue 'orders' is full (maxlen).`
   `QueueFullRetryDelay` gives such a row its own retry delay.
 - One sender link per routing key (`RoutingKeyForType`), so a target that grants no credit does not hold back the others.
@@ -3028,11 +3091,10 @@ publisher sent a message. A message with a delivery delay also carries the heade
 - When the connection goes down, the publisher closes its links and publishes are an outage. The client recovers the connection,
   and the next send on each link opens a new one.
 - A target that is deleted under the publisher (the exchange, or the queue of an empty exchange) is an outage while it is
-  missing; a deleted exchange releases one message first (`Unavailable`). The publisher drops the dead link and opens a new one
+  missing; a deleted exchange releases one message first (`Failed`). The publisher drops the dead link and opens a new one
   when the target exists again, so nothing is charged and no restart is needed. With `RoutingKeyForType`, a missing target of one
   type is a missing destination instead: its rows are charged while other types publish, otherwise deferred once they fill half
-  of a full read, and do not block them. With `RoutingKeyForType` or wire formats, a release on an open link (no queue bound)
-  is a missing destination too.
+  of a full read, and do not block them.
 - A link that cannot be opened is tried again after one second, not for every waiting message.
 - A send that passes its deadline stays with the client, which has no way to withdraw it, and may still be delivered later. The
   publisher hands a link no further send once 128 of its sends are like that. Publishes there are then an outage until the
