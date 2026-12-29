@@ -350,6 +350,11 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   PostgreSQL has not aborted the transaction. With `CommitWithInsert` the token still goes with the batch.
 - Fixed: a metrics listener that throws no longer turns a stored event into an error. The EF Core interceptor kept such an
   event and could store it again with the next save.
+- Added: `InboxConsumerId.Name(typeof(MyConsumer), "...")` gives an inbox consumer a fixed name at startup, so the class can be
+  renamed or moved without running its processed messages again. With the present full type name the id and the stored markers
+  stay as they are, and nothing changes for a consumer without a name. An `InboxConsumer<T>` without one logs the name to use once.
+  Two consumers with the same id stop the start when both have a name ([Inbox](../guide.md#inbox-transactions)). Test:
+  `InboxConsumerIdTests`.
 - Added: `InboxFilter<T>`, `InboxConsumer<T>` and `InboxBatchConsumer<T>` accept ordinary messages: `T` must be a class,
   no longer an `IOutboxEvent`. Existing subclasses and registrations compile unchanged, and assemblies built against 0.2.0
   keep working. A message with `IOutboxEvent` keeps its `OutboxMessageId` as the key, so existing markers stay valid. Any
