@@ -102,16 +102,17 @@ internal sealed class OutboxService : IOutbox
         var services = _services ?? ThrowHelper.ThrowInvalidOperationException<IServiceProvider>(
             "This IOutbox has no services. Resolve it from a container with AddOutboxWriter or AddNpgsqlOutboxServices.");
         // AddNpgsqlOutboxServices registers the writer. An application with only EF Core gets one for the registered layout.
-        var writer = services.GetService<NpgsqlOutboxWriter>() ?? NewWriter(services);
+        var writer = services.GetService<NpgsqlOutboxWriter>()
+            ?? NewWriter(services, NpgsqlOutboxServiceCollectionExtensions.RegisteredLayout(services) ?? OutboxStorageLayout.SingleTable);
         return Interlocked.CompareExchange(ref _writer, writer, null) ?? writer;
     }
 
-    private static NpgsqlOutboxWriter NewWriter(IServiceProvider services)
+    /// <summary>A writer from the registered serializer, clock, notifier and id checks. A host without a notifier wakes nobody.</summary>
+    internal static NpgsqlOutboxWriter NewWriter(IServiceProvider services, OutboxStorageLayout layout)
     {
         var options = services.GetService<IOptions<OutboxOptions>>()?.Value;
         return new NpgsqlOutboxWriter(services.GetRequiredService<IOutboxSerializer>(), services.GetService<TimeProvider>() ?? TimeProvider.System,
-            services.GetService<IOutboxNotifier>(), NpgsqlOutboxServiceCollectionExtensions.RegisteredLayout(services) ?? OutboxStorageLayout.SingleTable,
-            options?.MaxIdClockSkew, options?.MaxIdAge);
+            services.GetService<IOutboxNotifier>(), layout, options?.MaxIdClockSkew, options?.MaxIdAge);
     }
 
     public TransactionOutbox For(NpgsqlConnection connection, NpgsqlTransaction transaction)

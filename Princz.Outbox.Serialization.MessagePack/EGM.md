@@ -43,6 +43,7 @@ Public types:
 Internal types:
 - `RawBody` and `RawBodyFormatter`, nested in the serializer, pass bytes that are already serialized to the LZ4 step.
   [MessagePackOutboxSerializer.cs:RawBodyFormatter]
+- `TryDecompress` undoes the LZ4 block array and returns a copy. [MessagePackOutboxSerializer.cs:TryDecompress]
 
 ## Invariants
 - Only one unkeyed `IOutboxSerializer` may be registered. Both registration methods throw `InvalidOperationException` when

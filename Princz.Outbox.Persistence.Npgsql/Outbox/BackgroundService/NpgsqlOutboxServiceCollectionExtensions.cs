@@ -114,6 +114,37 @@ public static class NpgsqlOutboxServiceCollectionExtensions
         return services.AddOutboxDispatcher();
     }
 
+    /// <summary>
+    /// Registers <see cref="IStandaloneOutbox"/>, the one-line call for a message without business data, on
+    /// <paramref name="dataSource"/>. It works alone, also in a job process without a dispatcher; it needs a registered
+    /// <see cref="IOutboxSerializer"/> and message types. With <c>Split</c> tables call <see cref="AddOutboxStorageLayout"/> too.
+    /// An application with EF Core can use <c>AddStandaloneOutbox&lt;TContext&gt;()</c> instead.
+    /// </summary>
+    /// <remarks>The database role needs INSERT and SELECT on the outbox tables. A host that runs the worker logs an Error at start
+    /// when this database or layout is not the one that it dispatches.</remarks>
+    /// <param name="services">The service collection.</param>
+    /// <param name="dataSource">Opens a connection for each call. The caller owns it. Do not pass a dispatch data source with
+    /// <c>synchronous_commit=off</c>: a crash of PostgreSQL could then lose a message that was reported as stored.</param>
+    /// <exception cref="InvalidOperationException">An <see cref="IStandaloneOutbox"/> is already registered.</exception>
+    public static IServiceCollection AddStandaloneOutbox(this IServiceCollection services, NpgsqlDataSource dataSource)
+    {
+        ArgumentNullException.ThrowIfNull(dataSource);
+        return AddStandaloneOutbox(services, nameof(AddStandaloneOutbox),
+            sp => new NpgsqlStandaloneOutbox(dataSource, OutboxService.NewWriter(sp, Layout(sp))),
+            sp => (dataSource.CreateConnection(), Layout(sp)));
+    }
+
+    // Both registrations: refused twice, and compared at the start with the outbox that the host dispatches.
+    internal static IServiceCollection AddStandaloneOutbox(IServiceCollection services, string name,
+        Func<IServiceProvider, IStandaloneOutbox> create, Func<IServiceProvider, (NpgsqlConnection, OutboxStorageLayout)?> target)
+    {
+        if (services.Any(static d => d.ServiceType == typeof(IStandaloneOutbox) && !d.IsKeyedService))
+            ThrowHelper.ThrowInvalidOperationException($"An {nameof(IStandaloneOutbox)} is already registered. It publishes to one database, so "
+                + "a second registration would be ignored. Call AddStandaloneOutbox once.");
+        OutboxRegistration.Add(services, new(name, typeof(IStandaloneOutbox), target));
+        return services.AddSingleton(create);
+    }
+
     // One held lane per fresh batch, plus one for the retry lane's single batch, so it never opens and drops a connection
     // per poll. Fresh batches never wait for a lane (a busy store opens another), so the retry lane cannot starve them.
     internal static int Lanes(IServiceProvider sp) => sp.GetRequiredService<IOptions<OutboxOptions>>().Value.ConcurrentBatches + 1;

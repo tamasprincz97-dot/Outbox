@@ -164,6 +164,14 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   after them in one round trip, and `ExecuteAndInsertManyAsync` does so for several messages. `outbox.For(session, batch)`
   does the same in an Npgsql inbox handler and sets the connection and the transaction of the session on the batch for the
   call. Nothing is committed. Every call runs the commands again, so a second call on one batch runs them twice.
+- Added: `IStandaloneOutbox.PublishInNewTransactionAsync(message)` stores one message without business data in a transaction
+  of its own and wakes the dispatcher
+  ([One message without business data](../guide.md#one-message-without-business-data)). Register it with
+  `AddStandaloneOutbox(dataSource)` or `AddStandaloneOutbox<TContext>()`. With an event id a repeated call returns
+  `AlreadyStored` after a comparison with the stored message, and fails when that is another message. A lost answer throws
+  `OutboxCommitUnknownException` with the event id. It refuses to run inside a `TransactionScope`.
+- Added: `IOutboxSerializer.TryDecompress`, which that comparison uses. It has a default that knows only uncompressed content,
+  so a serializer of your own still compiles; override it when that serializer compresses.
 - Changed: a commit with an unknown outcome throws the new `OutboxCommitUnknownException` (package
   Princz.Outbox.Abstractions), with the original error as its `InnerException`. It is not transient. This holds for
   `outbox.CommitAsync` and for the commits of the Npgsql units of work (`AddNpgsqlOutboxServices`, every writer mode, with
