@@ -1,0 +1,143 @@
+# Comparison with the native outbox of other frameworks
+
+These tools compare this library with the outbox that a framework brings itself: which events are lost or doubled under
+faults, and, for the arms that lose none, the highest steady rate, the latency and the CPU time at equal limits. The design is
+[section 6 of the steps guide](../../docs/design/2026-12-28-steps-3-to-8-guide.md); the rules were fixed before the first run.
+
+So far it holds the five MassTransit arms. MassTransit is the version that the repository tests (`MassTransitTestVersion` in
+`Directory.Packages.props`). **MassTransit 9 was not run.** No figure of a run belongs in this file.
+
+## The arms
+
+Producer, dispatcher and consumer are a process each on one Linux host, so `Stopwatch` time stamps of all three come from the
+same clock. PostgreSQL and RabbitMQ run in containers.
+
+| Arm | Producer and dispatcher | Consumer |
+|---|---|---|
+| `direct` | commits, then publishes; no outbox, no dispatcher | MassTransit's inbox, defaults |
+| `native-default` | MassTransit's bus outbox, defaults | MassTransit's inbox, defaults |
+| `native-tuned` | MassTransit's bus outbox, tuned | MassTransit's inbox, tuned |
+| `library-native` | this library, MassTransit's message format | MassTransit's inbox, tuned: the same consumer as above |
+| `library-library` | this library, MassTransit's message format | the same MassTransit consumer behind this library's `InboxFilter` |
+
+The handler is one class in all arms: it writes one business row through the scoped `DbContext`. All arms use EF Core,
+8 KiB of text per event, persistent messages and the retry policy of [the guide](../../docs/guide.md) for a database restart.
+
+What differs from the defaults:
+
+| Setting | `native-tuned` | library arms |
+|---|---|---|
+| Finding new rows | poll of 25 ms (default: 10 s) | `LISTEN/NOTIFY`, default poll as the safety net |
+| Sending | `Mandatory`, so an event without a queue is an error | `BatchPublish` and `ClaimWithSave`; `Mandatory` is the default |
+| Isolation level | `ReadCommitted` on both sides (default: `RepeatableRead`) | |
+| Duplicates remembered | 32 days, like this library's default (default: 30 minutes) | default, 32 days |
+| Cleanup | inbox: 5,000 rows each second (default: 100 every 10 s) | `CleanupInterval` 30 s, so it works within a run (default: 5 minutes) |
+
+Two arms differ from how MassTransit is often used. Its delivery service can run inside the producer's process, where a commit
+wakes it without a poll; the rows "dispatch in the producer" of the session measure that for both sides. And without
+`Mandatory`, its default, RabbitMQ confirms an event that no queue takes, so `native-default` can lose events in the test
+`no-route`.
+
+## Commands
+
+On Linux with Docker, Python 3.12 and the .NET 10 SDK. Everything runs in containers named `step7-*` on the ports 27432
+and 27672, which the script removes at its end.
+
+```bash
+dotnet build -c Release benchmarks/Outbox.FrameworkComparison/MassTransit
+cd benchmarks/Outbox.FrameworkComparison
+
+python3 -m unittest -v test_framework_comparison   # the judgements and the proxy; no container
+python3 framework_comparison.py control            # the harness must find three planted faults
+python3 framework_comparison.py faults             # every fault on every arm
+python3 framework_comparison.py faults --arms native-tuned,library-library --faults no-route,broker-restart
+python3 framework_comparison.py smoke              # 20 seconds at 20 events per second on each arm and mode; no result
+python3 framework_comparison.py session --plan     # the calculated duration
+python3 framework_comparison.py session            # everything; only on a quiet machine
+```
+
+Results go to `~/outbox-framework-comparison/<time>-<command>/` (`--results` changes that). Each run has a folder of its own
+with the settings, the log and the ledger of each process, and `*.active.json`: the settings read back from the running process.
+A session writes `summary.md`.
+
+**Duration.** A full session takes at most 14.0 hours by calculation: 2.0 h for the control and the faults, 7.7 h for the highest
+rates, 4.3 h for the pairs. Repeated void runs come on top, at most three for each run. `session --plan` prints it;
+`--seconds`, `--sparse-seconds`, `--steady-rate` and `--outage-seconds` change it.
+
+## Fault tests
+
+Every event carries a number, and the producer writes a ledger: begin, committed, rolled back or error. The rules:
+
+- A confirmed commit has exactly one effect, with the content and the headers that were sent.
+- A rolled back transaction has none.
+- A commit whose answer was lost has none or one, and it must agree with its business row: an order without its event is a loss.
+
+A run must prove that its fault happened at the planned point. Without that proof it is **void**, never passed. In the fault
+tests each process reaches RabbitMQ through a proxy (`amqp_proxy.py`) that reads the AMQP frames, so it can hold back one kind
+of frame while the connection stays open. Measured runs have no proxy.
+
+| Fault | What happens | Proof |
+|---|---|---|
+| `stop-after-commit` | the producer is killed after commits whose events are not sent yet | outbox arms: rows in the outbox and no effect; `direct`: a held back send and more business rows than sends |
+| `kill-between-send-and-save` | the dispatcher is killed after the broker's confirmation and before it saved that | the confirmed message is still open in the outbox at the kill |
+| `broker-restart` | `docker restart` under load | another start time, and commits meanwhile |
+| `lost-confirmation` | confirmations are held back for 40 s on an open connection | the held back confirmations, and how long the connection stayed open |
+| `database-restart` | `docker restart` under load | another start time, and transactions of the producer that ended with an error |
+| `consumer-killed-before-commit` | the consumer is killed with inserted, uncommitted effects | sessions that wait for a lock inside their transaction, and a second delivery |
+| `consumer-killed-after-commit` | the consumer is killed with committed, unacknowledged effects | the same messages are delivered again |
+| `no-route` | events are sent while no queue is bound; the consumer comes later | no queue exists and events left the sender |
+| `long-outage` | the broker is killed for `--outage-seconds` and started again | commits during the outage |
+| `producer-switched` | from the other system to this one and back while messages wait | waiting messages at both switches, and each in one outbox only |
+| `rollback` | every third transaction adds and saves its event and rolls back | PostgreSQL's count of inserts into the business table and the outbox, less the rows that stayed |
+
+`direct` must lose an event in `stop-after-commit`; if it does not, that test is void, because it then finds nothing in the other
+arms either. `kill-between-send-and-save` does not apply to `direct`.
+
+An outbox that is slow is not lossy: a run waits until nothing has moved for 150 s before a missing effect counts as lost.
+
+Not covered: the loss of one node of a cluster (the fault tests use one broker), a lost disk, and a network that drops packets
+without closing the connection.
+
+## Control of the harness
+
+`control` runs the arm `native-tuned` once unchanged and once with each planted fault in the producer: an event that is never
+added, an event that is added twice, and an event of a rolled back transaction that is published anyway. The run passes when
+the harness finds exactly the planted fault. A session stops when the control fails.
+
+## Measured runs
+
+- **Arms that count.** An arm needs every fault test passed, else it gets no speed result and the summary says why. `direct` is
+  the exception: it is a reference.
+- **Limits.** p99 from the schedule to the commit and from the commit to the handler, each at most 100 ms, in the run and in each
+  half of it, no dropped event, no wrong effect and no backlog that outlives the run by two minutes. Below 100 events per second
+  the halves are not judged.
+- **Highest rate.** The grid is fixed: 100 per second and then steps of 10%. A step passes when three runs pass. The arms take
+  turns, one run each. The search halves the grid, so it takes a higher rate to be harder than a lower one.
+- **Main result.** At least 1.5 times the highest rate of `native-tuned`. A side that passes the last rate of the grid may hold
+  more: it is then undecided, unless this library already has 1.5 times.
+- **Pairs.** At a sparse and at a steady rate, ten rounds in alternating order. "Faster" needs nine of ten pairs and a median gain
+  of 5% in the mean time from the schedule to the consumer's commit. **Only pairs in which both runs passed count,** and all ten
+  must, else the cell is undecided: the mean of a run with lost, dropped or late events says nothing.
+- **CPU time.** Producer, dispatcher and consumer together, and beside it PostgreSQL and the broker. The claim needs 30% less in
+  the median of the ten pairs, and is not made when in the median pair the servers rise by more than was saved. The time is read
+  when the first measured event is due and one second after the producer's last commit. A run in which a measured event ended after
+  that gives no CPU figure. `cpuWindow` in `run.json` has that number and the number of warm-up events that were still under way at
+  the first reading, whose rest is in the figure.
+- **Void runs.** Disturbance of the host (`host_reasons` of `quiet_run.py`: CPU steal), containers of others, builds or
+  tests at the same time, or missing times. A void run is repeated up to three times. All failed and void runs stay in the results
+  with their reason.
+- **Old rows.** Before a run each table that keeps rows gets rows whose age runs out during the run, as many per second as
+  arrive, so the cleanup has its steady work. `run.json` says how many were left.
+- **Modes.** The main runs keep and clean up published rows. The rows "delete at once" use `OutboxCompletion.DeleteMessage`.
+  MassTransit always deletes a sent row at once.
+- Measured runs use quorum queues on three RabbitMQ nodes and one `CHECKPOINT` before each run.
+
+`run.json` also holds what the broker says about the run: which role's channels are in confirm mode, the prefetch, the queue type,
+and whether the messages arrived as persistent.
+
+## Another framework
+
+One executable that takes the settings file (`Shared/RoleSettings.cs`), prints `ready`, `measuring` and `done`, and writes the
+ledger and the consumer's times (`Shared/ProducerLoop.cs`), and the tables `orders` and `effects` (`MassTransit/AppDb.cs`). `ARMS`
+in `framework_comparison.py` gets a row for each arm, and `WAITING` the query for its unsent messages. Projects of different major
+versions stay apart, because each is an executable of its own.
