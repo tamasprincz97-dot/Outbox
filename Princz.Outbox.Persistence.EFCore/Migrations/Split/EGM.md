@@ -23,6 +23,10 @@ this set, for deployments that do not run EF migrations.
   `20261224000001_OutboxSplitPayloadCompression`. It runs `OutboxSchema.PayloadCompressionSql(OutboxStorageLayout.Split)`
   on `outbox_message_records.content`. It has no designer file and does not affect the snapshot.
   [20261224000001_OutboxSplitPayloadCompression.cs:OutboxSplitPayloadCompression]
+- `OutboxSplitMetadataColumn` is a public, hand-written migration with id `20261229000001_OutboxSplitMetadataColumn`. It runs
+  `OutboxSchema.MetadataColumnSql(OutboxStorageLayout.Split)`, which waits at most 5 s for its locks and reaches detached
+  partitions, where a generated `AddColumn` does neither. `Down` keeps the column, because an older version ignores it and
+  dropping it would lose outside ids. The snapshot holds the column. [20261229000001_OutboxSplitMetadataColumn.cs:OutboxSplitMetadataColumn]
 - `OutboxSplitDbContextModelSnapshot` is internal and generated. It is the model that `dotnet ef` compares with when
   it adds a migration. [OutboxSplitDbContextModelSnapshot.cs:OutboxSplitDbContextModelSnapshot]
 - `DesignTimeOutboxSplitDbContextFactory` is internal. `dotnet ef` and the schema script test use it to create the

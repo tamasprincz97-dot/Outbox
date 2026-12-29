@@ -88,6 +88,7 @@ public abstract partial class ResendPublishedEventsTests(LayoutDatabases databas
         command.Parameters.Add(new NpgsqlParameter { Value = rows.Select(_ => (string?)null).ToArray(), NpgsqlDbType = NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Text });
         command.Parameters.Add(new NpgsqlParameter { Value = rows.Select(_ => (Guid?)null).ToArray(), NpgsqlDbType = NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Uuid });
         command.Parameters.Add(new NpgsqlParameter { Value = rows.Select(_ => "{}"u8.ToArray()).ToArray() });
+        command.Parameters.Add(new NpgsqlParameter { Value = rows.Select(_ => (string?)null).ToArray(), NpgsqlDbType = NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Text });
         await command.ExecuteNonQueryAsync();
         return ids;
     }

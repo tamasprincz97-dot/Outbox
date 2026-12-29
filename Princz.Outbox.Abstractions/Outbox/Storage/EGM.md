@@ -34,7 +34,13 @@ unless they say that the code enforces them.
   claims the next batch of the same lane in the same round trip. It returns both as `OutboxSavedAndNext(Saved, Next)`.
   The default implementation calls `SaveAsync` and returns no next batch. [IOutboxStore.cs:SaveAndReadNextAsync]
 - `OutboxStoredMessage` is one stored row: id, type id, content, retry count, format, encoding, traceparent, correlation
-  id and content lease. [IOutboxStore.cs:OutboxStoredMessage]
+  id, metadata and content lease. A store sets `Metadata` to the bytes of the `metadata` column, or leaves it empty.
+  `WireId` is the outside id in it, else `Id`: publishers send it as the message id. Read times from `Id`, never from
+  `WireId`. [IOutboxStore.cs:OutboxStoredMessage] [IOutboxStore.cs:WireId]
+- `OutboxMetadata` (internal) writes and reads the text of the `metadata` column, `{"v":1,"messageId":"<D guid>"}`. `v` is
+  the format version and always comes first. A higher version than `OutboxMetadata.Version` is newer, anything else that
+  does not parse is invalid. Raise the version only when an older dispatcher would send the row wrongly.
+  [OutboxMetadata.cs:OutboxMetadata]
 - `OutboxRetry(Id, RetryCount, Error, RetryAfter)` is one failed publish to record. [IOutboxStore.cs:OutboxRetry]
 - `OutboxDeadLetter` is one dead-lettered row as an administrator sees it. [IOutboxStore.cs:OutboxDeadLetter]
 - `IOutboxContentLease.Retain()` keeps the payload memory of a batch valid after the batch has ended, and returns the
@@ -58,7 +64,7 @@ unless they say that the code enforces them.
   otherwise, and also when an id did not update its row. [IOutboxStore.cs:InvalidOperationException]
 - A message that is in neither list stays unchanged and is released when the transaction ends. This is how a message is
   released without spending a retry. [IOutboxStore.cs:SaveAsync]
-- `Content` and `TraceParent` point to pooled memory that is valid only until the batch is disposed. Every publisher
+- `Content`, `TraceParent` and `Metadata` point to pooled memory that is valid only until the batch is disposed. Every publisher
   must finish first, or hold a content lease. [IOutboxStore.cs:Messages]
 - A null `ContentLease` means that the store cannot keep the content past the batch. The publisher must then finish
   reading the content before its call returns. [IOutboxStore.cs:ContentLease]

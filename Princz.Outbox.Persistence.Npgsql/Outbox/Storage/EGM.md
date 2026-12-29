@@ -65,6 +65,9 @@ Schema and partitioning:
   (`content` of `outbox_messages`, or of `outbox_message_records` under Split) and its partitions on lz4. `PostCreateSql`
   includes it, and the EF migrations `OutboxPayloadCompression` and `OutboxSplitPayloadCompression` run it on older
   databases. [OutboxSchema.cs:PayloadCompressionSql]
+- `OutboxSchema.MetadataColumnSql(layout, schema)` (public) returns the idempotent statement that adds the `metadata`
+  column to the table and its partitions, detached ones included. The library's migrations run it, and so do those of an
+  application with its own context. [OutboxSchema.cs:MetadataColumnSql]
 - `OutboxSchema.ChurnFillFactorSql(layout, fillFactor)` (public) returns an optional statement that sets the heap fillfactor;
   `PostCreateSql` does not include it. The extra space can help updates, including retries, but not rows deleted on
   completion. [OutboxSchema.cs:ChurnFillFactorSql]
@@ -176,7 +179,7 @@ Store lifetime:
 
 SQL text and schema:
 
-- The Single and Split instances of `OutboxLayoutSql` must keep the same parameter positions and the same ten read columns.
+- The Single and Split instances of `OutboxLayoutSql` must keep the same parameter positions and the same eleven read columns.
   The readers and writers use positions, so a difference is not caught at compile time.
   [OutboxStorageLayout.cs:OutboxLayoutSql]
 - Under Split, insert the record and state together in one transaction, record first. Delete state first, then the
@@ -198,6 +201,9 @@ SQL text and schema:
 - Repeat `PostCreateSql` only while the tables are plain. PostgreSQL rejects its storage parameters on partitioned
   indexes and, for Split, on the partitioned state table. `ChurnFillFactorSql` likewise fails on a partitioned parent.
   [OutboxSchema.cs:ALTER INDEX] [OutboxSchema.cs:ChurnFillFactorSql]
+- `MetadataColumnSql` changes everything or nothing. All its locks together wait at most 5 s (55P03), and it refuses with
+  55000 while the detach of a partition is not finished. [OutboxSchema.cs:MetadataColumnSql]
+  [Princz.Outbox.Test/TestCases/OutboxMetadataSchemaTests.cs:OutboxMetadataSchemaTests]
 - `PayloadCompressionSql` alone works on partitioned tables too: PostgreSQL does not pass `SET COMPRESSION` from a
   partitioned parent to its existing partitions, so it sets the parent first and then each attached partition. Partitions
   that `create_partitions` makes later copy the parent's method (`LIKE ... INCLUDING COMPRESSION`); ATTACH does not copy it.
@@ -222,7 +228,7 @@ SQL text and schema:
   start; it does not stop the running host. [NpgsqlOutboxStore.cs:CheckSchemaAsync] [OutboxSchemaCheck.cs:ExecuteAsync]
   [Princz.Outbox.Test/TestCases/OutboxPartitioningTests.cs:SchemaCheck_OnAnUnreachableDatabase_RunsAgainWhenItAnswers]
 - The missing-table check runs first. Its error names every missing table and the script that creates it, and names the other
-  layout when the database has that layout's tables. It does not look for the inbox and the types table.
+  layout when the database has that layout's tables. It does not look for the inbox and the types table. A table without the `metadata` column fails it too.
   [NpgsqlOutboxStore.cs:CheckTablesAsync]
   [Princz.Outbox.Test/TestCases/OutboxPartitioningTests.cs:SchemaCheck_NamesEachMissingTable_AndItsScript]
 - In a host that runs the worker, a startup check that passed then compares every recorded registration with the store. When
@@ -285,7 +291,7 @@ Partitioning:
   opens it again after the ensure step, before each partition, before the last step of a partition, and before the row
   purge. [OutboxPartitioning.cs:ReopenAsync]
   [Princz.Outbox.Test/TestCases/OutboxPartitioningTests.cs:LateCancel_InTheEnsureStepOrARecordsDetach_TheCleanupGoesOn]
-- A column added to a parent does not reach a detached partition, nor one whose detach is not finished. That table then
+- A column added to a parent with a plain `ALTER TABLE` (`MetadataColumnSql` also visits the detached ones) does not reach a detached partition, nor one whose detach is not finished. That table then
   cannot be attached again (42804). While it holds rows that retention keeps, such as pending
   ones, it is skipped in every cleanup with a warning that names it and quotes PostgreSQL's message, which names the column,
   and its pending rows are not sent until somebody adds the column to it; without such rows it is dropped. On Split the

@@ -74,11 +74,12 @@ public class N19_ResetBoundInserts : MicroBenchmark
             internal readonly NpgsqlParameter<Guid?> Correlation = new() { NpgsqlDbType = NpgsqlDbType.Uuid };
             internal readonly NpgsqlParameter<string?> TraceParent = new() { NpgsqlDbType = NpgsqlDbType.Text };
             internal readonly NpgsqlParameter<ReadOnlyMemory<byte>> Content = new() { NpgsqlDbType = NpgsqlDbType.Bytea };
+            internal readonly NpgsqlParameter<string?> Metadata = new() { NpgsqlDbType = NpgsqlDbType.Text };
             internal readonly NpgsqlBatchCommand Command;
 
             internal Insert(string text) => Command = new(text)
             {
-                Parameters = { Id, Type, Format, Encoding, Correlation, TraceParent, Content },
+                Parameters = { Id, Type, Format, Encoding, Correlation, TraceParent, Content, Metadata },
             };
         }
 

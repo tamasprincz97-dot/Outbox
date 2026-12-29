@@ -26,4 +26,6 @@ public readonly struct OutboxContentMetadata(
     public readonly string? TraceParent = traceParent;
     /// <summary>The event's business correlation id (<see cref="IOutboxCorrelated"/>); null when it has none.</summary>
     public readonly Guid? CorrelationId = correlationId;
+    /// <summary>The text of the <c>metadata</c> column (<see cref="OutboxMetadata"/>); null when the row needs none.</summary>
+    internal string? Metadata { get; init; }
 }

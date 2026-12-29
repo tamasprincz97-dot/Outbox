@@ -21,6 +21,10 @@ generated copy of this set, for deployments that do not run EF migrations.
 - `OutboxPayloadCompression` is a public, hand-written migration with id `20261224000000_OutboxPayloadCompression`. It
   runs `OutboxSchema.PayloadCompressionSql(OutboxStorageLayout.SingleTable)`.
   [20261224000000_OutboxPayloadCompression.cs:OutboxPayloadCompression]
+- `OutboxMetadataColumn` is a public, hand-written migration with id `20261229000000_OutboxMetadataColumn`. It runs
+  `OutboxSchema.MetadataColumnSql(OutboxStorageLayout.SingleTable)`, which waits at most 5 s for its locks and reaches detached
+  partitions, where a generated `AddColumn` does neither. `Down` keeps the column, because an older version ignores it and
+  dropping it would lose outside ids. The snapshot holds the column. [20261229000000_OutboxMetadataColumn.cs:OutboxMetadataColumn]
 - `OutboxDbContextModelSnapshot` is internal and generated. It is the model that `dotnet ef` compares with when it
   adds a migration. [OutboxDbContextModelSnapshot.cs:OutboxDbContextModelSnapshot]
 - `DesignTimeOutboxDbContextFactory` is internal. `dotnet ef` and the schema script test use it to create the context.

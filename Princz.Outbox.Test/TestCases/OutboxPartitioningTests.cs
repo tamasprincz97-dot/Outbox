@@ -345,7 +345,7 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
     /// <summary>Inserts one message with exactly this id through the layout's insert statement (no writer checks).</summary>
     private static Task InsertAsync(Db db, Guid id) =>
         ExecuteAsync(db.Source, db.Sql.Insert, id, TestDataFactory.ProductAddedEventTypeId, (short)OutboxContentFormat.Json,
-            (short)OutboxContentEncoding.None, DBNull.Value, DBNull.Value, "{}"u8.ToArray());
+            (short)OutboxContentEncoding.None, DBNull.Value, DBNull.Value, "{}"u8.ToArray(), DBNull.Value);
 
     private sealed record Part(string Name, Guid Lo, Guid Hi, bool Attached, bool Pending)
     {

@@ -19,8 +19,9 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
     private readonly List<int> _types = new(16);
     private readonly List<short> _encodings = new(16);
     private readonly List<short> _formats = new(16);
-    // Null elements for untraced or uncorrelated rows: adding one allocates nothing once the list has grown.
+    // Null elements for rows without a trace, metadata or correlation: adding one allocates nothing once the list has grown.
     private readonly List<string?> _traceParents = new(16);
+    private readonly List<string?> _metadata = new(16);
     private readonly List<Guid?> _correlations = new(16);
     private readonly List<ReadOnlyMemory<byte>> _contents = new(16);
     private readonly List<(int Offset, int Length)> _positions = new(16);
@@ -46,7 +47,7 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
         return command;
     }
 
-    // Unnamed parameters are positional, in this order ($1 to $7).
+    // Unnamed parameters are positional, in this order ($1 to $8).
     private void AddParameters(NpgsqlParameterCollection parameters, bool named, bool perRowFormat)
     {
         parameters.Add(new NpgsqlParameter<List<Guid>>(named ? "ids" : "", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { TypedValue = _ids });
@@ -59,16 +60,18 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
         parameters.Add(new NpgsqlParameter<List<string?>>(named ? "traceparents" : "", NpgsqlDbType.Array | NpgsqlDbType.Text) { TypedValue = _traceParents });
         parameters.Add(new NpgsqlParameter<List<Guid?>>(named ? "correlations" : "", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { TypedValue = _correlations });
         parameters.Add(new NpgsqlParameter<List<ReadOnlyMemory<byte>>>(named ? "contents" : "", NpgsqlDbType.Array | NpgsqlDbType.Bytea) { TypedValue = _contents });
+        parameters.Add(new NpgsqlParameter<List<string?>>(named ? "metadata" : "", NpgsqlDbType.Array | NpgsqlDbType.Text) { TypedValue = _metadata });
     }
 
     internal void Add(Guid id, int typeId, int offset, int length, OutboxContentEncoding encoding, OutboxContentFormat format,
-        string? traceParent = null, Guid? correlationId = null)
+        string? traceParent = null, Guid? correlationId = null, string? metadata = null)
     {
         _ids.Add(id);
         _types.Add(typeId);
         _encodings.Add((short)encoding);
         _formats.Add((short)format);
         _traceParents.Add(traceParent);
+        _metadata.Add(metadata);
         _correlations.Add(correlationId);
         _positions.Add((offset, length));
     }
@@ -128,6 +131,7 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
         _encodings.Clear();
         _formats.Clear();
         _traceParents.Clear();
+        _metadata.Clear();
         _correlations.Clear();
         _positions.Clear();
         _contents.Clear(); // List.Clear releases every retained payload slice.

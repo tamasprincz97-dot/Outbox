@@ -87,7 +87,26 @@ public enum OutboxReadLane
 /// content before its call returns.</summary>
 public readonly record struct OutboxStoredMessage(Guid Id, int TypeId, ReadOnlyMemory<byte> Content, int RetryCount,
     OutboxContentFormat Format, OutboxContentEncoding Encoding, ReadOnlyMemory<byte> TraceParent = default, Guid? CorrelationId = null,
-    IOutboxContentLease? ContentLease = null);
+    IOutboxContentLease? ContentLease = null)
+{
+    /// <summary>
+    /// The row's stored <c>metadata</c> as UTF-8 JSON; empty for a row that has none. Valid as long as <see cref="Content"/>.
+    /// A store passes it on unread. The dispatcher hands a publisher only rows whose metadata this version understands.
+    /// </summary>
+    public ReadOnlyMemory<byte> Metadata { get; init; }
+
+    /// <summary>
+    /// The message id that goes on the wire: the outside id the producer gave (<see cref="OutboxPublishOptions.MessageId"/>),
+    /// otherwise <see cref="Id"/>. A publisher sends this id, and takes times, order and its own bookkeeping from <see cref="Id"/>,
+    /// because an outside id need not be unique or carry a time. Each call reads <see cref="Metadata"/> again.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The metadata is invalid or of a newer version.</exception>
+    public Guid WireId => Metadata.IsEmpty ? Id : ReadWireId();
+
+    private Guid ReadWireId() => OutboxMetadata.Read(Metadata.Span, out var messageId) == OutboxMetadataState.Readable
+        ? messageId ?? Id
+        : throw new InvalidOperationException($"The metadata of outbox message {Id} is invalid or of a newer version.");
+}
 /// <summary>Counts known to be durable, because the commit that saved them succeeded. <paramref name="Retried"/> is the
 /// number of failures saved, the dead-lettered ones (a null <see cref="OutboxRetry.RetryAfter"/>) included, as the built-in
 /// stores report it. A store should return the number of failures it was given: only then does the dispatcher count each

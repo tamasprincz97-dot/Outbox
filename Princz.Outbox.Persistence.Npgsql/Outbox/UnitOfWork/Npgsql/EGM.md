@@ -56,7 +56,7 @@ the dispatcher after its commit.
   use instead. [NpgsqlOutboxWriter.cs:NpgsqlSession]
 - `NotifyCommitted()` signals the notifier for the caller, after its commit. [NpgsqlOutboxWriter.cs:NotifyCommitted]
 - `OutboxContentMetadata` (public struct) describes one buffered row: id, type id, payload position, encoding, format,
-  traceparent and correlation id. [OutboxContentMetadata.cs:OutboxContentMetadata]
+  traceparent and correlation id, and internally its metadata text. [OutboxContentMetadata.cs:OutboxContentMetadata]
 - `OutboxWriterLifetime` (internal) offers `EnsureActive`, `BeginCommit`, `Committed`, `CommitFailed` and
   `BeginDisposeAsync` to the Npgsql and EF Core writers. Its `Operation` and `BeginDispose` members exist only for
   benchmarks. [OutboxWriterLifetime.cs:OutboxWriterLifetime]

@@ -245,7 +245,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
     internal static async ValueTask ReadMessagesAsync(NpgsqlDataReader reader, OutboxMessageBatch batch, CancellationToken ct, bool onRow = false,
         bool[]? external = null)
     {
-        const int TraceParentColumn = 7, StoredSizeColumn = 9;
+        const int TraceParentColumn = 7, StoredSizeColumn = 9, MetadataColumn = 10;
         for (var more = onRow || await reader.ReadAsync(ct); more; more = await reader.ReadAsync(ct))
         {
             var id = reader.GetGuid(0);
@@ -266,11 +266,20 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
                 await using var traceParent = reader.GetStream(TraceParentColumn);
 #pragma warning restore CA1849, VSTHRD103
                 traceParentLength = checked((int)traceParent.Length);
-                await traceParent.ReadExactlyAsync(batch.ReserveTraceParent(size, traceParentLength), ct);
+                await traceParent.ReadExactlyAsync(batch.ReserveAfter(size, traceParentLength), ct);
             }
             Guid? correlationId = await reader.IsDBNullAsync(8, ct) ? null : reader.GetGuid(8);
             if (external is not null) external[batch.Count] = reader.GetInt32(StoredSizeColumn) > InlineLimit;
-            batch.Add(id, typeId, size, retryCount, format, encoding, traceParentLength, correlationId);
+            var metadataLength = 0;
+            if (!await reader.IsDBNullAsync(MetadataColumn, ct))
+            {
+#pragma warning disable CA1849, VSTHRD103 // GetStream only opens the column; ReadExactlyAsync reads its bytes.
+                await using var metadata = reader.GetStream(MetadataColumn);
+#pragma warning restore CA1849, VSTHRD103
+                metadataLength = checked((int)metadata.Length);
+                await metadata.ReadExactlyAsync(batch.ReserveAfter(size + traceParentLength, metadataLength), ct);
+            }
+            batch.Add(id, typeId, size, retryCount, format, encoding, traceParentLength, correlationId, metadataLength);
         }
     }
 
@@ -454,7 +463,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
     }
 
     /// <summary>
-    /// Fails the start when a table of the layout is missing, instead of failing every read later, and names what creates it. The
+    /// Fails the start when a table of the layout or its metadata column is missing, instead of failing every read later, and names what creates it. The
     /// other layout's tables on the same database usually mean that the layout was not configured, so the error says so.
     /// </summary>
     private async ValueTask CheckTablesAsync(NpgsqlConnection connection, CancellationToken ct)
@@ -464,7 +473,9 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
         await using var command = new NpgsqlCommand("""
             SELECT (SELECT string_agg('outbox.' || t, ', ' ORDER BY n) FROM unnest($1::text[]) WITH ORDINALITY AS own(t, n)
                     WHERE to_regclass('outbox.' || t) IS NULL),
-                   (SELECT bool_and(to_regclass('outbox.' || t) IS NOT NULL) FROM unnest($2::text[]) AS other(t))
+                   (SELECT bool_and(to_regclass('outbox.' || t) IS NOT NULL) FROM unnest($2::text[]) AS other(t)),
+                   EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = to_regclass('outbox.' || ($1::text[])[1])
+                       AND attname = 'metadata' AND NOT attisdropped)
             """, connection)
         {
             Parameters =
@@ -475,7 +486,14 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
         };
         await using var reader = await command.ExecuteReaderAsync(ct);
         await reader.ReadAsync(ct);
-        if (await reader.IsDBNullAsync(0, ct)) return;
+        if (await reader.IsDBNullAsync(0, ct))
+        {
+            if (reader.GetBoolean(2)) return;
+            ThrowHelper.ThrowInvalidOperationException(
+                $"The table outbox.{Sql.Tables[0]} has no metadata column, which this version reads. Update the schema before the host starts: " +
+                $"run {(split ? "outbox-split.sql" : "outbox.sql")} (in the folder sql of the package Princz.Outbox.Persistence.Npgsql) or the EF " +
+                $"Core migrations. An application with its own DbContext runs {nameof(OutboxSchema)}.{nameof(OutboxSchema.MetadataColumnSql)} in a migration of its own.");
+        }
         ThrowHelper.ThrowInvalidOperationException(
             $"The outbox is configured for the {Layout} layout, but its database has tables missing: {reader.GetString(0)}. " +
             (reader.GetBoolean(1)

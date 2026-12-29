@@ -34,6 +34,8 @@ Only `MessageTypeHelper` is public, and some of its members are internal. All ot
 - Internal: `OutboxEventId.Of` returns the id after the check for an empty id only. [OutboxEventId.cs:Of]
 - Internal: `OutboxEventId.CurrentTraceParent()` and `CorrelationOf<T>(T message)` return the other values that a writer
   stores with a row. Both can be null. [OutboxEventId.cs:CurrentTraceParent] [OutboxEventId.cs:CorrelationOf]
+- Internal: `OutboxEventId.MetadataOf(message, messageId)` returns the metadata text for an outside id, null without one. It
+  refuses an empty id and any outside id for an `IOutboxEvent`. [OutboxEventId.cs:MetadataOf]
 - Internal: `IPooledResettable.TryReset()` readies a pooled object for its next user. [IPooledResettable.cs:TryReset]
 - Internal: `OutboxLogger` has one source-generated method per log message and the scope `BeginMessageScope`.
   [OutboxLogger.cs:OutboxLogger]

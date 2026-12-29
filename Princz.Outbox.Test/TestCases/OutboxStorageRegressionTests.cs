@@ -24,7 +24,7 @@ public sealed class OutboxStorageRegressionTests(TestDbInDockerFixture fixture) 
             var columns = await db.Database.SqlQueryRaw<string>(
                 "SELECT attname::text AS \"Value\" FROM pg_attribute WHERE attrelid = 'outbox.outbox_messages'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum")
                 .ToListAsync();
-            Assert.Equal(["id", "processed_on_utc", "next_retry_at", "failed_permanently_on_utc", "type_id", "content_format", "content_encoding", "retry_count", "error", "correlation_id", "traceparent", "content"], columns);
+            Assert.Equal(["id", "processed_on_utc", "next_retry_at", "failed_permanently_on_utc", "type_id", "content_format", "content_encoding", "retry_count", "error", "correlation_id", "traceparent", "content", "metadata"], columns);
         }
         finally { await database.DisposeAsync(); }
     }
@@ -98,7 +98,7 @@ public sealed class OutboxStorageRegressionTests(TestDbInDockerFixture fixture) 
                 async Task<List<string>> ListAsync(string sql) => await db.Database.SqlQueryRaw<string>(sql).ToListAsync();
                 string Columns(string table) =>
                     $"SELECT attname::text AS \"Value\" FROM pg_attribute WHERE attrelid = 'outbox.{table}'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum";
-                Assert.Equal(["id", "type_id", "content_format", "content_encoding", "correlation_id", "traceparent", "content"],
+                Assert.Equal(["id", "type_id", "content_format", "content_encoding", "correlation_id", "traceparent", "content", "metadata"],
                     await ListAsync(Columns("outbox_message_records")));
                 Assert.Equal(["id", "processed_on_utc", "next_retry_at", "failed_permanently_on_utc", "retry_count", "error"],
                     await ListAsync(Columns("outbox_message_state")));

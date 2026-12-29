@@ -135,9 +135,9 @@ public sealed class OutboxSerializersTests
     {
         foreach (var layout in new[] { OutboxLayoutSql.Single, OutboxLayoutSql.Split })
         {
-            Assert.Contains("@formats::smallint[]) AS u(id, type_id, encoding, traceparent, correlation_id, content, format)", layout.InsertUnnestFormats, StringComparison.Ordinal);
+            Assert.Contains("@formats::smallint[]) AS u(id, type_id, encoding, traceparent, metadata, correlation_id, content, format)", layout.InsertUnnestFormats, StringComparison.Ordinal);
             Assert.DoesNotContain("@format::", layout.InsertUnnestFormats, StringComparison.Ordinal);
-            Assert.Contains("$7::bytea[], $4::smallint[]) AS u(id, type_id, encoding, traceparent, correlation_id, content, format)", layout.InsertUnnestFormatsPositional, StringComparison.Ordinal);
+            Assert.Contains("$7::bytea[], $4::smallint[]) AS u(id, type_id, encoding, traceparent, metadata, correlation_id, content, format)", layout.InsertUnnestFormatsPositional, StringComparison.Ordinal);
             Assert.DoesNotContain("$4::smallint,", layout.InsertUnnestFormatsPositional, StringComparison.Ordinal);
         }
     }

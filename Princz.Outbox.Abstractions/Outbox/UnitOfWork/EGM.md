@@ -25,6 +25,10 @@ without a commit does.
   and the units of work. It is not transient on purpose. The constructor is public, so an application can test its own
   retry loop. [OutboxCommitUnknownException.cs:OutboxCommitUnknownException]
 
+- `OutboxPublishOptions` (public, sealed) holds the ids of one publishing call: `EventId`, and `MessageId`, the id that
+  consumers see instead. The calls of `outbox.For(...)` take it; the units of work do not.
+  [OutboxPublishOptions.cs:OutboxPublishOptions]
+
 ## Invariants
 - `TK` must be the runtime type of the event. Passing an event as its base class or as an interface throws
   `ArgumentException`, because the stored type id comes from `TK`. The implementations check it; this directory only

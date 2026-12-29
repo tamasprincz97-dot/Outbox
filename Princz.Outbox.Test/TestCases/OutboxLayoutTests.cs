@@ -24,7 +24,7 @@ public sealed partial class OutboxLayoutSqlTests
 
     private static readonly string[] ReadColumns =
         ["id", "type_id", "retry_count", "octet_length(content)", "content", "content_format", "content_encoding", "convert_to(traceparent, 'UTF8')", "correlation_id",
-            "pg_column_size(content)"];
+            "pg_column_size(content)", "convert_to(metadata, 'UTF8')"];
 
     [GeneratedRegex(@"^\s*SELECT (?<columns>[^\r\n]+)\r?\n\s*FROM", RegexOptions.Multiline)]
     private static partial Regex SelectList();
@@ -40,7 +40,7 @@ public sealed partial class OutboxLayoutSqlTests
 
     [Theory]
     [MemberData(nameof(Layouts))]
-    public void Reads_ReturnTheTenColumnContract(OutboxStorageLayout layout)
+    public void Reads_ReturnTheElevenColumnContract(OutboxStorageLayout layout)
     {
         var sql = OutboxLayoutSql.For(layout);
         foreach (var read in new[] { sql.FreshRead, sql.FreshReadFrom, sql.DueRead })
@@ -169,7 +169,7 @@ public sealed partial class OutboxLayoutSqlTests
     public void CopyTargets_MatchTheirColumnLists_InOrder_AndTheFirstTargetIsTheFirstTable(OutboxStorageLayout layout)
     {
         var sql = OutboxLayoutSql.For(layout);
-        string[] record = ["id", "type_id", "content_format", "content_encoding", "correlation_id", "traceparent", "content"];
+        string[] record = ["id", "type_id", "content_format", "content_encoding", "correlation_id", "traceparent", "metadata", "content"];
         var tables = new List<string>();
         foreach (var target in sql.Copy)
         {

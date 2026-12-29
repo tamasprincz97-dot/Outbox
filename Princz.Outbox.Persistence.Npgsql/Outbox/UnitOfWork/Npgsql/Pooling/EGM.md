@@ -20,7 +20,7 @@ Both types are internal. This directory declares no public type.
   `NpgsqlArrayOutboxUnitOfWork` holds one for its whole life. [NpgsqlArrayWriteBuffer.cs:NpgsqlArrayWriteBuffer]
 - `Payload` is the `PoolingArrayBufferWriter<byte>` that the unit of work serializes into directly.
   [NpgsqlArrayWriteBuffer.cs:Payload]
-- `Add(id, typeId, offset, length, encoding, format, traceParent, correlationId)` records one row. The payload is stored
+- `Add(id, typeId, offset, length, encoding, format, traceParent, correlationId, metadata)` records one row. The payload is stored
   as a position in `Payload`, not as bytes. `Count` is the number of rows added since the last reset.
   [NpgsqlArrayWriteBuffer.cs:Add]
 - `Bind(connection, transaction, content, end)` on the Array buffer slices the payloads, selects the insert shape and
@@ -48,10 +48,10 @@ Both types are internal. This directory declares no public type.
   the `COMMIT`. [NpgsqlArrayWriteBuffer.cs:COMMIT]
 - With `end: true` the Batch buffer adds `COMMIT` as the last batch command, after all inserts. With `end: false` neither
   buffer ends the transaction. [NpgsqlBatchWriteBuffer.cs:_commit]
-- The Array parameter order is fixed: ids, types, encodings, format or formats, traceparents, correlations, contents.
+- The Array parameter order is fixed: ids, types, encodings, format or formats, traceparents, correlations, contents, metadata.
   `SetFormat` sets the scalar format by position, at index 3. [NpgsqlArrayWriteBuffer.cs:FormatParameter]
 - The Batch parameter order is fixed and differs from the Array order: id, type, format, encoding, correlation,
-  traceparent, content. Both orders must match the statements in `OutboxLayoutSql`. [NpgsqlBatchWriteBuffer.cs:Insert]
+  traceparent, content, metadata. Both orders must match the statements in `OutboxLayoutSql`. [NpgsqlBatchWriteBuffer.cs:Insert]
 - The insert alone uses positional parameters, because Npgsql parses named ones again each time a command moves to another
   connection. The insert with `COMMIT` uses named parameters, because positional ones cannot span two statements.
   [NpgsqlArrayWriteBuffer.cs:Create]
