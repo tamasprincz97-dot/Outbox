@@ -41,7 +41,7 @@ public abstract class InboxConsumer<T>(IInboxRepository inboxRepository, ILogger
     /// </summary>
     public async Task Consume(ConsumeContext<T> context)
     {
-        InboxMessage.Flow(context);
+        using var consumed = InboxMessage.Flow(context);
         var message = context.Message;
         if (InboxMessage<T>.IsOutboxEvent)
         {

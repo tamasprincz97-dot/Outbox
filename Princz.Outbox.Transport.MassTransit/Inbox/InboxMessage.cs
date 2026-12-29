@@ -16,10 +16,14 @@ internal static class InboxMessage
     /// <summary>
     /// Lets the messages that the handler publishes find the consumed one; only those of a serializer with MassTransit's native
     /// content look for it. Always set, because the container may build that serializer only when the handler asks for it. Call it
-    /// in the async method that runs the handler.
+    /// in the async method that runs the handler, and dispose the result when that ends.
     /// </summary>
-    internal static void Flow(ConsumeContext context) =>
-        OutboxConsumedMessage.SetCurrent(new(context.ConversationId, context.CorrelationId ?? context.RequestId, Headers(context.Headers)));
+    internal static OutboxConsumedMessage Flow(ConsumeContext context)
+    {
+        var message = new OutboxConsumedMessage(context.ConversationId, context.CorrelationId ?? context.RequestId, Headers(context.Headers));
+        OutboxConsumedMessage.SetCurrent(message);
+        return message;
+    }
 
     // Lazy, so a handler that publishes nothing reads no header.
     private static IEnumerable<KeyValuePair<string, object>> Headers(Headers headers)

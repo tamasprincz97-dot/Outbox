@@ -39,7 +39,7 @@ public abstract class InboxBatchConsumer<T>(IInboxRepository inboxRepository) : 
     /// </summary>
     public async Task Consume(ConsumeContext<Batch<T>> context)
     {
-        InboxMessage.Flow(context);
+        using var consumed = InboxMessage.Flow(context);
         var batch = context.Message;
         var messages = new T[batch.Length];
         var ids = new Guid[messages.Length];

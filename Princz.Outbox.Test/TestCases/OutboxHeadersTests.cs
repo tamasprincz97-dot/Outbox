@@ -207,4 +207,31 @@ public sealed class OutboxHeadersTests
         action();
         return count;
     }
+
+    /// <summary>A handler can start work and not await it, for example a singleton's loop. What that publishes later belongs to no delivery.</summary>
+    [Fact]
+    public async Task WorkThatOutlivesTheDelivery_TakesNothingOver()
+    {
+        var serializer = SystemTextJsonOutboxSerializer.CreateMassTransit();
+        var ended = new TaskCompletionSource();
+        Task<OutboxConsumedMessage?>? late = null;
+        async Task<OutboxConsumedMessage?> LateAsync()
+        {
+            await ended.Task;
+            return OutboxConsumedMessage.For(serializer);
+        }
+        async Task DeliverAsync()
+        {
+            using var consumed = new OutboxConsumedMessage(Guid.NewGuid(), null, [new("tenant", "north")]);
+            OutboxConsumedMessage.SetCurrent(consumed);
+            late = LateAsync();
+            await Task.Yield();
+            Assert.Same(consumed, OutboxConsumedMessage.For(serializer));
+        }
+
+        await DeliverAsync();
+        ended.SetResult();
+
+        Assert.Null(await late!);
+    }
 }
