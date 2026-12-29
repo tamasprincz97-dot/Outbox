@@ -16,7 +16,11 @@ public interface IOutboxStore
     /// </remarks>
     ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default);
     ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default);
-    /// <summary>Puts a dead letter back with no retries spent. It rejoins the <see cref="OutboxReadLane.Fresh"/> lane.</summary>
+    /// <summary>
+    /// Puts a dead letter back with no retries spent. It rejoins the <see cref="OutboxReadLane.Fresh"/> lane. Returns 0 when the id is
+    /// not a dead letter.
+    /// </summary>
+    /// <exception cref="OutboxReplayTooOldException">The dead letter is older than the replay window. Thrown by the built-in stores.</exception>
     ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default);
     /// <summary>
     /// The backlog the worker exports as gauges: when the oldest message that could be dispatched now was written (a fresh

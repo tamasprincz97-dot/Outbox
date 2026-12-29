@@ -24,7 +24,8 @@ Stores:
 - `ReadBatchAsync(batchSize, lane, ct)` locks and reads up to `batchSize` messages of one lane.
   [NpgsqlOutboxStore.cs:ReadBatchAsync]
 - `GetDeadLettersAsync(limit, ct)`, `ReplayAsync(id, ct)` and `GetBacklogAsync(ct)` are the administrative calls. Replay
-  returns the number of rows it reset. [NpgsqlOutboxStore.cs:ReplayAsync]
+  returns the number of rows it reset. The store's `ReplayWindow` limits the age of the id, by the clock of PostgreSQL.
+  [NpgsqlOutboxStore.cs:ReplayAsync] [NpgsqlOutboxStore.cs:ReplayWindow]
 - `PurgeAsync(processedBefore, failedBefore, inboxBefore, batchSize, ct)` deletes old outbox and inbox rows, and maintains
   partitions on partitioned tables. [NpgsqlOutboxStore.cs:PurgeAsync]
 - The init-only properties `Completion`, `Layout`, `Partitioning`, `TimeProvider` and `Logger` configure a store that is

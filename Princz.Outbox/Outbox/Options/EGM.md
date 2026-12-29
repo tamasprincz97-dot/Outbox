@@ -60,7 +60,7 @@ The validator enforces the following rules.
   [OutboxOptions.cs:RetryIntervals]
 - Each retention duration is positive and at most 36500 days. A zero value would delete rows as soon as they finish.
   [OutboxOptions.cs:MaxRetentionDuration]
-- `InboxRetentionDuration` is at least `FailedRetentionDuration`. Otherwise a replayed dead letter could find its inbox
+- `InboxRetentionDuration` is at least `ReplayWindow`, which is `FailedRetentionDuration` when it is not set. Otherwise a replayed dead letter could find its inbox
   row already deleted and be processed twice. [OutboxOptions.cs:InboxRetentionDuration]
 
 The following rules are documented here, and this validator does not check them.

@@ -31,6 +31,9 @@ watches. Each one has its details under [Changes since 0.2.0](#changes-since-020
 - **Events added to a shared context before the inbox claim** are dropped when the session ends without a commit. Add them
   in the handler.
 
+- **`ReplayAsync` of a dead letter whose message is older than `ReplayWindow`** (30 days by default) throws
+  `OutboxReplayTooOldException`. Set a longer window only when every consumer keeps its inbox rows for longer than that.
+
 **Start.** A host that runs the worker no longer starts while an outbox table is missing, unless it cannot reach the database. Create the schema before the
 host starts, not in a hosted service. Where another application creates it, let the container restart. With partitioned
 tables, a `DetachTimeout` above 4,294,967 s, which made every cleanup fail, now fails the start, and so does one of zero
@@ -172,6 +175,15 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   after them in one round trip, and `ExecuteAndInsertManyAsync` does so for several messages. `outbox.For(session, batch)`
   does the same in an Npgsql inbox handler and sets the connection and the transaction of the session on the batch for the
   call. Nothing is committed. Every call runs the commands again, so a second call on one batch runs them twice.
+- Added: `OutboxOptions.ReplayWindow`, how old a message may be, by the creation time in its id, for `ReplayAsync` to send it
+  again. The default is `FailedRetentionDuration` (30 days). An older dead letter now fails with the new
+  `OutboxReplayTooOldException` and stays stored; before, a dead letter of an old message that waited long before it failed could
+  be sent when the consumers had already deleted their markers, and its effect ran twice. `ReplayAsync` still returns 0 for an id
+  that is not a dead letter. `InboxRetentionDuration` must now be at least `ReplayWindow` instead of `FailedRetentionDuration`,
+  which is the same until you set the window, and the cleanup service logs a warning at its start when the difference is less
+  than 2 days. The SQL statements that send rows again, in the guide and in monitoring.md, have the same limit. A store that you
+  build yourself has a window of 30 days: set `NpgsqlOutboxStore.ReplayWindow` for another one. Tests: `OutboxLayoutTests`,
+  `OutboxOptionsValidatorTests`, `ResendPublishedEventsTests`.
 - Added: `IStandaloneOutbox.PublishInNewTransactionAsync(message)` stores one message without business data in a transaction
   of its own and wakes the dispatcher
   ([One message without business data](../guide.md#one-message-without-business-data)). Register it with
