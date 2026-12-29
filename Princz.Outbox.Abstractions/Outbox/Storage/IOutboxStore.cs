@@ -23,6 +23,26 @@ public interface IOutboxStore
     /// <exception cref="OutboxReplayTooOldException">The dead letter is older than the replay window. Thrown by the built-in stores.</exception>
     ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default);
     /// <summary>
+    /// The dry run of <see cref="ReplayManyAsync"/>: counts the dead letters of <paramref name="filter"/> and changes nothing. It takes no
+    /// locks, so it also counts a row that a run passed over because another session held it.
+    /// </summary>
+    /// <exception cref="NotSupportedException">The store does not implement it. The built-in stores do.</exception>
+    ValueTask<OutboxDeadLetterCount> CountDeadLettersAsync(OutboxDeadLetterFilter filter, CancellationToken ct = default) =>
+        throw new NotSupportedException("This outbox store does not count dead letters by filter.");
+    /// <summary>
+    /// One run of a replay of many: puts back up to 1,000 dead letters of <paramref name="filter"/>, the oldest failure first, and
+    /// returns their number. They join the <see cref="OutboxReadLane.Due"/> lane, beside new messages, with one attempt spent.
+    /// </summary>
+    /// <remarks>
+    /// Letters older than the replay window stay dead letters, and rows locked by another session are passed over. So 0 is not the
+    /// end: the job is done when <see cref="CountDeadLettersAsync"/> reports no <see cref="OutboxDeadLetterCount.Replayable"/>. Use the
+    /// same filter in every run, also after a stop, and start the next run when it reports no <see cref="OutboxDeadLetterCount.RetriesDue"/>.
+    /// </remarks>
+    /// <exception cref="ArgumentOutOfRangeException"><see cref="OutboxDeadLetterFilter.FailedBefore"/> is in the future.</exception>
+    /// <exception cref="NotSupportedException">The store does not implement it. The built-in stores do.</exception>
+    ValueTask<int> ReplayManyAsync(OutboxDeadLetterFilter filter, CancellationToken ct = default) =>
+        throw new NotSupportedException("This outbox store does not replay dead letters by filter.");
+    /// <summary>
     /// The backlog the worker exports as gauges: when the oldest message that could be dispatched now was written (a fresh
     /// one, or a retry already due; null when there is none; retries still waiting do not count), and the number of dead
     /// letters (null when the store does not count them).
@@ -133,3 +153,28 @@ public readonly record struct OutboxRetry(Guid Id, int RetryCount, string Error,
 }
 /// <summary>One dead-lettered row for an administrator. A value: a page of rows is one array, with no object per row.</summary>
 public readonly record struct OutboxDeadLetter(Guid Id, int TypeId, int RetryCount, string? Error, DateTime FailedOnUtc);
+
+/// <summary>Which dead letters <see cref="IOutboxStore.CountDeadLettersAsync"/> counts and <see cref="IOutboxStore.ReplayManyAsync"/>
+/// puts back: those that meet every condition set. Times are UTC and mean the time of the failure, not of the message.</summary>
+public sealed record OutboxDeadLetterFilter
+{
+    /// <summary>Only letters that failed before this time. Take the current time once, before the first run, and keep it for the whole
+    /// job: a message that fails again during the job is then not taken again.</summary>
+    public required DateTime FailedBefore { get; init; }
+
+    /// <summary>Only letters that failed at or after this time. Null: no limit.</summary>
+    public DateTime? FailedFrom { get; init; }
+
+    /// <summary>Only letters of this type id. Null: every type.</summary>
+    public int? TypeId { get; init; }
+
+    /// <summary>Only letters whose error contains this text, case-sensitive. Null: every letter, also one without an error.</summary>
+    public string? ErrorContains { get; init; }
+}
+
+/// <summary>What <see cref="IOutboxStore.CountDeadLettersAsync"/> reports. <paramref name="Replayable"/> letters can be put back;
+/// <paramref name="TooOld"/> ones are older than the replay window and stay dead letters. <paramref name="AttemptsLeft"/> is the number
+/// of publish attempts each letter gets after <see cref="IOutboxStore.ReplayManyAsync"/>, by the retry intervals configured in this
+/// process (null when the store does not know them). <paramref name="RetriesDue"/> says whether any retry is due and not
+/// yet sent, rows of the last run included.</summary>
+public readonly record struct OutboxDeadLetterCount(long Replayable, long TooOld, int? AttemptsLeft, bool RetriesDue);

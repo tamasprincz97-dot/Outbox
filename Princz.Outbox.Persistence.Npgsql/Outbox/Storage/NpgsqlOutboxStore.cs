@@ -131,7 +131,8 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
     /// <see cref="TimeProvider.System"/>.</summary>
     public TimeProvider TimeProvider { get => _timeProvider; init => _timeProvider = value; }
 
-    /// <summary>How old a dead letter may be for <see cref="ReplayAsync"/> (<c>OutboxOptions.ReplayWindow</c>). Default: 30 days.</summary>
+    /// <summary>How old a dead letter may be for <see cref="ReplayAsync"/> and <see cref="ReplayManyAsync"/>
+    /// (<c>OutboxOptions.ReplayWindow</c>). Default: 30 days.</summary>
     public TimeSpan ReplayWindow { get => _replayWindow; init => _replayWindow = value; }
 
     /// <summary>Partition maintenance logs here. Default: nothing is logged.</summary>
@@ -144,15 +145,18 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
     private TimeProvider _timeProvider = TimeProvider.System;
     private ILogger? _logger;
     private TimeSpan _replayWindow = new OutboxOptions().EffectiveReplayWindow;
+    // Null in a store built by hand, which has no options.
+    private int? _maxAttempts;
 
     /// <summary>Whether read batches give their messages strict content leases (<see cref="OutboxOptions.StrictContentLeases"/>).</summary>
     internal bool StrictContentLeases { get; private set; }
 
     /// <summary>The registrations' one place that sets what the initializers set, before the store is first used.</summary>
     internal NpgsqlOutboxStore Configure(OutboxCompletion completion, OutboxStorageLayout layout, OutboxPartitioning? partitioning,
-        TimeProvider timeProvider, ILogger? logger, bool strictContentLeases, TimeSpan replayWindow)
+        TimeProvider timeProvider, ILogger? logger, bool strictContentLeases, TimeSpan replayWindow, int maxAttempts)
     {
         _replayWindow = replayWindow;
+        _maxAttempts = maxAttempts;
         StrictContentLeases = strictContentLeases;
         _completion = completion;
         _layout = layout;
@@ -310,12 +314,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
         ThrowIfDisposed();
         await using var connection = await OpenAsync(ct);
         await using var transaction = await connection.BeginTransactionAsync(ct);
-        // Unlike a forgotten completion, which only publishes again, a forgotten replay silently dead-letters the message again.
-        await using (var durable = connection.CreateCommand())
-        {
-            durable.CommandText = "SET LOCAL synchronous_commit = on";
-            await durable.ExecuteNonQueryAsync(ct);
-        }
+        await WaitForDiskAsync(connection, ct);
         await using var command = connection.CreateCommand();
         command.CommandText = Sql.Replay;
         command.Parameters.Add(new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = id });
@@ -332,6 +331,59 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
         if (replayed > 0) _freshBound.Clear(TimeProvider.GetUtcNow().ToUnixTimeMilliseconds());
         return replayed;
     }
+
+    // Unlike a forgotten completion, which only publishes again, a forgotten replay silently dead-letters the message again.
+    private static async ValueTask WaitForDiskAsync(NpgsqlConnection connection, CancellationToken ct)
+    {
+        await using var durable = connection.CreateCommand();
+        durable.CommandText = "SET LOCAL synchronous_commit = on";
+        await durable.ExecuteNonQueryAsync(ct);
+    }
+
+    /// <inheritdoc/>
+    public async ValueTask<OutboxDeadLetterCount> CountDeadLettersAsync(OutboxDeadLetterFilter filter, CancellationToken ct = default)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(filter);
+        await using var connection = await OpenAsync(ct);
+        await using var command = FilterCommand(connection, Sql.CountDeadLetters, filter);
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        await reader.ReadAsync(ct);
+        // One attempt is spent, but a due row is sent before its count is looked at, so there is always one left.
+        return new OutboxDeadLetterCount(reader.GetInt64(0), reader.GetInt64(1), _maxAttempts is { } attempts ? Math.Max(1, attempts - 1) : null,
+            reader.GetBoolean(2));
+    }
+
+    /// <inheritdoc/>
+    public async ValueTask<int> ReplayManyAsync(OutboxDeadLetterFilter filter, CancellationToken ct = default)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(filter);
+        if (filter.FailedBefore > TimeProvider.GetUtcNow().UtcDateTime)
+        {
+            ThrowHelper.ThrowArgumentOutOfRangeException(nameof(filter), filter.FailedBefore,
+                "FailedBefore must be a UTC time that is not in the future: a message that fails again before it would be sent again without end.");
+        }
+        await using var connection = await OpenAsync(ct);
+        await using var transaction = await connection.BeginTransactionAsync(ct);
+        await WaitForDiskAsync(connection, ct);
+        await using var command = FilterCommand(connection, Sql.ReplayMany, filter);
+        var replayed = await command.ExecuteNonQueryAsync(ct);
+        await transaction.CommitAsync(ct);
+        return replayed;
+    }
+
+    private NpgsqlCommand FilterCommand(NpgsqlConnection connection, string sql, OutboxDeadLetterFilter filter) => new(sql, connection)
+    {
+        Parameters =
+        {
+            new NpgsqlParameter<DateTime> { NpgsqlDbType = NpgsqlDbType.TimestampTz, TypedValue = filter.FailedBefore },
+            new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.TimestampTz, Value = (object?)filter.FailedFrom ?? DBNull.Value },
+            new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Integer, Value = (object?)filter.TypeId ?? DBNull.Value },
+            new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)filter.ErrorContains ?? DBNull.Value },
+            new NpgsqlParameter<TimeSpan> { NpgsqlDbType = NpgsqlDbType.Interval, TypedValue = ReplayWindow },
+        },
+    };
 
     /// <summary>
     /// The oldest dispatchable message and the dead-letter count, in one query over the lane and dead-letter indexes. The

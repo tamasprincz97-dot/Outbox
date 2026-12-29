@@ -26,6 +26,14 @@ unless they say that the code enforces them.
   not throw, when the id is not a dead letter. For a dead letter older than the replay window they throw
   `OutboxReplayTooOldException` and leave it as it is. [IOutboxStore.cs:ReplayAsync]
   [OutboxReplayTooOldException.cs:OutboxReplayTooOldException]
+- `IOutboxStore.CountDeadLettersAsync(OutboxDeadLetterFilter filter, ...)` is the dry run of
+  `ReplayManyAsync(OutboxDeadLetterFilter filter, ...)`, which puts back up to 1,000 dead letters and returns their number. Both have a
+  default body that throws `NotSupportedException`, so a store written before them still compiles.
+  [IOutboxStore.cs:ReplayManyAsync]
+- `OutboxDeadLetterFilter` has a required `FailedBefore` and the optional `FailedFrom`, `TypeId` and `ErrorContains`; a letter must
+  meet all that are set. [IOutboxStore.cs:OutboxDeadLetterFilter]
+- `OutboxDeadLetterCount(Replayable, TooOld, AttemptsLeft, RetriesDue)` is the result of the dry run.
+  [IOutboxStore.cs:OutboxDeadLetterCount]
 - `IOutboxStore.GetBacklogAsync` returns an `OutboxBacklog`, which the worker exports as gauges.
   [IOutboxStore.cs:GetBacklogAsync]
 - `IOutboxReadBatch` is an `IAsyncDisposable` with the `Messages` of one claimed batch.
@@ -99,7 +107,11 @@ unless they say that the code enforces them.
   [Princz.Outbox.Persistence.Npgsql/Outbox/Storage/OutboxStorageLayout.cs:OldestPending]
 - `OutboxBacklog.DeadLetters` is null when the store does not count dead letters. The built-in stores count at most
   10001, so the gauge stops there. [IOutboxStore.cs:OutboxBacklog]
-- A replayed dead letter rejoins the `Fresh` lane. [IOutboxStore.cs:ReplayAsync]
+- A dead letter put back by `ReplayAsync` rejoins the `Fresh` lane with no retries spent. One put back by `ReplayManyAsync` joins the
+  `Due` lane with one attempt spent. [IOutboxStore.cs:ReplayAsync] [IOutboxStore.cs:ReplayManyAsync]
+- A replay of many keeps one filter for all runs. Letters that fail again have a failure time after `FailedBefore`, so the job
+  ends. It has ended when `Replayable` is 0, not when a run returns 0, because a run skips locked rows.
+  [IOutboxStore.cs:FailedBefore]
 - `PurgeAsync` deletes in batches bounded by `batchSize` until a batch comes back short, and must be safe to run on
   several instances at once. [IOutboxRetention.cs:IOutboxRetention]
 - `OutboxPurged` does not count the rows of a dropped partition. [IOutboxRetention.cs:OutboxPurged]
@@ -111,5 +123,5 @@ unless they say that the code enforces them.
 - Run: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release` from the repository root. The test project
   needs Docker, because it uses Testcontainers.
 - Run:
-  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~OutboxStoreContractTests|FullyQualifiedName~OutboxChainedReadTests|FullyQualifiedName~OutboxRetryTests|FullyQualifiedName~RetentionTests|FullyQualifiedName~OutboxMessageBatchTests|FullyQualifiedName~OutboxPartitioningTests"`
+  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~OutboxStoreContractTests|FullyQualifiedName~OutboxChainedReadTests|FullyQualifiedName~OutboxRetryTests|FullyQualifiedName~RetentionTests|FullyQualifiedName~OutboxMessageBatchTests|FullyQualifiedName~OutboxPartitioningTests|FullyQualifiedName~OutboxLayoutContractTests"`
   from the repository root, for the tests that cover this directory.

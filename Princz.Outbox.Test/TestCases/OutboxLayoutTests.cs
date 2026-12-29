@@ -329,6 +329,181 @@ public abstract class OutboxLayoutContractTests(LayoutDatabases databases, Outbo
         Assert.Equal(1, await store.ReplayAsync(ids[0]));
     }
 
+    private Task FailAsync(Guid[] ids, string error = "boom", int minutesAgo = 5) => ExecuteAsync(
+        $"UPDATE {Tables.State} SET retry_count = 5, error = $2, failed_permanently_on_utc = now() - make_interval(mins => $3) WHERE id = ANY($1)",
+        ids, error, minutesAgo);
+
+    private static async Task<Guid[]> DueAsync(IOutboxStore store)
+    {
+        await using var batch = await store.ReadBatchAsync(2000, OutboxReadLane.Due);
+        Assert.All(batch.Messages, message => Assert.Equal(1, message.RetryCount));
+        return batch.Messages.Select(message => message.Id).Order().ToArray();
+    }
+
+    [Fact]
+    public async Task ReplayMany_TakesOnlyTheLettersOfItsFilter_ThroughTheRetryLane()
+    {
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        var all = new OutboxDeadLetterFilter { FailedBefore = DateTime.UtcNow };
+        // Letters: 0 another type, 1 another error, 2 failed long ago, 3 failed just now, 4 none of these. 5 and 6 are no letters.
+        foreach (var (filter, expected) in new (OutboxDeadLetterFilter, int[])[]
+        {
+            (all, [0, 1, 2, 3, 4]),
+            (all with { TypeId = 42 }, [0]),
+            (all with { TypeId = 43 }, []),
+            (all with { ErrorContains = "100%_" }, [1]),
+            (all with { FailedBefore = all.FailedBefore.AddMinutes(-3) }, [0, 1, 2, 4]),
+            (all with { FailedFrom = all.FailedBefore.AddMinutes(-30) }, [0, 1, 3, 4]),
+            (all with { FailedFrom = all.FailedBefore.AddMinutes(-30), FailedBefore = all.FailedBefore.AddMinutes(-3), TypeId = TestDataFactory.ProductAddedEventTypeId, ErrorContains = "boom" }, [4]),
+        })
+        {
+            var ids = await SeedAsync(7);
+            await ExecuteAsync($"UPDATE {Tables.FirstInsert} SET type_id = 42 WHERE id = $1", ids[0]);
+            await FailAsync([ids[0], ids[4]]);
+            await FailAsync([ids[1]], "disk 100%_full");
+            await FailAsync([ids[2]], minutesAgo: 60);
+            await FailAsync([ids[3]], minutesAgo: 1);
+            await ExecuteAsync($"UPDATE {Tables.State} SET processed_on_utc = now() WHERE id = $1", ids[6]);
+
+            Assert.Equal(new OutboxDeadLetterCount(expected.Length, 0, null, false), await store.CountDeadLettersAsync(filter));
+            Assert.Equal(expected.Length, await store.ReplayManyAsync(filter));
+
+            Assert.Equal(expected.Select(i => ids[i]), await DueAsync(store));
+            Assert.Equal(5 - expected.Length, (await store.GetDeadLettersAsync(10)).Count);
+            await using var fresh = await store.ReadBatchAsync(10);
+            Assert.Equal(ids[5], Assert.Single(fresh.Messages).Id);
+        }
+    }
+
+    // The loop of docs/guide.md, "Sending many dead letters again".
+    [Fact]
+    public async Task ReplayMany_ALetterThatFailsAgainDuringTheJob_IsNotTakenTwice()
+    {
+        var ids = await SeedAsync(3);
+        await FailAsync(ids);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        var letters = new OutboxDeadLetterFilter { FailedBefore = DateTime.UtcNow };
+        var sent = new List<Guid>();
+
+        var count = await store.CountDeadLettersAsync(letters);
+        for (var run = 0; count.Replayable > 0; run++)
+        {
+            Assert.True(run < 5, "The job does not end.");
+            if (!count.RetriesDue) await store.ReplayManyAsync(letters);
+            Assert.True((await store.CountDeadLettersAsync(letters)).RetriesDue);
+            await using (var batch = await store.ReadBatchAsync(10, OutboxReadLane.Due))
+            {
+                sent.AddRange(batch.Messages.Select(message => message.Id));
+                await batch.SaveAsync(default, batch.Messages.Select(message => new OutboxRetry(message.Id, message.RetryCount, "again", null)).ToArray());
+            }
+            count = await store.CountDeadLettersAsync(letters);
+        }
+
+        Assert.Equal(ids, sent.Order());
+        Assert.False(count.RetriesDue);
+        Assert.All(await store.GetDeadLettersAsync(10), letter => Assert.Equal((2, "again"), (letter.RetryCount, letter.Error)));
+        Assert.Equal(3, (await store.CountDeadLettersAsync(letters with { FailedBefore = DateTime.UtcNow })).Replayable);
+    }
+
+    [Fact]
+    public async Task ReplayMany_PassesOverALockedRow_WhichTheNextDryRunFinds()
+    {
+        var ids = await SeedAsync(2);
+        await FailAsync(ids);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Command Timeout=5");
+        using var store = PooledStore(source);
+        var letters = new OutboxDeadLetterFilter { FailedBefore = DateTime.UtcNow };
+        await using (var other = await source.OpenConnectionAsync())
+        await using (var transaction = await other.BeginTransactionAsync())
+        {
+            await using var held = new NpgsqlCommand($"SELECT 1 FROM {Tables.State} WHERE id = $1 FOR UPDATE", other, transaction);
+            held.Parameters.AddWithValue(ids[0]);
+            await held.ExecuteNonQueryAsync();
+
+            Assert.Equal(1, await store.ReplayManyAsync(letters));
+            Assert.Equal(0, await store.ReplayManyAsync(letters));
+            Assert.Equal(1, (await store.CountDeadLettersAsync(letters)).Replayable);
+        }
+        Assert.Equal(1, await store.ReplayManyAsync(letters));
+        Assert.Equal(ids, await DueAsync(store));
+    }
+
+    [Fact]
+    public async Task ReplayMany_LeavesALetterOlderThanTheWindow_AndTheDryRunCountsItApart()
+    {
+        var ids = await SeedAsync(3);
+        await FailAsync(ids);
+        var old = OutboxMessageIds.New(DateTimeOffset.UtcNow.AddDays(-2));
+        foreach (var table in new[] { Tables.FirstInsert, Tables.State }.Distinct())
+            await ExecuteAsync($"UPDATE {table} SET id = $2 WHERE id = $1", ids[0], old);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        await using var provider = new ServiceCollection().AddLogging()
+            .Configure<OutboxOptions>(static options =>
+            {
+                options.ReplayWindow = TimeSpan.FromDays(1);
+                options.RetryIntervals = [TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero];
+            })
+            .AddSingleton<IOutboxSerializer>(new SystemTextJsonOutboxSerializer(new()))
+            .AddOutboxStorageLayout(Layout).AddNpgsqlOutboxServices(source).BuildServiceProvider();
+        var store = provider.GetRequiredService<IOutboxStore>();
+        var letters = new OutboxDeadLetterFilter { FailedBefore = DateTime.UtcNow };
+
+        Assert.Equal(new OutboxDeadLetterCount(2, 1, 2, false), await store.CountDeadLettersAsync(letters));
+        Assert.Equal(2, await store.ReplayManyAsync(letters));
+        Assert.Equal(new OutboxDeadLetterCount(0, 1, 2, true), await store.CountDeadLettersAsync(letters));
+        var left = Assert.Single(await store.GetDeadLettersAsync(10));
+        Assert.Equal((old, 5, "boom"), (left.Id, left.RetryCount, left.Error));
+    }
+
+    [Fact]
+    public async Task ReplayMany_TakesAtMost1000RowsARun_OldestFailureFirst()
+    {
+        var ids = await SeedAsync(1003);
+        await FailAsync(ids);
+        // The three newest failures belong to the lowest ids.
+        await FailAsync(ids[..3], minutesAgo: 1);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        var letters = new OutboxDeadLetterFilter { FailedBefore = DateTime.UtcNow };
+
+        Assert.Equal(1000, await store.ReplayManyAsync(letters));
+        Assert.Equal(ids[3..], await DueAsync(store));
+        Assert.Equal(3, (await store.CountDeadLettersAsync(letters)).Replayable);
+        Assert.Equal(3, await store.ReplayManyAsync(letters));
+        Assert.Equal(0, (await store.CountDeadLettersAsync(letters)).Replayable);
+    }
+
+    // Few dead letters in a large history: both statements read only the dead-letter index, with the filter's time as its range.
+    [Fact]
+    public async Task ReplayMany_AndItsDryRun_ReadTheDeadLetterIndex()
+    {
+        var ids = await SeedAsync(3000);
+        await ExecuteAsync($"UPDATE {Tables.State} SET processed_on_utc = now()");
+        await ExecuteAsync($"UPDATE {Tables.State} SET processed_on_utc = NULL WHERE id = ANY($1)", ids[..5]);
+        await FailAsync(ids[..5]);
+        await ExecuteAsync($"ANALYZE {Tables.FirstInsert}; ANALYZE {Tables.State}");
+        var sql = OutboxLayoutSql.For(Layout);
+        foreach (var statement in new[] { sql.CountDeadLetters, sql.ReplayMany })
+        {
+            var plan = await ScalarAsync<string>("EXPLAIN (FORMAT JSON) " + statement.Replace("$1", "now()", StringComparison.Ordinal)
+                .Replace("$2", "NULL::timestamptz", StringComparison.Ordinal).Replace("$3", "1", StringComparison.Ordinal)
+                .Replace("$4", "'boom'", StringComparison.Ordinal).Replace("$5", "interval '30 days'", StringComparison.Ordinal));
+            Assert.Contains("dead_letters", plan, StringComparison.Ordinal);
+            Assert.DoesNotContain("Seq Scan", plan, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task ReplayMany_RefusesAFailedBeforeInTheFuture_WhichWouldNeverEnd()
+    {
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () =>
+            await store.ReplayManyAsync(new OutboxDeadLetterFilter { FailedBefore = DateTime.UtcNow.AddMinutes(5) }));
+    }
+
     // docs/monitoring.md, "Rows that cannot be sent": both statements are the document's.
     [Fact]
     public async Task RowsThatCannotBeSent_AreSetAsideAndBroughtBack_WithTheDocumentedStatements()

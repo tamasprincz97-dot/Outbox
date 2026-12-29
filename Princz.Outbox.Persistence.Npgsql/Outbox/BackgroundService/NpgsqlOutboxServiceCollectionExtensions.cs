@@ -260,7 +260,7 @@ public static class NpgsqlOutboxServiceCollectionExtensions
     {
         var options = sp.GetRequiredService<IOptions<OutboxOptions>>().Value;
         return store.Configure(Completion(sp), layout, Partitioning(sp), Clock(sp), StoreLogger(sp), options.StrictContentLeases,
-            options.EffectiveReplayWindow);
+            options.EffectiveReplayWindow, options.MaxAttempts);
     }
 
     private static ILogger? StoreLogger(IServiceProvider sp) => sp.GetService<ILoggerFactory>()?.CreateLogger<NpgsqlOutboxStore>();

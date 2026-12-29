@@ -80,6 +80,11 @@ internal sealed class OutboxLayoutSql
     internal required string Replay { get; init; }
     /// <summary>Whether $1 is a dead letter, whatever its age.</summary>
     internal required string IsDeadLetter { get; init; }
+    /// <summary>The dead letters of a filter that may be replayed, those too old for it, and whether any retry is due. Parameters:
+    /// <see cref="FilterSql"/>.</summary>
+    internal required string CountDeadLetters { get; init; }
+    /// <summary>One run of a replay of many. Parameters: <see cref="FilterSql"/>.</summary>
+    internal required string ReplayMany { get; init; }
     internal required string OldestPending { get; init; }
     internal required string Insert { get; init; }
     internal required string InsertUnnest { get; init; }
@@ -216,6 +221,8 @@ internal sealed class OutboxLayoutSql
             WHERE id = $1 AND failed_permanently_on_utc IS NOT NULL AND processed_on_utc IS NULL
                 AND id >= {OutboxSchema.IdUpperBoundSql("(statement_timestamp() - $2)")}
             """,
+        CountDeadLetters = CountDeadLettersSql("outbox.outbox_messages", "m.type_id"),
+        ReplayMany = ReplayManySql("outbox.outbox_messages", "m.type_id"),
         // Two index probes, one column each (the store takes the earlier; the fresh one also sets the fresh claim's bound).
         // Fresh: the first entry of IX_outbox_messages_fresh. Due: the first entry of IX_outbox_messages_due, the retry due
         // longest, in claim order. Retries still waiting are not dispatchable, so they do not count.
@@ -335,6 +342,8 @@ internal sealed class OutboxLayoutSql
             WHERE id = $1 AND failed_permanently_on_utc IS NOT NULL AND processed_on_utc IS NULL
                 AND id >= {OutboxSchema.IdUpperBoundSql("(statement_timestamp() - $2)")}
             """,
+        CountDeadLetters = CountDeadLettersSql("outbox.outbox_message_state", SplitTypeId),
+        ReplayMany = ReplayManySql("outbox.outbox_message_state", SplitTypeId),
         // The time of the first entry of each lane index, one column each: no join, no column read (the same shape as
         // SingleTable's). The third column counts dead letters over IX_outbox_message_state_dead_letters, capped like
         // SingleTable's; the fourth is PendingShareSql (records has no processed_on_utc).
@@ -386,6 +395,37 @@ internal sealed class OutboxLayoutSql
         PurgeFailed = SplitPurge("failed_permanently_on_utc"),
         Tables = ["outbox_message_records", "outbox_message_state"],
     };
+
+    // A scalar subquery, which the planner never turns into a join: one primary key probe for each dead letter that is left.
+    private const string SplitTypeId = "(SELECT r.type_id FROM outbox.outbox_message_records r WHERE r.id = m.id)";
+
+    /// <summary>The dead letters m of an <see cref="OutboxDeadLetterFilter"/>: $1 FailedBefore, $2 FailedFrom, $3 TypeId, $4 ErrorContains
+    /// (null: no condition). $5 is the replay window (<see cref="ReplayableSql"/>). The time range is that of the dead-letter index.</summary>
+    private static string FilterSql(string typeId) =>
+        "m.failed_permanently_on_utc < $1 AND m.processed_on_utc IS NULL AND ($2 IS NULL OR m.failed_permanently_on_utc >= $2) " +
+        $"AND ($4 IS NULL OR strpos(m.error, $4) > 0) AND ($3 IS NULL OR {typeId} = $3)";
+
+    // A property: a static field below Single would still be null when Single is built.
+    private static string ReplayableSql => $"m.id >= {OutboxSchema.IdUpperBoundSql("(statement_timestamp() - $5)")}";
+
+    private static string CountDeadLettersSql(string table, string typeId) => $"""
+        SELECT count(*) FILTER (WHERE {ReplayableSql}), count(*) FILTER (WHERE NOT {ReplayableSql}),
+            EXISTS (SELECT FROM {table} WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL
+                AND next_retry_at IS NOT NULL AND next_retry_at <= statement_timestamp())
+        FROM {table} m WHERE {FilterSql(typeId)}
+        """;
+
+    // SKIP LOCKED: neither cleanup nor a second operator is waited for. retry_count = 1, because a row never charged whose
+    // destination is still missing would be deferred again and again and never become a dead letter.
+    private static string ReplayManySql(string table, string typeId) => $"""
+        WITH picked AS MATERIALIZED (
+            SELECT m.id FROM {table} m
+            WHERE {FilterSql(typeId)} AND {ReplayableSql}
+            ORDER BY m.failed_permanently_on_utc, m.id LIMIT 1000
+            FOR NO KEY UPDATE SKIP LOCKED)
+        UPDATE {table} m SET retry_count = 1, error = NULL, next_retry_at = clock_timestamp(), failed_permanently_on_utc = NULL
+        FROM picked WHERE m.id = picked.id
+        """;
 
     // Keyset over the primary key: the id range bounds the scan, and only rows the time column says are past the cutoff go.
     private static string Purge(string table, string column) => $"""

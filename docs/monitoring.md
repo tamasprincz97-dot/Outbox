@@ -204,7 +204,8 @@ FROM outbox.outbox_messages
 WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NULL
 ORDER BY id LIMIT 1;
 
--- Dead letters with their enqueue time.
+-- Dead letters with their enqueue time. From code: GetDeadLettersAsync lists them, CountDeadLettersAsync counts those of a type,
+-- a failure time range or an error text.
 SELECT id, outbox.message_time(id) AS enqueued_at, failed_permanently_on_utc, retry_count, error
 FROM outbox.outbox_messages
 WHERE failed_permanently_on_utc IS NOT NULL
@@ -352,6 +353,10 @@ WHERE failed_permanently_on_utc IS NOT NULL AND processed_on_utc IS NULL AND err
 
 For many rows, bring back about 1,000 at a time (choose them with `LIMIT 1000 FOR NO KEY UPDATE SKIP LOCKED`), because
 ordinary retries wait behind all rows that came back before them.
+
+From code, `ReplayManyAsync` with `ErrorContains = "set aside by hand"` does the same without SQL, at most 1,000 rows a run, and
+`CountDeadLettersAsync` counts them first ([guide](guide.md#sending-many-dead-letters-again)). It starts with one attempt spent, so a row
+whose destination is still missing becomes a dead letter again after its attempts, instead of being put off.
 
 The error text keeps them apart from messages that failed by themselves. `ReplayAsync` brings back one id, but in front of
 new messages. Bring them back before `FailedRetentionDuration` (30 days by default) ends, because cleanup deletes dead
