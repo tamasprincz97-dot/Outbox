@@ -78,6 +78,8 @@ internal sealed class OutboxLayoutSql
     internal required string Retry { get; init; }
     internal required string DeadLetters { get; init; }
     internal required string Replay { get; init; }
+    /// <summary>Whether $1 is a dead letter, whatever its age.</summary>
+    internal required string IsDeadLetter { get; init; }
     internal required string OldestPending { get; init; }
     internal required string Insert { get; init; }
     internal required string InsertUnnest { get; init; }
@@ -207,10 +209,12 @@ internal sealed class OutboxLayoutSql
             FROM outbox.outbox_messages WHERE failed_permanently_on_utc IS NOT NULL
             ORDER BY failed_permanently_on_utc, id LIMIT $1
             """,
-        Replay = """
+        IsDeadLetter = "SELECT EXISTS (SELECT FROM outbox.outbox_messages WHERE id = $1 AND failed_permanently_on_utc IS NOT NULL AND processed_on_utc IS NULL)",
+        Replay = $"""
             UPDATE outbox.outbox_messages SET retry_count = 0, error = NULL, next_retry_at = NULL,
                 failed_permanently_on_utc = NULL
             WHERE id = $1 AND failed_permanently_on_utc IS NOT NULL AND processed_on_utc IS NULL
+                AND id >= {OutboxSchema.IdUpperBoundSql("(statement_timestamp() - $2)")}
             """,
         // Two index probes, one column each (the store takes the earlier; the fresh one also sets the fresh claim's bound).
         // Fresh: the first entry of IX_outbox_messages_fresh. Due: the first entry of IX_outbox_messages_due, the retry due
@@ -325,9 +329,11 @@ internal sealed class OutboxLayoutSql
             WHERE s.failed_permanently_on_utc IS NOT NULL
             ORDER BY s.failed_permanently_on_utc, s.id LIMIT $1
             """,
-        Replay = """
+        IsDeadLetter = "SELECT EXISTS (SELECT FROM outbox.outbox_message_state WHERE id = $1 AND failed_permanently_on_utc IS NOT NULL AND processed_on_utc IS NULL)",
+        Replay = $"""
             UPDATE outbox.outbox_message_state SET retry_count = 0, error = NULL, next_retry_at = NULL, failed_permanently_on_utc = NULL
             WHERE id = $1 AND failed_permanently_on_utc IS NOT NULL AND processed_on_utc IS NULL
+                AND id >= {OutboxSchema.IdUpperBoundSql("(statement_timestamp() - $2)")}
             """,
         // The time of the first entry of each lane index, one column each: no join, no column read (the same shape as
         // SingleTable's). The third column counts dead letters over IX_outbox_message_state_dead_letters, capped like

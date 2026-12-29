@@ -50,6 +50,9 @@ internal static partial class OutboxLogger
     [LoggerMessage(Level = LogLevel.Warning, Message = "Outbox rows with payload encoding {Encoding} were written by a newer version of the library than this process runs; they are released, or deferred for up to 15 minutes, without spending a retry (logged once per encoding, counted in outbox.unknown_type)")]
     internal static partial void LogUnknownEncoding(ILogger logger, short encoding);
 
+    [LoggerMessage(Level = LogLevel.Warning, Message = "InboxRetentionDuration ({InboxRetention}) is less than 2 days longer than the replay window ({ReplayWindow}). A replayed message that waits longer than the difference finds its inbox row deleted and is processed twice")]
+    internal static partial void LogReplayMarginShort(ILogger logger, TimeSpan inboxRetention, TimeSpan replayWindow);
+
     [LoggerMessage(Level = LogLevel.Error, Message = "Outbox cleanup iteration failed")]
     internal static partial void LogCleanupFailed(ILogger logger, Exception exception);
 

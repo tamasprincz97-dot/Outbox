@@ -105,9 +105,12 @@ admin.MapGet("/backlog", async (IOutboxStore store, CancellationToken ct) =>
 admin.MapGet("/dead-letters", async (IOutboxStore store, int? limit, CancellationToken ct) =>
     Results.Ok(await store.GetDeadLettersAsync(limit ?? 50, ct)));
 // Replay keeps the id and the content and resets the retry state; the message rejoins the fresh lane. The consumer's
-// inbox still holds a marker if it had processed the message, so a replay is safe within InboxRetentionDuration.
+// inbox still holds a marker if it had processed the message, so a replay is safe within InboxRetentionDuration. An older one is refused.
 admin.MapPost("/dead-letters/{id:guid}/replay", async (Guid id, IOutboxStore store, CancellationToken ct) =>
-    await store.ReplayAsync(id, ct) == 1 ? Results.Accepted() : Results.NotFound());
+{
+    try { return await store.ReplayAsync(id, ct) == 1 ? Results.Accepted() : Results.NotFound(); }
+    catch (OutboxReplayTooOldException ex) { return Results.Conflict(ex.Message); }
+});
 
 app.MapGet("/metrics", (SampleTelemetry telemetry) => Results.Ok(telemetry.Snapshot()));
 app.MapGet("/health", () => Results.Ok());

@@ -3,6 +3,7 @@ using Microsoft.Extensions.Options;
 using Npgsql;
 using Xunit;
 using Princz.Outbox.Persistence.Npgsql;
+using Princz.Outbox.Test.TestUtils;
 
 namespace Princz.Outbox.Test.TestCases;
 
@@ -311,4 +312,47 @@ public class OutboxOptionsValidatorTests
         Assert.True(result.Failed);
         Assert.Contains(nameof(OutboxOptions.InboxRetentionDuration), result.FailureMessage);
     }
+
+    [Theory]
+    [InlineData(5, 7, false)]
+    [InlineData(6, 7, true)]
+    public async Task CleanupService_WarnsWhenTheInboxKeepsItsRowsLessThanTwoDaysLonger(int window, int inbox, bool warns)
+    {
+        var log = new ListLogger();
+        using var cleanup = new OutboxCleanupService(new NoRetention(), Microsoft.Extensions.Options.Options.Create(new OutboxOptions
+        {
+            ReplayWindow = TimeSpan.FromDays(window), InboxRetentionDuration = TimeSpan.FromDays(inbox)
+        }), TimeProvider.System, log);
+
+        await cleanup.StartAsync(CancellationToken.None);
+        await Polling.WaitUntil(() => !log.Levels.IsEmpty, "the first cleanup logged"); // The warning, if any, comes first.
+        await cleanup.StopAsync(CancellationToken.None);
+
+        Assert.Equal(warns, log.Levels.Contains(Microsoft.Extensions.Logging.LogLevel.Warning));
+    }
+
+    private sealed class NoRetention : IOutboxRetention
+    {
+        public ValueTask<OutboxPurged> PurgeAsync(DateTime processedBefore, DateTime failedBefore, DateTime inboxBefore, int batchSize,
+            CancellationToken ct = default) => default;
+    }
+
+    private sealed class ListLogger : Microsoft.Extensions.Logging.ILogger<OutboxCleanupService>
+    {
+        public System.Collections.Concurrent.ConcurrentQueue<Microsoft.Extensions.Logging.LogLevel> Levels { get; } = new();
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
+        public void Log<TState>(Microsoft.Extensions.Logging.LogLevel logLevel, Microsoft.Extensions.Logging.EventId eventId, TState state,
+            Exception? exception, Func<TState, Exception?, string> formatter) => Levels.Enqueue(logLevel);
+    }
+
+    [Theory]
+    [InlineData(5, 7, true)] // Dead letters are kept for 30 days, but none older than 5 is sent again.
+    [InlineData(8, 7, false)]
+    [InlineData(0, 7, false)]
+    public void ReplayWindow_DecidesHowLongTheInboxMustKeepItsRows(int window, int inbox, bool accepted) =>
+        Assert.Equal(accepted, Validator.Validate(null, new OutboxOptions
+        {
+            ReplayWindow = TimeSpan.FromDays(window), InboxRetentionDuration = TimeSpan.FromDays(inbox)
+        }).Succeeded);
 }

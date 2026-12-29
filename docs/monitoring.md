@@ -338,7 +338,8 @@ retry. Rows written after it need another run. When the cause is gone, bring the
 ```sql
 UPDATE outbox.outbox_messages   -- Split: outbox.outbox_message_state
 SET failed_permanently_on_utc = NULL, error = NULL, retry_count = 0, next_retry_at = clock_timestamp()
-WHERE failed_permanently_on_utc IS NOT NULL AND processed_on_utc IS NULL AND error = 'set aside by hand';
+WHERE failed_permanently_on_utc IS NOT NULL AND processed_on_utc IS NULL AND error = 'set aside by hand'
+  AND id >= outbox.id_upper_bound(statement_timestamp() - interval '30 days');
 ```
 
 For many rows, bring back about 1,000 at a time (choose them with `LIMIT 1000 FOR NO KEY UPDATE SKIP LOCKED`), because
@@ -346,7 +347,8 @@ ordinary retries wait behind all rows that came back before them.
 
 The error text keeps them apart from messages that failed by themselves. `ReplayAsync` brings back one id, but in front of
 new messages. Bring them back before `FailedRetentionDuration` (30 days by default) ends, because cleanup deletes dead
-letters after that. They go out through the retry lane, beside new messages. Until you bring them back,
+letters after that. The last line leaves out rows that are older than your `ReplayWindow` (30 days by default), because a
+consumer may have deleted their markers; they stay dead letters. They go out through the retry lane, beside new messages. Until you bring them back,
 `outbox.dead_letters` counts them. If the destination is still missing, most of these rows are put off by up to 15 minutes
 each time and do not become dead letters. So look at `outbox.messages_deferred` afterwards. `OutboxLayoutContractTests` runs
 a copy of these statements in both layouts; change both together.

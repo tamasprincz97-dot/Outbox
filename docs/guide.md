@@ -154,6 +154,9 @@ and `retry_count` back and `next_retry_at` to the current time. The rows then go
 the retry lane, one batch at a time beside the fresh lane, so events written after the resend are not held up behind
 them. Without `next_retry_at` the rows would go back into the fresh lane with the lowest ids, and every new event would
 wait until all of them were sent. To send every type, leave out the line with `:'types'` in both statements.
+The line with `interval '30 days'` leaves out events that are older than that, because a consumer may have deleted their
+markers and would run their effects again. Put your `ReplayWindow` there. Make it no longer than the shortest
+`InboxRetentionDuration` of the consumers, less two days.
 
 SingleTable layout:
 
@@ -161,6 +164,7 @@ SingleTable layout:
 -- Dry run: the number of rows the runs will change.
 SELECT count(*) FROM outbox.outbox_messages
 WHERE id >= outbox.id_upper_bound(:'from') AND id < outbox.id_upper_bound(:'to')
+  AND id >= outbox.id_upper_bound(statement_timestamp() - interval '30 days')
   AND processed_on_utc IS NOT NULL AND processed_on_utc < :'started'
   AND type_id = ANY (:'types'::integer[])
   AND failed_permanently_on_utc IS NULL;
@@ -169,6 +173,7 @@ WHERE id >= outbox.id_upper_bound(:'from') AND id < outbox.id_upper_bound(:'to')
 WITH picked AS MATERIALIZED (
     SELECT id FROM outbox.outbox_messages
     WHERE id >= outbox.id_upper_bound(:'from') AND id < outbox.id_upper_bound(:'to')
+      AND id >= outbox.id_upper_bound(statement_timestamp() - interval '30 days')
       AND processed_on_utc IS NOT NULL AND processed_on_utc < :'started'
       AND failed_permanently_on_utc IS NULL
       AND type_id = ANY (:'types'::integer[])
@@ -186,6 +191,7 @@ Split layout (the type is in `outbox.outbox_message_records`):
 -- Dry run: the number of rows the runs will change.
 SELECT count(*) FROM outbox.outbox_message_state s
 WHERE s.id >= outbox.id_upper_bound(:'from') AND s.id < outbox.id_upper_bound(:'to')
+  AND s.id >= outbox.id_upper_bound(statement_timestamp() - interval '30 days')
   AND s.processed_on_utc IS NOT NULL AND s.processed_on_utc < :'started'
   AND EXISTS (SELECT FROM outbox.outbox_message_records r WHERE r.id = s.id AND r.id >= outbox.id_upper_bound(:'from') AND r.id < outbox.id_upper_bound(:'to') AND r.type_id = ANY (:'types'::integer[]))
   AND s.failed_permanently_on_utc IS NULL;
@@ -194,6 +200,7 @@ WHERE s.id >= outbox.id_upper_bound(:'from') AND s.id < outbox.id_upper_bound(:'
 WITH picked AS MATERIALIZED (
     SELECT s.id FROM outbox.outbox_message_state s
     WHERE s.id >= outbox.id_upper_bound(:'from') AND s.id < outbox.id_upper_bound(:'to')
+      AND s.id >= outbox.id_upper_bound(statement_timestamp() - interval '30 days')
       AND s.processed_on_utc IS NOT NULL AND s.processed_on_utc < :'started'
       AND s.failed_permanently_on_utc IS NULL
       AND EXISTS (SELECT FROM outbox.outbox_message_records r WHERE r.id = s.id AND r.id >= outbox.id_upper_bound(:'from') AND r.id < outbox.id_upper_bound(:'to') AND r.type_id = ANY (:'types'::integer[]))
@@ -1513,14 +1520,16 @@ Failure, disposal or connection loss rolls it back so redelivery can retry. A co
 committed; the redelivery then finds the marker and skips the handler.
 
 Inbox rows are the deduplication record, so `InboxRetentionDuration` must cover every way a
-message can arrive again. `ReplayAsync` can resend any dead letter the producer still stores,
-which is `FailedRetentionDuration` (default 30 days). If the consumer's inbox row was already
+message can arrive again. `ReplayAsync` resends a dead letter whose id is at most `ReplayWindow` old (by default
+`FailedRetentionDuration`, 30 days). An older one fails with `OutboxReplayTooOldException` and stays stored. The age is that
+of the message and not of its failure, because a replay cannot reset it. If the consumer's inbox row was already
 deleted, the replayed message is processed a second time. `InboxRetentionDuration` therefore defaults to 32 days, which
-leaves 2 days of margin. Validation rejects a value below `FailedRetentionDuration`. When
+leaves 2 days of margin. Validation rejects a value below `ReplayWindow`, and the cleanup service logs a warning at its
+start when the margin is less than 2 days. When
 producer and consumer are different services, set the consumer's inbox retention yourself; validation only sees one
 service's options. Equal values are the minimum that validation accepts, not a safe margin: the marker is written before
-the message is dead-lettered, so cleanup deletes it first. Make the inbox retention longer than the producer's failed
-retention by the longest outage, retry and queue time you expect. The default is no guarantee either: a message that waits
+the message is dead-lettered, so cleanup deletes it first. Make the inbox retention longer than the producer's replay
+window by the longest outage, retry and queue time you expect. The default is no guarantee either: a message that waits
 longer than the margin, or a published row that you send again after 32 days, is processed a second time.
 
 Registering the inbox does not delete old markers. Run `AddOutboxCleanupService()` in at least one host for each database.
@@ -2362,9 +2371,9 @@ and payload settings.
 | `AddOutboxCompletion(OutboxCompletion.DeleteMessage)` | No processed rows, and about half the WAL per message in E22 | Resending published messages after [failover](#guarantees-ordering-tracing-and-correlation) requires another retained source. A slower save for rows stored out of line: 2.6 against 1.8 ms per 100 at 8 KB ([completion mode](../README.md#completion-mode), quiet Linux KVM) |
 | [Partitions](storage-layouts.md) | An expired partition is dropped without WAL per row | Experimental and not measured. Only on a new, empty database, with no way back. Not for the inbox. A pending message or an unexpired dead letter keeps its partition, whose rows are then purged one by one |
 
-**The inbox must outlive replays.** `ReplayAsync` can resend a dead letter as long as the producer keeps it, which is
-`FailedRetentionDuration` (default 30 days). If the consumer's marker is gone by then, the message is processed twice.
-So keep the consumer's `InboxRetentionDuration` longer than the producer's `FailedRetentionDuration`, by the longest
+**The inbox must outlive replays.** `ReplayAsync` can resend a dead letter until its message is `ReplayWindow` old
+(by default `FailedRetentionDuration`, 30 days). If the consumer's marker is gone by then, the message is processed twice.
+So keep the consumer's `InboxRetentionDuration` longer than the producer's `ReplayWindow`, by the longest
 outage, retry and queue time ([inbox transactions](#inbox-transactions)). To shrink the inbox, shorten the producer's
 setting first, then the consumer's, and keep that difference. With partitions, a dead letter also stays until its partition passes
 `ProcessedRetentionDuration`. So keep `InboxRetentionDuration` also at least as long as `ProcessedRetentionDuration`

@@ -255,9 +255,12 @@ public static class NpgsqlOutboxServiceCollectionExtensions
 
     private static TimeProvider Clock(IServiceProvider sp) => sp.GetService<TimeProvider>() ?? TimeProvider.System;
 
-    internal static NpgsqlOutboxStore Configure(NpgsqlOutboxStore store, IServiceProvider sp, OutboxStorageLayout layout) =>
-        store.Configure(Completion(sp), layout, Partitioning(sp), Clock(sp), StoreLogger(sp),
-            sp.GetRequiredService<IOptions<OutboxOptions>>().Value.StrictContentLeases);
+    internal static NpgsqlOutboxStore Configure(NpgsqlOutboxStore store, IServiceProvider sp, OutboxStorageLayout layout)
+    {
+        var options = sp.GetRequiredService<IOptions<OutboxOptions>>().Value;
+        return store.Configure(Completion(sp), layout, Partitioning(sp), Clock(sp), StoreLogger(sp), options.StrictContentLeases,
+            options.EffectiveReplayWindow);
+    }
 
     private static ILogger? StoreLogger(IServiceProvider sp) => sp.GetService<ILoggerFactory>()?.CreateLogger<NpgsqlOutboxStore>();
 }

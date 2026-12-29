@@ -23,8 +23,14 @@ public sealed class OutboxCleanupService(
     /// </summary>
     private const int DeleteBatchSize = 1000;
 
+    // An outage of an hour, the retries and a redelivery after 24 hours take about 25 hours.
+    private static readonly TimeSpan ReplayMargin = TimeSpan.FromDays(2);
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        // Here, because this service deletes the markers that a replayed message must still find.
+        if (_options.InboxRetentionDuration - _options.EffectiveReplayWindow < ReplayMargin)
+            OutboxLogger.LogReplayMarginShort(logger, _options.InboxRetentionDuration, _options.EffectiveReplayWindow);
         using var timer = new PeriodicTimer(_options.CleanupInterval, timeProvider);
 
         // Once at start, so partitions exist (and expired ones go) before the first period passes.
