@@ -178,6 +178,7 @@ public sealed class NoSubscribersTests : IClassFixture<RabbitMqPublisherFixture>
     }
 
     // RabbitMQ releases the message that finds the exchange deleted, as it does one that no queue takes.
+    // The first message then drops the link, and the others must not take the missing link for an exchange that is still there.
     [Theory]
     [InlineData(1)]
     [InlineData(20)]
@@ -190,7 +191,13 @@ public sealed class NoSubscribersTests : IClassFixture<RabbitMqPublisherFixture>
         Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(Row(Exempt))).Status);
         await broker.Channel.ExchangeDeleteAsync(exchange);
 
-        var results = await Task.WhenAll(Enumerable.Range(0, inFlight).Select(_ => publisher.PublishAsync(Row(Exempt)).AsTask()));
+        // The client leaves some sends on the detached link without an answer; the dispatcher's deadline ends those.
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var results = await Task.WhenAll(Enumerable.Range(0, inFlight).Select(async _ =>
+        {
+            try { return await publisher.PublishAsync(Row(Exempt), deadline.Token); }
+            catch (OperationCanceledException) { return OutboxPublishResult.Outage("no answer"); }
+        }));
 
         foreach (var result in results) _output.WriteLine(result.ToString());
         Assert.DoesNotContain(results, static result => result.Status == OutboxPublishStatus.Published);

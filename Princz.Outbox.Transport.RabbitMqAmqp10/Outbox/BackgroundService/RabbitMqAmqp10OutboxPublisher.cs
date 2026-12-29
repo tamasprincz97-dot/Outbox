@@ -314,6 +314,7 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
             $"{sender.Publisher} Failed to create sender link. Link state is not attached, error: {link.Error?.ToString() ?? "unknown"}");
     }
 
+    private const string LinkReplaced = "The AMQP link was replaced before it was clear whether the exchange still exists.";
     private const string OrderingProbeQueue = "princz-outbox-link-check";
 
     /// <summary>For tests: the connection the publisher uses now.</summary>
@@ -531,13 +532,19 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
                     noSubscribersAllowed: link.Exchange.Length != 0 && MessageTypeHelper.AllowsNoSubscribers(message.TypeId));
                 // Published without a queue. RabbitMQ also releases the one message that finds its exchange deleted, and detaches
                 // the link right after it, so once the broker has answered a later request the state of the link tells the two apart.
-                if (result.Outcome.State == OutcomeState.Released && outcome.Status == OutboxPublishStatus.Published
-                    && await RefusedAfterAttachAsync(sender, ct) is { } gone)
+                if (result.Outcome.State == OutcomeState.Released && outcome.Status == OutboxPublishStatus.Published)
                 {
-                    linkDead = true;
-                    var text = OutboxErrorText.Cap(gone.Message);
-                    outcome = !Amqp10Outcomes.SaysTargetGone(text) ? OutboxPublishResult.Unavailable(text)
-                        : destination?.Missing(text) ?? Amqp10Outcomes.TargetGone(text, OnlyTarget);
+                    if (await RefusedAfterAttachAsync(sender, ct) is { } gone)
+                    {
+                        linkDead = true;
+                        var text = OutboxErrorText.Cap(gone.Message);
+                        outcome = !Amqp10Outcomes.SaysTargetGone(text) ? OutboxPublishResult.Unavailable(text)
+                            : destination?.Missing(text) ?? Amqp10Outcomes.TargetGone(text, OnlyTarget);
+                    }
+                    // Another message dropped the link meanwhile. Its close releases what is in flight and clears the client's
+                    // link, so nothing shows any more whether the exchange was there. Read after the check, which that close can outrun.
+                    else if (Volatile.Read(ref link.Current) != sender)
+                        outcome = alone ? OutboxPublishResult.Unavailable(LinkReplaced) : OutboxPublishResult.Interrupted(LinkReplaced);
                 }
                 // Every message that was in flight on the dead link gets here; the first one drops the link, and the next send
                 // opens another.
