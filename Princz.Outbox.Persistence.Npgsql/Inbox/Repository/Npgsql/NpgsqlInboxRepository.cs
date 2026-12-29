@@ -11,8 +11,9 @@ namespace Princz.Outbox.Persistence.Npgsql;
 /// Npgsql's pool on disposal. A duplicate returns as soon as the insert reports the conflict; its rollback and the return
 /// of its connection finish in the background, so the connection stays busy for as long as before.
 /// </summary>
-internal sealed class NpgsqlInboxRepository(NpgsqlDataSource dataSource, int? lockWaitMilliseconds = null) : IInboxRepository
+internal sealed class NpgsqlInboxRepository(NpgsqlDataSource dataSource, int? lockWaitMilliseconds = null, string schema = "outbox") : IInboxRepository
 {
+    private readonly NpgsqlInboxCommands _commands = NpgsqlInboxCommands.For(schema);
     private readonly NpgsqlDataSource _dataSource = dataSource;
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
@@ -23,7 +24,7 @@ internal sealed class NpgsqlInboxRepository(NpgsqlDataSource dataSource, int? lo
         try
         {
             transaction = await connection.BeginTransactionAsync(ct);
-            if (await NpgsqlInboxInsert.TryInsertAsync(connection, transaction, messageId, consumerId, lockWaitMilliseconds, ct))
+            if (await NpgsqlInboxInsert.TryInsertAsync(_commands, connection, transaction, messageId, consumerId, lockWaitMilliseconds, ct))
                 return new ProcessingSession(connection, transaction);
 
             // A duplicate wrote nothing, so the caller does not wait for the rollback. The connection goes back to its pool
@@ -55,7 +56,7 @@ internal sealed class NpgsqlInboxRepository(NpgsqlDataSource dataSource, int? lo
         try
         {
             transaction = await connection.BeginTransactionAsync(ct);
-            var claimed = await NpgsqlInboxInsertMany.InsertAsync(connection, transaction, messageIds, consumerId, lockWaitMilliseconds, ct);
+            var claimed = await NpgsqlInboxInsertMany.InsertAsync(_commands, connection, transaction, messageIds, consumerId, lockWaitMilliseconds, ct);
             if (claimed.Count > 0)
                 return new ProcessingSession(connection, transaction, claimed);
 

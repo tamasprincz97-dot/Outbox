@@ -163,6 +163,29 @@ public sealed partial class OutboxSaveChangesInterceptor(IOutboxSerializer seria
             + "services.AddOutboxWriter(), or options.AddInterceptors(interceptor).");
     }
 
+    /// <summary>The schema of the host's store, inbox and notifier, null when nothing names one. Set by <c>AddOutboxWriter</c> only: an
+    /// interceptor built by hand knows no host, so it checks nothing.</summary>
+    internal Func<string?>? HostSchema { get; init; }
+    private Microsoft.EntityFrameworkCore.Metadata.IModel? _checkedModel;
+
+    /// <summary>
+    /// Refuses events on a context whose tables are not in the host's schema: no worker of this host would read them, or its
+    /// notifier would wake another service. One reference comparison for a model that was checked before.
+    /// </summary>
+    private void CheckSchema(DbContext dbContext)
+    {
+        if (HostSchema is null || ReferenceEquals(_checkedModel, dbContext.Model)) return;
+        var schema = OutboxModelLayout.SqlOf(dbContext).Schema;
+        var known = HostSchema();
+        if (known is null && schema != Npgsql.OutboxSchemaName.Default)
+        {
+            ThrowHelper.ThrowInvalidOperationException($"The model of {dbContext.GetType().Name} has the library's tables in the schema {schema}, "
+                + $"but nothing else in this host knows that schema. Call services.AddOutboxSchema(\"{schema}\").");
+        }
+        if (known is not null && known != schema) EFCoreOutboxServiceCollectionExtensions.ThrowOtherSchema(dbContext, schema, known);
+        _checkedModel = dbContext.Model;
+    }
+
     /// <summary>The first outbox interceptor of the context, or null. Allocates nothing: it runs at the first add on each context.</summary>
     private static OutboxSaveChangesInterceptor? FindInterceptor(DbContext dbContext) =>
         (dbContext.GetService<IDbContextOptions>().FindExtension<CoreOptionsExtension>()?.Interceptors
@@ -415,6 +438,7 @@ public sealed partial class OutboxSaveChangesInterceptor(IOutboxSerializer seria
                 return false;
             state = Contexts.GetValue(dbContext, static context => new ContextPendingMessages(context.ContextId));
         }
+        CheckSchema(dbContext);
         // An attempt still open here was either written or not. Written (its rows are Unchanged): an interceptor registered
         // before this one saves again from its SavedChanges (audit interceptors do), after EF accepted the rows and before
         // this SavedChanges ran; end it as saved. Not written: a save that may still write it is running around this one (a

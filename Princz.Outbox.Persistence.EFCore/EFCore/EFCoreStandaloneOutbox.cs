@@ -39,28 +39,28 @@ internal sealed class EFCoreStandaloneOutbox<TContext>(IServiceScopeFactory scop
         services.GetService<TContext>() is { } context ? (context, false)
         : (services.GetRequiredService<IDbContextFactory<TContext>>().CreateDbContext(), true);
 
-    /// <summary>The table layout of the model. Read once, when the service is built; the connection is not opened.</summary>
-    internal static OutboxStorageLayout Layout(IServiceProvider services)
+    /// <summary>The table layout and schema of the model. Read once, when the service is built; the connection is not opened.</summary>
+    internal static OutboxLayoutSql Sql(IServiceProvider services)
     {
         var scope = services.CreateAsyncScope();
         try
         {
             var (context, owned) = Context(scope.ServiceProvider);
             using (owned ? context : null)
-                return OutboxModelLayout.Of(context.Model);
+                return EFCoreOutboxServiceCollectionExtensions.RegisteredSql(services, context);
         }
         // The container builds a service without a task. A scope with only synchronous services has ended here already.
         finally { scope.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
     }
 
     /// <summary>What the start check compares with the outbox that the host dispatches. It passes a scope of its own.</summary>
-    internal static (NpgsqlConnection, OutboxStorageLayout)? Target(IServiceProvider scoped)
+    internal static (NpgsqlConnection, OutboxLayoutSql)? Target(IServiceProvider scoped)
     {
         var (context, owned) = Context(scoped);
         using (owned ? context : null)
         {
             return context.Database.GetDbConnection() is NpgsqlConnection connection
-                ? ((NpgsqlConnection)((ICloneable)connection).Clone(), OutboxModelLayout.Of(context.Model))
+                ? ((NpgsqlConnection)((ICloneable)connection).Clone(), OutboxModelLayout.SqlOf(context))
                 : null;
         }
     }

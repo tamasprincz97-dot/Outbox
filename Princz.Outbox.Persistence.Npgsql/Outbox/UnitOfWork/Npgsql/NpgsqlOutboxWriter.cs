@@ -27,17 +27,19 @@ namespace Princz.Outbox.Persistence.Npgsql;
 /// <param name="layout">The table layout of the outbox schema.</param>
 /// <param name="maxIdClockSkew">How far ahead of the clock an id may be; default <see cref="OutboxOptions.DefaultMaxIdClockSkew"/>.</param>
 /// <param name="maxIdAge">How old an id may be; null for no limit (<see cref="OutboxOptions.MaxIdAge"/>).</param>
+/// <param name="schema">The schema of the outbox tables (<c>AddOutboxSchema</c>).</param>
 public sealed partial class NpgsqlOutboxWriter(
     IOutboxSerializer serializer,
     TimeProvider timeProvider,
     IOutboxNotifier? notifier = null,
     OutboxStorageLayout layout = OutboxStorageLayout.SingleTable,
     TimeSpan? maxIdClockSkew = null,
-    TimeSpan? maxIdAge = null)
+    TimeSpan? maxIdAge = null,
+    string schema = "outbox")
 {
-    // OutboxLayoutSql.For throws for an undefined layout, so a wrong value fails when the writer is built.
-    private readonly OutboxLayoutSql _sql = OutboxLayoutSql.For(layout);
-    private readonly ObjectPool<NpgsqlArrayWriteBuffer> _buffers = NpgsqlOutboxUnitOfWorkProvider.ArrayBufferPool(OutboxLayoutSql.For(layout));
+    // OutboxLayoutSql.For throws for an undefined layout or a refused schema, so a wrong value fails when the writer is built.
+    private readonly OutboxLayoutSql _sql = OutboxLayoutSql.For(layout, schema);
+    private readonly ObjectPool<NpgsqlArrayWriteBuffer> _buffers = NpgsqlOutboxUnitOfWorkProvider.ArrayBufferPool(OutboxLayoutSql.For(layout, schema));
     private readonly TimeSpan _maxIdClockSkew = maxIdClockSkew ?? OutboxOptions.DefaultMaxIdClockSkew;
 
     /// <summary>

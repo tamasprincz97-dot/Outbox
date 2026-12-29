@@ -25,7 +25,12 @@ public sealed partial class OutboxSaveChangesInterceptor
         lock (rows)
         {
             // EF sets up a new context without a lock, so the first look at it is made under this one.
-            rows.Interceptor ??= FindInterceptor(db) ?? ThrowNotIntercepted(db);
+            if (rows.Interceptor is null)
+            {
+                var interceptor = FindInterceptor(db) ?? ThrowNotIntercepted(db);
+                interceptor.CheckSchema(db);
+                rows.Interceptor = interceptor;
+            }
             rows.ResetForLease(db.ContextId);
         }
         return rows;

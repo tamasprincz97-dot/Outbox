@@ -36,7 +36,9 @@ public static class OutboxWriterServiceCollectionExtensions
     /// <see cref="TimeProvider"/>, <see cref="OutboxOptions"/> id checks and, when one is registered, <see cref="IOutboxNotifier"/>.
     /// Also registers <see cref="Npgsql.IOutbox"/>, as <c>AddNpgsqlOutboxServices</c> does; the order of the two does not matter.
     /// Attach it to each context with <see cref="UseOutbox"/>. A context-bound add on a context without it throws; an ambient
-    /// message that only such contexts save is dropped silently.
+    /// message that only such contexts save is dropped silently. A save with events on a
+    /// context whose schema is not that of the host throws, and a host that has a context on a schema of its own but no
+    /// <c>AddOutboxServices</c> needs <c>AddOutboxSchema</c> with the same name.
     /// </summary>
     /// <exception cref="InvalidOperationException">The explicit serializer conflicts with a serializer already registered.</exception>
     public static IServiceCollection AddOutboxWriter(this IServiceCollection services, Action<OutboxWriterOptions>? configure = null)
@@ -70,7 +72,11 @@ public static class OutboxWriterServiceCollectionExtensions
             }
 
             return new OutboxSaveChangesInterceptor(serializer, sp.GetRequiredService<TimeProvider>(),
-                outbox?.MaxIdClockSkew, outbox?.MaxIdAge, sp.GetService<IOutboxNotifier>());
+                outbox?.MaxIdClockSkew, outbox?.MaxIdAge, sp.GetService<IOutboxNotifier>())
+            {
+                // Asked for at the first save: the store can come from a context that has this interceptor.
+                HostSchema = () => Npgsql.NpgsqlOutboxServiceCollectionExtensions.KnownSchema(sp),
+            };
         });
         return services;
     }
@@ -79,7 +85,7 @@ public static class OutboxWriterServiceCollectionExtensions
     /// Registers <see cref="IStandaloneOutbox"/>, the one-line call for a message without business data, on the database of
     /// <typeparamref name="TContext"/>. Each call takes a context from a new scope, uses only its connection and gives both back.
     /// Any registration of the context works, the pooled ones included; when the scope has none, an
-    /// <see cref="IDbContextFactory{TContext}"/> of the application is asked. The table layout comes from the model. It works
+    /// <see cref="IDbContextFactory{TContext}"/> of the application is asked. The table layout and schema come from the model. It works
     /// alone, also in a job process without a dispatcher and without <see cref="UseOutbox"/>; it needs a registered
     /// <see cref="IOutboxSerializer"/> and message types, which <see cref="AddOutboxWriter"/> brings.
     /// </summary>
@@ -96,7 +102,7 @@ public static class OutboxWriterServiceCollectionExtensions
     public static IServiceCollection AddStandaloneOutbox<TContext>(this IServiceCollection services) where TContext : DbContext, IOutboxDbContext =>
         Npgsql.NpgsqlOutboxServiceCollectionExtensions.AddStandaloneOutbox(services, $"{nameof(AddStandaloneOutbox)}<{typeof(TContext).Name}>",
             static sp => new EFCoreStandaloneOutbox<TContext>(sp.GetRequiredService<IServiceScopeFactory>(),
-                Npgsql.OutboxService.NewWriter(sp, EFCoreStandaloneOutbox<TContext>.Layout(sp))),
+                Npgsql.OutboxService.NewWriter(sp, EFCoreStandaloneOutbox<TContext>.Sql(sp))),
             EFCoreStandaloneOutbox<TContext>.Target);
 
     /// <summary>Adds the interceptor that <see cref="AddOutboxWriter"/> registered to this context's options.</summary>

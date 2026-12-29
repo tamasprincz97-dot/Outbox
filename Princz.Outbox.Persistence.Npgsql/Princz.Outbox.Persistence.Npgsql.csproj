@@ -27,5 +27,8 @@
   <!-- The schema scripts, for hosts that do not use the EF Core migrations. ci/pack-release.sh checks that they are packed. -->
   <ItemGroup>
     <None Update="outbox.sql;outbox-split.sql" Pack="true" PackagePath="sql/" />
+    <!-- OutboxSchema.CreateSql returns them for another schema. -->
+    <EmbeddedResource Include="outbox.sql" LogicalName="outbox.sql" />
+    <EmbeddedResource Include="outbox-split.sql" LogicalName="outbox-split.sql" />
   </ItemGroup>
 </Project>

@@ -13,9 +13,10 @@ namespace Princz.Outbox.Persistence.Npgsql;
 /// tables) fails startup; partitioned tables
 /// that nobody maintains, or whose newest partition is less than one Interval ahead, log Critical. An unreachable database
 /// logs a warning and lets the host start; the check then runs when the database answers, and logs Critical what would have
-/// failed the start. In a host that runs the worker, a check that passed is followed by one that compares every outbox registration
-/// with the outbox the store reads (<see cref="OutboxRegistration"/>). Once the host has started, one Information entry names
-/// the settings it runs with.
+/// failed the start. A registration with another schema than the store also fails the start. In a host that runs the worker, a
+/// check that passed is followed by one that compares every outbox registration with the outbox the store reads
+/// (<see cref="OutboxRegistration"/>). Once the host has started, one Information entry names
+/// the settings it runs with, and one names its tables.
 /// </summary>
 internal sealed class OutboxSchemaCheck(IServiceProvider services, ILogger<OutboxSchemaCheck> logger, OutboxSchemaCheck.Registrations registrations)
     : Microsoft.Extensions.Hosting.BackgroundService, IHostedLifecycleService
@@ -30,6 +31,7 @@ internal sealed class OutboxSchemaCheck(IServiceProvider services, ILogger<Outbo
     {
         if (services.GetService<IOutboxStore>() is not NpgsqlOutboxStore store) return;
         _store = store;
+        await OutboxRegistration.CheckSchemasAsync(services, store);
         if (await store.CheckSchemaAsync(MaintainedOrDeclared, logger, cancellationToken)) await CheckRegistrationsAsync(store, cancellationToken);
         else await base.StartAsync(cancellationToken);
     }
@@ -63,6 +65,7 @@ internal sealed class OutboxSchemaCheck(IServiceProvider services, ILogger<Outbo
             Registered(typeof(IOutboxNotifier)), Used(options?.PollInterval), worker ? Registered(typeof(IOutboxPublisher)) : "not used",
             $"{store.Completion}", $"{store.Layout}", store.Partitioning is not null, cleanup, Used(options?.CleanupInterval),
             Used(options?.ProcessedRetentionDuration), Used(options?.FailedRetentionDuration), Used(options?.InboxRetentionDuration));
+        OutboxLogger.LogTables(logger, string.Join(", ", store.Sql.Tables.Append("inbox_messages").Select(t => store.Sql.Prefix + t)));
 
         static string Used(TimeSpan? value) => value?.ToString() ?? "not used";
     }

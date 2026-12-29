@@ -79,8 +79,12 @@ public static class OutboxSchema
     /// your own checkpoint interval before using it (docs/storage-layouts.md).
     /// </summary>
     /// <remarks>ponytail: partitions made by partition maintenance do not get it; add it to <see cref="StorageSqlOf"/> if it ships.</remarks>
-    public static string ChurnFillFactorSql(OutboxStorageLayout layout, int fillFactor)
+    /// <param name="layout">The table layout of the outbox schema.</param>
+    /// <param name="fillFactor">10 to 100.</param>
+    /// <param name="schema">The schema of the tables (<c>AddOutboxSchema</c>).</param>
+    public static string ChurnFillFactorSql(OutboxStorageLayout layout, int fillFactor, string schema = "outbox")
     {
+        OutboxSchemaName.Validate(schema);
         // PostgreSQL's own limits for a table's fillfactor.
         const int MinFillFactor = 10, MaxFillFactor = 100;
         ArgumentOutOfRangeException.ThrowIfLessThan(fillFactor, MinFillFactor);
@@ -91,7 +95,7 @@ public static class OutboxSchema
             OutboxStorageLayout.Split => "outbox_message_state",
             _ => ThrowHelper.ThrowArgumentOutOfRangeException<string>(nameof(layout)),
         };
-        return $"ALTER TABLE outbox.{table} SET (fillfactor = {fillFactor});\n";
+        return $"ALTER TABLE {schema}.{table} SET (fillfactor = {fillFactor});\n";
     }
 
     /// <summary>
@@ -103,12 +107,14 @@ public static class OutboxSchema
     /// that it fails with 55P03 and changes nothing. The limit is per run: a retrying execution strategy runs it again.
     /// Part of <see cref="PostCreateSql"/>. Contains no '{' or '}'.
     /// </summary>
-    public static string PayloadCompressionSql(OutboxStorageLayout layout) => layout switch
+    /// <param name="layout">The table layout of the outbox schema.</param>
+    /// <param name="schema">The schema of the tables (<c>AddOutboxSchema</c>).</param>
+    public static string PayloadCompressionSql(OutboxStorageLayout layout, string schema = "outbox") => OutboxSchemaName.In(layout switch
     {
         OutboxStorageLayout.SingleTable => PayloadCompressionOf("outbox_messages"),
         OutboxStorageLayout.Split => PayloadCompressionOf("outbox_message_records"),
         _ => ThrowHelper.ThrowArgumentOutOfRangeException<string>(nameof(layout)),
-    };
+    }, OutboxSchemaName.Validate(schema));
 
     // SET COMPRESSION on a partitioned parent does not reach its existing partitions (PostgreSQL 14 to 18); partitions made
     // later copy it (LIKE ... INCLUDING COMPRESSION), and ATTACH does not. So the parent goes first, which also blocks
@@ -245,10 +251,37 @@ public static class OutboxSchema
     }
 
     /// <summary>The statements that complete a schema EF created (migrations run it; run it after EnsureCreated). Idempotent.</summary>
-    public static string PostCreateSql(OutboxStorageLayout layout) => layout switch
+    /// <param name="layout">The table layout of the outbox schema.</param>
+    /// <param name="schema">The schema of the tables (<c>AddOutboxSchema</c>).</param>
+    public static string PostCreateSql(OutboxStorageLayout layout, string schema = "outbox") => OutboxSchemaName.In(layout switch
     {
         OutboxStorageLayout.SingleTable => SingleSql,
         OutboxStorageLayout.Split => SplitSql,
         _ => ThrowHelper.ThrowArgumentOutOfRangeException<string>(nameof(layout)),
-    };
+    }, OutboxSchemaName.Validate(schema));
+
+    /// <summary>
+    /// The deployment script of the package (<c>sql/outbox.sql</c>, or <c>sql/outbox-split.sql</c> under Split) for
+    /// <paramref name="schema"/>, to write to a file and run with psql. It creates the schema and every library table in it, and
+    /// can run again. For the default schema it is the packed file itself, with its migration history in
+    /// <c>"__EFMigrationsHistory"</c>. Every other schema has a history table of that name of its own, inside the schema.
+    /// </summary>
+    /// <param name="layout">The table layout to create.</param>
+    /// <param name="schema">The schema of the tables (<c>AddOutboxSchema</c>).</param>
+    public static string CreateSql(OutboxStorageLayout layout, string schema = "outbox")
+    {
+        OutboxSchemaName.Validate(schema);
+        var name = layout switch
+        {
+            OutboxStorageLayout.SingleTable => "outbox.sql",
+            OutboxStorageLayout.Split => "outbox-split.sql",
+            _ => ThrowHelper.ThrowArgumentOutOfRangeException<string>(nameof(layout)),
+        };
+        // ! The project embeds both files.
+        using var reader = new StreamReader(typeof(OutboxSchema).Assembly.GetManifestResourceStream(name)!);
+        var script = reader.ReadToEnd();
+        return schema == OutboxSchemaName.Default ? script
+            : $"CREATE SCHEMA IF NOT EXISTS {schema};\n\n" + OutboxSchemaName.In(script, schema)
+                .Replace("\"__EFMigrationsHistory\"", $"{schema}.\"__EFMigrationsHistory\"", StringComparison.Ordinal);
+    }
 }

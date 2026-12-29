@@ -15,7 +15,8 @@ namespace Princz.Outbox.Persistence.Npgsql;
 /// </summary>
 /// <remarks>
 /// The handles of an Npgsql transaction write the table layout that <c>AddOutboxStorageLayout</c> registered, or
-/// <see cref="OutboxStorageLayout.SingleTable"/> without it, also in an application that otherwise uses only EF Core.
+/// <see cref="OutboxStorageLayout.SingleTable"/> without it, also in an application that otherwise uses only EF Core. Their schema
+/// is that of <c>AddOutboxSchema</c>, or else that of the outbox the host dispatches.
 /// </remarks>
 public interface IOutbox
 {
@@ -103,16 +104,18 @@ internal sealed class OutboxService : IOutbox
             "This IOutbox has no services. Resolve it from a container with AddOutboxWriter or AddNpgsqlOutboxServices.");
         // AddNpgsqlOutboxServices registers the writer. An application with only EF Core gets one for the registered layout.
         var writer = services.GetService<NpgsqlOutboxWriter>()
-            ?? NewWriter(services, NpgsqlOutboxServiceCollectionExtensions.RegisteredLayout(services) ?? OutboxStorageLayout.SingleTable);
+            ?? NewWriter(services, OutboxLayoutSql.For(
+                NpgsqlOutboxServiceCollectionExtensions.RegisteredLayout(services) ?? OutboxStorageLayout.SingleTable,
+                NpgsqlOutboxServiceCollectionExtensions.Schema(services)));
         return Interlocked.CompareExchange(ref _writer, writer, null) ?? writer;
     }
 
     /// <summary>A writer from the registered serializer, clock, notifier and id checks. A host without a notifier wakes nobody.</summary>
-    internal static NpgsqlOutboxWriter NewWriter(IServiceProvider services, OutboxStorageLayout layout)
+    internal static NpgsqlOutboxWriter NewWriter(IServiceProvider services, OutboxLayoutSql sql)
     {
         var options = services.GetService<IOptions<OutboxOptions>>()?.Value;
         return new NpgsqlOutboxWriter(services.GetRequiredService<IOutboxSerializer>(), services.GetService<TimeProvider>() ?? TimeProvider.System,
-            services.GetService<IOutboxNotifier>(), layout, options?.MaxIdClockSkew, options?.MaxIdAge);
+            services.GetService<IOutboxNotifier>(), sql.Layout, options?.MaxIdClockSkew, options?.MaxIdAge, sql.Schema);
     }
 
     public TransactionOutbox For(NpgsqlConnection connection, NpgsqlTransaction transaction)

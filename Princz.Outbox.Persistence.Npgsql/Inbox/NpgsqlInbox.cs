@@ -24,10 +24,19 @@ public static class NpgsqlInbox
     /// <exception cref="ArgumentException">The message id is empty or the active transaction does not belong to the supplied connection.</exception>
     public static ValueTask<bool> TryClaimAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid messageId, int consumerId,
         CancellationToken ct = default) =>
-        TryClaimAsync(connection, transaction, messageId, consumerId, null, ct);
+        TryClaimAsync(connection, transaction, messageId, consumerId, OutboxSchemaName.Default, ct);
+
+    /// <summary>
+    /// <see cref="TryClaimAsync(NpgsqlConnection, NpgsqlTransaction, Guid, int, CancellationToken)"/> on the inbox table of
+    /// <paramref name="schema"/>, for a service that has set <c>AddOutboxSchema</c>. This static call cannot see that setting, so
+    /// pass the same name. Two services must never share an inbox table.
+    /// </summary>
+    public static ValueTask<bool> TryClaimAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid messageId, int consumerId,
+        string schema, CancellationToken ct = default) =>
+        TryClaimAsync(connection, transaction, messageId, consumerId, schema, null, ct);
 
     internal static ValueTask<bool> TryClaimAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid messageId, int consumerId,
-        int? lockWaitMilliseconds, CancellationToken ct)
+        string schema, int? lockWaitMilliseconds, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(connection);
         ArgumentNullException.ThrowIfNull(transaction);
@@ -42,7 +51,7 @@ public static class NpgsqlInbox
         if (!ReferenceEquals(transaction.Connection, connection))
             ThrowHelper.ThrowArgumentException(nameof(transaction), "Pass an active transaction from the supplied connection.");
 
-        return NpgsqlInboxInsert.TryInsertAsync(connection, transaction, messageId, consumerId, lockWaitMilliseconds, ct);
+        return NpgsqlInboxInsert.TryInsertAsync(NpgsqlInboxCommands.For(schema), connection, transaction, messageId, consumerId, lockWaitMilliseconds, ct);
     }
 
     /// <summary>
@@ -66,8 +75,18 @@ public static class NpgsqlInbox
     /// <param name="ct">Cancels the claim.</param>
     /// <exception cref="ArgumentException">An id is empty or the active transaction does not belong to the supplied connection.</exception>
     public static ValueTask<IReadOnlySet<Guid>> TryClaimManyAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
-        Guid[] messageIds, int consumerId, CancellationToken ct = default)
+        Guid[] messageIds, int consumerId, CancellationToken ct = default) =>
+        TryClaimManyAsync(connection, transaction, messageIds, consumerId, OutboxSchemaName.Default, ct);
+
+    /// <summary>
+    /// <see cref="TryClaimManyAsync(NpgsqlConnection, NpgsqlTransaction, Guid[], int, CancellationToken)"/> on the inbox table of
+    /// <paramref name="schema"/>, for a service that has set <c>AddOutboxSchema</c>. This static call cannot see that setting, so
+    /// pass the same name.
+    /// </summary>
+    public static ValueTask<IReadOnlySet<Guid>> TryClaimManyAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid[] messageIds, int consumerId, string schema, CancellationToken ct = default)
     {
+        var commands = NpgsqlInboxCommands.For(schema);
         ArgumentNullException.ThrowIfNull(connection);
         ArgumentNullException.ThrowIfNull(transaction);
         ArgumentNullException.ThrowIfNull(messageIds);
@@ -82,6 +101,6 @@ public static class NpgsqlInbox
 
         return messageIds.Length == 0
             ? new ValueTask<IReadOnlySet<Guid>>(FrozenSet<Guid>.Empty)
-            : NpgsqlInboxInsertMany.InsertAsync(connection, transaction, messageIds, consumerId, ct);
+            : NpgsqlInboxInsertMany.InsertAsync(commands, connection, transaction, messageIds, consumerId, null, ct);
     }
 }

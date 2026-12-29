@@ -1,6 +1,7 @@
 ﻿using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Princz.Outbox.Persistence.Npgsql;
+using static Princz.Outbox.Persistence.EFCore.EFCoreOutboxServiceCollectionExtensions;
 
 namespace Princz.Outbox.Persistence.EFCore;
 
@@ -21,10 +22,22 @@ public static class EFCoreInboxServiceCollectionExtensions
     public static IServiceCollection AddInboxServices(this IServiceCollection services, TimeSpan? lockWaitTimeout)
     {
         var milliseconds = NpgsqlInboxInsert.ValidateLockWaitTimeout(lockWaitTimeout);
-        return InboxRepositoryRegistration.Add(services, typeof(EFCoreInboxServiceCollectionExtensions), null, milliseconds,
+        InboxRepositoryRegistration.Add(services, typeof(EFCoreInboxServiceCollectionExtensions), null, milliseconds,
             ServiceDescriptor.Scoped<IInboxRepository>(sp =>
-                new EFCoreInboxRepository<OutboxDbContext>(sp.GetRequiredService<OutboxDbContext>(), ownsContext: false, milliseconds)));
+            {
+                var context = sp.GetRequiredService<OutboxDbContext>();
+                return new EFCoreInboxRepository<OutboxDbContext>(context, ownsContext: false, milliseconds, schema: InboxSchema(sp, context));
+            }));
+        return AddCheck<OutboxDbContext>(services, nameof(AddInboxServices), ownsContext: false);
     }
+
+    // The start check only reads the model: the connection is never opened.
+    private static IServiceCollection AddCheck<T>(IServiceCollection services, string name, bool ownsContext) where T : DbContext =>
+        InboxSchemaCheck.Add(services, name, sp =>
+        {
+            var context = ownsContext ? sp.GetRequiredService<IDbContextFactory<T>>().CreateDbContext() : sp.GetRequiredService<T>();
+            using (ownsContext ? context : null) return OutboxModelLayout.InboxSchemaOf(context.Model);
+        });
 
     /// <summary>
     /// Registers durable inbox processing through a dedicated factory-created context.
@@ -51,12 +64,21 @@ public static class EFCoreInboxServiceCollectionExtensions
         where TDbContext : DbContext, IOutboxDbContext
     {
         var milliseconds = NpgsqlInboxInsert.ValidateLockWaitTimeout(lockWaitTimeout);
-        return InboxRepositoryRegistration.Add(services, typeof(EFCoreInboxRepository<TDbContext>), null, milliseconds,
+        InboxRepositoryRegistration.Add(services, typeof(EFCoreInboxRepository<TDbContext>), null, milliseconds,
             ServiceDescriptor.Scoped<IInboxRepository>(sp =>
             {
-                var factory = sp.GetRequiredService<IDbContextFactory<TDbContext>>();
-                return new EFCoreInboxRepository<TDbContext>(factory.CreateDbContext(), lockWaitMilliseconds: milliseconds);
+                var context = sp.GetRequiredService<IDbContextFactory<TDbContext>>().CreateDbContext();
+                try
+                {
+                    return new EFCoreInboxRepository<TDbContext>(context, lockWaitMilliseconds: milliseconds, schema: InboxSchema(sp, context));
+                }
+                catch
+                {
+                    context.Dispose();
+                    throw;
+                }
             }));
+        return AddCheck<TDbContext>(services, $"{nameof(AddInboxServices)}<{typeof(TDbContext).Name}>", ownsContext: true);
     }
 
     /// <summary>
@@ -87,7 +109,7 @@ public static class EFCoreInboxServiceCollectionExtensions
     {
         var milliseconds = NpgsqlInboxInsert.ValidateLockWaitTimeout(lockWaitTimeout);
         // The context type is the key beside the provider: a second call for another context is a conflict.
-        return InboxRepositoryRegistration.Add(services, typeof(EFCoreInboxServiceCollectionExtensions), typeof(TContext), milliseconds,
+        InboxRepositoryRegistration.Add(services, typeof(EFCoreInboxServiceCollectionExtensions), typeof(TContext), milliseconds,
             ServiceDescriptor.Scoped<IInboxRepository>(sp =>
             {
                 var context = sp.GetRequiredService<TContext>();
@@ -96,7 +118,8 @@ public static class EFCoreInboxServiceCollectionExtensions
                     throw new InvalidOperationException($"{typeof(TContext).Name} is registered as transient, so the inbox and the "
                         + "handler would get different objects, and the handler's work would be lost. Register it as scoped.");
                 }
-                return new EFCoreInboxRepository<TContext>(context, ownsContext: false, milliseconds, refuseUsedContext: true);
+                return new EFCoreInboxRepository<TContext>(context, ownsContext: false, milliseconds, refuseUsedContext: true, InboxSchema(sp, context));
             }));
+        return AddCheck<TContext>(services, $"{nameof(AddInboxServicesOnSharedContext)}<{typeof(TContext).Name}>", ownsContext: false);
     }
 }

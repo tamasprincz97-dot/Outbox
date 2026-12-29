@@ -122,7 +122,8 @@ Payloads and diagnostics:
   developers in `EGM.md`. [Directory.Build.targets:PackageReadmeFile]
 
 ## Global Side Effects
-- PostgreSQL, schema `outbox`: writers, the dispatcher, cleanup and the inbox change `outbox_messages` (or
+- PostgreSQL, schema `outbox` or the one of `AddOutboxSchema`: writers, the dispatcher, cleanup and the inbox change
+  `outbox_messages` (or
   `outbox_message_records` and `outbox_message_state` under the split layout) and `inbox_messages`.
   [Princz.Outbox.Persistence.Npgsql/Outbox/Storage/OutboxStorageLayout.cs:OutboxStorageLayout]
 - With partitioned tables, cleanup also creates, detaches and drops partitions.

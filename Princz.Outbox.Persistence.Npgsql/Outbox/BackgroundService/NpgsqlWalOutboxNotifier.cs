@@ -32,7 +32,7 @@ namespace Princz.Outbox.Persistence.Npgsql;
 /// <c>REPLICATION</c>; the connection must be direct (a transaction pooler cannot carry it). The publication is created on
 /// connect when it is missing, which needs ownership of the outbox table and <c>CREATE</c> on the database. Otherwise
 /// create it beforehand, for inserts only, on <c>outbox.outbox_messages</c> (<c>outbox.outbox_message_state</c> under the
-/// Split layout).
+/// Split layout), or on the same table of the schema that <c>AddOutboxSchema</c> set.
 /// </para>
 /// </remarks>
 public sealed class NpgsqlWalOutboxNotifier : IOutboxNotifier, IAsyncDisposable, IDisposable
@@ -43,7 +43,8 @@ public sealed class NpgsqlWalOutboxNotifier : IOutboxNotifier, IAsyncDisposable,
     private readonly OutboxNotifier _local = new();
     private readonly string _connectionString;
     private readonly string _setupConnectionString;
-    private readonly string _table;
+    private readonly Func<OutboxLayoutSql> _sql;
+    private readonly string? _publication;
     private readonly ILogger _logger;
     private readonly TimeProvider _timeProvider;
 #pragma warning disable CA2213, S2930 // Never disposed: late waiters still read its token, and without a timer it holds nothing to release.
@@ -54,21 +55,28 @@ public sealed class NpgsqlWalOutboxNotifier : IOutboxNotifier, IAsyncDisposable,
     private int _connections;
 
     public NpgsqlWalOutboxNotifier(string connectionString, OutboxStorageLayout layout = OutboxStorageLayout.SingleTable,
-        string publication = DefaultPublication, ILogger? logger = null, TimeProvider? timeProvider = null)
+        string? publication = null, ILogger? logger = null, TimeProvider? timeProvider = null, string schema = "outbox")
+        : this(connectionString, Fixed(OutboxLayoutSql.For(layout, schema)), publication, logger, timeProvider) { }
+
+    private static Func<OutboxLayoutSql> Fixed(OutboxLayoutSql sql) => () => sql;
+
+    /// <summary>For the registration, which knows the layout and schema only once the container is built.</summary>
+    internal NpgsqlWalOutboxNotifier(string connectionString, Func<OutboxLayoutSql> sql, string? publication, ILogger? logger, TimeProvider? timeProvider)
     {
         ArgumentException.ThrowIfNullOrEmpty(connectionString);
-        Publication = ValidatePublication(publication);
+        _publication = publication is null ? null : ValidatePublication(publication);
         _connectionString = connectionString;
         _setupConnectionString = new NpgsqlConnectionStringBuilder(connectionString) { Pooling = false }.ConnectionString;
-        // Every writer inserts into the layout's last table in the transaction that saves a message; under Split that is
-        // the state table, whose new rows are an id and nothing else.
-        _table = OutboxLayoutSql.For(layout).Tables[^1];
+        _sql = sql;
         _logger = logger ?? NullLogger.Instance;
         _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
-    /// <summary>The publication watched: a lowercase identifier of at most 63 characters.</summary>
-    public string Publication { get; }
+    private OutboxLayoutSql Sql => field ??= _sql();
+
+    /// <summary>The publication watched: a lowercase identifier of at most 63 characters. By default the schema of the outbox
+    /// tables and <c>_wal</c>.</summary>
+    public string Publication => _publication ?? OutboxSchemaName.Publication(Sql.Schema);
 
     /// <summary>How often the watcher tells the server that the WAL it has received is no longer needed. Default: 10 seconds.</summary>
     public TimeSpan StatusInterval { get; init; } = TimeSpan.FromSeconds(10);
@@ -99,6 +107,9 @@ public sealed class NpgsqlWalOutboxNotifier : IOutboxNotifier, IAsyncDisposable,
 
     private async Task WatchAsync(CancellationToken ct)
     {
+        // The host can stop before this loop has read the schema from its container.
+        try { _ = Sql; }
+        catch (ObjectDisposedException) { return; }
         var failures = 0;
         using var wake = new OutboxWakeConnection(OutboxWakeConnection.Wal);
         while (!ct.IsCancellationRequested)
@@ -182,8 +193,10 @@ public sealed class NpgsqlWalOutboxNotifier : IOutboxNotifier, IAsyncDisposable,
         var columns = connection.PostgreSqlVersion.Major >= 15 ? " (id)" : "";
         try
         {
+            // Every writer inserts into the layout's last table in the transaction that saves a message; under Split that is
+            // the state table, whose new rows are an id and nothing else.
             await using var create = new NpgsqlCommand(
-                $"CREATE PUBLICATION \"{Publication}\" FOR TABLE outbox.{_table}{columns} WITH (publish = 'insert', publish_via_partition_root = true)", connection);
+                $"CREATE PUBLICATION \"{Publication}\" FOR TABLE {Sql.Prefix}{Sql.Tables[^1]}{columns} WITH (publish = 'insert', publish_via_partition_root = true)", connection);
             await create.ExecuteNonQueryAsync(ct);
         }
         // Another dispatcher created it first.

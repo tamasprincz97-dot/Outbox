@@ -33,7 +33,8 @@ public class OutboxDbContext : DbContext, IOutboxDbContext
 
     /// <summary>Maps the outbox entities. A derived context that overrides this must call <c>base.OnModelCreating</c>;
     /// otherwise the outbox store fails at startup, because the model no longer maps the outbox tables.</summary>
-    protected override void OnModelCreating(ModelBuilder modelBuilder) => modelBuilder.AddOutboxEntities(StorageLayout);
+    protected override void OnModelCreating(ModelBuilder modelBuilder) => modelBuilder.AddOutboxEntities(StorageLayout,
+        OutboxSchemaOptionsExtension.SchemaOf(this) ?? OutboxSchemaName.Default);
 
     protected override void ConfigureConventions(ModelConfigurationBuilder configurationBuilder)
     {

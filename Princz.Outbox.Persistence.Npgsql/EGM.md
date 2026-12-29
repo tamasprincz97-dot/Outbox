@@ -84,10 +84,11 @@ Subdirectories:
   is already recorded is skipped, so a script can be run again. [outbox.sql:pg_namespace]
 - Both scripts create and fill `__EFMigrationsHistory` without a schema name, so the table appears in the first schema of the
   session's search path. [outbox.sql:__EFMigrationsHistory]
+- The assembly embeds both scripts for `OutboxSchema.CreateSql`. [Princz.Outbox.Persistence.Npgsql.csproj:EmbeddedResource]
 - `outbox-split.sql` alters `outbox_message_state` after creating it: it drops the foreign key, adds the fresh index and sets
   the storage parameters. [outbox-split.sql:OutboxSplitPostCreate]
 - At run time the package opens PostgreSQL connections and can hold long-lived ones, start background loops and write to the
-  `outbox` schema. The subdirectory contracts list each case.
+  schema of the library's tables, `outbox` by default. The subdirectory contracts list each case.
   [Princz.Outbox.Persistence.Npgsql/Outbox/BackgroundService/NpgsqlOutboxNotifier.cs:ListenAsync]
 
 ## Verification
