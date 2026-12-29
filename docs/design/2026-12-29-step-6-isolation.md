@@ -510,8 +510,9 @@ calculated, not measured.
 **Recommended:** 15 minutes.
 
 **Extended on 2026-12-30:** 15 minutes, and 1 hour for a row whose event is older than 15 minutes. The table above left out that the
-repeats of all rows add up ([section 8](#8-second-copies-load-and-order)). A row that nobody looks for can then be late by an hour. One review
-proposed 15, 30 and then 60 minutes; this is the simpler form of it. The other kept 15 minutes and asked for measurements.
+repeats of all rows add up ([section 8](#8-second-copies-load-and-order)). A row that nobody looks for can then be late by an hour.
+One review proposed 15, 30 and then 60 minutes; this is the simpler form of it. The other kept 15 minutes and asked for
+measurements.
 
 ## 14. Changes after the two reviews
 
