@@ -61,6 +61,21 @@ Npgsql unit of work that commits without an event, therefore no longer work with
 PgBouncer in transaction mode with `max_prepared_statements` at 0. The dispatcher, the Npgsql writers and an inbox without
 that limit already needed prepared statements.
 
+**Npgsql 11.** The packages still need Npgsql 10.0.3 or later and now also run with Npgsql 11.0.0, where
+`UseOutboxDispatchSettings` of 0.2.0 threw `MissingMethodException`. Npgsql 11 has no multiplexing and refuses the keywords
+`Multiplexing`, also with the value false, and `Write Coalescing Buffer Threshold Bytes` in a connection string: remove
+them. It also brings `Microsoft.Extensions.Logging.Abstractions` and
+`Microsoft.Extensions.DependencyInjection.Abstractions` 11.0.0. Keep the EF Core provider
+`Npgsql.EntityFrameworkCore.PostgreSQL` at 10: version 11.0.0 needs .NET 11 and EF Core 11.
+But the providers 10.0.3 and 10.0.4 use the removed setting themselves when they create or delete a database. With
+Npgsql 11, `MigrateAsync` and `EnsureCreatedAsync` on a missing database and `EnsureDeletedAsync` therefore throw
+`MissingMethodException`. Create the database first, or stay on Npgsql 10; migrations on an existing database work.
+WolverineFx.Postgresql 6.59.1, Wolverine's own message storage, does not run with Npgsql 11 either.
+With Npgsql 11 a `TransactionScope` that the application completes after an SQL error it ignored throws
+`TransactionAbortedException` when it ends; with Npgsql 10 it ended without an error. PostgreSQL stores nothing in either
+case. The pool metrics of the dispatcher carry the name `outbox-dispatcher` with Npgsql 11 and no longer the connection
+string; set `NpgsqlDataSourceBuilder.Name` to tell several apart.
+
 **Timing and storage.**
 
 - A message whose transaction commits more than 10 s after its id was made can go out up to about 5 s later than before.
@@ -128,6 +143,18 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
 
 ## Changes since 0.2.0
 
+- Added: `outbox.For(db).Stage(message)` stages an event on an EF Core context as a tracked row, and the context's normal
+  save stores it with the business changes
+  ([Staging an event on an EF Core context](../guide.md#staging-an-event-on-an-ef-core-context)). `IOutbox` is the injected service; `AddOutboxWriter` and `AddNpgsqlOutboxServices` register it. The message can be any
+  registered type, and its runtime type counts. `OutboxWriterOptions.AddType<T>` now accepts any type, not only
+  `IOutboxEvent`; `AddPendingMessage` and the units of work are unchanged. The dispatcher is woken once a staged event is
+  committed, also in a `TransactionScope`, an enlisted transaction, or a transaction that a second context joined. A save
+  with staged events under `AutoTransactionBehavior.Never` without a transaction throws, also when another interceptor
+  stages the event while the save runs. `session.GetDbContext<TContext>()`
+  returns the context of an EF Core inbox session for a handler.
+- Fixed: `UseOutboxDispatchSettings` threw `MissingMethodException` with Npgsql 11, which removed the `Multiplexing`
+  setting. It now turns multiplexing off by name, only where Npgsql knows the setting. A CI job runs the tests with
+  Npgsql 11 against the library built with Npgsql 10.0.3, without the tests that need WolverineFx.Postgresql 6.
 - Fixed: with `AddOutboxListenNotify`, a save inside a `TransactionScope` could abort the business transaction. The loop that
   sends `NOTIFY` started with the first save, and its connection could join the caller's transaction; the commit then failed
   with `TransactionAbortedException` and stored nothing. The loops of `NOTIFY`, `LISTEN` and the WAL watcher now start

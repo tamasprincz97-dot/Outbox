@@ -109,7 +109,8 @@ event reported success and stored nothing. It now fails (C1). And `AddPendingMes
 **What is left for the owner:** a machine and a time window for the measured runs, and whether step 8 is still wanted after step 7.
 [Section 12](#12-what-only-the-owner-can-decide) lists it. Step 1 of the [order of work](#11-proposed-order-of-work) is built with
 tests. The repairs of the [open faults](#open-faults-in-released-code-and-texts) (W1, W2) are built with tests too and not
-released; the repair for Npgsql 11 (W26) is still open. Then comes everything that needs no measured run (W24).
+released; the repair for Npgsql 11 (W26) is built with tests on branch `fix/npgsql-11`, not released. Then comes everything
+that needs no measured run (W24).
 
 **The names of the calls are decided** (2026-12-27,
 [design of step 2](2026-12-27-step-2-publishing-calls.md#6-decided-by-the-owner)): `factory` in this document is the service
@@ -573,7 +574,8 @@ These were found by the checks. They are not part of the design. The released 0.
 says otherwise (W22). Branch `fix/repairs-before-0.3.0` holds the repairs: **repaired, not released** marks what it repairs,
 and the text after it gives the behaviour as it is there now. Each repair in the code came with a test that failed first,
 except the lock for two contexts that save at the same moment (probe only). Still open: the foreign key indexes,
-whose texts only are corrected (they return in step 3, W3), the limits of the RabbitMQ repairs named below, and Npgsql 11 (W26).
+whose texts only are corrected (they return in step 3, W3), and the limits of the RabbitMQ repairs named below. Npgsql 11
+(W26) is repaired on branch `fix/npgsql-11`.
 **Decided (W1 to W3, W22, W24):** one change with these repairs, then the next steps. No version is released between.
 
 - **`LISTEN/NOTIFY` could abort a business transaction** (run, both layouts, also in 0.2.0). **Repaired, not released.** It
@@ -713,10 +715,11 @@ whose texts only are corrected (they return in step 3, W3), the limits of the Ra
   back the confirmations of healthy queues for more than a minute (run, RabbitMQ 4.4). `InboxFilter<T>` beside MassTransit's own
   `UseEntityFrameworkOutbox` on the same context fails at every delivery (run).
 - **Release notes (corrected, not released):** the upgrade part now says that a store must accept a `RetryCount` of -1.
-- **`UseOutboxDispatchSettings` fails with Npgsql 11** (run, W26). **Not repaired.** Npgsql 11 has no `Multiplexing` setting any
-  more. The library is built against 10.0.3 and sets it, so an application with Npgsql 11 gets a `MissingMethodException` when it
-  builds the data source of the dispatcher. The packages accept Npgsql 11, because they name 10.0.3 only as the lowest version.
-  Wolverine 7.4.3 brings Npgsql 11.0.0 with it. EF Core's provider 10.0.3 has no upper limit for Npgsql either (read).
+- **`UseOutboxDispatchSettings` fails with Npgsql 11** (run, W26). **Repaired on `fix/npgsql-11`, not released.** Npgsql 11 has no
+  `Multiplexing` setting any more. The library is built against 10.0.3 and sets it, so an application with Npgsql 11 gets a
+  `MissingMethodException` when it builds the data source of the dispatcher. The packages accept Npgsql 11, because they name
+  10.0.3 only as the lowest version. Wolverine 7.4.3 brings Npgsql 11.0.0 with it. EF Core's provider 10.0.3 has no upper limit for
+  Npgsql either (read).
   - The planned repair: set `Multiplexing` to false only where `ContainsKey("Multiplexing")` is true. It is true on 10.0.3 and
     false on 11.0.0 (run). Setting it by name without that question throws on 11.0.0 (run).
   - It is the only place where the library does not compile against 11.0.0 (run). Without that line, the library built against
@@ -725,9 +728,18 @@ whose texts only are corrected (they return in step 3, W3), the limits of the Ra
     ignored the error. On 11.0.0 the end of the scope throws `TransactionAbortedException`, on 10.0.3 it was silent. The test
     must accept both and still check that nothing is stored. The run stopped before that check. The guide names the difference.
   - Proof: a failing test first, on Npgsql 11, then a job on GitHub that runs the PostgreSQL tests with Npgsql 11 beside those
-    with 10.0.3 (proposed). The lowest version stays 10.0.3. The guide says that `Multiplexing=true` in a connection string is
-    refused by Npgsql 11 itself.
+    with 10.0.3 (proposed). The lowest version stays 10.0.3. The guide says that Npgsql 11 itself refuses the
+    keyword `Multiplexing` in a connection string.
   - Four benchmark programs set `Multiplexing` too. They change only when they move to Npgsql 11.
+  - The repair: the setting is set by name where `ContainsKey("Multiplexing")` is true, as planned. The two tests fail on 11.0.0
+    before it (run): 7 tests of the dispatcher settings per layout class with `MissingMethodException`, and the scope test in
+    its two forms with `TransactionAbortedException`. After it, both classes pass on 10.0.3 and 11.0.0 in both layouts (run).
+    On 10.0.3 a caller's `Multiplexing=true` becomes false (run). `ci/test-npgsql-11.sh` and the job `npgsql-11` run the
+    suite with 11.0.0 against the library built on 10.0.3: 2,770 tests pass on each layout (run). `WolverineInboxClaimTests` (4)
+    stay out, because WolverineFx.Postgresql 6.59.1 reads the removed setting itself (run).
+  - EF Core's providers 10.0.3 and 10.0.4 use the removed setting too when they create or delete a database. With Npgsql 11,
+    `MigrateAsync` or `EnsureCreatedAsync` on a missing database and `EnsureDeletedAsync` throw `MissingMethodException`;
+    migrations on an existing database work (run). The library cannot repair that; the release notes say it.
 
 ## 4. Defects found
 
