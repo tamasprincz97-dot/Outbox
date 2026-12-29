@@ -30,6 +30,8 @@ namespace `Princz.Outbox`. Register them with `AddSystemTextJsonSerializer` or `
   [OutboxSerializers.cs:GetContentType]
 - Internal: `SystemTextJsonOutboxSerializer.Options` exposes the options to the start-up check of the wire formats.
   [SystemTextJsonOutboxSerializer.cs:Options]
+- `TryDecompress` asks each registered serializer and is false when none can undo the encoding.
+  [OutboxSerializers.cs:TryDecompress]
 
 ## Invariants
 - Resolve the serializer of a type with `For` before you write. The `Serialize` methods of `OutboxSerializers` throw

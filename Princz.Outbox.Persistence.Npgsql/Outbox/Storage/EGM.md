@@ -88,6 +88,7 @@ Schema and partitioning:
   [OutboxPartitioning.cs:FunctionsSql]
 - `OutboxLayoutSql` (internal) holds the SQL text. `For(layout)` returns the shared instance. The stores, the writers and the
   write-ahead log watcher use it. [OutboxStorageLayout.cs:OutboxLayoutSql]
+  `InsertIfAbsent` and `StoredMessage` are the two statements of the one-line call. [OutboxStorageLayout.cs:InsertIfAbsent]
 - `OutboxSchemaCheck` (internal hosted service) compares the store's configuration with the database at startup.
   [OutboxSchemaCheck.cs:OutboxSchemaCheck]
 - `OutboxRegistration` (internal record) is where an `AddOutboxServices` context or the unit-of-work provider saves: a name
@@ -221,6 +222,10 @@ SQL text and schema:
   only logs a warning. The check then runs every 5 s until the database answers, and logs Critical what would have failed the
   start; it does not stop the running host. [NpgsqlOutboxStore.cs:CheckSchemaAsync] [OutboxSchemaCheck.cs:ExecuteAsync]
   [Princz.Outbox.Test/TestCases/OutboxPartitioningTests.cs:SchemaCheck_OnAnUnreachableDatabase_RunsAgainWhenItAnswers]
+- Once the host has started, `OutboxSchemaCheck` logs one Information entry with the active settings. It builds no
+  service and lets no exception out: the wake and the publisher are named from the registration, and the options are read only
+  in a host that runs the worker or the cleanup. [OutboxSchemaCheck.cs:StartedAsync]
+  [Princz.Outbox.Test/TestCases/OutboxDispatchTargetCheckTests.cs:StartedHost_NamesItsRegistrations_AndBuildsNoneOfThem]
 - The missing-table check runs first. Its error names every missing table and the script that creates it, and names the other
   layout when the database has that layout's tables. It does not look for the inbox and the types table.
   [NpgsqlOutboxStore.cs:CheckTablesAsync]

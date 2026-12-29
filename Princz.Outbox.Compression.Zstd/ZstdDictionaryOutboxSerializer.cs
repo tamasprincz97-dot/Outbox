@@ -139,6 +139,25 @@ public sealed class ZstdDictionaryOutboxSerializer : IOutboxSerializer
     public object? Deserialize(ReadOnlySpan<byte> data, Type type, OutboxContentFormat format, OutboxContentEncoding encoding)
     {
         if (encoding != OutboxContentEncoding.ZstdDictionary) return _inner.Deserialize(data, type, format, encoding);
+        var buffer = Decompress(data, out var written);
+        // The formats copy what they read, so the pooled buffer can be returned once the object exists.
+        try { return _inner.DeserializeMemory(buffer.AsMemory(0, written), type, format, OutboxContentEncoding.None); }
+        finally { ArrayPool<byte>.Shared.Return(buffer); }
+    }
+
+    /// <inheritdoc />
+    public bool TryDecompress(ReadOnlyMemory<byte> data, OutboxContentEncoding encoding, out ReadOnlyMemory<byte> plain)
+    {
+        if (encoding != OutboxContentEncoding.ZstdDictionary) return _inner.TryDecompress(data, encoding, out plain);
+        var buffer = Decompress(data.Span, out var written);
+        plain = buffer.AsSpan(0, written).ToArray();
+        ArrayPool<byte>.Shared.Return(buffer);
+        return true;
+    }
+
+    /// <summary>Decompresses a frame into a buffer of the shared array pool, which the caller returns.</summary>
+    private byte[] Decompress(ReadOnlySpan<byte> data, out int written)
+    {
         var id = ZstdOutboxDictionaries.FrameDictionaryId(data);
         var index = 0; // a loop, not Array.Find: its closure would allocate for every message read
         while (index < _decompressors.Length && _decompressors[index].Id != id) index++;
@@ -151,24 +170,22 @@ public sealed class ZstdDictionaryOutboxSerializer : IOutboxSerializer
         var pool = _decompressors[index].Pool;
         ulong size;
         try { size = Decompressor.GetDecompressedSize(data); }
-        catch (ZstdException e) { return ThrowHelper.ThrowInvalidDataException<object?>("The zstd frame is corrupt.", e); }
+        catch (ZstdException e) { throw new InvalidDataException("The zstd frame is corrupt.", e); }
         if (size > (ulong)_maxDecompressedBytes)
             ThrowHelper.ThrowInvalidDataException($"The zstd frame declares {size} decompressed bytes; the limit is {_maxDecompressedBytes}.");
         var buffer = ArrayPool<byte>.Shared.Rent((int)size);
         var decompressor = pool.Get();
         try
         {
-            int written;
-            try { written = decompressor.Unwrap(data, buffer); }
-            catch (ZstdException e) { return ThrowHelper.ThrowInvalidDataException<object?>("The zstd frame is corrupt.", e); }
-            // The formats copy what they read, so the pooled buffer can be returned once the object exists.
-            return _inner.DeserializeMemory(buffer.AsMemory(0, written), type, format, OutboxContentEncoding.None);
+            written = decompressor.Unwrap(data, buffer);
+            return buffer;
         }
-        finally
+        catch (ZstdException e)
         {
-            pool.Return(decompressor);
             ArrayPool<byte>.Shared.Return(buffer);
+            throw new InvalidDataException("The zstd frame is corrupt.", e);
         }
+        finally { pool.Return(decompressor); }
     }
 
     private void Compress(ReadOnlySpan<byte> source, IBufferWriter<byte> writer) =>

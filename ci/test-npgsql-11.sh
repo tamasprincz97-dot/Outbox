@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Runs the test suite with Npgsql 11 against library assemblies built on the lowest Npgsql the packages declare: the case of
 # an application that takes a newer Npgsql than the packages were compiled with. An optional argument narrows the test filter.
-# WolverineInboxClaimTests stay out: they use WolverineFx.Postgresql 6.59.1, which itself reads the Multiplexing property that
+# WolverineInboxClaimTests and WolverineInboxTests stay out: they use WolverineFx.Postgresql 6.59.1, which itself reads the Multiplexing property that
 # Npgsql 11 removed, so its host does not start.
 set -euo pipefail
 
 version=11.0.0
-filter='FullyQualifiedName!~WolverineInboxClaimTests'
+filter='FullyQualifiedName!~.WolverineInbox'
 [[ -z "${1:-}" ]] || filter="($1)&$filter"
 floor=$(sed -n 's:.*<PackageVersion Include="Npgsql" Version="\(.*\)" />.*:\1:p' Directory.Packages.props)
 [[ -n "$floor" ]] || { echo "The Npgsql version is missing." >&2; exit 1; }

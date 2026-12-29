@@ -183,7 +183,7 @@ public sealed class MessagePackOutboxSerializer : IOutboxSerializer
 
     internal readonly record struct RawBody(ReadOnlySequence<byte> Bytes);
 
-    // Copies already serialized MessagePack bytes as-is so the LZ4 options can compress them.
+    // Copies already serialized MessagePack bytes as-is, so the LZ4 options can compress them and decompress them again.
     internal sealed class RawBodyFormatter : IMessagePackFormatter<RawBody>
     {
         public static readonly RawBodyFormatter Instance = new();
@@ -191,7 +191,21 @@ public sealed class MessagePackOutboxSerializer : IOutboxSerializer
         {
             foreach (var segment in value.Bytes) writer.WriteRaw(segment.Span);
         }
-        public RawBody Deserialize(ref MessagePackReader reader, MessagePackSerializerOptions options) => throw new NotSupportedException();
+        // Copied: the reader's memory goes back to a pool.
+        public RawBody Deserialize(ref MessagePackReader reader, MessagePackSerializerOptions options) => new(new(reader.ReadRaw().ToArray()));
+    }
+
+    /// <inheritdoc />
+    public bool TryDecompress(ReadOnlyMemory<byte> data, OutboxContentEncoding encoding, out ReadOnlyMemory<byte> plain)
+    {
+        plain = data;
+        if (encoding == OutboxContentEncoding.MessagePackLz4BlockArray)
+        {
+            try { plain = MessagePackSerializer.Deserialize<RawBody>(data, _compressRaw).Bytes.First; }
+            catch (MessagePackSerializationException e) { throw new InvalidDataException("The LZ4 content is corrupt.", e); }
+            return true;
+        }
+        return encoding == OutboxContentEncoding.None;
     }
 
     /// <inheritdoc />

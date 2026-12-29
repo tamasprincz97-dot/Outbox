@@ -214,6 +214,8 @@ Public types are `OutboxServiceCollectionExtensions`, `OutboxDispatcher`, `Outbo
   before the caller reads the store, so no signal is lost. [OutboxNotifier.cs:_pending]
 - The worker wakes once at startup and on every `PollInterval`, so a lost signal delays a message by at most one poll
   while the worker is idle. [OutboxBackgroundService.cs:PollAsync]
+- A poll that finds the worker idle marks the next fresh read, whose messages count as found by the poll
+  (see [Telemetry](../../Telemetry/EGM.md)). A draining worker is not marked. [OutboxBackgroundService.cs:WakeByPoll]
 - The poll's wake comes before the backlog refresh, so a hung database does not delay it. A refresh that found a pending
   message older than 10 s wakes the worker once more, because the query may have moved the store's fresh claim bound below a row the
   previous bound hid (see [Storage](../../../Princz.Outbox.Persistence.Npgsql/Outbox/Storage/EGM.md)). A younger

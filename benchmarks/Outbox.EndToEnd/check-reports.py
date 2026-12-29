@@ -34,11 +34,118 @@ class CounterTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr[-1000:])
 
 
+    def test_the_allocation_counter_sees_a_known_amount(self):
+        env = dict(os.environ, DOTNET_GCDynamicAdaptationMode="0", DOTNET_gcServer="1")
+        result = subprocess.run(["dotnet", str(DLL), "--check-allocations"], env=env, timeout=90, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout[-1000:] + result.stderr[-1000:])
+
+    def test_options_that_do_not_fit_are_refused(self):
+        for options in (["--path", "direct", "--broker", "kafka"], ["--path", "direct", "--cleanup", "1"], ["--plant-delay-ms", "5"],
+                        ["--seed-rows", "10", "--offered-rate", "10"]):
+            with self.subTest(options=options):
+                result = subprocess.run(["dotnet", str(DLL), *options], timeout=90, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("ArgumentException", result.stderr)
+
+
+def need_services():
+    if not all(os.getenv(key) for key in ("OUTBOX_COMPARISON_CONNECTION", "OUTBOX_COMPARISON_AMQP")):
+        raise RuntimeError("Explicitly select disposable PostgreSQL and AMQP services")
+
+
+class PathTests(unittest.TestCase):
+    """The two arms of the comparison with and without the outbox, the planted faults and the cleanup under load."""
+    @classmethod
+    def setUpClass(cls):
+        need_services()
+
+    def run_case(self, *extra, messages=100, rate=50, batch=1):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "result.json"
+            command = ["dotnet", str(DLL), "--messages", str(messages), "--warmup", "20", "--producer-batch", str(batch),
+                       "--inbox-batch", str(batch), "--producers", "8",
+                       "--offered-rate", str(rate), "--rabbit-queue", "quorum", "--output", str(output), *extra]
+            result = subprocess.run(command, cwd=directory, timeout=110, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr[-1500:])
+            return json.loads(output.read_text(encoding="utf-8")), result.stdout
+
+    def test_the_direct_arm_has_no_outbox_and_says_it_is_not_crash_safe(self):
+        for batch in (1, 5):
+            with self.subTest(batch=batch):
+                data, _ = self.run_case("--path", "direct", batch=batch)
+                report = data["report"]
+                self.assertEqual((report["path"], report["crashSafe"]), ("direct", False))
+                self.assertIn("loses the event", report["pathNote"])
+                self.assertEqual(report["businessCommitted"], 100)
+                self.assertEqual(report["dispatchBatchSizes"]["batches"], 0)
+                self.assertGreater(report["scheduledToBusinessCommitMs"]["mean"], 0)
+
+    def test_the_outbox_arm_names_its_settings_and_the_window(self):
+        data, text = self.run_case()
+        report = data["report"]
+        self.assertEqual((report["path"], report["crashSafe"], report["pathNote"]), ("outbox", True, None))
+        self.assertIn("Outbox settings:", text)
+        latency = report["scheduledToBusinessCommitMs"]
+        self.assertLessEqual(latency["p99"], latency["p999"])
+        self.assertLessEqual(latency["p999"], latency["max"])
+        rows = [r["businessCommitAtMs"] - r["scheduledAtMs"] for r in data["results"]]
+        self.assertAlmostEqual(latency["mean"], sum(rows) / len(rows), places=3)
+        window = report["postgresWindow"]
+        self.assertGreater(window["firstHalf"]["walBytes"], 0)
+        self.assertGreater(window["secondHalf"]["walBytes"], 0)
+        self.assertTrue(window["maxWalSize"] and window["checkpointTimeout"] and window["checkpointCompletionTarget"])
+        for half in ("measuredFirstHalf", "measuredSecondHalf"):
+            self.assertEqual(report[half]["scheduledToProducerCommit"]["samples"], 50)
+        self.assertIs(report["allocationCounterPlausible"], True)
+
+    def test_a_checkpoint_is_counted_and_is_no_disturbance(self):
+        # The window opens only seconds after the start, so ask for checkpoints until the run ends.
+        name = os.environ.get("OUTBOX_CHECK_PSQL")
+        if not name:
+            self.skipTest("OUTBOX_CHECK_PSQL names no command that runs SQL on the server")
+        asking = subprocess.Popen(["bash", "-c", f"while sleep 0.5; do {name} -c CHECKPOINT; done"], stdout=subprocess.DEVNULL,
+                                  start_new_session=True)
+        try:
+            report = self.run_case(messages=300)[0]["report"]
+        finally:
+            os.killpg(asking.pid, 15)
+            asking.wait()
+        window = report["postgresWindow"]
+        self.assertGreater(window["firstHalf"]["checkpointsRequested"], 0)
+        self.assertGreater(window["secondHalf"]["checkpointsRequested"], 0)
+        self.assertGreater(report["postgresDisk"]["checkpointsInWindow"], 0)
+        self.assertNotIn("checkpoint", report["postgresDisk"]["disturbedReason"] or "")
+
+    def test_planted_faults_show(self):
+        for path in ("outbox", "direct"):
+            with self.subTest(path=path):
+                report = self.run_case("--path", path, "--plant-delay-ms", "35", rate=10, messages=30)[0]["report"]
+                self.assertGreaterEqual(report["scheduledToProducerCommitMs"]["min"], 35)
+        # 750 events come while the producer stands still, and the queue holds 256.
+        report = self.run_case("--plant-stall-ms", "1500", messages=3000, rate=500)[0]["report"]
+        self.assertGreater(report["droppedBeforeCommit"], 300)
+        self.assertIs(report["durableScreen"], False)
+        self.assertTrue(any("droppedBeforeCommit" in reason for reason in report["durableScreenReasons"]))
+
+    def test_the_cleanup_removes_old_rows_during_the_run(self):
+        data, _ = self.run_case("--cleanup", "1", "--cleanup-interval-ms", "2000", "--seed-rows", "1000", "--seed-lead-seconds", "20",
+                                "--result-rows", "0", messages=500)
+        report = data["report"]
+        self.assertIsNone(data["results"])
+        inside = [run for run in report["cleanups"] if run["startedAtMs"] >= 0]
+        self.assertGreater(len(inside), 2)
+        self.assertGreater(sum(run["processed"] for run in inside), 300)
+        self.assertGreater(sum(run["inbox"] for run in inside), 300)
+        self.assertLessEqual(sum(run["processed"] for run in report["cleanups"]), 1000)
+        self.assertTrue(all(run["error"] is None for run in inside))
+        for memory in (report["memoryBefore"], report["memoryAfter"]):
+            self.assertGreater(memory["residentBytes"], memory["liveBytes"])
+
+
 class ReportTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        if not all(os.getenv(key) for key in ("OUTBOX_COMPARISON_CONNECTION", "OUTBOX_COMPARISON_AMQP")):
-            raise RuntimeError("Explicitly select disposable PostgreSQL and AMQP services")
+        need_services()
 
     def run_case(self, messages=16, asynchronous=False, unavailable=False, inbox="npgsql", extra=(), files=None):
         """files, when given, receives each producer diagnostics file's rows (header first), or None when it is missing."""
@@ -55,8 +162,10 @@ class ReportTests(unittest.TestCase):
             if inbox != "npgsql" or "per-group" in extra:
                 command.extend(["--inbox", inbox, "--probe-inbox-replay", "1"])
             result = subprocess.run(command, cwd=directory, env=env, timeout=90, capture_output=True, text=True)
-            partial = unavailable or messages == 17
+            partial = unavailable or messages == 17 or "--run-timeout-seconds" in extra
             self.assertEqual(result.returncode != 0, partial, result.stderr[-1000:])
+            # quiet_run.py reads this marker: unfinished events are lost effects, an unreachable broker is not.
+            self.assertEqual("EFFECT FAILURE" in result.stderr, partial and not unavailable, result.stderr[-1000:])
             if partial:
                 self.assertFalse(output.exists())
                 output = Path(str(output) + ".incomplete.json")
@@ -153,6 +262,12 @@ class ReportTests(unittest.TestCase):
         report = self.run_case(messages=17)
         self.assertEqual(report["incompleteReason"], "workloadDeadline")
         self.assertEqual(report["workloadDeadline"], {"phase": "drain", "seconds": 4, "settled": 16, "unfinished": 1})
+
+    def test_the_run_deadline_with_unfinished_events(self):
+        # 10 s of load, and the last half batch waits 10 s more: the run ends at 12 s, before the drain limit of 4 s.
+        report = self.run_case(messages=500, extra=["--run-timeout-seconds", "12"])
+        self.assertEqual(report["workloadDeadline"]["phase"], "run")
+        self.assertGreater(report["workloadDeadline"]["unfinished"], 0)
 
     def test_unavailable_broker(self):
         report = self.run_case(unavailable=True)

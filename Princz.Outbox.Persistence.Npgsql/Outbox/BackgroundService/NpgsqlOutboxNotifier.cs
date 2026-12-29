@@ -111,6 +111,7 @@ public sealed class NpgsqlOutboxNotifier : IOutboxNotifier, IAsyncDisposable, ID
     private async Task ListenAsync(CancellationToken ct)
     {
         var failures = 0;
+        using var wake = new OutboxWakeConnection(OutboxWakeConnection.ListenNotify);
         while (!ct.IsCancellationRequested)
         {
             try
@@ -119,8 +120,11 @@ public sealed class NpgsqlOutboxNotifier : IOutboxNotifier, IAsyncDisposable, ID
                 connection.Notification += _onNotification;
                 await using (var listen = new NpgsqlCommand($"LISTEN \"{Channel}\"", connection))
                     await listen.ExecuteNonQueryAsync(ct);
+                wake.Set(true);
+                // The first failure after a connection is its loss, not an attempt.
+                var again = Interlocked.Increment(ref _connections) > 1;
+                if (again || failures > 0) OutboxLogger.LogListenReconnected(_logger, Channel, again ? failures - 1 : failures);
                 failures = 0;
-                Interlocked.Increment(ref _connections);
                 // Anything committed while nobody listened.
                 _local.SignalNewMessages();
                 await using var ping = new NpgsqlCommand("SELECT 1", connection);
@@ -134,6 +138,7 @@ public sealed class NpgsqlOutboxNotifier : IOutboxNotifier, IAsyncDisposable, ID
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
             catch (Exception ex)
             {
+                wake.Set(false);
                 var delay = TimeSpan.FromSeconds(Math.Min(30, 1 << Math.Min(failures++, 5)));
                 OutboxLogger.LogListenFailed(_logger, ex, Channel, delay);
                 // A notification may have been lost with the connection.

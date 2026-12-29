@@ -41,9 +41,7 @@ internal static class BrokerComparison
         await using var asyncDb = Program.CreateAsyncCommitSource();
         await Program.AssertCommitModes(db, asyncDb);
         // Decision O-2: Princz dispatchers on the documented dispatch source, the Wolverine rows on their default.
-        // A selection without PrinczDispatcher rows gets plain placeholders it never uses, so the other rows still run where
-        // UseOutboxDispatchSettings fails: under Npgsql 11, which Wolverine 7 brings, it throws MissingMethodException
-        // (NpgsqlConnectionStringBuilder.Multiplexing is gone).
+        // A selection without PrinczDispatcher rows gets plain placeholders it never uses.
         // White space selects every row, as in FilterAdapters.
         var selection = Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_LIBRARIES");
         var needsDispatch = string.IsNullOrWhiteSpace(selection) || selection.Contains("PrinczDispatcher", StringComparison.OrdinalIgnoreCase);

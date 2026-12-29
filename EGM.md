@@ -6,7 +6,7 @@ database transaction as its business data. A dispatcher claims the stored rows w
 and saves the outcomes in the transaction that claimed them. The inbox suppresses repeat deliveries while the
 consumer's marker is retained.
 
-This file maps the fifteen library projects for people who change the code. Each linked `EGM.md` states the interface,
+This file maps the sixteen library projects for people who change the code. Each linked `EGM.md` states the interface,
 the invariants and the side effects of one directory. Each source citation gives a file and a literal to search for,
 separated by a colon. Look beside the contract for a bare file name, or start at the repository root for a project path.
 
@@ -75,6 +75,8 @@ Transports:
   host's MassTransit bus, and the inbox for MassTransit consumers.
 - Princz.Outbox.Transport.Wolverine: [contract](./Princz.Outbox.Transport.Wolverine/EGM.md) - A publisher over RabbitMQ
   endpoints that the host configured in Wolverine. It does not cover consuming.
+- Princz.Outbox.Inbox.Wolverine: [contract](./Princz.Outbox.Inbox.Wolverine/EGM.md) - The inbox around Wolverine message
+  handlers over EF Core, without a fixed transport.
 
 Payloads and diagnostics:
 - Princz.Outbox.Serialization.MemoryPack: [contract](./Princz.Outbox.Serialization.MemoryPack/EGM.md) - The MemoryPack
