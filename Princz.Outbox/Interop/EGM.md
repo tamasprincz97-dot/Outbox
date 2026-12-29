@@ -32,7 +32,7 @@ Public types are `OutboxWireFormats`, `MassTransitWireFormat`, `WolverineWireFor
   adjusts the message with `RawJson`, `MassTransitInterop`, `TypeName` and `RetryMissingDestinationAfter`.
   [OutboxWireFormatBuilders.cs:WolverineWireFormat]
 - Wolverine normally sends the stored JSON. RabbitMQ carries the type name as `type` and the traceparent as
-  `parent-id`. Kafka and NATS use `message-type` for the type name, `id` for the row id and `parent-id` for the
+  `parent-id`. Kafka and NATS use `message-type` for the type name, `id` for the message id (the outside id, else the row id) and `parent-id` for the
   traceparent. Omit `parent-id` when there is no traceparent. [OutboxWireFormatBuilders.cs:parent-id]
 - Wolverine `RawJson` adds neither a type name nor these headers. `MassTransitInterop` sends the MassTransit envelope
   on RabbitMQ with the Wolverine type name and, when present, the traceparent as `MT-Activity-Id`.
@@ -92,7 +92,7 @@ Public types are `OutboxWireFormats`, `MassTransitWireFormat`, `WolverineWireFor
   [OutboxWireNames.cs:RequirePlain]
 - A name that is set explicitly is not computed. A MassTransit format with only a Kafka topic computes no URNs, and
   Wolverine `RawJson` without `Publish` computes no type name. [OutboxWireFormatBuilders.cs:Build]
-- The envelope has a fixed field order, copies the stored bytes unchanged and takes `sentTime` from the row id. Every
+- The envelope has a fixed field order, copies the stored bytes unchanged and takes `sentTime` from the row id, never from an outside id. Every
   attempt therefore sends the same bytes. [OutboxWireFormat.cs:sentTime]
 - `MassTransitEnvelope.Write` does not check that the content is a JSON object. Its caller must have passed
   `RejectReason` first. [OutboxWireFormat.cs:Write]

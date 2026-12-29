@@ -1,5 +1,6 @@
 using System.Text;
 using NATS.Client.Core;
+using Princz.Outbox.Test.TestUtils;
 using Princz.Outbox.Transport.Nats;
 using Xunit;
 
@@ -110,5 +111,27 @@ public sealed class NatsWireFormatTests(NatsPublisherFixture fixture) : IClassFi
         {
             Subject = "orders", WireFormats = new OutboxWireFormats().MassTransit<NatsNativeOrder>(),
         }));
+    }
+
+    /// <summary>
+    /// JetStream drops a second message with the same Nats-Msg-Id, so that header keeps the row id: two messages with one
+    /// outside id both arrive, and each carries it in a header of its own.
+    /// </summary>
+    [Fact]
+    public async Task AnOutsideId_HasAHeaderOfItsOwn_AndTwoMessagesWithOneBothArrive()
+    {
+        await using var connection = await NatsTestServer.ConnectAsync(fixture.Url);
+        var (stream, subject) = await NatsTestServer.CreateStreamAsync(connection);
+        var formats = new OutboxWireFormats().Wolverine<NatsNativeOrder>(w => w.ToSubject(subject));
+        await using var publisher = new NatsOutboxPublisher(connection, new() { Subject = subject, WireFormats = formats });
+        var outside = Guid.NewGuid();
+        OutboxStoredMessage[] rows = [Row(NativeType).WithOutsideId(outside), Row(PlainType).WithOutsideId(outside), Row(PlainType)];
+
+        foreach (var row in rows) Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(row)).Status);
+
+        var received = await NatsTestServer.ReadAllAsync(stream);
+        Assert.Equal(rows.Select(row => row.Id.ToString("D")), received.Select(m => NatsTestServer.Header(m, NatsOutboxHeaders.MessageId)));
+        Assert.Equal([outside.ToString("D"), outside.ToString("D"), null], received.Select(m => NatsTestServer.Header(m, NatsOutboxHeaders.OutsideMessageId)));
+        Assert.Equal(outside.ToString("D"), NatsTestServer.Header(received[0], "id"));
     }
 }

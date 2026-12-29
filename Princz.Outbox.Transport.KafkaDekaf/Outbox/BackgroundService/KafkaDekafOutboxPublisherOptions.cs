@@ -48,7 +48,7 @@ public sealed class KafkaDekafOutboxPublisherOptions
 /// </summary>
 public static class KafkaDekafOutboxHeaders
 {
-    /// <summary>The row id, as a Guid in "D" format. Consumers deduplicate on it: delivery is at least once.</summary>
+    /// <summary>The outside id of the row, else the row id, as a Guid in "D" format. Consumers deduplicate on it: delivery is at least once.</summary>
     public const string MessageId = "message-id";
     /// <summary>The type name of the message's wire format when that has one, else the message type id as invariant decimal text.</summary>
     public const string Type = "type";

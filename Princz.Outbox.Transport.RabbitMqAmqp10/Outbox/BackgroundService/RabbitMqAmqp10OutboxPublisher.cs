@@ -23,7 +23,7 @@ namespace Princz.Outbox.Transport.RabbitMqAmqp10;
 /// for a host with hundreds of routing keys. That link would also get a missing exchange as a typed outcome per message,
 /// where an open that fails gives only text; it gives up the separate credit of each target.
 /// <para>
-/// Each message is durable and carries message-id (the row id), subject and the annotation <c>x-basic-type</c> (the type id),
+/// Each message is durable and carries message-id (the outside id, else the row id), subject and the annotation <c>x-basic-type</c> (the type id),
 /// creation-time (the time in the id, left out when it is past the last <see cref="DateTime"/>), content-type and
 /// content-encoding from the row's stored format and encoding,
 /// correlation-id (only for a row with a stored correlation id) and the application property <c>traceparent</c> (only for a

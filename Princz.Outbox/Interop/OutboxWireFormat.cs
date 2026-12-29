@@ -23,8 +23,8 @@ internal enum OutboxWireResolution
 internal enum OutboxWireValue
 {
     Constant,
-    /// <summary>The row id as a <c>D</c> GUID.</summary>
-    RowId,
+    /// <summary>The message id as a <c>D</c> GUID: the outside id when the row has one, else the row id.</summary>
+    MessageId,
     /// <summary>The stored correlation id as a <c>D</c> GUID; the header is written only when the row has one.</summary>
     CorrelationId,
     /// <summary>The stored traceparent; the header is written only when one was recorded.</summary>
@@ -101,7 +101,7 @@ internal sealed class MassTransitEnvelope
     public void Write(in OutboxStoredMessage message, Span<byte> destination)
     {
         var at = Copy(MessageIdStart, destination, 0);
-        at += FormatGuid(message.Id, destination[at..]);
+        at += FormatGuid(message.WireId, destination[at..]);
         if (message.CorrelationId is { } correlationId)
         {
             at = Copy(CorrelationIdStart, destination, at);

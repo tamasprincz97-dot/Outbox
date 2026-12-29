@@ -86,7 +86,7 @@ Publishing:
   precedence over the default. [WolverineOutboxPublisher.cs:UnknownType]
 - Only plain JSON is sent. A row with another format, or with any content encoding, is `Rejected`.
   [WolverineOutboxPublisher.cs:Rejected]
-- The envelope id is always the stored message id, which is the consumer's deduplication key. The envelope's correlation
+- The envelope id is the outside id, else the row id, which is the consumer's deduplication key. The envelope's correlation
   id is the stored one, or null. [WolverineOutboxPublisher.cs:SendRaw]
 - Any other send that throws while Wolverine runs is `Unavailable` when the endpoint is disconnected or reconnecting, and `Failed` otherwise. Only
   `OperationCanceledException` for a canceled token leaves `PublishAsync`. [WolverineOutboxPublisher.cs:IsDisconnected]

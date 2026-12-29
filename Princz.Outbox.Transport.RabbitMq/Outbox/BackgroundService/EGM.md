@@ -229,14 +229,18 @@ Confirm tracking:
   numbers then restart from 1. [RabbitMqConfirmedChannel.cs:IsOpen]
 - A multiple ack or nack settles every pending sequence number up to its tag. Over a range longer than the ring it visits
   the waiters in the ring and the side map instead of every number. [RabbitMqConfirmedChannel.cs:Settle]
-- `basic.return` must arrive before the ack. The return handler parses `message-id` as a `Guid` and matches it to a
-  pending waiter's row id. Preserve that id in every wire format. A malformed or unmatched id silently loses the
-  return, so the subsequent ack can report an unroutable message as `Published`. A return marks only a waiter still waited
+- `basic.return` must arrive before the ack. A message with an outside id carries its publish number in the header
+  `MT-Outbox-Seq`, written last, because outside ids can repeat. The return handler marks the waiter with that number only
+  when its wire id is equal too; otherwise it looks for a waiter without an outside id whose row id equals `message-id`.
+  The number alone never decides, because a header can be an old copy, and a header that is not a `long` is no number.
+  A return that fits no waiter is counted in `outbox.unmatched_returns` and logged. When its number names a waiting message
+  with an outside id, that message becomes `Unavailable`, never `Published`. The handler must not throw: the client would
+  swallow it and the ack would publish the message. Preserve `message-id` in every wire format. A return marks only a waiter still waited
   for: a retry shares its row id with an earlier try that passed its deadline unanswered, and marking that try would leave
   the retry `Published` and lose the event. [RabbitMqConfirmedChannel.cs:OnReturnAsync]
 
 Message shape and memory:
-- Every message is persistent, and mandatory unless its type has `AllowNoSubscribers` on a named exchange. It carries the row id in `D` format as message id, `type`, `content-type`,
+- Every message is persistent, and mandatory unless its type has `AllowNoSubscribers` on a named exchange. It carries the outside id, else the row id, in `D` format as message id, `type`, `content-type`,
   and the time from the row id in seconds. `type` is the type id as text, unless the wire format names a type.
   `content-encoding`, the correlation id and the `traceparent` header are set only when the row has them. A wire format
   can set its own content type and adds its headers. [RabbitMqConfirmedChannel.cs:Properties]
@@ -267,8 +271,8 @@ Message shape and memory:
 - With `RoutingKeyForType` set, the publisher caches one routing key per type id for its lifetime.
   [RabbitMqOutboxPublisher.cs:_routingKeys]
 - Creation with a `WireFormats` registry freezes that registry. [Princz.Outbox/Interop/OutboxWireFormats.cs:Validate]
-- `RabbitMqOutboxPublisher` runs no SQL and writes no logs or metrics. Failures are visible only in the returned results
-  and in exceptions. [RabbitMqOutboxPublisher.cs:OutboxErrorText]
+- `RabbitMqOutboxPublisher` runs no SQL. Failures are visible in the returned results and in exceptions, except
+  a return that fits no message: it is counted, and logged (event id 2) when the registration made the publisher. [RabbitMqOutboxPublisher.cs:OutboxErrorText]
 - `RabbitMqConnectingPublisher` calls the host's `connect` function, which opens a connection and may declare topology. It
   logs one Warning (event id 1, `RabbitMqNotConnected`, category `RabbitMqOutboxPublisher`) for a failed attempt whose text
   or innermost exception type differs from the last one logged, with the exception; the result text stays the same.

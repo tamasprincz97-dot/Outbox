@@ -14,7 +14,7 @@ public class I06_NatsWireFormat : MicroBenchmark
         Headers =
         [
             new("message-type", OutboxWireValue.Constant, "Shop.Contracts.OrderPlaced"),
-            new("id", OutboxWireValue.RowId),
+            new("id", OutboxWireValue.MessageId),
             new("parent-id", OutboxWireValue.TraceParent),
         ],
     });

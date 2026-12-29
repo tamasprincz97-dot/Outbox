@@ -33,8 +33,10 @@ cached gauge values are internal, and so is `TraceParentUtf8`.
   batch whose save fails counts too. [OutboxInstrumentation.cs:PublisherOutages]
   [Princz.Outbox/Outbox/BackgroundService/OutboxDispatcher.cs:PublisherOutages]
 - `outbox.unknown_type`, with the tag `outbox.type_id`, counts rows that were released or deferred because this process
-  does not know their type. It can rise for a short time in a rolling deploy; alert when it keeps rising.
+  does not know their type, their payload encoding or the version of their metadata. It can rise for a short time in a rolling deploy; alert when it keeps rising.
   [OutboxInstrumentation.cs:UnknownTypes]
+- `outbox.unmatched_returns` counts messages that RabbitMQ returned and that fit no message in flight. Expected 0.
+  [OutboxInstrumentation.cs:UnmatchedReturns]
 - `outbox.messages_purged`, tagged by `kind` (`processed`, `failed` or `inbox`), counts individual row deletions.
   It excludes rows removed by dropping a partition. A flat counter alone does not mean cleanup has stalled.
   [OutboxInstrumentation.cs:MessagesPurged]
