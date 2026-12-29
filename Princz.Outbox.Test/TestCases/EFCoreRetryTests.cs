@@ -1099,6 +1099,65 @@ public sealed class EFCoreRetryTests(TestDbInDockerFixture fixture) : IClassFixt
         }
     }
 
+    /// <summary>
+    /// A save outside any transaction leaves its frame behind when a later interceptor's SavingChanges throws, or is still
+    /// open around a nested save. A blocking save in a scope without async flow then ends on a thread with no current
+    /// transaction: it must still signal for its scope, after the commit and not after a rollback.
+    /// </summary>
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public async Task Interceptor_BlockingSaveInAScopeWithoutAsyncFlow_BesideASaveWithoutTransaction_SignalsAfterTheCommitOnly(
+        bool nested, bool commit)
+    {
+        var id = OutboxMessageIds.New();
+        var connectionString = fixture.TestDbInDocker.TestDbContextFactory.ConnectionString;
+        var notifier = new StoredNotifier(connectionString, id);
+        var inside = -1;
+        void SaveInAScope(DbContext context)
+        {
+            using var scope = new System.Transactions.TransactionScope(System.Transactions.TransactionScopeOption.RequiresNew);
+            context.SaveChangesAsync().GetAwaiter().GetResult();
+            inside = notifier.StoredAtSignal.Count;
+            if (commit) scope.Complete();
+        }
+        await using var db = fixture.TestDbInDocker.TestDbContextFactory.CreateDbContext(options => options
+            .UseNpgsql(connectionString)
+            .AddInterceptors(Interceptor(notifier), new YieldAfterCommand(), new OnceInSavingChanges(context => nested
+                ? Task.Run(() => SaveInAScope(context))
+                : throw new InvalidOperationException("validation"))));
+        OutboxSaveChangesInterceptor.AddPendingMessage(db, Event(id));
+
+        if (nested) await db.SaveChangesAsync();
+        else
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() => db.SaveChangesAsync());
+            await Task.Run(() => SaveInAScope(db));
+        }
+
+        Assert.Equal(0, inside);
+        Assert.Equal(commit ? [1L] : [], notifier.StoredAtSignal);
+        await using var check = fixture.TestDbInDocker.TestDbContextFactory.CreateDbContext();
+        Assert.Equal(commit ? 1 : 0, await check.OutboxMessages.CountAsync(row => row.Id == id));
+    }
+
+    /// <summary>Runs <paramref name="run"/> in the first SavingChanges only.</summary>
+    private sealed class OnceInSavingChanges(Func<DbContext, Task> run) : SaveChangesInterceptor
+    {
+        private bool _done;
+
+        public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData eventData,
+            InterceptionResult<int> result, CancellationToken ct = default)
+        {
+            if (_done) return result;
+            _done = true;
+            await run(eventData.Context!);
+            return result;
+        }
+    }
+
     // The first COMMIT succeeds in the database, but the caller sees a transient connection error instead of its answer.
     private sealed class LoseCommitAnswer(Func<Task> meanwhile) : DbTransactionInterceptor
     {

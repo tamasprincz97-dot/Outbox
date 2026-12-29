@@ -73,6 +73,20 @@ RabbitMQ publishers paused, put such rows off or charged them depending on the r
   while a type it sends there has `AllowNoSubscribers()`.
 - The Wolverine bus publisher reports a missing exchange (reply code 404) as a missing destination instead of `Unavailable`
   or `Failed`.
+**Npgsql 11.** The packages still need Npgsql 10.0.3 or later and now also run with Npgsql 11.0.0, where
+`UseOutboxDispatchSettings` of 0.2.0 threw `MissingMethodException`. Npgsql 11 has no multiplexing and refuses the keywords
+`Multiplexing`, also with the value false, and `Write Coalescing Buffer Threshold Bytes` in a connection string: remove
+them. It also brings `Microsoft.Extensions.Logging.Abstractions` and
+`Microsoft.Extensions.DependencyInjection.Abstractions` 11.0.0. Keep the EF Core provider
+`Npgsql.EntityFrameworkCore.PostgreSQL` at 10: version 11.0.0 needs .NET 11 and EF Core 11.
+But the providers 10.0.3 and 10.0.4 use the removed setting themselves when they create or delete a database. With
+Npgsql 11, `MigrateAsync` and `EnsureCreatedAsync` on a missing database and `EnsureDeletedAsync` therefore throw
+`MissingMethodException`. Create the database first, or stay on Npgsql 10; migrations on an existing database work.
+WolverineFx.Postgresql 6.59.1, Wolverine's own message storage, does not run with Npgsql 11 either.
+With Npgsql 11 a `TransactionScope` that the application completes after an SQL error it ignored throws
+`TransactionAbortedException` when it ends; with Npgsql 10 it ended without an error. PostgreSQL stores nothing in either
+case. The pool metrics of the dispatcher carry the name `outbox-dispatcher` with Npgsql 11 and no longer the connection
+string; set `NpgsqlDataSourceBuilder.Name` to tell several apart.
 
 **Timing and storage.**
 
@@ -167,7 +181,8 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   registered type, and its runtime type counts. `OutboxWriterOptions.AddType<T>` now accepts any type, not only
   `IOutboxEvent`; `AddPendingMessage` and the units of work are unchanged. The dispatcher is woken once a staged event is
   committed, also in a `TransactionScope`, an enlisted transaction, or a transaction that a second context joined. A save
-  with staged events under `AutoTransactionBehavior.Never` without a transaction throws. `session.GetDbContext<TContext>()`
+  with staged events under `AutoTransactionBehavior.Never` without a transaction throws, also when another interceptor
+  stages the event while the save runs. `session.GetDbContext<TContext>()`
   returns the context of an EF Core inbox session for a handler.
 - Added: `InboxFilter<T>`, `InboxConsumer<T>` and `InboxBatchConsumer<T>` accept ordinary messages: `T` must be a class,
   no longer an `IOutboxEvent`. Existing subclasses and registrations compile unchanged, and assemblies built against 0.2.0
@@ -181,6 +196,9 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   For raw JSON, MassTransit itself reads the sent time from the message id, so the age is known only for NewId ids. The new counter
   `inbox.message_age_unknown` counts new inbox messages without a known age, also ids without a time on the present calls.
   Tests: `InboxOrdinaryMessageTests`, `InboxMetricsTests`.
+- Fixed: `UseOutboxDispatchSettings` threw `MissingMethodException` with Npgsql 11, which removed the `Multiplexing`
+  setting. It now turns multiplexing off by name, only where Npgsql knows the setting. A CI job runs the tests with
+  Npgsql 11 against the library built with Npgsql 10.0.3, without the tests that need WolverineFx.Postgresql 6.
 - Fixed: with `AddOutboxListenNotify`, a save inside a `TransactionScope` could abort the business transaction. The loop that
   sends `NOTIFY` started with the first save, and its connection could join the caller's transaction; the commit then failed
   with `TransactionAbortedException` and stored nothing. The loops of `NOTIFY`, `LISTEN` and the WAL watcher now start
@@ -219,7 +237,9 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   while the old connection is still closing. An accepted message stays published. A replacement that cannot connect leaves
   the old connection retired, also when the client later recovers it by itself: nothing is opened on it, and the next open
   after one second replaces it again, so the publisher no longer stays in outage until a restart. A replaced connection that
-  the client recovers is closed again. Tests: `RabbitMqAmqp10SendGateTests`,
+  the client recovers is closed again. A publish that replaces the connection waits for the close of the old one until its
+  deadline at most, and not at all while the client is recovering it. When that close outlives the deadline, the next
+  replacement connects without waiting for it. Tests: `RabbitMqAmqp10SendGateTests`,
   `RabbitMqAmqp10OutboxPublisherTests.ABrokerThatStopsAnswering_ThenIsCut_IsPublishedToAgainSoonAfterTheCut`.
   A fresh batch with only rows of the hanging queue still counts as an outage and waits until `ChargeUnavailableAfter` ends
   it; because the result is plain `Unavailable`, the retry lane spends no attempts when no destination answers,
@@ -241,7 +261,7 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   until then. When the server answers a cancel late and Npgsql closes the connection, the cleanup opens it again. No
   database change. The partition and schema tests now also run on PostgreSQL 18 in CI.
 
-- Added (partitioned tables): `AddOutboxPartitioning(OutboxPartitioning partitioning, bool runCleanupService)`, so
+- Added (partitioned tables): `AddOutboxPartitioning(OutboxPartitioning? partitioning, bool runCleanupService)`, so
   `DetachTimeout` and `MaxPartitions` can be set through registration for the stores of both the Npgsql and the EF Core
   registration. Before, only a store built by hand could set them. Existing calls keep their meaning. `DetachTimeout` must
   be positive and at most 4,294,967 s (about 49.7 days), the longest command timeout Npgsql takes; a larger value made every

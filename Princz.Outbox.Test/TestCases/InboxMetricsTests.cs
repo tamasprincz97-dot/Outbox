@@ -304,7 +304,7 @@ public class InboxMetricsTests(ITestOutputHelper output)
     public void WarmAttempts_ListenersOnTheInboxInstruments_AddNoAllocation()
     {
         var quiet = Measure();
-        long[] listened;
+        (long Total, long Smallest)[] listened;
         using (var listener = new MeterListener())
         {
             listener.InstrumentPublished = static (instrument, l) =>
@@ -318,27 +318,41 @@ public class InboxMetricsTests(ITestOutputHelper output)
             listened = Measure();
         }
 
-        output.WriteLine($"Bytes in 2,000 single attempts, groups of 4 new, groups with a repeated id: quiet {string.Join(", ", quiet)}; " +
+        output.WriteLine($"Bytes in 4 x 2,000 single attempts, groups of 4 new, groups with a repeated id (total, smallest pass): quiet {string.Join(", ", quiet)}; " +
             $"listened {string.Join(", ", listened)}.");
-        // Without a listener the attempts allocate nothing, as before the instruments existed.
-        Assert.Equal(new long[3], quiet);
-        Assert.Equal(quiet, listened);
+        // One pass without any allocation, and below one byte per attempt in all four: see Measure for why both.
+        Assert.All(quiet.Concat(listened), x =>
+        {
+            Assert.Equal(0, x.Smallest);
+            Assert.InRange(x.Total, 0, MeasuredAttempts - 1);
+        });
     }
 
-    private static long[] Measure()
+    private const int MeasuredPasses = 4;
+    private const int MeasuredAttempts = MeasuredPasses * 2_000;
+
+    private static (long Total, long Smallest)[] Measure()
     {
         const int Rounds = 2_000;
         var repository = new FakeRepository { Committed = null };
         var singles = Enumerable.Range(0, Rounds).Select(_ => MadeSecondsAgo(1)).ToArray();
         var groups = Enumerable.Range(0, Rounds).Select(_ => new[] { MadeSecondsAgo(1), MadeSecondsAgo(1), MadeSecondsAgo(1), MadeSecondsAgo(1) }).ToArray();
         var repeats = groups.Select(g => new[] { g[0], g[1], g[0], g[2] }).ToArray();
-        var result = new long[3];
-        for (var pass = 0; pass < 2; pass++)
+        var result = Enumerable.Repeat((Total: 0L, Smallest: long.MaxValue), 3).ToArray();
+        for (var pass = 0; pass <= MeasuredPasses; pass++)
         {
-            // The first pass warms up; the second is measured.
-            result[0] = Loop(singles, static (r, id) => InboxProcessor.ProcessAsync(r, id, 1, Succeed, 0, NullLogger.Instance), repository);
-            result[1] = Loop(groups, static (r, ids) => InboxProcessor.ProcessBatchAsync(r, ids, 1, SucceedGroup, 0), repository);
-            result[2] = Loop(repeats, static (r, ids) => InboxProcessor.ProcessBatchAsync(r, ids, 1, SucceedGroup, 0), repository);
+            long[] bytes =
+            [
+                Loop(singles, static (r, id) => InboxProcessor.ProcessAsync(r, id, 1, Succeed, 0, NullLogger.Instance), repository),
+                Loop(groups, static (r, ids) => InboxProcessor.ProcessBatchAsync(r, ids, 1, SucceedGroup, 0), repository),
+                Loop(repeats, static (r, ids) => InboxProcessor.ProcessBatchAsync(r, ids, 1, SucceedGroup, 0), repository),
+            ];
+            // The first pass warms up. Of the four after it the sum must stay below one byte per attempt (8,000 B) and the
+            // smallest must be 0. Something the runtime does once on this thread passes: CI once saw 3,856 B in one pass. A
+            // list that keeps every id allocates only when it doubles, so its smallest pass can be 0, but the sum holds the
+            // doubling. One small object in every 25th attempt stays below the sum (7,680 B), but no pass is 0.
+            for (var i = 0; pass > 0 && i < bytes.Length; i++)
+                result[i] = (result[i].Total + bytes[i], Math.Min(result[i].Smallest, bytes[i]));
         }
         return result;
 

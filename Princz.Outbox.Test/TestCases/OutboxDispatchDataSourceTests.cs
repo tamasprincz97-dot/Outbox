@@ -49,14 +49,16 @@ public abstract class OutboxDispatchDataSourceTests(LayoutDatabases databases, O
 #pragma warning restore CS0618
     public void UseOutboxDispatchSettings_SizesThePoolToTheLanes_AndSkipsResetAndEnlistment(OutboxDispatchConnections connections, int minPoolSize)
     {
-        var builder = new NpgsqlDataSourceBuilder("Host=unused;No Reset On Close=false;Enlist=true")
+        // Npgsql 11 has no Multiplexing setting any more and refuses it in a connection string; on 10 the settings turn it off.
+        var multiplexingKnown = new NpgsqlConnectionStringBuilder().ContainsKey("Multiplexing");
+        var builder = new NpgsqlDataSourceBuilder("Host=unused;No Reset On Close=false;Enlist=true" + (multiplexingKnown ? ";Multiplexing=true" : ""))
             .UseOutboxDispatchSettings(concurrentBatches: 4, connections);
         Assert.Equal(minPoolSize, builder.ConnectionStringBuilder.MinPoolSize);
         // Four fresh lanes, the retry lane, and two spare.
         Assert.Equal(7, builder.ConnectionStringBuilder.MaxPoolSize);
         Assert.True(builder.ConnectionStringBuilder.NoResetOnClose);
         Assert.False(builder.ConnectionStringBuilder.Enlist);
-        Assert.False(builder.ConnectionStringBuilder.Multiplexing);
+        if (multiplexingKnown) Assert.Equal(false, builder.ConnectionStringBuilder["Multiplexing"]);
         Assert.Equal(30, builder.ConnectionStringBuilder.KeepAlive);
         Assert.Equal("outbox-dispatcher", builder.ConnectionStringBuilder.ApplicationName);
     }

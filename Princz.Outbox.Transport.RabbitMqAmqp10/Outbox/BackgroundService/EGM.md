@@ -109,7 +109,11 @@ Links and connection:
 - A replacement that cannot connect leaves the old connection current and retired. RabbitMQ.AMQP.Client 1.6.0 may recover
   it by itself when its close was cut short, so the next open replaces it first whatever state it reports; until a
   replacement connects, at most once per second, a publish is an `Outage` and nothing is opened on it. A retired connection
-  that reports open again is closed, because nothing else would close it.
+  that reports open again is closed, because nothing else would close it. The client's close waits for its recovery to end,
+  without a limit, so a replacement does not close a connection in recovery and otherwise waits for the close until the
+  deadline of the publish at most. While that close still runs, a later replacement connects without waiting for it. An
+  open that failed on a connection already replaced is made again on the new one.
+  [RabbitMqAmqp10OutboxPublisher.cs:ReplaceConnectionAsync]
   [RabbitMqAmqp10OutboxPublisher.cs:OpenAsync] [RabbitMqAmqp10OutboxPublisher.cs:OnRetiredStateChanged]
 - The close of a sender must not be awaited in the state-change handler, because the handler runs on the client's thread and
   the close would wait for that thread. [RabbitMqAmqp10OutboxPublisher.cs:OnConnectionStateChanged]

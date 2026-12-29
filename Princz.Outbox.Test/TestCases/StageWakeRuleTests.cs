@@ -439,7 +439,9 @@ public static class WakeCases
         Pin("transaction", "stage, save, remove the row, save, commit (nothing stored)", needless: 1);
         Pin("transaction", "transaction of the application, joined, rolled back outside EF Core, next one committed through EF Core without an event", needless: 1);
         Pin("transaction", "two contexts, one transaction, the owner has no interceptor of the outbox", missed: 1, want: 0);
-        Pin("scope", "TransactionScope committed, event in a first save, failed second save with a caught error", needless: 1);
+        // Npgsql 11 reports at the end of the scope that the failed save rolled the transaction back, so nobody is woken.
+        Pin("scope", "TransactionScope committed, event in a first save, failed second save with a caught error",
+            needless: typeof(NpgsqlConnection).Assembly.GetName().Version!.Major >= 11 ? 0 : 1);
         Pin("scope", "EnlistTransaction committed, event in a first save, failed second save with a caught error", needless: 1);
         Pin("scope", "TransactionScope committed, Save(false), SavedChanges of an earlier interceptor throws, Accept", late: 1);
         return cases;

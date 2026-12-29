@@ -49,13 +49,10 @@ public readonly struct DbContextOutbox
     /// </summary>
     /// <exception cref="InvalidOperationException">
     /// The handle is empty or its pooled context went back, the type is not registered, or the context already holds an event
-    /// with this id, also one added with AddPendingMessage. Nothing is staged, and the context stays usable.
+    /// with this id, also one added with AddPendingMessage. Or another interceptor calls this while a save runs without a
+    /// transaction under <c>AutoTransactionBehavior.Never</c>. Nothing is staged, and the context stays usable.
     /// </exception>
-    public Guid Stage<T>(T message) where T : notnull
-    {
-        ArgumentNullException.ThrowIfNull(message);
-        return Stage(message, message is IOutboxEvent outboxEvent ? OutboxEventId.Of(outboxEvent) : OutboxMessageIds.New());
-    }
+    public Guid Stage<T>(T message) where T : notnull => StageCore(message, null);
 
     /// <summary>
     /// Stages <paramref name="message"/> under <paramref name="eventId"/>, for a caller that made the id before a first attempt.
@@ -63,17 +60,22 @@ public readonly struct DbContextOutbox
     /// </summary>
     /// <exception cref="ArgumentException"><paramref name="eventId"/> is empty, or differs from the id of the message.</exception>
     /// <exception cref="InvalidOperationException">As for <see cref="Stage{T}(T)"/>.</exception>
-    public Guid Stage<T>(T message, Guid eventId) where T : notnull
+    public Guid Stage<T>(T message, Guid eventId) where T : notnull => StageCore(message, eventId);
+
+    private Guid StageCore<T>(T message, Guid? given) where T : notnull
     {
         ArgumentNullException.ThrowIfNull(message);
         if (_db is null || _rows is null)
             ThrowHelper.ThrowInvalidOperationException("This handle is empty. Get one from outbox.For(db).");
         if (_db.ContextId != _lease)
             ThrowHelper.ThrowInvalidOperationException("The context of this handle went back to its pool. Call outbox.For(db) again.");
-        if (eventId == Guid.Empty)
-            ThrowHelper.ThrowArgumentException(nameof(eventId), "The event id is empty.");
-        if (message is IOutboxEvent outboxEvent && OutboxEventId.Of(outboxEvent) != eventId)
-            ThrowHelper.ThrowArgumentException(nameof(eventId), $"{message.GetType().Name} carries its own id, which differs from {eventId}.");
+        if (given == Guid.Empty)
+            ThrowHelper.ThrowArgumentException("eventId", "The event id is empty.");
+        // Read once: a getter may give another id each time.
+        Guid? own = message is IOutboxEvent outboxEvent ? OutboxEventId.Of(outboxEvent) : null;
+        if (own is not null && given is not null && own != given)
+            ThrowHelper.ThrowArgumentException("eventId", $"{message.GetType().Name} carries its own id, which differs from {given}.");
+        var eventId = given ?? own ?? OutboxMessageIds.New();
         OutboxSaveChangesInterceptor.Stage(_db, _rows, message, eventId);
         return eventId;
     }
