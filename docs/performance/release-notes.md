@@ -76,6 +76,7 @@ RabbitMQ publishers paused, put such rows off or charged them depending on the r
   while a type it sends there has `AllowNoSubscribers()`.
 - The Wolverine bus publisher reports a missing exchange (reply code 404) as a missing destination instead of `Unavailable`
   or `Failed`.
+
 **Npgsql 11.** The packages still need Npgsql 10.0.3 or later and now also run with Npgsql 11.0.0, where
 `UseOutboxDispatchSettings` of 0.2.0 threw `MissingMethodException`. Npgsql 11 has no multiplexing and refuses the keywords
 `Multiplexing`, also with the value false, and `Write Coalescing Buffer Threshold Bytes` in a connection string: remove
