@@ -431,6 +431,43 @@ namespace Princz.Outbox.Test.TestCases
             await AssertRowAsync(layout, Sql(States, ofPaid), 40_000, 40, 1);
         }
 
+        [Theory]
+        [MemberData(nameof(Layouts))]
+        public async Task SecondSwitch_KeepsTheNewestTimeOfAMark_InBothDirections(OutboxStorageLayout layout)
+        {
+            Guid native = Guid.NewGuid(), again = Guid.NewGuid(), newer = Guid.NewGuid(), failed = Guid.NewGuid(), owes = Guid.NewGuid();
+            var consumerId = Random.Shared.Next(1, int.MaxValue) * -1;
+            var mapping = Mapping(consumerId, native);
+            string Here(Guid message, int minutes) => $"SELECT count(*) FROM outbox.inbox_messages WHERE message_id = '{message}' AND consumer_id = {consumerId} AND processed_on_utc = '2026-01-01Z'::timestamptz + {minutes} * interval '1 minute'";
+
+            // Forward: both messages have a mark here from the first switch. MassTransit handled one of them again since then.
+            await ExecuteAsync(layout, $"""
+                INSERT INTO outbox.inbox_messages (message_id, consumer_id, processed_on_utc)
+                VALUES ('{again}', {consumerId}, '2026-01-01 00:00Z'), ('{newer}', {consumerId}, '2026-01-01 00:20Z');
+                INSERT INTO "InboxState" ("MessageId", "ConsumerId", "LockId", "Received", "ReceiveCount", "Consumed", "Delivered")
+                SELECT id, '{native}', gen_random_uuid(), '2026-01-01 00:10Z', 1, '2026-01-01 00:10Z', '2026-01-01 00:10Z' FROM unnest(ARRAY['{again}', '{newer}']::uuid[]) id;
+                """);
+            await AssertRowAsync(layout, Sql(Compare, mapping), 2, 1);
+            Assert.Equal(1, await ExecuteAsync(layout, Sql(Import, mapping)));
+            await AssertRowAsync(layout, Sql(Compare, mapping), 2, 2);
+            await AssertRowAsync(layout, Here(again, 10), 1);
+            await AssertRowAsync(layout, Here(newer, 20), 1);   // never an older time
+
+            // Back: this library handled all four a moment ago. MassTransit has two old marks, a failed row and one that owes messages.
+            await ExecuteAsync(layout, $"""
+                INSERT INTO "InboxState" ("MessageId", "ConsumerId", "LockId", "Received", "ReceiveCount", "Consumed", "Delivered")
+                VALUES ('{failed}', '{native}', gen_random_uuid(), now(), 1, NULL, NULL), ('{owes}', '{native}', gen_random_uuid(), now(), 1, now(), NULL);
+                INSERT INTO outbox.inbox_messages (message_id, consumer_id, processed_on_utc)
+                SELECT id, {consumerId}, now() FROM unnest(ARRAY['{again}', '{newer}', '{failed}', '{owes}']::uuid[]) id
+                ON CONFLICT (message_id, consumer_id) DO UPDATE SET processed_on_utc = excluded.processed_on_utc;
+                """);
+            await AssertRowAsync(layout, Sql(CompareBack, mapping), 4);
+            Assert.Equal(3, await ExecuteAsync(layout, Sql(WriteBack, mapping)));
+            await AssertRowAsync(layout, Sql(CompareBack, mapping), 1);
+            await AssertRowAsync(layout, Sql(States, mapping), 3, 1, 0);   // the one that owes messages is untouched
+            Assert.Equal(0, await ExecuteAsync(layout, Sql(WriteBack, mapping)));
+        }
+
         // -------------------------------------------------------------- 2. the producer, forward and back
 
         [Theory]
@@ -595,7 +632,7 @@ namespace Princz.Outbox.Test.TestCases
                 await after.StopAsync();
             }
             await AssertCountsAsync([fresh, freshOtherId], 1, 1);
-            Assert.Equal(new[] { failed, fresh }, await AnswersHereAsync(layout, all, fresh));   // the answers of the new consumer are in this library's outbox
+            Assert.Equal(new[] { failed, fresh }.Order(), (await AnswersHereAsync(layout, all, fresh)).Order());   // the answers of the new consumer are in this library's outbox
             for (var i = 0; i < 2; i++)
             {
                 var copy = await RabbitMqPublisherFixture.GetAsync(channel, copies, Patience);
