@@ -236,7 +236,7 @@ public sealed class NpgsqlOutboxWriter(
         {
             _buffers.Return(buffer);
         }
-        OutboxInstrumentation.MessagesEnqueued.Add(count);
+        OutboxInstrumentation.CountEnqueued(count);
         if (session is not null)
             session.Inserted = this;
     }
@@ -294,7 +294,7 @@ public sealed class NpgsqlOutboxWriter(
         }
         if (count == 0)
             return result;
-        OutboxInstrumentation.MessagesEnqueued.Add(count);
+        OutboxInstrumentation.CountEnqueued(count);
         if (session is not null)
             session.Inserted = this;
         return result;
@@ -553,7 +553,7 @@ public sealed class NpgsqlOutboxWriter(
         {
             _buffers.Return(buffer);
         }
-        OutboxInstrumentation.MessagesEnqueued.Add(count);
+        OutboxInstrumentation.CountEnqueued(count);
         if (session is not null)
             session.Inserted = this;
         return result;

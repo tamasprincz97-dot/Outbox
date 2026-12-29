@@ -186,6 +186,8 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   preparation of the commit statements on a new physical connection, which has the same time limit and stores nothing
   when it fails. With `Command Timeout=0` a commit to a silent server waited without end. The commit also checks, in the same round trip, that
   PostgreSQL has not aborted the transaction. With `CommitWithInsert` the token still goes with the batch.
+- Fixed: a metrics listener that throws no longer turns a stored event into an error. The EF Core interceptor kept such an
+  event and could store it again with the next save.
 - Fixed: `UseOutboxDispatchSettings` threw `MissingMethodException` with Npgsql 11, which removed the `Multiplexing`
   setting. It now turns multiplexing off by name, only where Npgsql knows the setting. A CI job runs the tests with
   Npgsql 11 against the library built with Npgsql 10.0.3, without the tests that need WolverineFx.Postgresql 6.

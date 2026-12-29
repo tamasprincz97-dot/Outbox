@@ -196,10 +196,10 @@ the dispatcher after its commit.
   `outbox.outbox_message_records` and `outbox.outbox_message_state` under the Split layout, and commits.
   [NpgsqlOutboxUnitOfWork.cs:CommitAsync]
 - After a commit with messages it adds the message count to the `outbox.messages_enqueued` counter.
-  [OutboxWriterLifetime.cs:MessagesEnqueued]
+  [OutboxWriterLifetime.cs:CountEnqueued]
 - `NpgsqlOutboxWriter.InsertAsync` adds to the same counter at the insert, before the caller commits, so a rollback leaves
   its messages counted. The first call on a physical connection prepares the insert there, and the first call whose events
-  differ in serializer format prepares its second form. [NpgsqlOutboxWriter.cs:MessagesEnqueued]
+  differ in serializer format prepares its second form. [NpgsqlOutboxWriter.cs:CountEnqueued]
 - The batch overloads prepare the caller's commands too. Each distinct command text stays prepared on the physical
   connection, and rows the commands return are discarded. [NpgsqlOutboxWriter.cs:PrepareAsync]
 - After a commit with messages it records `outbox.commit_duration`, from the start of `CommitAsync` (`BeginCommit`
