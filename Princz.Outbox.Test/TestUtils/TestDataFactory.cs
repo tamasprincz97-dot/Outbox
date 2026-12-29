@@ -21,6 +21,9 @@ namespace Princz.Outbox.Test.TestUtils;
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     GenerationMode = JsonSourceGenerationMode.Default)]
 [JsonSerializable(typeof(ProductAddedEvent))]
+[JsonSerializable(typeof(Princz.Outbox.Test.TestCases.WakeEvent))]
+[JsonSerializable(typeof(Princz.Outbox.Test.TestCases.WakeStruct))]
+[JsonSerializable(typeof(Princz.Outbox.Test.TestCases.WakeCorrelated))]
 internal partial class TestOutboxSerializerContext : JsonSerializerContext
 {
 }

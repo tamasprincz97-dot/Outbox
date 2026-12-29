@@ -66,7 +66,8 @@ MessageTypeHelper.Add(2, typeof(ProductRemoved));
 The library never registers types itself: writing an unregistered type throws. Pass each event as its concrete type: since
 0.2.0 an event passed as a base class or an interface throws `ArgumentException`. Never reuse or change an id while rows
 of it may still exist. EF writers can register them with `AddOutboxWriter(o => o.AddType<ProductAdded>(1))` (see
-[Durable processing](#durable-processing)), which calls `MessageTypeHelper.Add`.
+[Durable processing](#durable-processing)), which calls `MessageTypeHelper.Add`. `outbox.For(db).Stage(message)` takes the
+runtime type and any registered type ([Staging an event on an EF Core context](#staging-an-event-on-an-ef-core-context)).
 
 ## Guarantees, ordering, tracing and correlation
 
@@ -957,6 +958,55 @@ await InboxProcessor.ProcessAsync(inbox, state.Delivery.MessageId, InboxConsumer
 The EF Core session refuses these calls: add the events to its context. A session of your own refuses them too: use the
 call with connection and transaction, and `NotifyCommitted()` after your commit.
 
+### Staging an event on an EF Core context
+
+`IOutbox` stages an event on the context that your code already has. Your normal `SaveChangesAsync` stores the order and
+the event together, or neither. The call has no save and no commit of its own; the owner of an outer transaction commits
+it.
+
+```csharp
+// using Princz.Outbox.Persistence.Npgsql; (IOutbox)  using Princz.Outbox.Persistence.EFCore; (For)
+public sealed class PlaceOrder(ShopDbContext db, IOutbox outbox)
+{
+    public async Task HandleAsync(Order order, CancellationToken ct)
+    {
+        db.Orders.Add(order);
+        outbox.For(db).Stage(new OrderPlaced(order.Id, order.Total));
+        await db.SaveChangesAsync(ct);   // the order and the event, or neither
+    }
+}
+```
+
+`AddOutboxWriter` registers `IOutbox`, and so does `AddNpgsqlOutboxServices`; the order of the two does not matter. The
+context needs `UseOutbox`, or `For(db)` throws. In an inbox handler, stage on the context of the session, never on an
+injected one: `outbox.For(session.GetDbContext<ShopDbContext>()).Stage(message)`.
+
+- **Any registered type.** The message needs no interface of this library: `AddOutboxWriter(o => o.AddType<OrderPlaced>(1))`
+  now accepts any type. The runtime type of the message counts, so a loop over `IDomainEvent` can call `Stage`. A type
+  that is not registered, also a type derived from a registered one, throws. `AddPendingMessage` and the units of work still
+  take only `IOutboxEvent` and the exact type.
+- **Read at the call.** The content, the trace (`Activity.Current`) and the correlation id (`IOutboxCorrelated`) are read
+  when you call `Stage`, so a later change of the object is not stored. Right after the call the event is a tracked
+  `OutboxMessageEntity`, so a test of application code needs no database.
+- **The event id.** `Stage` returns the id the event has if the transaction commits. A message with `IOutboxEvent` keeps its
+  own id; another gets a new one, or the one you pass with `Stage(message, eventId)`. An id that the context already holds,
+  also through `AddPendingMessage(dbContext, message)`, is refused before anything is added, and the context stays usable.
+  The other order is not refused: `AddPendingMessage` after `Stage` with the same id makes every save of the context fail.
+- **The dispatcher is woken** once the save is committed: right after a save without a transaction, at the commit of a
+  transaction begun through EF Core, and at the end of a `TransactionScope` or an enlisted transaction that was not
+  aborted. A transaction that only a context without the outbox interceptor commits wakes nobody, and the event waits for
+  the next poll.
+- **A save that could commit in pieces is refused.** With `AutoTransactionBehavior.Never` and no explicit, enlisted or
+  ambient transaction, a save that holds staged events throws before it writes anything, and so does a `Stage` call that
+  another interceptor makes while such a save runs. `ExecuteUpdate`, `ExecuteDelete`
+  and raw SQL commit by themselves outside a transaction, so together with an event they need an explicit one.
+- **Work repeated after a failed save.** Clear the tracker and do everything again, loading included. Under
+  `EnableRetryOnFailure` with a transaction of your own, call `db.ChangeTracker.Clear()` first inside the strategy's delegate;
+  otherwise the event of a failed attempt is stored too, beside the new one.
+- **One thread at a time.** Parallel `Stage` calls on one context are safe with each other, but not beside other work on the
+  same context: an event can be lost. Do not keep the handle beyond the unit of work; after a pooled context went back,
+  the handle throws.
+
 ### EF Core save rules
 
 For a typical operation, make the business changes, call `AddPendingMessage(dbContext, message)` for each event, then
@@ -999,7 +1049,9 @@ write its events, the context is blocked: one outbox row without content stays t
 application swallows the failure and the save around it goes on, PostgreSQL refuses that row (SQLSTATE 23502), the
 save is rolled back, and the interceptor throws `InvalidOperationException`. Its inner exception is the failure that
 blocked the context, or EF's exception when there is none. This holds whether or not the outer save has events of its
-own, and inside a transaction that the application commits, nothing of the blocked save is stored. The next save on
+own, and inside a transaction that the application commits, nothing of the blocked save is stored. With Npgsql 11 a
+`TransactionScope` completed after such a failure throws `TransactionAbortedException` when it ends; Npgsql 10 ends it
+without an error. Nothing is stored in either case. The next save on
 the same context ends the block and writes its context-bound events and the ambient events visible in its own flow
 once; a new lease of a pooled context ends the block too.
 
@@ -1870,7 +1922,8 @@ services.Configure<OutboxOptions>(o => o.ConcurrentBatches = 4); // the same num
 (`Minimum Pool Size` = `OutboxOptions.ConcurrentBatches` + 1 for the retry lane, maximum two
 more for dead-letter reads, replays and the oldest-pending gauge), sets `No Reset On Close=true`, since the dispatcher leaves no session
 state behind, `Enlist=false`, since dispatch never joins a `TransactionScope`, keeps
-multiplexing off (the dispatcher prepares statements per connection), sends a keepalive every
+multiplexing off (the dispatcher prepares statements per connection; Npgsql 11 has no multiplexing and
+refuses the keyword `Multiplexing` in a connection string, also with the value false), sends a keepalive every
 30 s to the idle warm connections, and names the sessions `outbox-dispatcher` unless you set
 an application name. Pass the
 same value as `ConcurrentBatches` and the same `connections` mode as the registration, and use

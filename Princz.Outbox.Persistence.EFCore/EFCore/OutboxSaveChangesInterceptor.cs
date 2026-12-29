@@ -25,7 +25,7 @@ namespace Princz.Outbox.Persistence.EFCore;
 /// in, the signal comes once, when that transaction has ended with any status but <c>Aborted</c>, so also when the answer
 /// of its commit was lost. The notifier is then called without an ambient transaction.
 /// </param>
-public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, TimeProvider timeProvider, TimeSpan? maxIdClockSkew = null,
+public sealed partial class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, TimeProvider timeProvider, TimeSpan? maxIdClockSkew = null,
     TimeSpan? maxIdAge = null, IOutboxNotifier? notifier = null) : SaveChangesInterceptor, IDbTransactionInterceptor
 {
     // The chain's links are immutable so additions in a child ExecutionContext cannot mutate its parent.
@@ -155,18 +155,34 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
     /// <summary>Throws unless the context has an outbox interceptor: without one its bound events are never written.</summary>
     private static void EnsureIntercepted(DbContext dbContext)
     {
-        // The second list: interceptors registered in EF's internal service provider (UseInternalServiceProvider, an options
-        // extension).
-        if (dbContext.GetService<IDbContextOptions>().FindExtension<CoreOptionsExtension>()?.Interceptors
-                ?.Any(static interceptor => interceptor is OutboxSaveChangesInterceptor) == true
-            || dbContext.GetService<IEnumerable<IInterceptor>>().Any(static interceptor => interceptor is OutboxSaveChangesInterceptor))
-        {
+        if (FindInterceptor(dbContext) is not null)
             return;
-        }
 
         ThrowHelper.ThrowInvalidOperationException($"The context {dbContext.GetType().FullName} has no {nameof(OutboxSaveChangesInterceptor)}, "
             + "so this event would never be written. Add it where the context is configured: options.UseOutbox(serviceProvider) after "
             + "services.AddOutboxWriter(), or options.AddInterceptors(interceptor).");
+    }
+
+    /// <summary>The first outbox interceptor of the context, or null. Allocates nothing: it runs at the first add on each context.</summary>
+    private static OutboxSaveChangesInterceptor? FindInterceptor(DbContext dbContext) =>
+        (dbContext.GetService<IDbContextOptions>().FindExtension<CoreOptionsExtension>()?.Interceptors
+            ?.FirstOrDefault(static interceptor => interceptor is OutboxSaveChangesInterceptor)
+        // The second list: interceptors registered in EF's internal service provider (UseInternalServiceProvider, an options
+        // extension).
+        ?? dbContext.GetService<IEnumerable<IInterceptor>>().FirstOrDefault(static interceptor => interceptor is OutboxSaveChangesInterceptor))
+        as OutboxSaveChangesInterceptor;
+
+    /// <summary>Whether an event added with AddPendingMessage to this lease of the context, and not yet saved, has the id.</summary>
+    private static bool HoldsPendingMessage(DbContext dbContext, Guid id)
+    {
+        if (!Contexts.TryGetValue(dbContext, out var state)) return false;
+        lock (state)
+        {
+            state.ResetForLease(dbContext.ContextId);
+            foreach (var entry in state.Pending)
+                if (entry.Id == id) return true;
+            return false;
+        }
     }
 
     /// <summary>Returns the message's id, read once here so a retried save writes the same row id.</summary>
@@ -182,6 +198,7 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
 
     public override InterceptionResult<int> SavingChanges(DbContextEventData eventData, InterceptionResult<int> result)
     {
+        StartStagedSave(eventData.Context, result.HasResult);
         if (!result.HasResult || !CountSuppressedSave(eventData.Context))
             AddPendingMessages(eventData.Context, CancellationToken.None, result.HasResult ? result.Result : NotAnswered);
         return result;
@@ -194,6 +211,7 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         // attempt to the save around it. One that brings events goes on: the first token check of AddPendingMessages blocks it.
         if (cancellationToken.IsCancellationRequested && !HasUncoveredEvents(eventData.Context))
             cancellationToken.ThrowIfCancellationRequested();
+        StartStagedSave(eventData.Context, result.HasResult);
         if (result.HasResult && CountSuppressedSave(eventData.Context))
             return ValueTask.FromResult(result);
         // A save with events checks the token before each round of rows and then leaves it to EF, whose cancellation
@@ -206,6 +224,7 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
 
     public override int SavedChanges(SaveChangesCompletedEventData eventData, int result)
     {
+        LookAtStaged(eventData.Context, start: false, eventData.EntitiesSavedCount);
         SignalOrDefer(eventData.Context, FinishIfWritten(eventData.Context, eventData.EntitiesSavedCount));
         return result;
     }
@@ -213,17 +232,22 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
     public override ValueTask<int> SavedChangesAsync(
         SaveChangesCompletedEventData eventData, int result, CancellationToken cancellationToken = default)
     {
+        LookAtStaged(eventData.Context, start: false, eventData.EntitiesSavedCount);
         SignalOrDefer(eventData.Context, FinishIfWritten(eventData.Context, eventData.EntitiesSavedCount));
         return ValueTask.FromResult(result);
     }
 
-    public void TransactionCommitted(System.Data.Common.DbTransaction transaction, TransactionEndEventData eventData) =>
+    public void TransactionCommitted(System.Data.Common.DbTransaction transaction, TransactionEndEventData eventData)
+    {
         SignalIfSavedIn(eventData);
+        GiveStagedDue(transaction);
+    }
 
     public Task TransactionCommittedAsync(System.Data.Common.DbTransaction transaction, TransactionEndEventData eventData,
         CancellationToken cancellationToken = default)
     {
         SignalIfSavedIn(eventData);
+        GiveStagedDue(transaction);
         return Task.CompletedTask;
     }
 
@@ -249,11 +273,17 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
             Signal(_notifier);
             return;
         }
+        SignalWhenCompleted(_notifier, outer);
+    }
+
+    /// <summary>Signals once when <paramref name="outer"/> has ended with any status but Aborted.</summary>
+    private static void SignalWhenCompleted(IOutboxNotifier notifier, System.Transactions.Transaction outer)
+    {
         // Removed before it is added, under one lock, so two contexts that save at the same moment do not both add it: one
         // registration, so one signal, for any number of saves, contexts and interceptors of one notifier in the transaction.
         // The list belongs to the transaction itself, so it also works when Transaction.Current is another clone. A
         // transaction that ended meanwhile calls the handler at once.
-        var signal = CompletedSignals.GetValue(_notifier, static notifier => new CompletedSignal(notifier));
+        var signal = CompletedSignals.GetValue(notifier, static notifier => new CompletedSignal(notifier));
         System.Transactions.TransactionCompletedEventHandler handler = signal.OnTransactionCompleted;
         try
         {
@@ -358,11 +388,15 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         if (refused) ThrowHelper.ThrowInvalidOperationException(BlockedMessage, cause ?? e.Exception);
     }
 
-    public override void SaveChangesCanceled(DbContextEventData eventData) =>
+    public override void SaveChangesCanceled(DbContextEventData eventData)
+    {
+        LookAtStaged(eventData.Context, start: false, saved: null);
         SignalOrDefer(eventData.Context, EndSave(eventData.Context, saved: null, failure: null));
+    }
 
     public override Task SaveChangesCanceledAsync(DbContextEventData eventData, CancellationToken cancellationToken = default)
     {
+        LookAtStaged(eventData.Context, start: false, saved: null);
         SignalOrDefer(eventData.Context, EndSave(eventData.Context, saved: null, failure: null));
         return Task.CompletedTask;
     }

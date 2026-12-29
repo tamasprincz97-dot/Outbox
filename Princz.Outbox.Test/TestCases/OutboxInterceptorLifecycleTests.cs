@@ -1323,14 +1323,24 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
             await Assert.ThrowsAsync<InvalidOperationException>(() => SaveAsync(context, sync));
         };
 
-        using (var scope = transactionScope ? new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled) : null)
+        var aborted = false;
+        try
         {
-            await using var transaction = transactionScope ? null : await context.Database.BeginTransactionAsync();
-            var error = await Assert.ThrowsAsync<InvalidOperationException>(() => SaveAsync(context, sync));
-            Assert.Contains("without an outbox row", error.Message, StringComparison.Ordinal);
-            if (transaction is not null) await transaction.CommitAsync();
-            scope?.Complete();
+            using (var scope = transactionScope ? new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled) : null)
+            {
+                await using var transaction = transactionScope ? null : await context.Database.BeginTransactionAsync();
+                var error = await Assert.ThrowsAsync<InvalidOperationException>(() => SaveAsync(context, sync));
+                Assert.Contains("without an outbox row", error.Message, StringComparison.Ordinal);
+                if (transaction is not null) await transaction.CommitAsync();
+                scope?.Complete();
+            }
         }
+        // Npgsql 11 reports at the end of the scope that the failed save rolled the transaction back; Npgsql 10 stays silent.
+        catch (System.Transactions.TransactionAbortedException)
+        {
+            aborted = true;
+        }
+        Assert.Equal(transactionScope && typeof(Npgsql.NpgsqlConnection).Assembly.GetName().Version!.Major >= 11, aborted);
 
         using (var check = TestDbContextFactory.CreateDbContext())
             Assert.False(await check.Products.AnyAsync(product => product.Id == 97));
@@ -1606,6 +1616,27 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
             OutboxSaveChangesInterceptor.DropPendingMessages(plain);
             OutboxSaveChangesInterceptor.DropPendingMessages(context);
         }
+        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+    }
+
+    // The first add on each context looks for the interceptor; with a new context per request that is once a message.
+#if DEBUG
+    [Fact(Skip = "Allocation bound is measured on Release builds only.")]
+#else
+    [Fact]
+#endif
+    public void FindInterceptor_AllocatesNothing()
+    {
+        var find = typeof(OutboxSaveChangesInterceptor)
+            .GetMethod("FindInterceptor", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
+            .CreateDelegate<Func<DbContext, OutboxSaveChangesInterceptor?>>();
+        using var context = CreateContext();
+        using var without = TestDbContextFactory.CreateDbContext(); // no outbox interceptor: both lists are searched
+        Assert.NotNull(find(context));
+        Assert.Null(find(without));
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < 100; i++) { find(context); find(without); }
         Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
     }
 
