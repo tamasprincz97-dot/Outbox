@@ -17,8 +17,12 @@ namespace Princz.Outbox.Transport.MassTransit;
 /// before. For any other message, MassTransit's original message id: the header <c>MT-OriginalMessageId</c>, else the message
 /// id. A scheduled redelivery gets a new message id and carries the first one in that header, and a delayed redelivery and a
 /// message moved back from the error queue keep their id, so each of them is a duplicate once the first delivery committed. A
-/// message with neither fails with <see cref="ArgumentException"/> before any database work, and is never skipped. The age
-/// metric of an ordinary message comes from its sent time, never from its id.
+/// message with neither fails with
+/// <see cref="InboxMessageIdMissingException"/> (an <see cref="ArgumentException"/>) before any database work. An endpoint with
+/// <c>UseScheduledRedelivery</c>, or <c>UseDelayedRedelivery</c> with <c>ReplaceMessageId</c>, must ignore that exception
+/// (<c>r.Ignore&lt;InboxMessageIdMissingException&gt;()</c>): otherwise the redelivery gives the message a new id that the inbox
+/// cannot tell from a real one, and the effect runs. The age metric of an ordinary message comes from MassTransit's sent
+/// time; for raw JSON, MassTransit reads that time from the message id.
 /// </para>
 /// <para>
 /// Add it to one consumer's message pipe, so its consumer id belongs to that consumer:

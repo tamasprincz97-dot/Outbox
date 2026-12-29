@@ -53,6 +53,11 @@ namespace Princz.Outbox.Test.TopologyContracts
 
     [EntityName("topo-named")]
     public sealed class TopoNamed;
+
+    public static class TopoGenericOuter<T>
+    {
+        public sealed class Inner;
+    }
 }
 
 namespace Princz.Outbox.Test.TopologyContracts.Other
@@ -73,6 +78,8 @@ namespace Princz.Outbox.Test.TestCases
             typeof(TopoOrder), typeof(ITopoEvent), typeof(TopoOuter.Nested), typeof(TopoEnvelope<TopoPayload>),
             typeof(TopoEnvelope<TopoOuter.Nested>), typeof(TopoEnvelope<TopoEnvelope<TopoPayload>>), typeof(ITopoWrapped<TopoPayload>),
             typeof(TopoEnvelope<TopologyContracts.Other.TopoOtherPayload>), typeof(TopoPair<TopoPayload, TopologyContracts.Other.TopoOtherPayload>), typeof(TopoEnvelope<Guid>), typeof(TopoOuter.Middle.Deep),
+            typeof(TopoEnvelope<int?>), typeof(TopoEnvelope<List<TopoPayload>>), typeof(TopoEnvelope<Dictionary<string, TopoPayload>>),
+            typeof(ITopoWrapped<List<TopoPayload>>), typeof(TopoEnvelope<TopoEnvelope<TopologyContracts.Other.TopoOtherPayload>>),
         };
 
         [Theory]
@@ -90,8 +97,15 @@ namespace Princz.Outbox.Test.TestCases
         [InlineData(typeof(TopoEnvelope<>))]
         [InlineData(typeof(Guid))]
         [InlineData(typeof(TopoNamed))]
+        [InlineData(typeof(TopoGenericOuter<int>.Inner))]
+        [InlineData(typeof(TopoEnvelope<TopoGenericOuter<int>.Inner>))]
         public void Step_RefusesATypeWhoseExchangeIsNotComputed_BeforeItConnects(Type type) =>
             Assert.Throws<ArgumentException>(() => RabbitMqMassTransitTopology.Plan([type]));
+
+        [Fact]
+        public void TypeNestedInAGenericType_IsRefusedWithAClearText() =>
+            Assert.Contains("nested in a generic type", Assert.Throws<ArgumentException>(
+                () => OutboxWireNames.MassTransitTopologyEntityName(typeof(TopoGenericOuter<int>.Inner))).Message, StringComparison.Ordinal);
 
         private static string MassTransitEntityName<T>() =>
             ((IEntityNameFormatter)new MessageNameFormatterEntityNameFormatter(new RabbitMqMessageNameFormatter())).FormatEntityName<T>();
@@ -102,7 +116,7 @@ namespace Princz.Outbox.Test.TestCases
     /// </summary>
     public sealed class RabbitMqMassTransitTopologyTests(RabbitMqManagementFixture broker) : IClassFixture<RabbitMqManagementFixture>
     {
-        private const int OrderTypeId = 9851;
+        private const int OrderTypeId = 9861;
         private static readonly Type[] s_types = [typeof(TopoOrder), typeof(TopoFromExcluded), typeof(TopoOuter.Nested), typeof(TopoEnvelope<TopoPayload>)];
 
         static RabbitMqMassTransitTopologyTests() => MessageTypeHelper.Add(OrderTypeId, typeof(TopoOrder));

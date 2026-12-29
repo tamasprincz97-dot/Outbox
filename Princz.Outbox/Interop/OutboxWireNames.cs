@@ -47,13 +47,16 @@ internal static class OutboxWireNames
     }
 
     // MassTransit's RabbitMqMessageNameFormatter: Ns:Outer-Name, and Name--Arg1::Other.Ns:Arg2-- for a generic type, where an
-    // argument leaves out the namespace it shares with the outermost type.
+    // argument leaves out the namespace it shares with the type directly around it. A type nested in a generic type has
+    // inherited arguments and a name MassTransit forms differently, so it is refused.
     private static string RabbitMqName(Type type, string? scope = null)
     {
+        if (type.DeclaringType is { IsGenericType: true })
+            ThrowHelper.ThrowArgumentException($"{type} is nested in a generic type, so its exchange name is not computed here.");
         var name = type.Name;
         if (type.IsGenericType)
             name = name[..name.IndexOf('`')] + "--"
-                + string.Join("::", type.GetGenericArguments().Select(a => RabbitMqName(a, scope ?? type.Namespace))) + "--";
+                + string.Join("::", type.GetGenericArguments().Select(a => RabbitMqName(a, type.Namespace))) + "--";
         for (var outer = type.DeclaringType; outer is not null; outer = outer.DeclaringType) name = outer.Name + "-" + name;
         return (scope is not null && type.Namespace == scope ? "" : type.Namespace + ":") + name;
     }

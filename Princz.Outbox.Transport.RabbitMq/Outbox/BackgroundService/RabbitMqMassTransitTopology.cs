@@ -28,10 +28,11 @@ public static class RabbitMqMassTransitTopology
     /// and returns what it declared, one line each, for a log. Running it again declares the same things again.
     /// </summary>
     /// <param name="connection">An open AMQP 0.9.1 connection whose user has the configure right on the exchanges.</param>
-    /// <param name="messageTypes">The types the producer publishes: closed types, generic and nested ones included.</param>
+    /// <param name="messageTypes">The types the producer publishes: closed types, generic and nested ones included, but not a
+    /// type nested in a generic type.</param>
     /// <param name="ct">Cancels the step between two declarations.</param>
-    /// <exception cref="ArgumentException">A type is not a MassTransit message type, is open generic, or carries a naming
-    /// attribute, so its exchange name is not computed here.</exception>
+    /// <exception cref="ArgumentException">A type is not a MassTransit message type, is open generic, is nested in a generic
+    /// type, or carries a naming attribute, so its exchange name is not computed here.</exception>
     /// <exception cref="InvalidOperationException">The broker refused a declaration, for example an exchange that exists with
     /// other settings, or a missing right. The message has the broker's error, what was declared before (it stays) and the
     /// names of all exchanges of the step. Nothing after the refused declaration is declared; after the repair, run it again.

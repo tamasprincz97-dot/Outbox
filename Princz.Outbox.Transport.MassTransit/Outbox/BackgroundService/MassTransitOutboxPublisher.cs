@@ -49,12 +49,25 @@ public sealed class MassTransitOutboxPublisher(IPublishEndpoint endpoint, IOutbo
             // that no backend has (the trace id is right). Create it from the outbox's ActivitySource when that gap matters.
             parent = new Activity("outbox.publish").SetParentId(trace.TraceId, trace.SpanId, trace.TraceFlags).Start();
         }
+        Task? send = null;
         // Stopping it puts back the activity that was current before, also when the publish throws.
         try
         {
             using (parent)
-                await endpoint.Publish(payload, type, new MessageIdPipe(message.WireId, message.CorrelationId, traceParent,
+            {
+                send = endpoint.Publish(payload, type, new MessageIdPipe(message.WireId, message.CorrelationId, traceParent,
                     !MessageTypeHelper.AllowsNoSubscribers(message.TypeId)), ct);
+                // MassTransit declares a type's topology at its first publish, and that step can ignore the token when the broker
+                // stops in the middle of it. The dispatcher's timeout must still end the wait.
+                await send.WaitAsync(ct);
+            }
+        }
+        catch (OperationCanceledException) when (send is { IsCompleted: false })
+        {
+            // The send may still fault after the wait ended; observe it so the fault is not reported as unobserved.
+            _ = send.ContinueWith(static task => { _ = task.Exception; }, CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            throw;
         }
         catch (Exception ex) when (ex.GetType().Name == ReturnedExceptionName)
         {

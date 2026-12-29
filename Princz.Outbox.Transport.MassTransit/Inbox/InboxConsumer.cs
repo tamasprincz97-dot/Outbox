@@ -14,8 +14,12 @@ namespace Princz.Outbox.Transport.MassTransit;
 /// before. For any other message, MassTransit's original message id: the header <c>MT-OriginalMessageId</c>, else the message
 /// id. A scheduled redelivery gets a new message id and carries the first one in that header, and a delayed redelivery and a
 /// message moved back from the error queue keep their id, so each of them is a duplicate once the first delivery committed. A
-/// message with neither fails with <see cref="ArgumentException"/> before any database work, and is never skipped. The age
-/// metric of an ordinary message comes from its sent time, never from its id.
+/// message with neither fails with
+/// <see cref="InboxMessageIdMissingException"/> (an <see cref="ArgumentException"/>) before any database work. An endpoint with
+/// <c>UseScheduledRedelivery</c>, or <c>UseDelayedRedelivery</c> with <c>ReplaceMessageId</c>, must ignore that exception
+/// (<c>r.Ignore&lt;InboxMessageIdMissingException&gt;()</c>): otherwise the redelivery gives the message a new id that the inbox
+/// cannot tell from a real one, and the effect runs. The age metric of an ordinary message comes from MassTransit's sent
+/// time; for raw JSON, MassTransit reads that time from the message id.
 /// </para>
 /// </remarks>
 public abstract class InboxConsumer<T>(IInboxRepository inboxRepository, ILogger<InboxConsumer<T>> logger) : IConsumer<T> where T : class
@@ -33,7 +37,7 @@ public abstract class InboxConsumer<T>(IInboxRepository inboxRepository, ILogger
     /// <summary>
     /// Runs <c>InboxProcessor.ProcessAsync</c> for the delivery with this consumer's logger. The task completes for a duplicate
     /// too, so MassTransit acknowledges it; an unset <see cref="IOutboxEvent.OutboxMessageId"/> or a missing message id fails it
-    /// with <see cref="ArgumentException"/> before any database work.
+    /// with <see cref="ArgumentException"/> (for the id, <see cref="InboxMessageIdMissingException"/>) before any database work.
     /// </summary>
     public async Task Consume(ConsumeContext<T> context)
     {

@@ -1509,13 +1509,22 @@ markers it already has stay valid.
   queue keep the id. Once the first delivery committed, all three are skipped, also when another consumer of the same
   endpoint failed and caused the redelivery (`InboxOrdinaryMessageTests`, RabbitMQ 4.4, both table layouts).
 - **A message without an id fails.** With neither a message id nor the header, the delivery fails with
-  `ArgumentException` before any database work and goes to the error queue; it is never skipped. In a batch, it fails the
-  whole batch. Give such a producer a message id.
+  `InboxMessageIdMissingException`, an `ArgumentException`, before any database work. In a batch, it fails the whole
+  batch. Give such a producer a message id.
+- **Redelivery must ignore that exception.** `UseScheduledRedelivery`, and `UseDelayedRedelivery` with `ReplaceMessageId`,
+  send the redelivery with a new message id and, when there was no first id, without `MT-OriginalMessageId`. The inbox
+  would take that new id as the key, and each delivery of the same bytes would run the effect. Add
+  `r.Ignore<InboxMessageIdMissingException>()` to such a redelivery; the message then goes to the error queue. For the
+  envelope, the inbox also refuses a scheduled redelivery (`MT-Redelivery-Count` and `MT-Scheduling-TokenId`) without
+  `MT-OriginalMessageId`; raw JSON carries no such sign, so there only the `Ignore` protects the effect. `UseDelayedRedelivery`
+  without `ReplaceMessageId` keeps the missing id and fails again. (`InboxOrdinaryMessageTests`.)
 - **The key must stay the same for every delivery.** A producer that makes a new id for each attempt of one message lets
   every attempt through. Random ids are accepted, but a random id costs the inbox index more than a time-ordered one.
-- **The age.** `inbox.message_age_at_handler` uses MassTransit's sent time for an ordinary message, never its id, and
-  counts a message without a sent time in `inbox.message_age_unknown`. A redelivery's sent time is the time it was sent
-  again.
+- **The age.** `inbox.message_age_at_handler` uses MassTransit's sent time for an ordinary message and counts a message
+  without a sent time in `inbox.message_age_unknown`. For raw JSON, MassTransit reads the sent time from the message id, so
+  the age is known only for NewId ids: other ids, UUIDv7 among them, normally count as unknown, and a few random ids record
+  an age without meaning. A scheduled redelivery has the time it was sent again; a delayed redelivery of the envelope keeps
+  the first sent time, so its age includes the redelivery delay.
 
 **Configure retries and redelivery on the receive endpoint, never on the consumer.** On the endpoint the retry is outside the filter: a
 failed attempt rolls back, and the next one claims the marker again in a new scope and transaction.
@@ -2485,7 +2494,7 @@ var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new() { Wi
   the Wolverine listener, and `RawJson()` needs `DefaultIncomingMessage<T>()`.
 - **Declaring MassTransit's publish topology (optional).** `RabbitMqMassTransitTopology.DeclareAsync(connection, types)`
   declares what MassTransit 8.5's own publisher declares for each type: a durable fanout exchange named as MassTransit
-  names it (nested and generic types included), and a binding from it straight to the exchange of each base class and
+  names it (nested and generic types included; a type nested in a generic type throws `ArgumentException`), and a binding from it straight to the exchange of each base class and
   interface that MassTransit counts as a message type. A consumer of an interface then receives the direct publisher's
   messages without changes on the consuming bus; without the binding the message does not reach it. A type marked
   `[ExcludeFromTopology]` gets no exchange, and the types around it still do. The step never deletes anything and can run

@@ -115,6 +115,22 @@ Npgsql unit of work that commits without an event, therefore no longer work with
 PgBouncer in transaction mode with `max_prepared_statements` at 0. The dispatcher, the Npgsql writers and an inbox without
 that limit already needed prepared statements.
 
+**MassTransit: a publish now always ends with the dispatcher's timeout.** When the broker stopped while MassTransit declared the
+topology of a type at its first publish, the publish could wait for ever. It now counts as unavailable and the event is sent again.
+
+**RabbitMQ: an event that no queue takes now fails.** A message that reaches its exchange but no queue is `Failed`: charged,
+retried, and a dead letter after the last retry, about 12.5 minutes with the default `RetryIntervals`. Before, the direct
+RabbitMQ publishers paused, put such rows off or charged them depending on the rest of the batch, and
+`MassTransitOutboxPublisher` counted them as published and lost them. If you publish event types that nobody reads yet, call
+`MessageTypeHelper.AllowNoSubscribers<T>()` for each of them at startup in every process that dispatches, before you deploy.
+
+- `MassTransitOutboxPublisher` on RabbitMQ sets `Mandatory` on every publish. It needs publisher confirms, which MassTransit
+  turns on by default. Other MassTransit transports do not change.
+- A RabbitMQ publisher whose destination is a queue (an empty `Exchange`, or `SendToQueue` in a wire format) refuses to start
+  while a type it sends there has `AllowNoSubscribers()`.
+- The Wolverine bus publisher reports a missing exchange (reply code 404) as a missing destination instead of `Unavailable`
+  or `Failed`.
+
 **Npgsql 11.** The packages still need Npgsql 10.0.3 or later and now also run with Npgsql 11.0.0, where
 `UseOutboxDispatchSettings` of 0.2.0 threw `MissingMethodException`. Npgsql 11 has no multiplexing and refuses the keywords
 `Multiplexing`, also with the value false, and `Write Coalescing Buffer Threshold Bytes` in a connection string: remove
@@ -129,18 +145,6 @@ With Npgsql 11 a `TransactionScope` that the application completes after an SQL 
 `TransactionAbortedException` when it ends; with Npgsql 10 it ended without an error. PostgreSQL stores nothing in either
 case. The pool metrics of the dispatcher carry the name `outbox-dispatcher` with Npgsql 11 and no longer the connection
 string; set `NpgsqlDataSourceBuilder.Name` to tell several apart.
-**RabbitMQ: an event that no queue takes now fails.** A message that reaches its exchange but no queue is `Failed`: charged,
-retried, and a dead letter after the last retry, about 12.5 minutes with the default `RetryIntervals`. Before, the direct
-RabbitMQ publishers paused, put such rows off or charged them depending on the rest of the batch, and
-`MassTransitOutboxPublisher` counted them as published and lost them. If you publish event types that nobody reads yet, call
-`MessageTypeHelper.AllowNoSubscribers<T>()` for each of them at startup in every process that dispatches, before you deploy.
-
-- `MassTransitOutboxPublisher` on RabbitMQ sets `Mandatory` on every publish. It needs publisher confirms, which MassTransit
-  turns on by default. Other MassTransit transports do not change.
-- A RabbitMQ publisher whose destination is a queue (an empty `Exchange`, or `SendToQueue` in a wire format) refuses to start
-  while a type it sends there has `AllowNoSubscribers()`.
-- The Wolverine bus publisher reports a missing exchange (reply code 404) as a missing destination instead of `Unavailable`
-  or `Failed`.
 
 **Timing and storage.**
 
@@ -298,9 +302,11 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   keep working. A message with `IOutboxEvent` keeps its `OutboxMessageId` as the key, so existing markers stay valid. Any
   other message is keyed on MassTransit's original message id (`MT-OriginalMessageId`, else the message id), so a
   scheduled redelivery, a delayed redelivery and a message moved back from the error queue run the effect once. A message
-  without an id fails with `ArgumentException` and is never skipped
-  ([Ordinary messages](../guide.md#ordinary-messages)). `InboxProcessor.ProcessAsync` and `ProcessBatchAsync` have one more
-  overload each that takes the sent time: the age then comes from it, never from the id. The new counter
+  without an id fails with the new `InboxMessageIdMissingException`, an `ArgumentException`; an endpoint with
+  `UseScheduledRedelivery`, or `UseDelayedRedelivery` with `ReplaceMessageId`, must ignore it, or the redelivery's new id
+  lets the effect run ([Ordinary messages](../guide.md#ordinary-messages)). `InboxProcessor.ProcessAsync` and
+  `ProcessBatchAsync` have one more overload each that takes the sent time: the age then comes from it, never from the id.
+  For raw JSON, MassTransit itself reads the sent time from the message id, so the age is known only for NewId ids. The new counter
   `inbox.message_age_unknown` counts new inbox messages without a known age, also ids without a time on the present calls.
   Tests: `InboxOrdinaryMessageTests`, `InboxMetricsTests`.
 - Fixed: with `AddOutboxListenNotify`, a save inside a `TransactionScope` could abort the business transaction. The loop that

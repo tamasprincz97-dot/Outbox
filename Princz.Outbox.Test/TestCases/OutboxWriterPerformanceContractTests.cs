@@ -1355,7 +1355,7 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         await ResetAsync();
         using var durations = new ScopedDurations(CommitScope);
         var interceptor = new OutboxSaveChangesInterceptor(TestDataFactory.JsonOutboxSerializer, TimeProvider.System);
-        var pause = TimeSpan.FromMilliseconds(400);
+        var pause = TimeSpan.FromSeconds(2); // Far above what a save takes on a busy machine.
 
         await InCommitScope(async () =>
         {

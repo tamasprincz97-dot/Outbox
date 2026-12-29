@@ -34,7 +34,7 @@ public sealed class InboxOrdinaryMessageTests(RabbitMqPublisherFixture broker, L
 {
     public enum Inbox { Filter, Consumer }
 
-    public enum Redelivery { Scheduled, Delayed }
+    public enum Redelivery { Scheduled, Delayed, DelayedNewId }
 
     private static readonly int FilterId = InboxConsumerId.Of(typeof(FilteredConsumer));
     private static readonly int ConsumerId = InboxConsumerId.Of(typeof(OrderConsumer));
@@ -102,8 +102,7 @@ public sealed class InboxOrdinaryMessageTests(RabbitMqPublisherFixture broker, L
         await using var bus = await StartAsync(layout, inbox, script, e =>
         {
             // A zero interval: the test broker has no delayed-message plug-in. The new message id and the header are the same.
-            if (redelivery == Redelivery.Scheduled) e.UseScheduledRedelivery(r => r.Immediate(1));
-            else e.UseDelayedRedelivery(r => r.Immediate(1));
+            Redeliver(e, redelivery);
         });
         var name = Name();
 
@@ -113,7 +112,7 @@ public sealed class InboxOrdinaryMessageTests(RabbitMqPublisherFixture broker, L
         var deliveries = script.Deliveries.ToArray();
         Assert.Equal(2, deliveries.Length);
         // The case this guards: a scheduled redelivery has a new message id, so only the original id finds the marker.
-        if (redelivery == Redelivery.Scheduled) Assert.NotEqual(deliveries[0].MessageId, deliveries[1].MessageId);
+        if (redelivery != Redelivery.Delayed) Assert.NotEqual(deliveries[0].MessageId, deliveries[1].MessageId);
         Assert.Equal(deliveries[0].MessageId, deliveries[1].Original);
         Assert.True(InboxCompletions(script) == 2, string.Join(", ", script.Completed));
         Assert.Equal(1, await EffectsAsync(layout, name));
@@ -163,8 +162,56 @@ public sealed class InboxOrdinaryMessageTests(RabbitMqPublisherFixture broker, L
         await using var connection = await broker.ConnectAmqp091Async();
         await using var channel = await connection.CreateChannelAsync();
         var failed = await RabbitMqPublisherFixture.GetAsync(channel, bus.Queue + "_error", TimeSpan.FromSeconds(30));
-        Assert.Equal(typeof(ArgumentException).FullName,
+        Assert.Equal(typeof(InboxMessageIdMissingException).FullName,
             Encoding.UTF8.GetString((byte[])failed.BasicProperties.Headers!["MT-Fault-ExceptionType"]!));
+    }
+
+    [Theory]
+    [MemberData(nameof(NoIdRedeliveryCases))]
+    public async Task MessageWithoutAnId_UnderARedeliveryThatIgnoresIt_GoesToTheErrorQueueEachTime(OutboxStorageLayout layout,
+        Redelivery redelivery, bool rawJson)
+    {
+        var script = new Script();
+        await using var bus = await StartAsync(layout, Inbox.Consumer, script, e =>
+        {
+            if (rawJson) e.UseRawJsonDeserializer(isDefault: true);
+            Redeliver(e, redelivery, r => r.Ignore<InboxMessageIdMissingException>());
+        });
+        var name = Name();
+
+        // The same bytes twice: a made-up key would let each of them run the effect.
+        await PublishWithoutIdAsync(bus.Queue, name, rawJson);
+        await PublishWithoutIdAsync(bus.Queue, name, rawJson);
+        await Polling.WaitUntil(() => Volatile.Read(ref script.Finished) >= 2, "both deliveries finished");
+
+        await using var connection = await broker.ConnectAmqp091Async();
+        await using var channel = await connection.CreateChannelAsync();
+        for (var i = 0; i < 2; i++)
+        {
+            var failed = await RabbitMqPublisherFixture.GetAsync(channel, bus.Queue + "_error", TimeSpan.FromSeconds(30));
+            Assert.Equal(typeof(InboxMessageIdMissingException).FullName,
+                Encoding.UTF8.GetString((byte[])failed.BasicProperties.Headers!["MT-Fault-ExceptionType"]!));
+        }
+        Assert.Equal(0, await EffectsAsync(layout, name));
+    }
+
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public async Task MessageWithoutAnId_UnderAScheduledRedeliveryThatDoesNotIgnoreIt_IsRefusedAgain(OutboxStorageLayout layout)
+    {
+        var script = new Script();
+        await using var bus = await StartAsync(layout, Inbox.Consumer, script, e => Redeliver(e, Redelivery.Scheduled));
+        var name = Name();
+
+        await PublishWithoutIdAsync(bus.Queue, name);
+        await Polling.WaitUntil(() => Volatile.Read(ref script.Finished) >= 2, "the delivery and its redelivery finished");
+
+        await using var connection = await broker.ConnectAmqp091Async();
+        await using var channel = await connection.CreateChannelAsync();
+        var failed = await RabbitMqPublisherFixture.GetAsync(channel, bus.Queue + "_error", TimeSpan.FromSeconds(30));
+        Assert.Equal(typeof(InboxMessageIdMissingException).FullName,
+            Encoding.UTF8.GetString((byte[])failed.BasicProperties.Headers!["MT-Fault-ExceptionType"]!));
+        Assert.Equal(0, await EffectsAsync(layout, name));
     }
 
     [Theory]
@@ -218,7 +265,7 @@ public sealed class InboxOrdinaryMessageTests(RabbitMqPublisherFixture broker, L
         await using var connection = await broker.ConnectAmqp091Async();
         await using var channel = await connection.CreateChannelAsync();
         var failed = await RabbitMqPublisherFixture.GetAsync(channel, bus.Queue + "_error", TimeSpan.FromSeconds(30));
-        Assert.Equal(typeof(ArgumentException).FullName,
+        Assert.Equal(typeof(InboxMessageIdMissingException).FullName,
             Encoding.UTF8.GetString((byte[])failed.BasicProperties.Headers!["MT-Fault-ExceptionType"]!));
     }
 
@@ -247,9 +294,41 @@ public sealed class InboxOrdinaryMessageTests(RabbitMqPublisherFixture broker, L
             {
                 data.Add((OutboxStorageLayout)row[0], (Inbox)row[1], Redelivery.Scheduled);
                 data.Add((OutboxStorageLayout)row[0], (Inbox)row[1], Redelivery.Delayed);
+                data.Add((OutboxStorageLayout)row[0], (Inbox)row[1], Redelivery.DelayedNewId);
             }
             return data;
         }
+    }
+
+    public static TheoryData<OutboxStorageLayout, Redelivery, bool> NoIdRedeliveryCases
+    {
+        get
+        {
+            var data = new TheoryData<OutboxStorageLayout, Redelivery, bool>();
+            foreach (var layout in new[] { OutboxStorageLayout.SingleTable, OutboxStorageLayout.Split })
+            foreach (var redelivery in new[] { Redelivery.Scheduled, Redelivery.DelayedNewId })
+            foreach (var rawJson in new[] { false, true })
+                data.Add(layout, redelivery, rawJson);
+            return data;
+        }
+    }
+
+    // A zero interval: the test broker has no delayed-message plug-in. The new message id and the header are the same.
+    private static void Redeliver(IReceiveEndpointConfigurator e, Redelivery redelivery, Action<IRetryConfigurator>? more = null)
+    {
+        if (redelivery == Redelivery.Scheduled)
+            e.UseScheduledRedelivery(r =>
+            {
+                r.Immediate(1);
+                more?.Invoke(r);
+            });
+        else
+            e.UseDelayedRedelivery(r =>
+            {
+                r.Immediate(1);
+                r.ReplaceMessageId = redelivery == Redelivery.DelayedNewId;
+                more?.Invoke(r);
+            });
     }
 
     // The redelivery filter reports the failed delivery consumed too, so count the inbox consumer's own reports only.
@@ -261,15 +340,17 @@ public sealed class InboxOrdinaryMessageTests(RabbitMqPublisherFixture broker, L
 
     private static string Name() => Guid.NewGuid().ToString("N");
 
-    /// <summary>A MassTransit envelope with no message id, in the body or in the AMQP properties.</summary>
-    private async Task PublishWithoutIdAsync(string queue, string name)
+    /// <summary>A MassTransit envelope, or raw JSON, with no message id, in the body or in the AMQP properties.</summary>
+    private async Task PublishWithoutIdAsync(string queue, string name, bool rawJson = false)
     {
         await using var connection = await broker.ConnectAmqp091Async();
         await using var channel = await connection.CreateChannelAsync();
-        var body = Encoding.UTF8.GetBytes(
-            "{\"messageType\":[\"urn:message:" + typeof(OrdinaryOrderPlaced).Namespace + ":" + nameof(OrdinaryOrderPlaced) +
-            "\"],\"message\":{\"name\":\"" + name + "\"}}");
-        await channel.BasicPublishAsync(queue, "", false, new Amqp091.BasicProperties { ContentType = "application/vnd.masstransit+json" }, body);
+        var message = "{\"name\":\"" + name + "\"}";
+        var body = Encoding.UTF8.GetBytes(rawJson ? message
+            : "{\"messageType\":[\"urn:message:" + typeof(OrdinaryOrderPlaced).Namespace + ":" + nameof(OrdinaryOrderPlaced) +
+              "\"],\"message\":" + message + "}");
+        var contentType = rawJson ? "application/json" : "application/vnd.masstransit+json";
+        await channel.BasicPublishAsync(queue, "", false, new Amqp091.BasicProperties { ContentType = contentType }, body);
     }
 
     private async Task<int> EffectsAsync(OutboxStorageLayout layout, string name)
