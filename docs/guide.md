@@ -2345,7 +2345,7 @@ var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new() { Wi
   the Wolverine listener, and `RawJson()` needs `DefaultIncomingMessage<T>()`.
 - **Declaring MassTransit's publish topology (optional).** `RabbitMqMassTransitTopology.DeclareAsync(connection, types)`
   declares what MassTransit 8.5's own publisher declares for each type: a durable fanout exchange named as MassTransit
-  names it (nested and generic types included), and a binding from it straight to the exchange of each base class and
+  names it (nested and generic types included; a type nested in a generic type throws `ArgumentException`), and a binding from it straight to the exchange of each base class and
   interface that MassTransit counts as a message type. A consumer of an interface then receives the direct publisher's
   messages without changes on the consuming bus; without the binding the message does not reach it. A type marked
   `[ExcludeFromTopology]` gets no exchange, and the types around it still do. The step never deletes anything and can run
