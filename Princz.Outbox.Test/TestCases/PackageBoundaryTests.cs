@@ -4,6 +4,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Princz.Outbox.Test.TestUtils;
 using Xunit;
+using Princz.Outbox.Inbox.Wolverine;
 using Princz.Outbox.Persistence.EFCore;
 using Princz.Outbox.Persistence.Npgsql;
 using Princz.Outbox.Compression.Zstd;
@@ -34,6 +35,7 @@ public class PackageBoundaryTests
     private static readonly Assembly TransportRabbitMq = typeof(RabbitMqOutboxPublisher).Assembly;
     private static readonly Assembly TransportMassTransit = typeof(MassTransitOutboxPublisher).Assembly;
     private static readonly Assembly TransportWolverine = typeof(WolverineOutboxPublisher).Assembly;
+    private static readonly Assembly InboxWolverine = typeof(WolverineInboxExtensions).Assembly;
     private static readonly Assembly TransportKafka = typeof(KafkaOutboxPublisher).Assembly;
     private static readonly Assembly TransportNats = typeof(NatsOutboxPublisher).Assembly;
     private static readonly Assembly TransportRabbitMqAmqp10 = typeof(RabbitMqAmqp10OutboxPublisherOptions).Assembly;
@@ -68,7 +70,7 @@ public class PackageBoundaryTests
         [
             Abstractions, Runtime, PersistenceNpgsql, PersistenceEFCore, TransportRabbitMq, TransportMassTransit,
             TransportKafka, TransportNats, TransportRabbitMqAmqp10, TransportKafkaDekaf, TransportWolverine, SerializationMemoryPack, SerializationMessagePack,
-            CompressionZstd, DiagnosticsHealthChecks,
+            CompressionZstd, DiagnosticsHealthChecks, InboxWolverine,
         ];
         Assert.Equal(
             [
@@ -77,7 +79,7 @@ public class PackageBoundaryTests
                 "Princz.Outbox.Transport.RabbitMqAmqp10", "Princz.Outbox.Transport.KafkaDekaf", "Princz.Outbox.Transport.Wolverine",
                 "Princz.Outbox.Serialization.MemoryPack",
                 "Princz.Outbox.Serialization.MessagePack",
-                "Princz.Outbox.Compression.Zstd", "Princz.Outbox.Diagnostics.HealthChecks",
+                "Princz.Outbox.Compression.Zstd", "Princz.Outbox.Diagnostics.HealthChecks", "Princz.Outbox.Inbox.Wolverine",
             ],
             assemblies.Select(assembly => assembly.GetName().Name));
     }
@@ -96,7 +98,7 @@ public class PackageBoundaryTests
             (TransportRabbitMqAmqp10, "Princz.Outbox.Transport.RabbitMqAmqp10"), (TransportKafkaDekaf, "Princz.Outbox.Transport.KafkaDekaf"),
             (SerializationMemoryPack, "Princz.Outbox.Serialization.MemoryPack"),
             (SerializationMessagePack, "Princz.Outbox.Serialization.MessagePack"), (CompressionZstd, "Princz.Outbox.Compression.Zstd"),
-            (DiagnosticsHealthChecks, "Princz.Outbox.Diagnostics.HealthChecks"),
+            (DiagnosticsHealthChecks, "Princz.Outbox.Diagnostics.HealthChecks"), (InboxWolverine, "Princz.Outbox.Inbox.Wolverine"),
         ];
         Assert.All(expected, package => Assert.All(
             package.Assembly.GetExportedTypes().Where(type => !type.IsNested),
@@ -157,6 +159,15 @@ public class PackageBoundaryTests
     [Fact]
     public void TransportWolverine_ReferencesOnlyWolverineItsClientAndTheCore() =>
         AssertOnly(TransportWolverine, "Wolverine", "Wolverine.RabbitMQ", "RabbitMQ.Client", RuntimeName, AbstractionsName);
+
+    /// <summary>The inbox works with any Wolverine transport, so a host must not get a broker client from it.</summary>
+    [Fact]
+    public void InboxWolverine_ReferencesWolverineAndEfCore_ButNoTransport()
+    {
+        AssertOnly(InboxWolverine, "Wolverine", "JasperFx", "Microsoft.EntityFrameworkCore", "Princz.Outbox.Persistence.EFCore", RuntimeName, AbstractionsName);
+        Assert.DoesNotContain(SpecificReferences(InboxWolverine), name => name.Contains("Rabbit", StringComparison.Ordinal)
+            || name.StartsWith("Princz.Outbox.Transport", StringComparison.Ordinal));
+    }
 
     [Fact]
     public void TransportMassTransit_ReferencesOnlyMassTransit()

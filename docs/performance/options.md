@@ -254,7 +254,7 @@ Text from a very small vocabulary is worse for lz4: 8 KB of JSON built from 20 w
 
 ## Direct RabbitMQ binary default and explicit codecs
 
-Package `Princz.Outbox.Serialization.MessagePack`, one of the 15 packages `ci/pack.sh` packs.
+Package `Princz.Outbox.Serialization.MessagePack`, one of the 16 packages `ci/pack.sh` packs.
 
 ```csharp
 using Princz.Outbox;

@@ -405,7 +405,7 @@ Nothing is assumed about the applications (W23), so the switch guide must treat 
 | Two services share a database | Both need part 5.7 before they move |
 
 Decided since the first version of this guide: a delayed redelivery takes at most 24 hours (W20), two services never share an inbox
-table (W12), and the Wolverine middleware gets a package of its own (W17). Its name is chosen in this step.
+table (W12), and the Wolverine middleware gets a package of its own (W17). Its name is `Princz.Outbox.Inbox.Wolverine`.
 
 **Done when** the rehearsal passed in both directions, and an operator can find, count and resend dead letters without writing SQL.
 
