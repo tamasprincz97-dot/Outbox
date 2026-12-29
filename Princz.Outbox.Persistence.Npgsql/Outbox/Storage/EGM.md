@@ -75,6 +75,12 @@ Schema and partitioning:
   registrations raise `DetachTimeout` to max(2 minutes, 2 * `PublishBatchTimeout` + `BatchReadTimeout`) when that is larger,
   and keep a larger value set by the application.
   [OutboxPartitioning.cs:WithDetachTimeout]
+- `DetachTimeout` must be positive and at most 4,294,967 s (about 49.7 days), because Npgsql arms `CancelAfter` with the
+  command timeout. The store's `Partitioning` and `AddOutboxPartitioning(partitioning, runCleanupService)` throw
+  `ArgumentOutOfRangeException` for another value, and the validator refuses a derived value above it.
+  [OutboxPartitioning.cs:DetachTimeoutProblem]
+  [Princz.Outbox.Test/TestCases/OutboxPartitioningTests.cs:DetachTimeout_OutsideWhatNpgsqlTakes_IsRefusedWhereItIsGiven]
+  [Princz.Outbox.Test/TestCases/OutboxPartitioningTests.cs:LargestDetachTimeout_WorksForEveryMaintenanceCommand]
 - `OutboxPartitioning.EnableSql(layout, interval, ahead)` (public) returns the script that converts empty outbox tables into
   partitioned ones. [OutboxPartitioning.cs:EnableSql]
 - `OutboxPartitioning.FunctionsSql` (public) creates or replaces the SQL functions that maintenance calls. `EnableSql`
@@ -164,8 +170,9 @@ Store lifetime:
   a maximum pool size of `concurrentBatches` + 3. Use it only for a data source that the dispatcher owns.
   [NpgsqlOutboxDataSourceExtensions.cs:NoResetOnClose]
 - It also sets the minimum pool size (`concurrentBatches` + 1 for Pooled, 0 for Lanes), turns pooling on and
-  multiplexing off, and sets a keepalive of 30 seconds. These overwrite existing values. The application name
-  `outbox-dispatcher` is set only when none is set. [NpgsqlOutboxDataSourceExtensions.cs:MinPoolSize]
+  multiplexing off, and sets a keepalive of 30 seconds. These overwrite existing values. Multiplexing is set by
+  name and only where the connection string builder knows it: Npgsql 11 has no such setting, and the property compiled
+  against 10.0.3 is missing there. The application name `outbox-dispatcher` is set only when none is set. [NpgsqlOutboxDataSourceExtensions.cs:MinPoolSize]
 
 SQL text and schema:
 
@@ -264,12 +271,16 @@ Partitioning:
 - A maintenance step is skipped when another instance holds the advisory lock, on the SQLSTATEs listed in `Tolerated`, or on
   a client timeout. The guard scan is such a step. A skip leaves that partition, and the cleanup goes on with the others
   and with the row and inbox purge, except in the PostgreSQL 18 case below. The next cleanup repeats it. Skips are logged at
-  Debug, except the two below. Other errors of a step propagate. [OutboxPartitioning.cs:Tolerated]
+  Debug, except the three below. Other errors of a step propagate. [OutboxPartitioning.cs:Tolerated]
 - A guard scan, or the scan inside `finish_partition`, that takes longer than `DetachTimeout` is logged as a warning with
   the partition and the limit. Its drop is skipped. A partition skipped by the guard stays attached, so the row purge
   deletes its expired rows with `DELETE`, one batch at a time.
   [Princz.Outbox.Test/TestCases/OutboxPartitioningTests.cs:GuardScan_LongerThanDetachTimeout_SkipsOnlyItsPartition_AndTheCleanupGoesOn]
   [Princz.Outbox.Test/TestCases/OutboxPartitioningTests.cs:FinishScan_LongerThanDetachTimeout_IsSkippedWithAWarning]
+- A scan that the server cancels (57014 without a cancel by the caller), for example by a `statement_timeout` shorter than
+  `DetachTimeout`, is skipped the same way and logged as a warning with the partition and PostgreSQL's message. That
+  warning does not name `DetachTimeout` as the limit. [OutboxPartitioning.cs:LogPartitionScanCanceled]
+  [Princz.Outbox.Test/TestCases/OutboxPartitioningTests.cs:Scan_EndedByTheServersStatementTimeout_IsSkippedWithAWarning]
 - When a client timeout closes the connection (the server answers the cancel later than Npgsql waits for it), the cleanup
   opens it again after the ensure step, before each partition, before the last step of a partition, and before the row
   purge. [OutboxPartitioning.cs:ReopenAsync]
@@ -279,7 +290,8 @@ Partitioning:
   ones, it is skipped in every cleanup with a warning that names it and quotes PostgreSQL's message, which names the column,
   and its pending rows are not sent until somebody adds the column to it; without such rows it is dropped. On Split the
   finish step attaches both twins, and the warning names the one whose attach failed, read from the statement in the
-  error's context; when the context does not show it, the warning names both. On PostgreSQL 17 the FINALIZE of a pending detach works and the attach fails.
+  error's context, with or without the schema (it is left out when `outbox` is on the search_path); when the context does
+  not show it, the warning names both. On PostgreSQL 17 the FINALIZE of a pending detach works and the attach fails.
   On PostgreSQL 18 the FINALIZE fails too, the partition stays pending, and no other partition of that parent can be
   detached (55000): no partition is dropped until the column is added. The row and inbox purge still run.
   [Princz.Outbox.Test/TestCases/OutboxPartitioningTests.cs:Standalone_WithoutAColumnOfTheParent_IsSkipped_AndTheCleanupGoesOn]

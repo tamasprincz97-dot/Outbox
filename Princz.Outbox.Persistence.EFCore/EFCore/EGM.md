@@ -196,15 +196,22 @@ changes now. [OutboxSaveChangesInterceptor.cs:AddPendingMessages] [OutboxSaveCha
   none, has no enclosing save. Saves that an earlier interceptor answered while the replaced attempt was open still owe
   their callbacks, so each counts as an enclosing save too. A missing callback can delay the end until another save on
   the same context. [OutboxSaveChangesInterceptor.cs:EnclosingSaves]
+  [Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs:NestedFailureInsideAnAnsweredNestedSave_IsSwallowed_TheOuterSaveWritesEachEvent]
+  [Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs:NestedSavesFailAtEveryLevelAndAreSwallowed_TheOuterSaveStillWritesEachMessageOnce]
 - Each save that may still write the rows keeps its own transaction and commit-time start. The replacement keeps those of
   the save it interrupted (`EnclosingSave`, one object per nested replacement, on the per-context state), and a nested
   failure that uses up an enclosing save puts them back, at any depth. So the save around a nested save that failed, was
   answered or was canceled signals and records for its own transaction: at once when it has none, at the end of its scope
-  when it has one, and not after a rollback. [OutboxSaveChangesInterceptor.cs:EnclosingSave]
+  when it has one, and not after a rollback. A nested save that throws before EF's try reaches no callback and puts
+  nothing back, so the callback of the save that wrote the rows reads the current transaction again and, when it differs
+  from the recorded one, takes the start of the innermost enclosing save with that transaction. When no transaction is
+  current, a recorded one that is still active stays: a blocking save in a scope without async flow ended on another
+  thread. Limits: when the recorded one has ended and every enclosing save has one, it stays and the signal comes at once,
+  inside the scope, and a save outside any transaction around a nested save in `Suppress` or a completed scope keeps the nested start. [OutboxSaveChangesInterceptor.cs:EnclosingSave]
+  [OutboxSaveChangesInterceptor.cs:ReadOuterOfTheWritingSave]
   [Princz.Outbox.Test/TestCases/EFCoreRetryTests.cs:Interceptor_NestedSaveThatEndsWithoutWriting_TheSaveAroundItSignalsForItsOwnTransaction]
+  [Princz.Outbox.Test/TestCases/EFCoreRetryTests.cs:Interceptor_BlockingSaveInAScopeWithoutAsyncFlow_BesideASaveWithoutTransaction_SignalsAfterTheCommitOnly]
   [Princz.Outbox.Test/TestCases/OutboxWriterPerformanceContractTests.cs:CommitDuration_AfterANestedSaveThatEndsWithoutWriting_IsTheOuterSaves]
-  [Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs:NestedFailureInsideAnAnsweredNestedSave_IsSwallowed_TheOuterSaveWritesEachEvent]
-  [Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs:NestedSavesFailAtEveryLevelAndAreSwallowed_TheOuterSaveStillWritesEachMessageOnce]
 - Pooled context cleanup is lazy. The first bound add or intercepted save with a new `ContextId` discards old bound
   messages and releases outstanding ambient claims. Until then, even on a read-only lease, those claims remain held.
   A new entry point must call `ResetForLease` before using state from a possibly different lease. `DropPendingMessages` does
@@ -213,7 +220,8 @@ changes now. [OutboxSaveChangesInterceptor.cs:AddPendingMessages] [OutboxSaveCha
 
 ### Save-time callbacks and nested save limits
 - A swallowed nested failure that leaves an event without a row fails the save around it, whether or not that save
-  has events of its own, and inside a transaction that the application commits nothing is stored.
+  has events of its own, and inside a transaction that the application commits nothing is stored. With Npgsql 11 a
+  completed `TransactionScope` then throws `TransactionAbortedException` when it ends; with Npgsql 10 it ends silently.
   [Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs:NestedSaveFailsAndIsSwallowed_InATransactionThatIsCommitted_NothingIsStored]
 - A nested save that fails before it reaches the outbox interceptor (in an earlier interceptor's `SavingChanges`) is
   not seen. Its events wait for the next save, and the save around it can write the nested code's business changes
@@ -318,10 +326,20 @@ The rule is Q5 of `docs/design/2026-12-26-adoption-questions-q5-q30.md`. [Outbox
 - A due signal is given at once without a transaction. In a `DbTransaction` it is kept for that object in a process-wide
   table, for every context and interceptor, given at its commit and dropped at a rollback or a new start of the same object.
   In a System.Transactions transaction it uses the `TransactionCompleted` handler of the notifier described below. The
-  transaction is read when the save begins, or at its end when its first row was staged after that.
+  transaction is read when the save begins, or at its end when its first row was staged after that. A nested save that ends
+  gives the save around it its own transaction back. One that throws before EF's own work gets no callback, so the save
+  around it can then signal by the nested save's transaction: too early, or not until the next poll.
   [OutboxSaveChangesInterceptor.Stage.cs:GiveStagedSignal]
 - A save that holds staged rows is refused when `AutoTransactionBehavior` is `Never` and there is no explicit, enlisted or
-  ambient transaction, before EF writes anything. [OutboxSaveChangesInterceptor.Stage.cs:StartStagedSave]
+  ambient transaction, before EF writes anything. Such a save without staged rows is marked, on every context with the
+  interceptor, and `Stage` throws while it runs: a later interceptor cannot add an event that would commit apart. After a
+  save that threw before EF's own work the mark can stay; `Stage` then works again inside a transaction or after the context
+  is replaced. [OutboxSaveChangesInterceptor.Stage.cs:StartStagedSave] [OutboxSaveChangesInterceptor.Stage.cs:Stage]
+- `outbox.commit_duration` gets one value for a save that EF committed itself and that stored a staged row, from the start of
+  the save. A save that also writes `AddPendingMessage` events records only theirs. No value when the context staged its
+  first row while the save ran. [OutboxSaveChangesInterceptor.Stage.cs:LookAtStaged]
+- `outbox.messages_enqueued` counts a staged row when its signal becomes due, so a needless signal counts it too.
+  [OutboxSaveChangesInterceptor.Stage.cs:GiveStagedSignal]
 - What the rule does not see is listed in Q5: a needless wake in eight cases, a late signal in three, and none when the
   transaction belongs to a context without the outbox interceptor. `StageWakeRuleTests` pins all twelve.
 

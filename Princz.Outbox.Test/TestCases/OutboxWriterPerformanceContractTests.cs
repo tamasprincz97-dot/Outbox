@@ -1377,7 +1377,8 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
 
     /// <summary>
     /// A nested save that ends without writing gives the save around it back its transaction and its clock: that save records
-    /// a value only when EF committed it itself, and the value covers its time before the nested save. The cases are those of
+    /// a value only when EF committed it itself, and the value covers its time before the nested save. A scope that rolls back
+    /// gives none either. The cases are those of
     /// <see cref="EFCoreRetryTests.NestedSaves"/>.
     /// </summary>
     [Theory]
@@ -1388,6 +1389,15 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
     [InlineData("none/fail", true)]
     [InlineData("none/new-fail/completed", false)]
     [InlineData("none/new-fail/completed", true)]
+    [InlineData("scope/suppress-throw", false)]
+    [InlineData("scope/suppress-throw", true)]
+    [InlineData("rollback/suppress-throw", false)]
+    [InlineData("rollback/suppress-throw", true)]
+    [InlineData("rollback/completed-throw", false)]
+    [InlineData("rollback/completed-throw", true)]
+    [InlineData("rollback/new-throw", false)]
+    [InlineData("none/new-throw", false)]
+    [InlineData("none/new-throw", true)]
     public async Task CommitDuration_AfterANestedSaveThatEndsWithoutWriting_IsTheOuterSaves(string name, bool sync)
     {
         await ResetAsync();
@@ -1399,17 +1409,17 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         await InCommitScope(async () =>
         {
             await using var context = TestDbContextFactory.CreateDbContext(o => o.AddInterceptors(interceptor, nested));
-            using var scope = name.StartsWith("scope/", StringComparison.Ordinal)
-                ? new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled) : null;
+            using var scope = name.StartsWith("none/", StringComparison.Ordinal)
+                ? null : new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled);
             OutboxSaveChangesInterceptor.AddPendingMessage(context, Message(1));
             if (sync) context.SaveChanges(); else await context.SaveChangesAsync();
             nested.AssertEachLevelEnded();
-            scope?.Complete();
+            if (name.StartsWith("scope/", StringComparison.Ordinal)) scope!.Complete();
         });
 
         using var verify = TestDbContextFactory.CreateDbContext();
-        Assert.Equal(1, await verify.OutboxMessages.CountAsync());
-        if (name.StartsWith("scope/", StringComparison.Ordinal))
+        Assert.Equal(name.StartsWith("rollback/", StringComparison.Ordinal) ? 0 : 1, await verify.OutboxMessages.CountAsync());
+        if (!name.StartsWith("none/", StringComparison.Ordinal))
             Assert.Empty(durations.Values);
         else
             // Half the pause: a timer may end it a little early, and a value from the nested save's start is a few ms.

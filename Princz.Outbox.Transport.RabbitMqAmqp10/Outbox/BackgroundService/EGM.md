@@ -98,6 +98,23 @@ Links and connection:
 - When the connection leaves the open state, or the publisher replaces it, each sender must be marked `ConnectionLost` before
   it is dropped. Otherwise its sends would be read as link errors, or a release as a missing destination, and not as an
   outage. [RabbitMqAmqp10OutboxPublisher.cs:ConnectionLost]
+- A replacement marks the old connection retired before it lists the links. An open that finishes on a retired connection
+  publishes its sender and then reads the mark, both with full fences, so either the replacement marks that sender or the
+  open sees the mark. Such an open takes its sender out of the link without closing it and opens once more on the new
+  connection when the replacement has put it in place, and otherwise reports an `Outage` without sending. The client
+  registered that sender in the connection before its attach, so the replacement's close ends it; a close of the
+  publisher's own overlapping that one can make the client's close throw before it closes the connection, which then
+  leaks. A send on a sender of a retired connection is classified as an outage, except an accepted message, which stays
+  `Published`. [RabbitMqAmqp10OutboxPublisher.cs:Retired] [RabbitMqAmqp10OutboxPublisher.cs:OpenAsync]
+- A replacement that cannot connect leaves the old connection current and retired. RabbitMQ.AMQP.Client 1.6.0 may recover
+  it by itself when its close was cut short, so the next open replaces it first whatever state it reports; until a
+  replacement connects, at most once per second, a publish is an `Outage` and nothing is opened on it. A retired connection
+  that reports open again is closed, because nothing else would close it. The client's close waits for its recovery to end,
+  without a limit, so a replacement does not close a connection in recovery and otherwise waits for the close until the
+  deadline of the publish at most. While that close still runs, a later replacement connects without waiting for it. An
+  open that failed on a connection already replaced is made again on the new one.
+  [RabbitMqAmqp10OutboxPublisher.cs:ReplaceConnectionAsync]
+  [RabbitMqAmqp10OutboxPublisher.cs:OpenAsync] [RabbitMqAmqp10OutboxPublisher.cs:OnRetiredStateChanged]
 - The close of a sender must not be awaited in the state-change handler, because the handler runs on the client's thread and
   the close would wait for that thread. [RabbitMqAmqp10OutboxPublisher.cs:OnConnectionStateChanged]
 
@@ -203,8 +220,9 @@ Message shape and memory:
 - Creation with a `WireFormats` registry freezes that registry. [Princz.Outbox/Interop/OutboxWireFormats.cs:Validate]
 - Creation sends one management request for a queue named `princz-outbox-link-check`. Its answer is ignored; it only makes
   sure that an early detach from the broker has been read. [RabbitMqAmqp10OutboxPublisher.cs:OrderingProbeQueue]
-- The publisher subscribes to the connection's `ChangeState` event, and unsubscribes when the connection is replaced or the
-  publisher is disposed. [RabbitMqAmqp10OutboxPublisher.cs:ChangeState]
+- The publisher subscribes to the connection's `ChangeState` event, and unsubscribes when the publisher is disposed. When
+  the connection is replaced, the old one keeps only a handler that closes it again if the client recovers it.
+  [RabbitMqAmqp10OutboxPublisher.cs:ChangeState]
 - Dropped senders are closed in the background and errors from that are ignored.
   [RabbitMqAmqp10OutboxPublisher.cs:CloseQuietlyAsync]
 - A send that passed its deadline keeps a continuation that observes its fault and releases its place in the limit of 128.

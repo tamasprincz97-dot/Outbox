@@ -17,7 +17,7 @@ public static class NpgsqlOutboxDataSourceExtensions
     /// reset statements Npgsql would otherwise send with its next use.</item>
     /// <item><c>Enlist=false</c>: dispatch never joins an ambient <c>TransactionScope</c>, and opening skips that check.</item>
     /// <item><c>Pooling=true</c>, <c>Multiplexing=false</c>: the dispatcher prepares its statements per physical connection,
-    /// which multiplexing does not allow.</item>
+    /// which multiplexing does not allow. Npgsql 11 has no multiplexing, so there only <c>Pooling</c> is set.</item>
     /// <item><c>Keepalive=30</c>: the warm connections sit idle between drains; a keepalive every 30 s finds a dropped one
     /// before a batch does.</item>
     /// <item><c>Application Name=outbox-dispatcher</c>, unless one is set: dispatch sessions are easy to find in
@@ -37,7 +37,8 @@ public static class NpgsqlOutboxDataSourceExtensions
         settings.NoResetOnClose = true;
         settings.Enlist = false;
         settings.Pooling = true;
-        settings.Multiplexing = false;
+        // By name: Npgsql 11 removed the setting, and a call to the property built against 10 throws MissingMethodException there.
+        if (settings.ContainsKey("Multiplexing")) settings["Multiplexing"] = false;
         settings.KeepAlive = KeepAliveSeconds;
         if (string.IsNullOrEmpty(settings.ApplicationName)) settings.ApplicationName = "outbox-dispatcher";
         return builder;

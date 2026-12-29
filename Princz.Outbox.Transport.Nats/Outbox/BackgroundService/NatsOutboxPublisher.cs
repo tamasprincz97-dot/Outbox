@@ -340,12 +340,17 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
             : ThrowHelper.ThrowInvalidOperationException<string>(Lossy(text));
     }
 
-    private bool Holds(string text) => _headerEncoding.GetString(_headerEncoding.GetBytes(text)) == text;
+    // A strict encoding (EncoderFallback.ExceptionFallback) throws instead of writing '?': it cannot hold the text either.
+    private bool Holds(string text)
+    {
+        try { return _headerEncoding.GetString(_headerEncoding.GetBytes(text)) == text; }
+        catch (EncoderFallbackException) { return false; }
+    }
 
     private string Lossy(string text) =>
         $"'{text}' cannot be sent in a NATS header with the connection's HeaderEncoding ({_headerEncoding.WebName}): the client would " +
-        "send '?' in its place. Use an ASCII name, or set NatsOpts.HeaderEncoding to an encoding that holds it (UTF-8) on this " +
-        "connection and on the connection of every consumer.";
+        "send '?' in its place, or throw with a strict encoding. Use an ASCII name, or set NatsOpts.HeaderEncoding to an encoding " +
+        "that holds it (UTF-8) on this connection and on the connection of every consumer.";
 
     // ! The lambda runs only when _subjectForType is set; the first branch takes null.
     private string SubjectFor(int typeId) => _subjectForType is null ? _subject

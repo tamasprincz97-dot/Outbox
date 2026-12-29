@@ -684,22 +684,43 @@ public sealed class NatsOutboxPublisherPreparationTests
 
     // The client writes a header text that its encoding cannot hold with '?' and no error, so the row would count as published.
     private const string German = "Bestellung.Gr\u00f6\u00dfe", Russian = "\u0417\u0430\u043a\u0430\u0437";
+    // A lone surrogate, which strict UTF-8 cannot encode. An attribute cannot carry one (its blob is UTF-8), so the cases name
+    // it and WithLoneSurrogate puts it in.
+    private const string LoneSurrogate = "Bestellung.<lone surrogate>";
+
+    private static string? WithLoneSurrogate(string? text) => text?.Replace("<lone surrogate>", "\ud800", StringComparison.Ordinal);
+
+    // A strict encoding throws EncoderFallbackException instead of writing '?'.
+    private static Encoding HeaderEncoding(string name) => name switch
+    {
+        "ascii" => Encoding.ASCII,
+        "latin1" => Encoding.Latin1,
+        "strict-ascii" => Encoding.GetEncoding("us-ascii", EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback),
+        "strict-utf8" => new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true),
+        _ => throw new ArgumentOutOfRangeException(nameof(name)),
+    };
 
     [Theory]
     [InlineData("ascii", German, null)]
     [InlineData("ascii", null, "application/vnd." + German)]
     [InlineData("latin1", Russian, null)]
     [InlineData("latin1", null, "application/vnd." + Russian)]
+    [InlineData("strict-ascii", German, null)]
+    [InlineData("strict-ascii", null, "application/vnd." + German)]
+    [InlineData("strict-utf8", LoneSurrogate, null)]
+    [InlineData("strict-utf8", null, "application/vnd." + LoneSurrogate)]
     public void Create_RefusesATypeNameOrContentTypeTheHeaderEncodingCannotHold(string encoding, string? typeName, string? contentType)
     {
+        typeName = WithLoneSurrogate(typeName);
+        contentType = WithLoneSurrogate(contentType);
         var connection = ScriptedNatsConnection.Create();
-        connection.Options = NatsOpts.Default with { HeaderEncoding = encoding == "ascii" ? Encoding.ASCII : Encoding.Latin1 };
+        connection.Options = NatsOpts.Default with { HeaderEncoding = HeaderEncoding(encoding) };
         var formats = typeName is null ? null : new OutboxWireFormats().Wolverine<NatsNativeOrder>(w => w.TypeName(typeName));
 
         var error = Assert.Throws<ArgumentException>(() => new NatsOutboxPublisher(connection.Connection,
             new NatsOutboxPublisherOptions { Subject = "orders", WireFormats = formats, ContentType = contentType }));
 
-        Assert.Contains(typeName ?? contentType!, error.Message);
+        Assert.Contains(typeName ?? contentType!, error.Message, StringComparison.Ordinal);
         Assert.Contains("HeaderEncoding", error.Message);
     }
 
@@ -707,11 +728,15 @@ public sealed class NatsOutboxPublisherPreparationTests
     [InlineData("ascii", German, OutboxPublishStatus.Failed)]
     [InlineData("latin1", German, OutboxPublishStatus.Published)]
     [InlineData("latin1", Russian, OutboxPublishStatus.Failed)]
+    [InlineData("strict-ascii", German, OutboxPublishStatus.Failed)]
+    [InlineData("strict-utf8", German, OutboxPublishStatus.Published)]
+    [InlineData("strict-utf8", LoneSurrogate, OutboxPublishStatus.Failed)]
     public async Task SerializerContentTypeTheHeaderEncodingCannotHold_IsFailed_AndNotSent(string encoding, string name, OutboxPublishStatus expected)
     {
+        name = WithLoneSurrogate(name)!;
         var sent = 0;
         var connection = ScriptedNatsConnection.Create();
-        connection.Options = NatsOpts.Default with { HeaderEncoding = encoding == "ascii" ? Encoding.ASCII : Encoding.Latin1 };
+        connection.Options = NatsOpts.Default with { HeaderEncoding = HeaderEncoding(encoding) };
         connection.Reply = _ => { sent++; return Stored(); };
         await using var publisher = new NatsOutboxPublisher(connection.Connection,
             new NatsOutboxPublisherOptions { Subject = "orders", Serializer = new NamedContentType("application/vnd." + name) });
@@ -723,7 +748,8 @@ public sealed class NatsOutboxPublisherPreparationTests
 
         Assert.Equal(expected, single.Status);
         Assert.Equal(expected, results[0].Status);
-        if (expected == OutboxPublishStatus.Failed) Assert.Contains(name, single.Error);
+        if (expected == OutboxPublishStatus.Failed) Assert.Contains("HeaderEncoding", single.Error, StringComparison.Ordinal);
+        if (expected == OutboxPublishStatus.Failed) Assert.Contains(name, single.Error, StringComparison.Ordinal);
         Assert.Equal(expected == OutboxPublishStatus.Published ? 2 : 0, sent);
         // A known format's content type is not the serializer's, so it is sent.
         Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(NatsTestServer.Message())).Status);

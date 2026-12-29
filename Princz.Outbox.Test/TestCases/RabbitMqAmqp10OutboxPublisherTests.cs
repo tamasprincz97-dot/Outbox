@@ -931,6 +931,64 @@ public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqPublisherFixture 
     }
 
     /// <summary>
+    /// A broker that stops answering for 25 seconds, after which the network is cut and new connections work at once. A
+    /// replacement during the silence cannot connect, and the client may recover the old connection by itself afterwards;
+    /// the publisher must still publish again soon after the cut, not stay in outage until a restart.
+    /// </summary>
+    [Fact]
+    public async Task ABrokerThatStopsAnswering_ThenIsCut_IsPublishedToAgainSoonAfterTheCut()
+    {
+        var (broker, first, options) = await OpenWithQueueAsync();
+        await using var _1 = broker;
+        // Three routing keys: the links of the other two open during the silence, and their opens time out.
+        string[] queues = [first, await broker.DeclareQueueAsync(), await broker.DeclareQueueAsync()];
+        options.RoutingKeyForType = typeId => queues[typeId - 1];
+        var target = new Uri(fixture.ConnectionString);
+        await using var proxy = PausableTcpProxy.Start(target.Host, target.Port);
+        var settings = RabbitMqPublisherFixture.Amqp10Settings(
+            new UriBuilder(target) { Host = "127.0.0.1", Port = proxy.Port }.Uri.ToString());
+        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(
+            ct => Amqp10.Impl.AmqpConnection.CreateAsync(settings, null, ct), options);
+        AssertStatus(OutboxPublishStatus.Published, await publisher.PublishAsync(Message()));
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var log = new ConcurrentQueue<string>();
+        var cutAt = TimeSpan.MaxValue;
+        var publishedAfterCut = TimeSpan.Zero;
+        var typesAfterCut = new HashSet<int>();
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var publishing = Task.Run(async () =>
+        {
+            for (var round = 0; !stop.IsCancellationRequested; round++)
+            {
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                var typeId = round % queues.Length + 1;
+                OutboxPublishResult? result = null;
+                try { result = await publisher.PublishAsync(Message(typeId), deadline.Token); }
+                catch (OperationCanceledException) { }
+                log.Enqueue($"{clock.Elapsed.TotalSeconds:F1}s type {typeId}: {result?.ToString() ?? "deadline"}");
+                if (clock.Elapsed > cutAt && result?.Status == OutboxPublishStatus.Published && typesAfterCut.Add(typeId)
+                    && typesAfterCut.Count == queues.Length)
+                {
+                    publishedAfterCut = clock.Elapsed;
+                    return;
+                }
+                await Task.Delay(200);
+            }
+        });
+
+        proxy.Pause();
+        await Task.Delay(TimeSpan.FromSeconds(25));
+        cutAt = clock.Elapsed;
+        proxy.Cut();
+        proxy.Resume();
+        await publishing;
+
+        Assert.True(publishedAfterCut > TimeSpan.Zero && publishedAfterCut - cutAt < TimeSpan.FromSeconds(20),
+            $"Not every routing key was published to within 20 s of the cut at {cutAt.TotalSeconds:F1}s:{Environment.NewLine}"
+            + string.Join(Environment.NewLine, log));
+    }
+
+    /// <summary>
     /// A characterization, as RabbitMQ 4.4 answered through RabbitMQ.AMQP.Client 1.4.1 on 2026-11-15 and through 1.6.0 on
     /// 2026-12-24: the first message after the deletion is released as unroutable (outcome Released, no error), and every
     /// later one is rejected with

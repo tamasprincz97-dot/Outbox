@@ -444,7 +444,7 @@ confirmations of healthy queues for more than a minute (RabbitMQ 4.4, three node
 events waited.
 
 On AMQP 0.9.1 RabbitMQ stops reading the whole connection after 32 unanswered messages for one
-quorum queue on one channel. So once a message to a destination has passed its time limit,
+quorum queue on one channel. So once a message to a destination (an exchange and routing key) has passed its time limit,
 `RabbitMqOutboxPublisher` refuses further ones to it on that channel while it has 31 unanswered, or
 while the channel holds 16 such messages. A refused message is not sent. Other destinations go on, and
 the destination comes back with the broker's late answer. The refusal is plain `Unavailable`, also with
@@ -455,7 +455,7 @@ two of three nodes stopped for 90 s, 100 rows that had failed once kept
 retry_count 1, and all 2,000 rows went out once the nodes were back. The cost: when the rows of the
 queue that hangs fill a whole fresh batch, that batch publishes nothing and counts as an outage too. The
 fresh lane then reads the same rows again and waits until `ChargeUnavailableAfter` ends the stall, or,
-without that option, until the queue answers. Two cases remain. More than 32 messages sent at once to
+without that option, until the queue answers. Three cases remain. More than 32 messages sent at once to
 such a queue before any has timed out still stop the connection; with the defaults a channel carries
 about 8, with `BatchPublish` and two lanes up to 32. And on a new channel, after a restart or a closed
 channel, the first message to such a queue holds every confirm of that channel for about 65 s until
@@ -463,7 +463,11 @@ the broker rejects it. Without `ChargeUnavailableAfter` that only delays the hea
 run all 1,500 went out by 197 s, none charged). With `ChargeUnavailableAfter` shorter than the 65 s it
 costs them attempts: with 5 s every one of the 1,500 healthy rows spent 3 of its 5 attempts (retry_count
 3) before it was sent, and the rows of the queue that hung reached 3 as well. Set
-`ChargeUnavailableAfter` well above 65 s, or leave it unset.
+`ChargeUnavailableAfter` well above 65 s, or leave it unset. And the counts belong to an exchange and routing key, not
+to a queue, because the publisher does not know the bindings. Several keys bound to one queue that hangs can therefore
+pass 32 unanswered messages together and stop the connection, healthy queues included (three keys with 16 messages each
+did so within about 3 s on three RabbitMQ 4.4 nodes). Route the types of such a queue through one routing key with
+`RoutingKeyForType`; a wire format that names its own exchange per type cannot be counted together.
 
 Set `OutboxOptions.ChargeUnavailableAfter` to end the stall of the third limit: once fresh batches
 have published nothing for that long, their `Unavailable` messages are charged as on the retry lane,
@@ -512,7 +516,11 @@ System.Transactions transaction it saved in ends without a rollback, also after 
 scope without async flow. If an interceptor registered after the outbox one waits asynchronously in `SavingChangesAsync` in
 a scope without async flow, the rows do not join the scope, and the signal can come late or not at all; polling finds
 them. Use `TransactionScopeAsyncFlowOption.Enabled`. A save that repeats a rolled-back one signals in the same way. When the answer to a commit by EF
-is lost, no signal is sent, and polling finds the rows.
+is lost, no signal is sent, and polling finds the rows. A nested save inside a save that ends without writing, in its own
+scope or none, does not change when the outer save's signal comes: it follows the outer save's own transaction, also when
+the nested save threw before EF's own work began, in a later interceptor's `SavingChanges`. A nested save that succeeds
+writes the waiting events itself, and the signal follows its transaction. When the transaction a save
+joined is disposed before the save ends, the save still succeeds and signals at once.
 
 ### Indexes on your own foreign keys
 
@@ -1018,7 +1026,8 @@ injected one: `outbox.For(session.GetDbContext<ShopDbContext>()).Stage(message)`
   aborted. A transaction that only a context without the outbox interceptor commits wakes nobody, and the event waits for
   the next poll.
 - **A save that could commit in pieces is refused.** With `AutoTransactionBehavior.Never` and no explicit, enlisted or
-  ambient transaction, a save that holds staged events throws before it writes anything. `ExecuteUpdate`, `ExecuteDelete`
+  ambient transaction, a save that holds staged events throws before it writes anything, and so does a `Stage` call that
+  another interceptor makes while such a save runs. `ExecuteUpdate`, `ExecuteDelete`
   and raw SQL commit by themselves outside a transaction, so together with an event they need an explicit one.
 - **Work repeated after a failed save.** Clear the tracker and do everything again, loading included. Under
   `EnableRetryOnFailure` with a transaction of your own, call `db.ChangeTracker.Clear()` first inside the strategy's delegate;
@@ -1163,7 +1172,9 @@ write its events, the context is blocked: one outbox row without content stays t
 application swallows the failure and the save around it goes on, PostgreSQL refuses that row (SQLSTATE 23502), the
 save is rolled back, and the interceptor throws `InvalidOperationException`. Its inner exception is the failure that
 blocked the context, or EF's exception when there is none. This holds whether or not the outer save has events of its
-own, and inside a transaction that the application commits, nothing of the blocked save is stored. The next save on
+own, and inside a transaction that the application commits, nothing of the blocked save is stored. With Npgsql 11 a
+`TransactionScope` completed after such a failure throws `TransactionAbortedException` when it ends; Npgsql 10 ends it
+without an error. Nothing is stored in either case. The next save on
 the same context ends the block and writes its context-bound events and the ambient events visible in its own flow
 once; a new lease of a pooled context ends the block too.
 
@@ -2034,7 +2045,8 @@ services.Configure<OutboxOptions>(o => o.ConcurrentBatches = 4); // the same num
 (`Minimum Pool Size` = `OutboxOptions.ConcurrentBatches` + 1 for the retry lane, maximum two
 more for dead-letter reads, replays and the oldest-pending gauge), sets `No Reset On Close=true`, since the dispatcher leaves no session
 state behind, `Enlist=false`, since dispatch never joins a `TransactionScope`, keeps
-multiplexing off (the dispatcher prepares statements per connection), sends a keepalive every
+multiplexing off (the dispatcher prepares statements per connection; Npgsql 11 has no multiplexing and
+refuses the keyword `Multiplexing` in a connection string, also with the value false), sends a keepalive every
 30 s to the idle warm connections, and names the sessions `outbox-dispatcher` unless you set
 an application name. Pass the
 same value as `ConcurrentBatches` and the same `connections` mode as the registration, and use
@@ -2608,7 +2620,8 @@ Register the host-owned `INatsConnection` and provision a JetStream stream that 
 
 NATS writes header values with the connection's `NatsOpts.HeaderEncoding`, which is ASCII by default, and would send a
 letter it cannot hold as '?'. So the publisher throws when it is created if `ContentType`, or a format's type name or constant
-header, has such a letter, and a serializer's content type with such a letter makes that message `Failed`. Use ASCII names (`TypeName`), or set
+header, has such a letter, and a serializer's content type with such a letter makes that message `Failed`. A strict
+encoding that throws instead of writing '?' is treated the same way. Use ASCII names (`TypeName`), or set
 the same `HeaderEncoding` (for example UTF-8) on the publisher's connection and on every consumer's.
 
 ### Publishing to Kafka over Dekaf

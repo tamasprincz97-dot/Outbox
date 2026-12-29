@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Text;
 using System.Transactions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
@@ -18,6 +19,16 @@ namespace Princz.Outbox.Test.TestCases;
 
 /// <summary>Marks <see cref="WakeEvent"/>, so that it can be staged as an interface.</summary>
 public interface IWakeMessage;
+
+public readonly record struct WakeStruct(int N);
+
+public class WakeCorrelated : IOutboxCorrelated
+{
+    public Guid? CorrelationId { get; set; }
+}
+
+/// <summary>Not registered itself; its base type is.</summary>
+public sealed class WakeCorrelatedChild : WakeCorrelated;
 
 // outbox.For(db).Stage beside the 251 cases of StageWakeRuleTests: the mistakes it notices, what it reads at the call, the
 // refusal of a save that could commit in pieces, failed saves in an outer transaction, a group session.
@@ -163,6 +174,170 @@ public sealed class DbContextOutboxTests(LayoutDatabases databases) : IClassFixt
             await transaction.CommitAsync();
         }
         Assert.Single(await StoredContentAsync(layout, id));
+    }
+
+    // An interceptor registered after the outbox one stages while the save runs, after the check at the save's start. Each batch
+    // would commit by itself, so a failed event insert would leave the product stored without its event.
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public async Task Stage_InsideASaveUnderAutoTransactionNever_IsRefused_AndNothingIsStored(OutboxStorageLayout layout)
+    {
+        foreach (var known in new[] { false, true })
+        foreach (var isAsync in new[] { false, true })
+        {
+            var name = Guid.NewGuid().ToString();
+            var id = Guid.Empty;
+            var hook = new WakeHook(saving: context => id = Outbox.For(context).Stage(new WakeEvent(1)));
+            await using var db = Db(layout, more: o => o.AddInterceptors(hook)
+                .UseNpgsql(Cs(layout), n => n.MaxBatchSize(1)));
+            db.Database.AutoTransactionBehavior = AutoTransactionBehavior.Never;
+            if (known) Outbox.For(db);
+            db.Products.Add(new Product { Name = name });
+
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(async () => _ = isAsync ? await db.SaveChangesAsync() : db.SaveChanges());
+
+            Assert.Contains("AutoTransactionBehavior", ex.Message, StringComparison.Ordinal);
+            Assert.False(await db.Products.AsNoTracking().AnyAsync(p => p.Name == name));
+            // In a transaction the same save works, and stores both.
+            await using var transaction = await db.Database.BeginTransactionAsync();
+            await db.SaveChangesAsync();
+            await transaction.CommitAsync();
+            Assert.True(await db.Products.AsNoTracking().AnyAsync(p => p.Name == name));
+            Assert.Single(await StoredContentAsync(layout, id));
+        }
+    }
+
+    // A refused save has ended: staging goes on without a transaction, also after a save without events.
+    [Fact]
+    public async Task Stage_BetweenSavesUnderAutoTransactionNever_Works()
+    {
+        await using var db = Db(OutboxStorageLayout.SingleTable);
+        db.Database.AutoTransactionBehavior = AutoTransactionBehavior.Never;
+        db.Products.Add(new Product { Name = "between" });
+        await db.SaveChangesAsync();
+        Outbox.For(db).Stage(new WakeEvent(1));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => db.SaveChangesAsync());
+        Outbox.For(db).Stage(new WakeEvent(2));
+        Assert.Equal(2, db.ChangeTracker.Entries<OutboxMessageEntity>().Count());
+    }
+
+    // A blocking wait in a scope without async flow ends the save on a thread without the scope's transaction. A nested save
+    // that ended before must leave the outer one its own transaction: no signal before the commit, none after a rollback.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void BlockingSave_InAScopeWithoutAsyncFlow_WithANestedSave_SignalsAfterTheCommitOnly(bool nested, bool commit)
+    {
+        var notifier = new CountingNotifier();
+        var hook = new WakeHook(saving: context =>
+        {
+            if (!nested) return;
+            using var other = new TransactionScope(TransactionScopeOption.Suppress);
+            Assert.ThrowsAny<Exception>(() => context.SaveChanges());
+        });
+        using var db = Db(OutboxStorageLayout.SingleTable, notifier, o => o.AddInterceptors(hook, new FailFirstCommand(nested)));
+        using (var scope = new TransactionScope())
+        {
+            db.Products.Add(new Product { Name = Guid.NewGuid().ToString() });
+            Outbox.For(db).Stage(new WakeEvent(1));
+#pragma warning disable xUnit1031 // The blocking wait is the case.
+            db.SaveChangesAsync().GetAwaiter().GetResult();
+#pragma warning restore xUnit1031
+            Assert.Equal(0, Volatile.Read(ref notifier.Signals));
+            if (commit) scope.Complete();
+        }
+        Assert.Equal(commit ? 1 : 0, Volatile.Read(ref notifier.Signals));
+    }
+
+    /// <summary>Fails the first insert, so that a nested save ends without writing; later ones yield the thread.</summary>
+    private sealed class FailFirstCommand(bool on) : DbCommandInterceptor
+    {
+        private bool _on = on;
+        public override InterceptionResult<DbDataReader> ReaderExecuting(DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result)
+        {
+            if (!_on) return result;
+            _on = false;
+            throw new InvalidOperationException("The nested save fails.");
+        }
+
+        public override async ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command, CommandEventData eventData,
+            InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            await Task.Delay(50, cancellationToken).ConfigureAwait(false);
+            return result;
+        }
+    }
+
+    // One value and one count per message for a save that EF commits itself, also beside AddPendingMessage; no value inside a
+    // transaction.
+    [Fact]
+    public async Task Metrics_CountStagedEvents_AndTimeOnlyASaveThatEFCommits()
+    {
+        await using var db = Db(OutboxStorageLayout.SingleTable);
+        var mine = new AsyncLocal<bool> { Value = true };
+        int commits = 0, enqueued = 0;
+        using var listener = new System.Diagnostics.Metrics.MeterListener();
+        listener.InstrumentPublished = (instrument, l) =>
+        {
+            if (instrument.Name is "outbox.commit_duration" or "outbox.messages_enqueued") l.EnableMeasurementEvents(instrument);
+        };
+        // Other tests run beside this one: only this flow counts.
+        listener.SetMeasurementEventCallback<double>((_, _, _, _) => { if (mine.Value) Interlocked.Increment(ref commits); });
+        listener.SetMeasurementEventCallback<long>((_, value, _, _) => { if (mine.Value) Interlocked.Add(ref enqueued, (int)value); });
+        listener.Start();
+
+        Outbox.For(db).Stage(new WakeEvent(1));
+        Outbox.For(db).Stage(new WakeEvent(2));
+        await db.SaveChangesAsync();
+        Assert.Equal((1, 2), (commits, enqueued));
+
+        await using (var transaction = await db.Database.BeginTransactionAsync())
+        {
+            Outbox.For(db).Stage(new WakeEvent(3));
+            await db.SaveChangesAsync();
+            await transaction.CommitAsync();
+        }
+        Assert.Equal((1, 3), (commits, enqueued));
+
+        Outbox.For(db).Stage(new WakeEvent(4));
+        AddProductEvent(db);
+        await db.SaveChangesAsync();
+        Assert.Equal((2, 5), (commits, enqueued));
+    }
+
+    private static void AddProductEvent(DbContext db) => OutboxSaveChangesInterceptor.AddPendingMessage(db,
+        new ProductAddedEvent { Id = 1, Name = "a", CreationDate = DateTime.UtcNow, OutboxMessageId = OutboxMessageIds.New() });
+
+    [Fact]
+    public void Stage_ReadsTheCorrelationIdAtTheCall_AndRefusesAnOldId_AndADerivedType()
+    {
+        MessageTypeHelper.Add(9952, typeof(WakeStruct));
+        MessageTypeHelper.Add(9953, typeof(WakeCorrelated));
+        using var db = Db(OutboxStorageLayout.SingleTable);
+        var handle = Outbox.For(db);
+        var before = Guid.NewGuid();
+        var message = new WakeCorrelated { CorrelationId = before };
+        handle.Stage(message);
+        message.CorrelationId = Guid.NewGuid();
+        Assert.Equal(before, Assert.Single(db.ChangeTracker.Entries<OutboxMessageEntity>()).Entity.CorrelationId);
+
+        Assert.ThrowsAny<Exception>(() => handle.Stage(new WakeEvent(1), Guid.CreateVersion7(new DateTimeOffset(2019, 1, 1, 0, 0, 0, TimeSpan.Zero))));
+        Assert.Throws<InvalidOperationException>(() => handle.Stage(new WakeCorrelatedChild()));
+        Assert.Single(db.ChangeTracker.Entries<OutboxMessageEntity>());
+        handle.Stage(new WakeStruct(7));
+        Assert.Contains(db.ChangeTracker.Entries<OutboxMessageEntity>(), e => Encoding.UTF8.GetString(e.Entity.Content).Contains('7'));
+    }
+
+    // A save canceled before it began changes nothing, also under Never, where it would be refused.
+    [Fact]
+    public async Task CanceledSave_WithStagedEvents_ThrowsCanceled()
+    {
+        await using var db = Db(OutboxStorageLayout.SingleTable);
+        db.Database.AutoTransactionBehavior = AutoTransactionBehavior.Never;
+        Outbox.For(db).Stage(new WakeEvent(1));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => db.SaveChangesAsync(new CancellationToken(canceled: true)));
     }
 
     // Many threads that call For(db).Stage on contexts that were never used: the first look at each is made under the lock.
