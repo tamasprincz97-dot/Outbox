@@ -626,12 +626,14 @@ public sealed class StandaloneOutboxTests(LayoutDatabases databases) : IClassFix
         var notifier = new CountingNotifier { Throw = true };
         var outbox = new ThrowingLease(source, new NpgsqlOutboxWriter(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, notifier, layout));
 
+        using var listener = new ThrowingMetricsListenerTests.ThrowingListener();
         var receipt = await outbox.PublishInNewTransactionAsync(new InvoiceIssued("1"));
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() => outbox.PublishInNewTransactionAsync(new InvoiceIssued("2"), receipt.EventId));
 
         Assert.Equal(OutboxStoreResult.Stored, receipt.Result);
         Assert.Contains("the content differs", error.Message);
         Assert.Equal((1L, 1), (await CountAsync(layout, receipt.EventId), notifier.Calls));
+        Assert.Equal(1, listener.Thrown);
     }
 
     /// <summary>A factory that an application wrote: nothing else registers the context, and nobody but the caller disposes it.</summary>
