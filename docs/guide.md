@@ -61,6 +61,7 @@ message id of the system that you replace. Pass it in the options of the publish
 ```csharp
 await outbox.For(connection, transaction).InsertAsync(message, options: new() { MessageId = requestId }, ct);
 outbox.For(db).Stage(message, options: new() { MessageId = requestId });
+await standalone.PublishInNewTransactionAsync(message, options: new() { MessageId = requestId }, ct);
 ```
 
 - **What it changes.** Consumers see the outside id as the message id, on every transport, and it is their inbox key.
@@ -1214,12 +1215,13 @@ What a call means. The receipt holds the `EventId` and the `Result`:
 | `Stored` | This call stored the message. |
 | `AlreadyStored` | An earlier call stored the same message under this id. The two were compared. |
 | `OutboxCommitUnknownException` | The insert was sent and its answer was lost, timed out or was canceled. The message may be stored, or may still be. `EventIds` holds the id, also one that the library made: repeat the call with it. |
-| `InvalidOperationException` through the task | Another message is stored under the id, or the same message serialized to other bytes; the error says whether the type, the format or the content differs. Or the two cannot be compared, or the row stays hidden. This call stored nothing. |
+| `InvalidOperationException` through the task | Another message is stored under the id, or the same message serialized to other bytes; the error says whether the type, the format, the content or the outside message id differs. Or the two cannot be compared, or the row stays hidden. This call stored nothing. |
 | `OperationCanceledException` | Canceled before the insert was sent. This call stored nothing. |
 | Another error, for example a transient `NpgsqlException` | This call stored nothing. An earlier attempt with an unknown outcome stays unknown. |
 
-- **The comparison** covers the type, the format and the content before compression, so a new compression setting between
-  two attempts changes nothing. The trace and the correlation id are not compared. A serializer of your own that
+- **The comparison** covers the type, the format, the content before compression and the
+  [message id from outside](#a-message-id-from-outside), so a new compression setting between two attempts changes nothing.
+  To repeat a call with such an id, pass the same `EventId` and `MessageId` in the options. The trace and the correlation id are not compared. A serializer of your own that
   compresses must override `IOutboxSerializer.TryDecompress`; without it such a repeat fails instead of guessing.
 - **The same bytes at every attempt.** A message that you repeat with its id must serialize to the same bytes each time. A
   value that is computed while it is serialized (a time, a random number), a `HashSet` that was built again, and other

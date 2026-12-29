@@ -151,8 +151,8 @@ the dispatcher after its commit.
   batch with only its own commands, unprepared, and, after a session, without a connection. [NpgsqlOutboxWriter.cs:ExecuteBatchAsync]
 - `StoreStandaloneAsync` (internal) serves `StandaloneOutbox`: one prepared insert with `ON CONFLICT (id) DO NOTHING` outside
   any transaction, which PostgreSQL commits by itself. `Stored` needs a row count above 0 after the whole answer;
-  `AlreadyStored` needs a comparison with the stored row, and only `IsStoredAsync` says what is compared: type, format, and
-  content before compression. When the row is gone by then, the insert runs again, at most `MaxStandaloneInserts` times.
+  `AlreadyStored` needs a comparison with the stored row, and only `IsStoredAsync` says what is compared: type, format,
+  content before compression, and the metadata with the outside message id. When the row is gone by then, the insert runs again, at most `MaxStandaloneInserts` times.
   `40001` is repeated once. The preparation is not classified as unknown, because the insert was not sent; without a command
   timeout on the connection it gets the limit of 30 s itself, and its end is a transient `NpgsqlException`. After that
   `NpgsqlOutboxCommit.IsUnknown` without a transaction decides. [NpgsqlOutboxWriter.Standalone.cs:StoreStandaloneAsync]

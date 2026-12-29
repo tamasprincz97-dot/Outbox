@@ -234,8 +234,8 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
 - Changed: the Wolverine bus publisher reports a send that failed with reply code 404 (a missing exchange) as `Unavailable`
   with `DestinationMissing`, also when Wolverine reports the endpoint as disconnected after it. When RabbitMQ closes the
   whole connection over it, the sends fail without the code for a few seconds and stay `Unavailable`.
-- Added: a message id from outside. `InsertAsync(message, options)`, `ExecuteAndInsertAsync(message, options)` and
-  `Stage(message, options)` take an `OutboxPublishOptions` with `EventId` and `MessageId`. Consumers see `MessageId` as the
+- Added: a message id from outside. `InsertAsync(message, options)`, `ExecuteAndInsertAsync(message, options)`,
+  `Stage(message, options)` and `PublishInNewTransactionAsync(message, options)` take an `OutboxPublishOptions` with `EventId` and `MessageId`. Consumers see `MessageId` as the
   message id on every transport, and the outbox keeps its event id for order, retries, age and replay
   ([A message id from outside](../guide.md#a-message-id-from-outside)). It is stored in the new column `metadata`. Without it
   every wire format is byte for byte as before. Tests: `OutsideMessageIdTests`, `OutboxMetadataTests`,

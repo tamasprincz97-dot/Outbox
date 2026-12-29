@@ -148,6 +148,34 @@ public sealed class StandaloneOutboxTests(LayoutDatabases databases) : IClassFix
         Assert.Equal(message, NpgsqlOutboxWriterTests.Serializer.Deserialize(row.Content, typeof(RefreshSearchIndex), row.ContentFormat, row.ContentEncoding));
     }
 
+    // Consumers recognise a repeat by the message id, so a repeated call with another one is another message.
+    [Theory]
+    [MemberData(nameof(Cases))]
+    public async Task AnOutsideMessageId_IsStored_AndIsPartOfTheComparison(OutboxStorageLayout layout, Via via)
+    {
+        await using var host = Start(layout, via, Cs(layout));
+        var message = new InvoiceIssued("outside");
+        Guid eventId = OutboxMessageIds.New(), messageId = Guid.NewGuid(), plainId = OutboxMessageIds.New();
+        Task<OutboxPublishReceipt> Call(Guid id, Guid? outside) =>
+            host.Outbox.PublishInNewTransactionAsync(message, options: new() { EventId = id, MessageId = outside });
+
+        Assert.Equal(new(eventId, OutboxStoreResult.Stored), await Call(eventId, messageId));
+        Assert.Equal(new(eventId, OutboxStoreResult.AlreadyStored), await Call(eventId, messageId));
+        Assert.Equal(new(plainId, OutboxStoreResult.Stored), await Call(plainId, null));
+        Assert.Equal(new(plainId, OutboxStoreResult.AlreadyStored), await host.Outbox.PublishInNewTransactionAsync(message, plainId));
+        var errors = new[]
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() => Call(eventId, Guid.NewGuid())),
+            await Assert.ThrowsAsync<InvalidOperationException>(() => host.Outbox.PublishInNewTransactionAsync(message, eventId)),
+            await Assert.ThrowsAsync<InvalidOperationException>(() => Call(plainId, messageId)),
+        };
+
+        Assert.All(errors, static ex => Assert.Contains("the message id differs", ex.Message));
+        Assert.Equal(2, await CountAsync(layout, eventId, plainId));
+        await using var db = databases.Factory(layout).CreateDbContext();
+        Assert.Contains(messageId.ToString(), (await db.OutboxMessages.AsNoTracking().SingleAsync(m => m.Id == eventId)).Metadata);
+    }
+
     [Theory]
     [MemberData(nameof(Cases))]
     public async Task AStoredId_WithAnotherMessage_IsAnError_ThatNamesTheDifference(OutboxStorageLayout layout, Via via)
@@ -249,6 +277,8 @@ public sealed class StandaloneOutboxTests(LayoutDatabases databases) : IClassFix
         _ = Assert.Throws<ArgumentNullException>(() => { _ = host.Outbox.PublishInNewTransactionAsync<RefreshSearchIndex>(null!); });
         _ = Assert.ThrowsAny<ArgumentException>(() => { _ = host.Outbox.PublishInNewTransactionAsync(message, Guid.Empty); });
         _ = Assert.ThrowsAny<ArgumentException>(() => { _ = host.Outbox.PublishInNewTransactionAsync(message, OutboxMessageIds.New(DateTimeOffset.UtcNow.AddDays(400))); });
+        _ = Assert.Throws<ArgumentNullException>(() => { _ = host.Outbox.PublishInNewTransactionAsync(message, options: null!); });
+        _ = Assert.ThrowsAny<ArgumentException>(() => { _ = host.Outbox.PublishInNewTransactionAsync(message, options: new() { MessageId = Guid.Empty }); });
         _ = Assert.Throws<InvalidOperationException>(() => { _ = host.Outbox.PublishInNewTransactionAsync("not registered"); });
         var list = Assert.Throws<InvalidOperationException>(() => { _ = host.Outbox.PublishInNewTransactionAsync(new[] { message }); });
         Assert.Contains("InsertManyAsync", list.Message);

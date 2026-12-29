@@ -113,8 +113,8 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
     }
 
     /// <summary>The columns of the buffer's one message that the one-line call compares with a stored row.</summary>
-    internal (int TypeId, OutboxContentFormat Format, OutboxContentEncoding Encoding, ReadOnlyMemory<byte> Content) Single =>
-        (_types[0], (OutboxContentFormat)_formats[0], (OutboxContentEncoding)_encodings[0], Payload.WrittenMemory);
+    internal (int TypeId, OutboxContentFormat Format, OutboxContentEncoding Encoding, ReadOnlyMemory<byte> Content, string? Metadata) Single =>
+        (_types[0], (OutboxContentFormat)_formats[0], (OutboxContentEncoding)_encodings[0], Payload.WrittenMemory, _metadata[0]);
 
     /// <summary>
     /// The positional insert as a batch command over this unit's payloads, for a batch that runs a business command first.

@@ -102,8 +102,8 @@ internal sealed class OutboxLayoutSql
         : InsertUnnestPositional + "\nON CONFLICT (id) DO NOTHING";
 
     /// <summary>What the one-line call compares with a message whose id is stored. $1 = id; type_id int, content_format smallint,
-    /// content_encoding smallint, content bytea.</summary>
-    internal string StoredMessage => field ??= $"SELECT type_id, content_format, content_encoding, content FROM outbox.{Tables[0]} WHERE id = $1";
+    /// content_encoding smallint, content bytea, metadata text NULL.</summary>
+    internal string StoredMessage => field ??= $"SELECT type_id, content_format, content_encoding, content, metadata FROM outbox.{Tables[0]} WHERE id = $1";
 
     private static string PerRowFormat(string sql, string scalar, string lastArray, string formats) =>
         Once(Once(Once(sql, scalar + ",", "u.format,"), lastArray + ")", $"{lastArray}, {formats})"),

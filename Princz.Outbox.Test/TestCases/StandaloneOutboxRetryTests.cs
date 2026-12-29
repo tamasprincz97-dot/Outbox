@@ -53,6 +53,9 @@ public sealed class StandaloneOutboxRetryTests(LayoutDatabases databases) : ICla
         public Task<OutboxPublishReceipt> PublishInNewTransactionAsync<T>(T message, CancellationToken ct = default) where T : notnull =>
             throw new NotSupportedException("The loop must pass its id.");
 
+        public Task<OutboxPublishReceipt> PublishInNewTransactionAsync<T>(T message, OutboxPublishOptions options, CancellationToken ct = default)
+            where T : notnull => throw new NotSupportedException("The loop passes its id alone.");
+
         public Task<OutboxPublishReceipt> PublishInNewTransactionAsync<T>(T message, Guid eventId, CancellationToken ct = default) where T : notnull
         {
             var outcome = outcomes[Ids.Count];
