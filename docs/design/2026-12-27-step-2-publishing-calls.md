@@ -1,7 +1,7 @@
 # Step 2: the publishing calls
 
-State on 2026-12-28: **names decided by the owner, nothing is built.** An outside review was checked and its valid points are
-included ([section 7](#7-the-outside-review-of-2026-12-28)). This document turns the decisions of the
+State on 2026-12-29: **names decided by the owner, all four parts are built.** An outside review was checked and its valid
+points are included ([section 7](#7-the-outside-review-of-2026-12-28)). This document turns the decisions of the
 [adoption design](2026-12-26-adoption-questions-q5-q30.md) (Q5 to Q11, Q13) into calls that can be read and judged. The
 behaviour is decided there. The owner's decisions on the names are in [section 6](#6-decided-by-the-owner).
 

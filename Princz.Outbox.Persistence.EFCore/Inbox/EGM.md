@@ -20,6 +20,9 @@ commits and rolls back for each delivery.
 - `AddInboxServices<TDbContext>(services, lockWaitTimeout)` is a public extension that registers a scoped
   `IInboxRepository` with its own context from `IDbContextFactory<TDbContext>`. Both forms also have an overload
   without the timeout. [EFCoreInboxServiceCollectionExtensions.cs:IDbContextFactory]
+- `AddInboxServicesOnSharedContext<TContext>(services, lockWaitTimeout = null)` is a public extension that registers a
+  scoped `IInboxRepository` on the scope's `TContext`, for any `IOutboxDbContext`. It refuses a
+  transient context and, under a retrying strategy, a context that is in use. `AddInboxServices()` checks neither. [EFCoreInboxServiceCollectionExtensions.cs:AddInboxServicesOnSharedContext]
 - `InboxMessageEntity` and `InboxMessageConfiguration` are public and sealed and map the marker table.
   [InboxMessageEntity.cs:InboxMessageConfiguration]
 - Subdirectory: [Repository](./Repository/EGM.md) contains the public session type and the internal repository.
@@ -49,20 +52,33 @@ commits and rolls back for each delivery.
   [EFCoreInboxServiceCollectionExtensions.cs:ValidateLockWaitTimeout]
 - The lock-wait timeout applies only to the claim, not to the handler's SQL. [EFCoreInbox.cs:lockWaitTimeout]
 - Only one inbox repository configuration can be registered. An identical repeat is ignored, and a different one
-  throws `InvalidOperationException`. The two `AddInboxServices` forms therefore cannot be combined.
+  throws `InvalidOperationException`. The forms therefore cannot be combined, nor can two contexts.
   [EFCoreInboxServiceCollectionExtensions.cs:InboxRepositoryRegistration]
-- The non-generic `AddInboxServices` shares the scope's `OutboxDbContext`, so a failed attempt clears everything
-  tracked in it and drops the events added to it. Use the generic form for a dedicated context. [EFCoreInboxServiceCollectionExtensions.cs:ownsContext]
+- `AddInboxServicesOnSharedContext` and the non-generic `AddInboxServices` share the scope's context, so a failed attempt
+  clears everything tracked in it and drops the events added to it. Use the generic `AddInboxServices` for a dedicated context.
+  [EFCoreInboxServiceCollectionExtensions.cs:ownsContext]
+- On a shared context use one scope for each delivery, and load, change and stage nothing before the claim. When a retrying
+  strategy runs the handler again, a change to an entity loaded before the claim is not saved, but its event is.
+  `AddInboxServicesOnSharedContext` therefore throws `InvalidOperationException` before the claim when the context tracks
+  entities or holds events, with or without such a strategy. `AddInboxServices()` does not check this.
+  [Repository/EFCore/EFCoreInboxRepository.cs:refuseUsedContext]
+- A retrying strategy runs the handler again in the same scope, so no injected service may keep an entity of an earlier
+  attempt: its change is lost and its event is sent. Nothing enforces this. Otherwise use the endpoint's retry or a redelivery.
+  [Princz.Outbox.Test/TestCases/PublishingGuideSampleTests.cs:ARepositoryThatKeepsAnEntity_LosesItsChangeUnderTheStrategy_NotWithARedelivery]
+- No service in a handler on a shared context may call `ChangeTracker.Clear()`: it drops the work of the others, and the marker
+  still commits. Nothing enforces this.
+  [Princz.Outbox.Test/TestCases/PublishingGuideSampleTests.cs:TheJobSampleInAHandlerOnTheSharedContext_DropsTheWorkOfTheHandler]
+- A shared context must be registered as scoped. With a transient one the inbox and the handler get different objects.
+  `AddInboxServicesOnSharedContext` throws when the inbox is resolved; `AddInboxServices()` does not check this.
+  [EFCoreInboxServiceCollectionExtensions.cs:ReferenceEquals]
 - Use `AddDbContextFactory` or `AddPooledDbContextFactory` for the generic form. `AddDbContextPool` alone supplies no
   factory. When pooling, set tenant and other application state on every lease and close connections the handler
   opened. EF does not reset those fields or interceptor state. [EFCoreInboxServiceCollectionExtensions.cs:AddPooledDbContextFactory]
 - With either factory, write through the session's context. A MassTransit consumer behind `InboxFilter<T>` that saves
-  on a separately injected context commits independently of the marker. Use the non-generic registration and share the
-  scope's `OutboxDbContext` for that consumer. [EFCoreInboxServiceCollectionExtensions.cs:InboxFilter]
-- A context that implements `IOutboxDbContext` without deriving from `OutboxDbContext` must use the generic form.
-  [EFCoreInboxServiceCollectionExtensions.cs:IOutboxDbContext]
-- The non-generic form resolves exactly the service type `OutboxDbContext`. A derived context that is registered only
-  under its own type is not found, so use the generic form for it.
+  on a separately injected context commits independently of the marker. Use `AddInboxServicesOnSharedContext` for that
+  consumer. [EFCoreInboxServiceCollectionExtensions.cs:InboxFilter]
+- The non-generic form resolves exactly the service type `OutboxDbContext`. For a context that is registered under its own
+  type use one of the generic forms.
   [EFCoreInboxServiceCollectionExtensions.cs:GetRequiredService]
 - The application registers the context or the context factory itself. If it is missing, resolving `IInboxRepository`
   throws. [EFCoreInboxServiceCollectionExtensions.cs:GetRequiredService]
@@ -81,6 +97,6 @@ commits and rolls back for each delivery.
 
 ## Verification
 - Run:
-  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~InboxCallerTransactionTests|FullyQualifiedName~InboxProcessingTests|FullyQualifiedName~InboxIdempotencyTests"`
+  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~InboxCallerTransactionTests|FullyQualifiedName~InboxProcessingTests|FullyQualifiedName~InboxIdempotencyTests|FullyQualifiedName~PublishingGuideSampleTests"`
 - Full suite: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release`
 - Run both from the repository root. They need Docker (Testcontainers).
