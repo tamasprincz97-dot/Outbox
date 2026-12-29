@@ -24,6 +24,11 @@ Give every performance change a control in the same build. Prefer a wrapper in t
 switch in the library. Where the new path is an option (`OutboxOptions.BatchPublish`, `ClaimWithSave`), the row with
 the option off is the control.
 
+A run or pair is void only for a reason written down before the series. For the pairs with and without the outbox these are
+foreign database activity, CPU steal of 1% or more, a harness error and, with two hosts, an unknown clock difference; the
+[harness README](../../benchmarks/Outbox.EndToEnd/README.md#the-pairs-with-and-without-the-outbox---step4) has the list. A
+checkpoint is counted and never voids a run. Every attempted pair is published, a void one with its reason.
+
 ## Safety
 
 - The harnesses truncate the outbox schema. Point them only at a disposable database.
