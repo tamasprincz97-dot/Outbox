@@ -4,14 +4,15 @@
 > This document stays for the full design of step 6.
 
 State on 2026-12-29: **decided, and nothing is built.** The owner took the recommended answer to each of the questions O1 to O6 and
-wants all six parts of [section 12](#12-parts), after step 5.7. Written against `main` at `48d560e`. It answers
+wants all six parts of [section 12](#12-parts), after step 5.7. Corrected on 2026-12-30 after two reviews
+([section 14](#14-changes-after-the-two-reviews)). Written against `main` at `48d560e`. It answers
 [section 5 of the guide](2026-12-28-steps-3-to-8-guide.md#5-step-6-isolation), which step 6 starts with (W24 in the
 [adoption design](2026-12-26-adoption-questions-q5-q30.md)).
 
 Every fact carries a mark. **Run:** seen in a run; "run, guide" means a run that the guide reports, "run, T1" to "run, T12" a
-trial of [section 9](#9-trials). **Read:** read in the code of this branch. **Calculated** and **proposed** mean what they say. A
-rule without a mark in sections 4 to 8 was proposed and is now decided, but not tested. A **destination** is the place that answers
-for a message: a queue, a topic, a stream.
+trial of [section 9](#9-trials). The trials ran with the rules before the corrections. **Read:** read in the code of this branch.
+**Calculated** and **proposed** mean what they say. A rule without a mark in sections 4 to 8 was proposed and is now decided, but
+not tested. A **destination** is the place that answers for a message: a queue, a topic, a stream.
 
 ## 1. The problem
 
@@ -37,12 +38,12 @@ A lane reads a batch and waits until each message has an answer or `PublishBatch
 | R1 | No event is lost. Every row that is put off has a time at which it comes back by itself. | Rule 5 |
 | R2 | No row is stored as published without a confirmation. | Rule 1: only a confirmation gives `Published` |
 | R3 | Ordering promises stay. The library promises no order for one entity (read, `README.md:291`). A pause makes disorder more likely: new messages of the type overtake the ones that waited. The guide must say so. | Section 8 |
-| R4 | A pause spends no attempt, and healthy rows spend none because of it. | Rules 2 to 5 |
-| R5 | Few updates for each row: 1, and one more for each 15 minutes of pause. | Rule 5 |
+| R4 | A pause spends no attempt, and healthy rows spend none because of it. A slow broker can cost a healthy row one attempt (rule 2). | Rules 2 to 5 |
+| R5 | Few updates for each row: 1, one more after 15 minutes of pause, and then one for each hour. | Rule 5 |
 | R6 | Both table layouts, and no schema change. | Section 7 |
 | R7 | Several dispatchers, also when only one of them sees the hang. | Rule 8 |
 | R8 | Every publisher works as today when isolation is off. One that cannot support it says so at the start. | Sections 5 and 6 |
-| R9 | A total outage starts no pause. | Rule 2 |
+| R9 | A total outage starts no pause. Exception: a server that answers questions but stores nothing, on NATS and Kafka ([section 5](#5-each-transport)). It costs updates, no attempts. | Rule 2 |
 
 ## 3. Alternatives
 
@@ -66,7 +67,7 @@ A lane reads a batch and waits until each message has an answer or `PublishBatch
 - **A pause for each destination**, in the memory of the process.
 - **The retry lane as the waiting room.** The error text `Paused: <destination>` marks the rows.
 - **An early claim** that fetches marked rows before their time, in a loop of its own.
-- **A side connection** in the publisher for destinations that have not answered lately.
+- **A side connection** in the publisher, for the probes and for the destinations that were on a held path.
 
 **What is different from the guide's candidate:** the two questions instead of one, the side connection, the full limit in the
 retry lane, the limit that follows the answers, and the sweep for rows of other dispatchers. Trials T1, T2 and T10 show why the
@@ -75,60 +76,72 @@ first, the second and the last are needed.
 ### The rules
 
 **Rule 1, the limit.** A send waits for its answer for `DestinationTimeout`, or for three times the last answer time of the same
-destination if that is longer, at most `PublishBatchTimeout`. At the limit the publisher asks the path. The send stays open until
-the question is answered (at most 0.5 s) and 0.25 s longer. An answer to the message always wins. Only a confirmation counts as
-published.
+destination if that is longer, at most half of `PublishBatchTimeout`. At the limit the publisher asks the path. The send stays open
+until the questions are answered (at most 0.5 s each) and 0.25 s longer. An answer to the message always wins. Only a confirmation
+counts as published.
+
+- **The batch keeps time for the questions.** A send starts only when its limit and 2 s more still fit into the batch. A row that
+  does not fit is not sent, spends nothing and comes with the next batch. The first sends of a batch always fit, so each batch
+  moves on.
+- **The limit counts only from the moment the client has taken over the message.** Until then the send can still read the memory of
+  the batch. If it is still waiting there at the limit, the publisher cancels it, waits for its end and reports it as not sent.
 
 **Rule 2, what silence means.** The first line that fits counts:
 
-| Path answers | Broker answers | Another message of the destination was answered since this send began | Result |
+| Path answers | Broker answers | A message of the destination that was sent **after** this one was answered | Result |
 |---|---|---|---|
 | no | no | any | `Outage`, as today. No pause, no attempt spent. |
 | no | yes | any | **The path is held.** A shared path is replaced and its messages are sent again, now by rule 6. Nothing is paused and nothing is charged. A path that only this destination uses: pause. |
 | yes | yes | yes | **The message's own failure.** In the fresh lane it is charged. In the retry lane it first waits for the whole of `PublishBatchTimeout`, as today. |
 | yes | yes | no | **Pause** the destination. |
 
-The third line spends at most one attempt on a healthy row when a broker is slow. The later attempts have the full limit, so only
-a message that gets no answer for 30 s each time goes on towards a dead letter, as today.
+The third column says *sent after*, and not only *answered since*. When a queue stops while 16 sends are in flight, an earlier send
+is often answered just after the later ones began. Those healthy rows would each lose an attempt.
+
+The third line spends at most one attempt on a healthy row when a broker is slow. The later attempts have the rest of their batch,
+so only a message that gets no answer for that long each time goes on towards a dead letter, as today.
 
 **Rule 3, during a pause.** Rows of the destination are recognised before they are sent. They are put off by rule 5. They cost no
 wait. They do not count as an outage, so the drain goes on, also when a whole batch is put off.
 
-**Rule 4, no fresh row is the probe.** Only the early claim sends to a paused destination.
+**Rule 4, no fresh row is the probe.** While a destination is paused, only the early claim sends to it.
 
-**Rule 5, putting off.** The row goes to the retry lane for a fixed 15 minutes, with the marked error text and an unchanged
-attempt count. The dispatcher already does this for rows it defers: it stores `retry_count - 1` and the statement adds 1 (read,
-`OutboxDispatcher.cs:303`). If nobody looks for the row, it comes back after 15 minutes.
+**Rule 5, putting off.** The row goes to the retry lane for 15 minutes, or for 1 hour when its event is older than 15 minutes (the
+age is in the row's id). It gets the marked error text and keeps its attempt count. The dispatcher already does this for rows it
+defers: it stores `retry_count - 1` and the statement adds 1 (read, `OutboxDispatcher.cs:303`). If nobody looks for the row, it
+comes back at that time.
 
-**Rule 6, the side connection.** A message may use the shared channels when its destination was answered on that channel before,
-or anywhere in this process within the last second. Otherwise it goes over the side connection, where each destination has a path
-of its own. After a restart, or after a channel was replaced, every destination therefore shows on the side connection that it
-answers.
+**Rule 6, the side connection.** Every destination uses the shared channels. When a channel is replaced because it was held, the
+destinations with unanswered messages on it are suspects. Each suspect goes over the side connection, with a path of its own, until
+it is answered there once. So the hanging one is found and paused, and the healthy ones return after one message.
 
 **Rule 7, the probe and the release.** 5 s after the start of the pause, then after 10, 20, 40 and every 60 s, the process claims
-one marked row early, in a batch and a transaction of its own, over the side connection, with a limit of 5 s.
+one marked row early, in a batch and a transaction of its own, over the side connection. The limit is 5 s, or that of rule 1 if it
+is longer.
 
-- Confirmed: the pause ends. The process claims the marked rows in batches of 1, 10, then 100 until a claim comes back short, and
-  looks again for 35 s, because a batch that was open can still add rows. The answer time feeds rule 1.
-- No answer, while the broker answers: the row is put off again by rule 5, without an attempt spent. It is now the last in the
-  waiting room, so the next probe takes another row.
-- A definite refusal (a negative confirmation, or a returned message because no queue is bound): **the destination has
-  answered**, so the pause ends as after a confirmation. The probe row and each released row get the result that they get
-  today. A `Failed` row spends an attempt, waits by the normal delays and becomes a dead letter, as decided for a missing binding
-  (W7). A refusal that spends no attempt today, such as a full queue or a missing exchange, spends none here either.
-- A rejection that no retry can change (an unknown type, a message that is too large): the row is handled as today. It says
-  nothing about the destination, so the pause goes on and the next probe takes another row at once.
+- Confirmed: the pause ends. The process claims the marked rows in batches of 1, 10, then 100 until a claim comes back short. The
+  answer time feeds rule 1. Rows that a batch adds later are found by the sweep of rule 8.
+- No answer, while the broker answers: the claim is given back and **nothing is written**. The process remembers the place, so the
+  next probe takes the next row.
+- An answer of any other kind: **the destination has answered**, so the pause ends as after a confirmation. The probe row and each
+  released row get the result that they get today. A `Failed` row spends an attempt, waits by the normal delays and becomes a dead
+  letter. That holds for a missing binding (W7) and for a full queue.
+- A row that this process cannot send at all (an unknown type, a message that is too large): it is handled as in the retry lane. It
+  says nothing about the destination, so the pause goes on and the next probe takes another row.
 - The broker is silent: nothing changes, and the next probe comes after 1 s.
-- No marked row is found: the pause goes on. The next message of the destination is put off and becomes the probe.
+- No marked row is found: **the pause ends.** Otherwise a destination without waiting rows would stay paused and raise the alert. If
+  it still hangs, its next message starts a new pause after 1 s.
 
-**Rule 8, several dispatchers and restarts.** Dispatchers know nothing of each other's pauses.
+One loop does all of this. In each turn a destination gets one probe or one batch of its release, so a long release does not hold
+back the probes of the others.
 
-- *Restart:* the pause is lost and found again by rules 1 and 2. The rows keep their time. When a destination is answered for the
-  first time in a process, the process looks for marked rows.
-- *Two dispatchers disagree:* every 60 s each process makes the early claim for all destinations that it does not pause and that
-  answered within the last 60 s. So the rows that one dispatcher put off are sent by the other, which can reach the destination.
+**Rule 8, the sweep.** Dispatchers know nothing of each other's pauses. At its start and then every 60 s each process makes one
+early claim for **every marked row whose destination it does not pause itself**. If it finds some, it releases them as in rule 7.
+
+- *Two dispatchers disagree:* the rows that one puts off are sent by the other, also when that one never used the destination.
+- *A restart:* the pause is lost. The first sweep finds the rows. If the destination still hangs, rules 1 and 2 pause it again.
 - *Two dispatchers agree:* each sends one probe per minute at most. `SKIP LOCKED` gives them different rows.
-- *A process ends for good:* its rows are found by the same sweep, or come back after 15 minutes.
+- *A process ends for good:* its rows are found by the same sweep, or come back at their time.
 
 **What a user sees when a destination never comes back:** its messages wait and never become dead letters (decided, W13). The same
 holds for a type whose only message is a bad one. The alert of section 7 tells the operator.
@@ -139,32 +152,43 @@ holds for a type whose only message is a bad one. The alert of section 7 tells t
 |---|---|---|
 | 1 s limit | The pause must start before 32 messages are unanswered on a channel. The slowest healthy confirmation, also while a queue changes its leader, is not measured. | proposed |
 | 5 s to 60 s between probes | At most one message in flight per minute and process. The release is late by 60 s at most. | proposed |
-| 15 minutes | 1.0 updates for each row on average and 2 at most, against 5.9 to 6.8 for a time that ends with the pause | run, guide |
-| 60 s sweep | Bounds the delay when dispatchers disagree | proposed |
+| 15 minutes at first | 1.0 updates for each row on average and 2 at most, against 5.9 to 6.8 for a time that ends with the pause | run, guide |
+| 60 s sweep | Bounds the delay when dispatchers disagree, up to 100,000 waiting rows ([section 7](#7-what-changes-in-the-library)) | proposed |
+| Half of the batch limit | Leaves room for the questions and for later sends of the batch | proposed |
 
 ## 5. Each transport
 
 | Publisher | Destination | Path question | Broker question | What cannot be seen, or is different |
 |---|---|---|---|---|
-| **RabbitMQ 0.9.1** | exchange and routing key; a user's function maps several keys to one name | `BasicQos` on the message's own channel. It answered in 2 ms beside a queue that hung, and not at all on a held channel (run, T1). | `BasicQos` on a channel without messages, then on a new connection | Several keys on one queue, unless they are mapped. An exchange bound to several queues: the confirmation should wait for all of them, so the whole type is paused, and the healthy queues get the copies too (not run). A memory alarm comes as `ConnectionBlocked` and stays an `Outage` (read). |
-| **RabbitMQ AMQP 1.0** | the target address | A message to an address without a queue, on a link that was opened at the start. It comes back as `Released` when all is well, and not at all while a new link holds the connection (run, T1). `GetQueueInfoAsync` is **not** a path question: it answered in 20 ms while the connection was held (run, T1). | `GetQueueInfoAsync` on the same connection, then on a new one | As above. A held link holds the whole connection, so destinations go over the side connection one after the other, and a held side connection is replaced. |
-| **NATS JetStream** | the subject; the user maps subjects to the stream | `PingAsync` on the connection (proposed, not run) | the same | One connection, no channels, so no held path is known. The server's ping says nothing about JetStream as a whole: when all streams have lost their leader, each destination is paused, and no row is charged. |
-| **Kafka** (both clients) | the topic | none known | a request for metadata (proposed, not run) | **One partition without a leader.** The others of the topic answer, so its messages count as their own failure and are charged, as today. A send cannot be taken back: the client delivers it later, up to 20 s with the defaults (read), so it can arrive after a newer message. |
+| **RabbitMQ 0.9.1** | exchange and routing key; a user's function maps several keys to one name | `BasicQos` on the message's own channel. It answered in 2 ms beside a queue that hung, and not at all on a held channel (run, T1). | First `BasicQos` on a channel without messages. If only that one is silent too, a check message on a new connection: to the default exchange, with a queue name that does not exist. Any answer counts, also a refusal (proposed, not run). | Several keys on one queue, unless they are mapped. An exchange bound to several queues: the confirmation should wait for all of them, so the whole type is paused, and the healthy queues get the copies too (not run). A memory alarm comes as `ConnectionBlocked` and stays an `Outage` (read). `BasicQos` on a new connection may answer during an alarm, a message does not (assumed), so the last question is a message. |
+| **RabbitMQ AMQP 1.0** | the target address | A message to an address without a queue, on a link that was opened at the start. It comes back as `Released` when all is well, and not at all while a new link holds the connection (run, T1). `GetQueueInfoAsync` is **not** a path question: it answered in 20 ms while the connection was held (run, T1). | The same check message on a new connection (proposed, not run) | As above. A held link holds the whole connection, so destinations go over the side connection one after the other, and a held side connection is replaced. Suspects go before probes. The publisher has no handling of a memory alarm today (read). |
+| **NATS JetStream** | the subject; the user maps subjects to the stream | `PingAsync` on the connection (proposed, not run) | the same | One connection, no channels, so no held path is known. The server's ping says nothing about JetStream as a whole: when all streams have lost their leader, each destination is paused, and no row is charged. The trial of part 6.5 decides whether a request to JetStream is the better question. |
+| **Kafka** (both clients) | the topic | none known | a request for metadata (proposed, not run). It may answer while too few replicas are in step to store anything (assumed). Then each topic is paused, and no row is charged. | **One partition without a leader.** The others of the topic answer, so its messages count as their own failure and are charged, as today. A send cannot be taken back: the client delivers it later, up to 20 s with the defaults (read), so it can arrive after a newer message. |
 | **MassTransit bus, Wolverine bus** | not known to this library | none | none | The bus hides channel, connection and destination, and repeats a send itself. **Not supported:** the start fails with a clear text when isolation is on. Alternative A applies. |
 | **A publisher of your own** | the type, unless it says otherwise | what it offers | what it offers | Without the new interface the start fails in the same way. |
 
 Rules for the publishers in detail:
 
-- **The limit is a time to ask, not a cancellation.** The send stays in the client. On AMQP 0.9.1 the publisher already keeps
-  count of sends that nobody waits for, and a late confirmation brings the destination back (read,
+- **The limit is a time to ask, not a cancellation.** Once the client has the message, the send stays in the client. On AMQP 0.9.1
+  the publisher already keeps count of sends that nobody waits for, and a late confirmation brings the destination back (read,
   `RabbitMqConfirmedChannel.cs:68`).
-- **Never more than 31 unanswered messages of one destination on a channel.** With 33 the connection stands still (run, guide).
+- **Never more than 31 unanswered messages on a channel, of all destinations together** (decided, O3). With 33 for one queue the
+  connection stands still (run, guide), and the publisher does not know which destinations share a queue.
   Today the publisher refuses only after a send has passed its limit (read). With isolation on it takes the next channel before
   that, and waits when none is free. The defaults, 16 in flight for each lane over 4 channels, stay far below (calculated).
 - **The probes do not add up on the shared connection.** They run on the side connection. 45 unanswered messages there did not
   disturb the main connection (run, T1). The publisher replaces a side channel before the 32nd.
 - **A held channel does not close.** The broker did not answer the close within 5 s (run, T1), so the publisher must replace it
-  without waiting.
+  without waiting. It closes the old channel once the last message on it is answered or the channel shuts down.
+- **A connection that stands still is replaced at once.** That is the case when the message's channel and the empty channel are both
+  silent and only the new connection answers. Opening one more channel there would hang too.
+- **The publisher must be able to open connections.** Today `CreateAsync` takes one connection of the caller, and
+  `AddRabbitMqOutboxPublisher` promises never to call `connect` again after the first success (read). With isolation on, `connect`
+  is called again for the side connection and for each replacement, and must return a new connection each time. The documentation
+  says so. If it returns the same one, the publisher reports that as an error. `CreateAsync` gets an overload that takes such a
+  function. With the overload that takes a connection, isolation is not supported.
+- **Probes and overdue sends do not hold back others.** `PublishAloneAsync` waits until no send is active (read,
+  `RabbitMqOutboxPublisher.cs`). Probes do not count there, and a send stops counting when its limit ends.
 - **Replaced channels have a limit.** A replaced channel stays open at the broker until the hang ends. At most 4 of them may be
   open on one connection (proposed, as many as the default of shared channels). At the next one the publisher replaces the whole
   connection, and the old one takes its channels and all its unanswered messages with it. The healthy messages in flight on it are
@@ -172,22 +196,36 @@ Rules for the publishers in detail:
 - **Abandoned confirmations have a limit too:** the present one of 16 on a channel (read, `RabbitMqConfirmedChannel.cs:68`). A
   channel that reaches it counts as held. So one connection holds at most 4 x 16 of them on replaced channels (calculated).
 - **Each channel and link has a generation number, and each send keeps the one it was sent on.** The delivery tags of a new channel
-  start at 1 again, so a confirmation counts only for a send of its own generation. One of an older generation can still
-  complete its own row while the batch of that row is open. Later it changes no row, ends no pause and gives no answer time for
-  rule 1. It only makes the next probe start at once.
-- **Batch paths are not used while isolation is on.** `BatchPublish` and `IOutboxBatchPublisher` have one limit for the whole
-  batch (read), so one hanging message would mark all others.
+  start at 1 again, so a confirmation counts only for a send of its own generation. An answer completes its
+  row only until the publish call returns. After that it changes no row and ends no pause. It gives the answer time for rule 1 if it
+  is of the present generation, and it makes the next probe start at once. Without that answer time a destination that always
+  confirms after 6 s would be paused for ever, because each probe would give up after 5 s.
+- **Batch paths and isolation exclude each other.** `BatchPublish` and `IOutboxBatchPublisher` have one limit for the whole batch
+  (read), so one hanging message would mark all others. Section 6 says which one counts.
 
 ## 6. Settings
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `OutboxOptions.DestinationTimeout` | `null` = **off** | The limit of rule 1. 1 s is the recommended value. Isolation is on when it is set. Allowed: 100 ms up to `PublishBatchTimeout`. |
+| `OutboxOptions.DestinationTimeout` | `null` | The limit of rule 1. 1 s is the recommended value. The three cases stand below. |
 | `OutboxOptions.DestinationForType` | the publisher's own | A function from type id to a name. For several routing keys that lead to one queue. |
 
-The other numbers (15 minutes, 5 s to 60 s, 60 s) are constants until somebody needs another value. Isolation takes one database
-connection more in each process, for the early claim, and one more connection to the broker, for the side connection.
-`ChargeUnavailableAfter` keeps its meaning for a silent broker.
+| `DestinationTimeout` | What happens |
+|---|---|
+| `null` (not set) | **The library decides.** Off until test 16 has passed. After that 1 s with a RabbitMQ publisher that can open connections, and off in every other case: `BatchPublish` is on, a bus publisher, NATS, Kafka, a publisher of your own. The start never fails. |
+| Zero | **Off**, always. Everything works as today. |
+| 100 ms up to half of `PublishBatchTimeout` | **On.** The start fails with a clear text when the publisher or the store cannot support it, and when `BatchPublish` is on. |
+
+The start fails through a check that runs when the host starts, like the present one for the wire formats (read,
+`OutboxWireFormatsCheck`). The dispatcher itself is made at the first batch (read, `OutboxPipeline.cs`). An error there would only
+be logged and repeated.
+
+A broker whose normal confirmations take longer than half of `PublishBatchTimeout` needs isolation off.
+
+The other numbers (15 minutes, 1 hour, 5 s to 60 s, 60 s) are constants until somebody needs another value. Isolation takes one
+database connection more in each process, for the early claim (so the pool and the held lanes of the dispatch settings grow by
+one), and one more connection to the broker, for the side connection. `ChargeUnavailableAfter` keeps its meaning for a silent
+broker.
 
 **Off by default** (decided, question O1): the cost without a fault is not measured, two publishers cannot support it, and a
 broker whose normal confirmations take longer than the limit would be asked and paused without need.
@@ -195,30 +233,40 @@ broker whose normal confirmations take longer than the limit would be asked and 
 ## 7. What changes in the library
 
 - **Schema: none.** The pause uses `next_retry_at`, `error` and `retry_count`. An older version that runs beside the new one sees
-  rows that wait for a retry, and sends them when they are due. It never sees a row that it could take for a new one.
+  rows that wait for a retry, and sends them when they are due. It never sees a row that it could take for a new one. But when such
+  a row is due and the destination still hangs, the older version charges an attempt if the row has spent one before, and otherwise
+  replaces the mark (read, `OutboxDispatcher.cs`). So **switch isolation on only when every dispatcher has the new version.**
 - **Dispatcher:** one more result, *put off*. It is stored in both lanes without an attempt and does not set
-  `PublisherUnavailable`, which would stop the drain (read, `OutboxDispatcher.cs:294`).
+  `PublisherUnavailable`, which would stop the drain (read, `OutboxDispatcher.cs:294`). The result of a batch counts these rows
+  apart. Without that, a batch of only such rows after a short outage would keep `outbox-broker` unhealthy (read,
+  `OutboxBackgroundService.TrackStateOutage`), and `outbox.messages_deferred` would count them too.
 - **Publisher:** one optional interface with one call. It gets the limit and whether the send is a probe, and returns published,
   failed, `Outage`, or the new *no answer*. The questions, the replaced path and the side connection stay inside the publisher.
-- **Store:** one optional interface for the early claim, in both layouts: the statement of the retry lane with
-  `next_retry_at > now AND error = <mark>`. It walks the present index in the order of the time. Each claim of a release starts at
-  the time where the last one ended, so rows of other paused destinations are read once and not for each claim.
+- **Store:** one optional interface for the early claim, in both layouts and in the schema of step 5.7: the statement of the retry
+  lane with `next_retry_at > statement_timestamp()` and a condition on the mark. For a probe and a release that is `error = <mark>`,
+  for the sweep it is *any mark except those of my own pauses*. The mark is no part of an index, so each claim walks the present
+  index in the order of `(next_retry_at, id)`:
+  - It starts behind the last row that the one before looked at, also when that row did not fit. Both columns count, because many
+    rows can have the same time.
+  - It looks at 100,000 rows at most, and goes on from there in its next turn. So no claim reads the whole of a large backlog. With
+    more waiting rows than that the sweep needs several minutes for one round, and a row is then found by its time at the latest.
+  - The mark and the name it is compared with go through the same cut and repair of the error text (`OutboxErrorText.ForStorage`).
+    The name of a type's destination is asked for once and kept.
 - **A loop of its own for the early claim.** It must not run in the retry loop, which would then wait for the probe.
 
 | Sign | Name | Content |
 |---|---|---|
-| Gauge | `outbox.destinations_paused` | 1 for each paused destination and process. **Alert after 5 minutes** (decided, W13). |
-| Gauge | `outbox.messages_paused` | Marked rows, counted up to 10,001, read with the sweep |
-| Gauge | `outbox.oldest_paused_age` | Age of the oldest marked row. Today such rows count neither in `outbox.oldest_pending_age` nor in the backlog (read). |
+| Gauge | `outbox.destinations_paused` | For each paused destination and process, the seconds since the pause started. **Alert above 300** (decided, W13). A restart starts it again. |
+| Gauge | `outbox.messages_paused` | Marked rows, counted up to 10,001, read with the sweep. Today such rows count neither in `outbox.oldest_pending_age` nor in the backlog (read). |
 | Counter | `outbox.messages_put_off` | Rows put off, by destination |
 | Counter | `outbox.early_claims` | By result: confirmed, no answer, empty |
 | Counter | `outbox.paths_replaced` | Held channels or connections |
 | Log, warning | `Destination {Destination} does not answer, the broker does. Its messages wait.` | Once at the start of a pause, and every 5 minutes |
 | Log, information | `Destination {Destination} answers again after {Duration}.` | Once at the end |
 | Log, warning | `A channel gave no answer for {Duration} and was replaced.` | Each time |
-| Health | the check of the outbox | *Degraded* after 5 minutes of a pause, with the names. Never *Unhealthy*: a restart does not help. |
+| Health | `outbox-broker` | *Degraded* after 5 minutes of a pause, with the names. Never *Unhealthy*: a restart does not help. |
 
-The destination name is a tag. Its number is bounded by the number of registered types.
+The destination name is a tag. There is at most one for each type id that the process has sent.
 
 ## 8. Second copies, load and order
 
@@ -228,12 +276,26 @@ The destination name is a tag. Its number is bounded by the number of registered
   flight.
 - **Consumers need the inbox** or another way to drop copies, as today.
 - **Updates.** 3,000 paused messages per second for ten minutes are 1.8 million updates (calculated). None is a cheap HOT update.
-- **A pause longer than 15 minutes** puts each row off again when it is due: one more update for each 15 minutes (calculated). The
-  retry lane then handles as many rows per second as were put off.
+- **A pause longer than 15 minutes** puts each row off again when it is due, and these repeats add up. At 3,000 paused messages per
+  second (all calculated):
+
+  | | 15 minutes each time | 15 minutes, then 1 hour (decided) |
+  |---|---|---|
+  | Repeats per second in the last quarter of the first hour | 9,000 | 3,000 |
+  | All updates in the first hour | 27 million | 19 million |
+  | Repeats per second after 4 hours | about 45,000 | about 12,000 |
+
+  Normal retries share the lane with the repeats. A lane that cannot keep up handles both late. Part 6.6 measures it.
 - **The way back.** Batches of 100 follow each other in one loop. If the pause was long, normal retries of the same time also
   bring rows back. The speed is not measured.
 - **Order.** After a release new messages go out at once and the waiting ones beside them. Within the waiting ones the order is
   roughly that of the time they were put off.
+- **The guide must also say:**
+  - A dead letter that is replayed during a pause is put off again and is then no longer counted as due. Look at
+    `outbox.messages_paused` before replaying more.
+  - A pause can last longer than the inbox keeps its rows. A message that was sent before the pause and never confirmed can then
+    have its effect twice.
+  - Rows that wait keep their partition from being dropped.
 
 ## 9. Trials
 
@@ -275,6 +337,9 @@ In T6 to T12 no row was stored as published without a confirmation.
 - **A connection that stands still** after 33 messages: that a new connection answers is known (run, guide), the replacement under
   the dispatcher is not run.
 - **The limit of 31 at the start of the send**, and the mapping of several keys to one queue.
+- **The corrections after the reviews** (section 14). T5 comes close to the new rule 6: its first messages went to new shared
+  channels, and the held paths were replaced. Test 9 must show it again with the new rule.
+- **The check message**, and what each protocol answers during a memory alarm. Parts 6.3 and 6.4 start with a short trial of it.
 
 ## 10. Statements of the guide that are out of date
 
@@ -296,23 +361,23 @@ All on both layouts, unless a line says otherwise.
 
 | | Test | The fault it must find |
 |---|---|---|
-| 1 | A first batch of only hanging rows, 800 healthy ones behind it | The full stop: a batch that is put off counts as an outage and ends the drain |
-| 2 | A hang beside healthy types, with rows that spent attempts before | An attempt spent by a pause; a normal retry that waits behind the probe |
-| 3 | 20 short total stops of the broker | A pause although the broker was silent |
-| 4 | A broker that confirms after 3 s | Healthy rows that lose attempts or stay paused for ever |
+| 1 | A first batch of only hanging rows, 800 healthy ones behind it; also with the longest allowed limit, and after a short outage | The full stop: a batch that is put off counts as an outage and ends the drain, or no time is left for the questions; `outbox-broker` stays unhealthy |
+| 2 | A hang beside healthy types that starts while 16 sends are in flight, with rows that spent attempts before; also in a schema of its own | An attempt spent by a pause or by the start of the hang; a fresh row sent during the pause; a normal retry that waits behind the probe; a silent probe that writes |
+| 3 | 20 short total stops of the broker; on RabbitMQ also a memory alarm, before and after the connection opens | A pause although the broker was silent |
+| 4 | A broker that confirms after 3 s, and one after 6 s | Healthy rows that lose attempts or stay paused for ever |
 | 5 | One bad message among good ones; one that is the only one of its type | A whole destination paused for one message; a bad message that never reaches the dead letters although others are answered |
-| 6 | Two dispatchers, one of them without a way to the destination | Rows that wait 15 minutes although the other could send them |
+| 6 | Two dispatchers, one of them without a way to the destination; also with a single row, and the other one never used the destination | Rows that wait 15 minutes although the other could send them |
 | 7 | A restart, and a crash, during the pause | Rows left behind |
-| 8 | A confirmation that comes after the limit | A row stored as published by another send, or lost |
+| 8 | A confirmation that comes after the limit; a send that still waits for the client at the limit | A row stored as published by another send, or lost; a message sent with the bytes of a later batch |
 | 9 | Three RabbitMQ nodes, a queue without a majority, a restart during the fault | Healthy types paused, because one new channel is held |
 | 10 | The same with the queue lost while the process runs, on used channels, for ten minutes | More than 31 unanswered messages on a channel |
-| 11 | Three routing keys for one queue, with and without `DestinationForType` | A connection that stands still. Without the mapping the test documents the limit. |
+| 11 | Three routing keys for one queue, with and without `DestinationForType` | A connection that stands still, in both cases |
 | 12 | Tests 9 and 10 on AMQP 1.0; test 2 on NATS and on both Kafka clients | A question that the transport does not answer as described |
-| 13 | A paused destination with 300,000 waiting rows of another one, pages counted | An early claim that reads all waiting rows each time |
-| 14 | Isolation on with a bus publisher | A setting that is silently ignored |
-| 15 | An older version beside the new one, during a pause (one layout) | Rows that the older version sends early or never |
+| 13 | A paused destination with 300,000 waiting rows of another one, pages counted for the probe, the release and an empty sweep; many rows with the same time | An early claim that reads all waiting rows each time, or skips some |
+| 14 | Each line of the table in section 6, with a bus publisher and with `BatchPublish` | A setting that is silently ignored; a start that fails although nothing was set |
+| 15 | An older version beside the new one, during a pause and past the time of the rows (one layout) | Rows that the older version sends early or never. For the attempts it documents the limit of section 7. |
 | 16 | No fault, isolation on and off, in the harness of step 4, judged by the rule under O1 | A speed loss above the noise |
-| 17 | Rule 7: the first probe gets silence, a missing binding, a full queue, a message that is too large | A missing binding that stays paused for ever, or a silent destination that spends attempts |
+| 17 | Rule 7: the first probe gets silence, a missing binding, a full queue, a message that is too large, no row at all | A missing binding that stays paused for ever, a silent destination that spends attempts, or an alert for a destination without waiting rows |
 | 18 | More held paths than the limit, one after the other; then late confirmations of the old channels | Channels or messages in flight that grow without a limit; a row completed by the confirmation of another one |
 
 ## 12. Parts
@@ -322,19 +387,19 @@ Each part is a change of its own and leaves a library that works. Sizes are prop
 
 | | Part | Needs | Size |
 |---|---|---|---|
-| 6.1 | Dispatcher: limit, pause, put off, early claim, sweep. Store: the early claim in both layouts. Tests 1 to 8, 13, 15 and 17 with an imitated publisher. | nothing | L |
-| 6.2 | Metrics, logs, health, texts for the operator, the alert | 6.1 | S |
-| 6.3 | RabbitMQ 0.9.1: path question, side connection, replaced channels, at most 31. Tests 9 to 11 on three nodes, and test 18. | 6.1 | L |
-| 6.4 | RabbitMQ AMQP 1.0: check link, side connection. Test 12. | 6.3 | M |
-| 6.5 | NATS and both Kafka clients. Test 12. The start fails for the buses (test 14). | 6.1 | M |
-| 6.6 | Ten-minute hang in the harness of step 4, and test 16 | 6.3 and step 4 | M |
+| 6.1 | Dispatcher: limit, pause, put off, early claim, sweep. Store: the early claim in both layouts. The three cases of the setting and the check at the start. Tests 1 to 8, 13 to 15 and 17 with an imitated publisher, and the present allocation test with isolation on. | nothing | L |
+| 6.2 | Metrics, logs, health, texts for the operator, the alert. One test for the health check and the alert value. | 6.1 | S |
+| 6.3 | RabbitMQ 0.9.1: first the trial of the check message during a memory alarm. Then path question, side connection, replaced channels, at most 31. Tests 9 to 11 on three nodes, and test 18. | 6.1 | L |
+| 6.4 | RabbitMQ AMQP 1.0: the same trial first. Then check link, side connection. Test 12. | 6.3 | M |
+| 6.5 | NATS and both Kafka clients. First a short trial with the bare clients: what answers when nothing can be stored? If no question tells that apart from one hanging destination, the owner decides about that transport before it is built. Then test 12. | 6.1 | M |
+| 6.6 | Ten-minute hang in the harness of step 4: the 100 ms limit counts for the whole ten minutes, and the oldest healthy message of the first 10 s is reported too. A hang of more than 15 minutes under load, until the consumer has the last row. Test 16. | 6.3 and step 4 | M |
 
 6.1 to 6.3 give the value for the reference broker (W5). 6.4 and 6.5 can follow in any order. All of them belong to the one
 release (W22).
 
 ## 13. Questions for the owner
 
-**All answered on 2026-12-29: in each case the recommended option.**
+**All answered on 2026-12-29: in each case the recommended option.** After the reviews the owner extended O3 and O6 on 2026-12-30.
 
 Each question first says what happens, then what the numbers assume. "Now" is the behaviour of today. The recommendation comes last.
 
@@ -353,10 +418,11 @@ from runs on a loaded developer machine, with an imitated broker for the second 
 | **Off, with a warning in the log at the start** | As off, but the operator learns of the setting. One more line for everybody who is content. |
 
 **The rule for test 16**, written before it runs (proposed): a quiet Linux machine, both layouts, RabbitMQ 0.9.1 and AMQP 1.0, the
-runs with and without isolation in turn, at least 5 pairs for each cell, and the order swapped in every second pair. *No loss*
-means in every cell: the 95% bound of the loss of speed is at most 3%, the 95% bound of the extra p99 from commit to handler is at
-most 5 ms (the limit of the harness for two equal builds), and there was no pause and no spent attempt. A bound above a limit is a
-loss when the mean is above it too. Otherwise the test is undecided: run more pairs, and the default stays off until then.
+runs with and without isolation in turn, exactly 10 pairs for each cell (as in step 4), and the order swapped in every second pair.
+*No loss* means in every cell: the 95% bound of the loss of speed is at most 3%, the 95% bound of the extra p99 from commit to
+handler is at most 5 ms (the limit of the harness for two equal builds), and there was no pause and no spent attempt. A bound above
+a limit is a loss when the mean is above it too. Otherwise the test is undecided, and the default stays off. Pairs are never added
+to a series that has ended, because that makes a pass by chance more likely. A new try is a new series.
 
 **Recommended:** off until test 16 has run. With no loss, on for RabbitMQ before the release. With a loss, off with the warning.
 
@@ -393,6 +459,9 @@ is empty, so the *exchange* tells the routes apart and not the key. Therefore th
 | **Count the limit of 31 for the whole channel** | The connection cannot stand still, whatever is bound. With 4 channels at most 124 messages are in flight, and three routes are found and paused one after the other. |
 
 **Recommended:** the user names it, with a warning in the guide.
+
+**Extended on 2026-12-30:** the last line is built as well. The name gives one pause for all three routes, and the limit protects
+the connection when the name is missing. The defaults stay below 124 (calculated); with more in flight, raise `ChannelCount`.
 
 ### O4. What does isolation do with the MassTransit and Wolverine bus publishers?
 
@@ -439,3 +508,47 @@ calculated, not measured.
 | **1 hour** | Each row is updated about once. A row that nobody looks for is late by an hour. |
 
 **Recommended:** 15 minutes.
+
+**Extended on 2026-12-30:** 15 minutes, and 1 hour for a row whose event is older than 15 minutes. The table above left out that the
+repeats of all rows add up ([section 8](#8-second-copies-load-and-order)). A row that nobody looks for can then be late by an hour. One review
+proposed 15, 30 and then 60 minutes; this is the simpler form of it. The other kept 15 minutes and asked for measurements.
+
+## 14. Changes after the two reviews
+
+Two independent reviews of 2026-12-29 found the direction right and named faults to repair before building. Each point was checked
+against the code of `89881342`. What was taken is written into the sections above.
+
+| Fault | Repair |
+|---|---|
+| With a long limit the batch ends before the questions are asked, and the lane stops as today | Rule 1: at most half of the batch, and room for the questions |
+| A send that still waits at the limit could read the memory of the next batch | Rule 1: the limit counts from the handover; before it the send is cancelled |
+| Healthy rows lose an attempt whenever a queue stops under load | Rule 2: *sent after* |
+| A destination that confirms after 6 s stays paused for ever | A late answer gives the answer time |
+| A row can wait for ever when one process fails and the other never used the destination | Rule 8: one sweep for every mark |
+| The sweep read all waiting rows once for each healthy destination | One claim for each process, at most 100,000 rows |
+| A silent probe wrote the same row again and again | It writes nothing |
+| A destination without waiting rows stayed paused and raised the alert | The pause ends |
+| Seldom used destinations stayed on the side connection for good | Rule 6: only suspects go there |
+| A connection that stands still was treated like a held channel | It is replaced at once |
+| The RabbitMQ publisher cannot open a second connection | `connect` is called again |
+| A memory alarm can look like a hang | The last question is a message, and a trial comes first |
+| `null` could not mean both *off* and *default* | Three cases in section 6 |
+| The start would not have failed, because the dispatcher is made later | A check at the start |
+| A forgotten `DestinationForType` could stop the connection | At most 31 unanswered messages on a channel (O3) |
+| The repeats of a long pause add up, which section 8 denied | 1 hour from the second time on (O6) |
+| A full queue was said to spend no attempt | It spends one, as today |
+| Test 16 could be repeated until it passed | A fixed number of pairs |
+
+**Parts that fell away:** the record of when each destination answered on each channel, the search at the first answer, the 35 s
+watch after a release and the gauge `outbox.oldest_paused_age`. The sweep and rule 6 cover them.
+
+**Not taken:**
+
+| Proposal | Reason |
+|---|---|
+| An average or a maximum of the answer times instead of the last one | A wrong pause costs 5 s and one update, a wrong charge one attempt. Look again if test 4 shows more. |
+| Asking the path and the broker at the same time, or twice | If the broker comes back between the questions, the cost is one replaced channel or a pause of 5 s. In 20 short stops it did not happen (run, T12). |
+| A reserved, versioned and encoded mark | The mark is only a filter. Before a send the real destination decides. A wrong match costs one early try. |
+| A longer limit for some seconds after a release | A second pause costs 5 s and no attempt. Part 6.6 measures the way back. |
+| A stored start time of the pause, so that a restart does not reset the alert | It needs a schema change. `outbox.messages_paused` stays above zero across restarts. |
+| Leaving Kafka out | The owner wants all six parts (W27). The trial at the start of part 6.5 comes first. |
