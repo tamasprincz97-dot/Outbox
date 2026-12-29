@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using MassTransit;
@@ -54,6 +55,35 @@ namespace Princz.Outbox.Test.TestCases
             });
             return new OutboxStoredMessage(id, TestDataFactory.ProductAddedEventTypeId, content, 0, OutboxContentFormat.Json,
                 OutboxContentEncoding.None, traceParent is null ? default : Encoding.UTF8.GetBytes(traceParent));
+        }
+
+        /// <summary>
+        /// MassTransit declares the topology of a type at its first publish, and that step ignores the token when the broker stops
+        /// in the middle of it. The dispatcher's timeout must still end the wait, or its lane would stand still.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ASendThatIgnoresItsToken_DoesNotHoldThePublish(bool failsLater)
+        {
+            var endpoint = DispatchProxy.Create<IPublishEndpoint, DeafEndpoint>();
+            var send = ((DeafEndpoint)(object)endpoint).Send;
+            var publisher = new MassTransitOutboxPublisher(endpoint, Serializer);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+
+            var publish = publisher.PublishAsync(Row(), timeout.Token).AsTask();
+
+            Assert.Same(publish, await Task.WhenAny(publish, Task.Delay(Patience)));
+            var ex = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => publish);
+            Assert.Equal(timeout.Token, ex.CancellationToken);
+            if (failsLater) send.SetException(new InvalidOperationException("late")); else send.SetResult();
+        }
+
+        public class DeafEndpoint : DispatchProxy
+        {
+            public TaskCompletionSource Send { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            protected override object? Invoke(MethodInfo? method, object?[]? args) => Send.Task;
         }
 
         private static async Task StopAsync(IBusControl bus)

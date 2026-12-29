@@ -61,6 +61,9 @@ Npgsql unit of work that commits without an event, therefore no longer work with
 PgBouncer in transaction mode with `max_prepared_statements` at 0. The dispatcher, the Npgsql writers and an inbox without
 that limit already needed prepared statements.
 
+**MassTransit: a publish now always ends with the dispatcher's timeout.** When the broker stopped while MassTransit declared the
+topology of a type at its first publish, the publish could wait for ever. It now counts as unavailable and the event is sent again.
+
 **RabbitMQ: an event that no queue takes now fails.** A message that reaches its exchange but no queue is `Failed`: charged,
 retried, and a dead letter after the last retry, about 12.5 minutes with the default `RetryIntervals`. Before, the direct
 RabbitMQ publishers paused, put such rows off or charged them depending on the rest of the batch, and
