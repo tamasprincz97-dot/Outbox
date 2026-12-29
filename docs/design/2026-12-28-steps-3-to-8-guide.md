@@ -417,8 +417,8 @@ outages, not partial ones (Q27).
 **Read first:** [Q27](2026-12-26-adoption-questions-q5-q30.md#q27-outages-and-recovery), and D4 in
 [section 4](2026-12-26-adoption-questions-q5-q30.md#d4-weaknesses-found-by-reading).
 
-**State.** There is no decided design. This step starts with one, and its size is not known before that. A first candidate to test
-stands below.
+**State.** A design is written and waits for the owner's decision: [step 6, isolation](2026-12-29-step-6-isolation.md). It corrects
+the candidate below, and its section 10 lists what is out of date here. Nothing is built.
 
 **Why it is needed.** A batch waits until its last message is answered or until `PublishBatchTimeout` (30 s by default) ends. If one
 destination hangs, a lane moves about 3 messages per second (calculated). **The worst case is a full stop.** When as many hanging
