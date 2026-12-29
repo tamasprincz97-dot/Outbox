@@ -1,5 +1,8 @@
 # What steps 3 to 8 need
 
+> **Newer version:** [the design, version 2](2026-12-29-design-v2.md) counts where the two differ. This document stays for the
+> detailed work for each step. Steps 2, 3, 5.1, 5.2 and 5.5 and the tools of step 4 are built since then.
+
 Date: 2026-12-28. Written against `main` at `9d6e6dc5`, which contains step 1. Step 2 is designed and not built.
 
 This guide says, for each later step: what it delivers, what must exist before it starts, which parts it has, which code it

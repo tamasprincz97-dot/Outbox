@@ -21,3 +21,4 @@ Princz.Outbox writes messages to PostgreSQL in the same transaction as your busi
 - [User guide](guide.md) is the full reference: guarantees, options, transports, the inbox and payload formats.
 - [Options and measurements](performance/options.md) lists the performance options and the measurements behind them.
 - [Release notes](performance/release-notes.md) track changes that affect existing applications.
+- [Design, version 2](design/2026-12-29-design-v2.md) lists every design decision, what is built and what is open.
