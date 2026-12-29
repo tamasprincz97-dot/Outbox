@@ -85,9 +85,12 @@ the dispatcher after its commit.
   docs/guide.md, "Retrying with the Npgsql writer". [NpgsqlOutboxCommit.cs:IsUnknown]
   [Princz.Outbox.Test/TestCases/NpgsqlUnitOfWorkCommitOutcomeTests.cs:ConnectionLostDuringTheCommit_IsUnknown_AndTheEventIsStored]
 - A separate `COMMIT` (without `commitWithInsert`, or without messages) goes through `NpgsqlCheckedCommit` without the
-  caller's token, which is looked at just before it, and with the command timeout of the connection as its time limit, or
+  caller's token, and with the command timeout of the connection as its time limit, or
   `NpgsqlOutboxCommit.DefaultTimeoutSeconds` (30) when that is 0. The preparation of the check, a round trip of its own on a
-  new physical connection, is not classified, because no `COMMIT` was sent then. [NpgsqlOutboxCommit.cs:CommitAsync]
+  new physical connection, takes the token and the same time limit, and is not classified, because no `COMMIT` was sent
+  then: its cancellation is an `OperationCanceledException`, its timeout an `NpgsqlException` with a `TimeoutException`.
+  [NpgsqlOutboxCommit.cs:CommitAsync]
+  [Princz.Outbox.Test/TestCases/TransactionOutboxTests.cs:CommitAsync_SilentServerBeforeThePreparation_WithoutACommandTimeout_FailsAfterTheOwnTimeLimit]
   [NpgsqlArrayOutboxUnitOfWork.cs:CommitWithInsert] [Princz.Outbox.Test/TestCases/NpgsqlRetryTests.cs:BusinessKey_SavesOnce]
 - A dispose that arrives during a commit waits for the commit to end, because the commit still uses the payloads. Only the
   first dispose releases resources. [OutboxWriterLifetime.cs:BeginDisposeAsync]

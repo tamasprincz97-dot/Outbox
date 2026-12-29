@@ -312,6 +312,73 @@ public sealed class TransactionOutboxTests(LayoutDatabases databases) : IClassFi
         Assert.Equal(0, notifier.Calls - woken);
     }
 
+    // On a new physical connection the commit statements are prepared first, in a round trip that sends no COMMIT. With Command
+    // Timeout=0 it had no time limit and ignored the token (Q10): the call waited without end. It has the same limit and the
+    // token now, and a failure there is certain.
+    [Fact]
+    public async Task CommitAsync_SilentServerBeforeThePreparation_WithoutACommandTimeout_FailsAfterTheOwnTimeLimit()
+    {
+        const OutboxStorageLayout layout = OutboxStorageLayout.Split;
+        var outbox = Outbox(layout, null);
+        await using var proxy = Proxy(layout);
+        await using var source = NpgsqlDataSource.Create(ThroughProxy(layout, proxy, commandTimeout: 0));
+        await using var connection = await source.OpenConnectionAsync();
+        await using var transaction = await connection.BeginTransactionAsync();
+        var id = await outbox.For(connection, transaction).InsertAsync(new StockTaken(Guid.CreateVersion7(), 1));
+        await SilenceAsync(proxy, connection, transaction);
+
+        var clock = Stopwatch.StartNew();
+        var commit = outbox.CommitAsync(connection, transaction).AsTask();
+        var ended = await Task.WhenAny(commit, Task.Delay(TimeSpan.FromSeconds(50)));
+
+        Assert.Same(commit, ended);
+        var ex = await Assert.ThrowsAsync<NpgsqlException>(() => commit);
+        Assert.IsType<TimeoutException>(ex.InnerException);
+        Assert.InRange(clock.Elapsed, TimeSpan.FromSeconds(29), TimeSpan.FromSeconds(40));
+        proxy.Resume();
+        Assert.Equal(0L, await CountAsync(layout, id));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(30)]
+    public async Task CommitAsync_TokenCanceledDuringThePreparation_IsAPlainCancellation(int commandTimeout)
+    {
+        const OutboxStorageLayout layout = OutboxStorageLayout.SingleTable;
+        var outbox = Outbox(layout, null);
+        await using var proxy = Proxy(layout);
+        await using var source = NpgsqlDataSource.Create(ThroughProxy(layout, proxy, commandTimeout));
+        await using var connection = await source.OpenConnectionAsync();
+        await using var transaction = await connection.BeginTransactionAsync();
+        var id = await outbox.For(connection, transaction).InsertAsync(new StockTaken(Guid.CreateVersion7(), 1));
+        await SilenceAsync(proxy, connection, transaction);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+
+        var clock = Stopwatch.StartNew();
+        var commit = outbox.CommitAsync(connection, transaction, cancel.Token).AsTask();
+        var ended = await Task.WhenAny(commit, Task.Delay(TimeSpan.FromSeconds(20)));
+
+        Assert.Same(commit, ended);
+        var ex = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => commit);
+        Assert.Equal(cancel.Token, ex.CancellationToken);
+        Assert.InRange(clock.Elapsed, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(10));
+        proxy.Resume();
+        Assert.Equal(0L, await CountAsync(layout, id));
+    }
+
+    /// <summary>
+    /// Holds what the client sends next. After the timeout or a cancellation Npgsql sends a cancellation on a new connection and
+    /// waits for the server to close it; refused, it does not wait.
+    /// </summary>
+    internal static async Task SilenceAsync(PausableTcpProxy proxy, NpgsqlConnection connection, NpgsqlTransaction transaction)
+    {
+        proxy.Pause();
+        proxy.RefuseNewConnections(TimeSpan.FromMinutes(1));
+        // The read in progress still forwards the next bytes the client sends, so these go first, and the rest is held.
+        await using var last = new NpgsqlCommand("SELECT 1", connection, transaction);
+        await last.ExecuteScalarAsync();
+    }
+
     // 57014 after the transaction has ended can mean both outcomes, so it is unknown. Here the cancellation stopped a slow
     // deferred trigger inside the COMMIT, and nothing was stored. A FATAL error that ends the connection is unknown as well.
     [Theory]

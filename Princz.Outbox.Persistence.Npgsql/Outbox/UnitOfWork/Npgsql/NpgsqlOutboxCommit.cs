@@ -21,10 +21,13 @@ internal static class NpgsqlOutboxCommit
 
     /// <summary>
     /// Sends a separate COMMIT, which fails when PostgreSQL has aborted the transaction (<see cref="NpgsqlCheckedCommit"/>). The
-    /// token is looked at only before: a COMMIT that was sent cannot be undone, and canceling it would only turn a known answer
-    /// into an unknown one. The time limit is the command timeout of the connection, or <see cref="DefaultTimeoutSeconds"/>.
+    /// token cancels only what comes before the COMMIT, including the preparation of the commit statements on a new physical
+    /// connection: a COMMIT that was sent cannot be undone, and canceling it would only turn a known answer into an unknown one.
+    /// The time limit, of the preparation as well, is the command timeout of the connection, or
+    /// <see cref="DefaultTimeoutSeconds"/>.
     /// </summary>
     /// <exception cref="OperationCanceledException">The token was canceled before the COMMIT; nothing is committed.</exception>
+    /// <exception cref="NpgsqlException">The preparation failed or exceeded the time limit; nothing is committed.</exception>
     /// <exception cref="InvalidOperationException">The transaction has ended, or PostgreSQL has aborted it.</exception>
     /// <exception cref="OutboxCommitUnknownException">The outcome is unknown.</exception>
     internal static ValueTask CommitAsync(NpgsqlTransaction transaction, CancellationToken ct)
@@ -35,7 +38,7 @@ internal static class NpgsqlOutboxCommit
         _ = transaction.IsolationLevel;
         // ! An active transaction has its connection.
         var timeout = transaction.Connection!.CommandTimeout is > 0 and var seconds ? seconds : DefaultTimeoutSeconds;
-        return NpgsqlCheckedCommit.CommitAsync(transaction, CancellationToken.None, timeout, reportUnknown: true);
+        return NpgsqlCheckedCommit.CommitAsync(transaction, ct, timeout, reportUnknown: true);
     }
 
     /// <summary>

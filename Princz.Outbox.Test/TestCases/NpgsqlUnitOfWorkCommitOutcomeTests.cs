@@ -220,6 +220,31 @@ public sealed class NpgsqlUnitOfWorkCommitOutcomeTests(LayoutDatabases databases
         Assert.Equal((1L, 1), (await CountAsync(layout, message.OutboxMessageId), notifier.Calls));
     }
 
+    // The first commit on a new physical connection prepares its statements first, in a round trip without a COMMIT. With
+    // Command Timeout=0 and a silent server that round trip waited without end; it has the commit's own limit now.
+    [Fact]
+    public async Task UnitWithoutEvents_SilentServerBeforeThePreparation_WithoutACommandTimeout_FailsAfterTheOwnTimeLimit()
+    {
+        const OutboxStorageLayout layout = OutboxStorageLayout.SingleTable;
+        await using var proxy = TransactionOutboxTests.Proxy(layout, databases);
+        await using var source = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(Cs(layout))
+        {
+            Host = "127.0.0.1", Port = proxy.Port, MaxPoolSize = 1, CommandTimeout = 0,
+        }.ConnectionString);
+        var provider = Provider(source, layout, OutboxWriterMode.Array, commitWithInsert: false, new CountingNotifier());
+
+        await using var unit = (INpgsqlOutboxUnitOfWork)await provider.CreateUnitOfWorkAsync();
+        await TransactionOutboxTests.SilenceAsync(proxy, unit.Connection, unit.Transaction);
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var commit = unit.CommitAsync().AsTask();
+        var ended = await Task.WhenAny(commit, Task.Delay(TimeSpan.FromSeconds(50)));
+
+        Assert.Same(commit, ended);
+        var ex = await Assert.ThrowsAsync<NpgsqlException>(() => commit);
+        Assert.IsType<TimeoutException>(ex.InnerException);
+        Assert.InRange(clock.Elapsed, TimeSpan.FromSeconds(29), TimeSpan.FromSeconds(40));
+    }
+
     private static async Task WaitForLockAsync(NpgsqlDataSource source, int pid, Task run)
     {
         for (var attempt = 0; attempt < 500; attempt++)
