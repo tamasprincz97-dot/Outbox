@@ -436,9 +436,9 @@ public sealed class DbContextOutboxTests(LayoutDatabases databases) : IClassFixt
         {
             var services = new ServiceCollection();
             services.AddSingleton<IOutboxSerializer>(TestDataFactory.JsonOutboxSerializer);
-            if (npgsqlFirst) services.AddNpgsqlOutboxServices(dataSource);
+            if (npgsqlFirst) services.AddTestSchema().AddNpgsqlOutboxServices(dataSource);
             services.AddOutboxWriter(o => o.AddType<WakeEvent>(WakeEnv.TypeId));
-            if (!npgsqlFirst) services.AddNpgsqlOutboxServices(dataSource);
+            if (!npgsqlFirst) services.AddTestSchema().AddNpgsqlOutboxServices(dataSource);
             Assert.Single(services, d => d.ServiceType == typeof(IOutbox));
             using var provider = services.BuildServiceProvider();
             Assert.IsType<OutboxService>(provider.GetRequiredService<IOutbox>());

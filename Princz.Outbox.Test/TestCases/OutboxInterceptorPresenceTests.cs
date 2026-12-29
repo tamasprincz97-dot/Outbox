@@ -41,7 +41,7 @@ public sealed class OutboxInterceptorPresenceTests(TestDbInDockerFixture fixture
     private ServiceProvider Services(Action<IServiceCollection, Action<IServiceProvider, DbContextOptionsBuilder>> register)
     {
         var services = new ServiceCollection();
-        services.AddOutboxWriter(o => o.Serializer = TestDataFactory.JsonOutboxSerializer);
+        services.AddTestSchema().AddOutboxWriter(o => o.Serializer = TestDataFactory.JsonOutboxSerializer);
         var connectionString = TestDbContextFactory.ConnectionString;
         register(services, (sp, b) => b.UseNpgsql(connectionString).UseOutbox(sp));
         return services.BuildServiceProvider();
@@ -151,6 +151,8 @@ public sealed class OutboxInterceptorPresenceTests(TestDbInDockerFixture fixture
     [InlineData("InternalServiceProvider")]
     public async Task ContextWithTheInterceptor_StoresTheEventWithTheBusinessRow(string how)
     {
+        // EF refuses the services that UseOutboxSchema replaces there, so this way exists only with the default schema.
+        if (how == "InternalServiceProvider" && TestSchema.Current != "outbox") return;
         await ResetAsync();
         await WithContextAsync(how, async context =>
         {

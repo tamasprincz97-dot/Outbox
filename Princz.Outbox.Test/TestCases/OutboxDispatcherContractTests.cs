@@ -828,7 +828,7 @@ public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, O
             return OutboxPublishResult.Published;
         }));
         services.AddOutboxStorageLayout(Layout);
-        services.AddNpgsqlOutboxServices(source);
+        services.AddTestSchema().AddNpgsqlOutboxServices(source);
         services.AddOutboxProcessorBackgroundService();
         services.Configure<OutboxOptions>(o =>
         {

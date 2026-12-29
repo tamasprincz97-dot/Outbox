@@ -40,7 +40,7 @@ public class InboxEndToEndTests(TestDbInDockerFixture fixture) : InboxDurableTes
 
         using var setupContext = dbFactory.CreateDbContext();
         await setupContext.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate);
-        await setupContext.Database.ExecuteSqlRawAsync("TRUNCATE outbox.inbox_messages");
+        await setupContext.Database.ExecuteSqlRawAsync(TestSchema.In("TRUNCATE outbox.inbox_messages"));
         await setupContext.Database.ExecuteSqlRawAsync("TRUNCATE data.products");
 
         var (entities, events) = await TestDataFactory.CreateTestData(dbFactory, count: 3);

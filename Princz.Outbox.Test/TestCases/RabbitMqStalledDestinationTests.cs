@@ -214,7 +214,7 @@ public sealed class RabbitMqStalledDestinationDispatchTests(TestDbInDockerFixtur
                 $"UPDATE {TestLayout.Tables.State} SET retry_count = 1, next_retry_at = now() - interval '1 minute' WHERE id = ANY({{0}})", due);
         }
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
+        using var store = new NpgsqlPooledOutboxStore(source) { Schema = TestSchema.Current, Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
         var dispatcher = Dispatcher(store, setup.Publisher, TimeSpan.FromSeconds(30), options =>
         {
             options.BatchSize = 10;

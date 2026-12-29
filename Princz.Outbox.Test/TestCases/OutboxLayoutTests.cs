@@ -42,7 +42,7 @@ public sealed partial class OutboxLayoutSqlTests
     [MemberData(nameof(Layouts))]
     public void Reads_ReturnTheElevenColumnContract(OutboxStorageLayout layout)
     {
-        var sql = OutboxLayoutSql.For(layout);
+        var sql = OutboxLayoutSql.For(layout, TestSchema.Current);
         foreach (var read in new[] { sql.FreshRead, sql.FreshReadFrom, sql.DueRead })
         {
             // The first SELECT whose list spans its own line: the outer one (Split claims lock in a CTE on one line and read
@@ -57,7 +57,7 @@ public sealed partial class OutboxLayoutSqlTests
     [MemberData(nameof(Layouts))]
     public void Saves_KeepTheCountGuard_AndBindExactlyTheStatementsPlaceholders(OutboxStorageLayout layout)
     {
-        var sql = OutboxLayoutSql.For(layout);
+        var sql = OutboxLayoutSql.For(layout, TestSchema.Current);
         foreach (var completion in Enum.GetValues<OutboxCompletion>())
         {
             using var command = new NpgsqlOutboxSaveCommand(sql, completion);
@@ -88,7 +88,7 @@ public sealed partial class OutboxLayoutSqlTests
     [MemberData(nameof(Layouts))]
     public void DeleteInline_SavesTheDeleteAndTheMark_EachWithItsOwnGuard_ThenCommits(OutboxStorageLayout layout)
     {
-        var sql = OutboxLayoutSql.For(layout);
+        var sql = OutboxLayoutSql.For(layout, TestSchema.Current);
         using var command = new NpgsqlOutboxSaveCommand(sql, OutboxCompletion.DeleteInline);
         Assert.Equal(string.Join(";\n", sql.DeleteMessage, sql.Complete, sql.Retry, "COMMIT"), command.TextOf(complete: true, retry: true, mark: true));
         Assert.Equal(string.Join(";\n", sql.Complete, "COMMIT", "BEGIN ISOLATION LEVEL READ COMMITTED", "SELECT 1", sql.FreshRead),
@@ -99,7 +99,7 @@ public sealed partial class OutboxLayoutSqlTests
     [MemberData(nameof(Layouts))]
     public void FreshReadFrom_IsFreshRead_WithTheLowerIdBoundInASubSelect(OutboxStorageLayout layout)
     {
-        var sql = OutboxLayoutSql.For(layout);
+        var sql = OutboxLayoutSql.For(layout, TestSchema.Current);
         Assert.DoesNotContain("$2", sql.FreshRead, StringComparison.Ordinal);
         Assert.Equal(sql.FreshRead, sql.FreshReadFrom.Replace(" AND id >= (SELECT $2::uuid)", "", StringComparison.Ordinal));
     }
@@ -108,7 +108,7 @@ public sealed partial class OutboxLayoutSqlTests
     [MemberData(nameof(Layouts))]
     public void ChainedClaim_SendsTheBoundedText_OnlyWhileThereIsABound_AndKeepsEachBatch(OutboxStorageLayout layout)
     {
-        var sql = OutboxLayoutSql.For(layout);
+        var sql = OutboxLayoutSql.For(layout, TestSchema.Current);
         using var command = new NpgsqlOutboxSaveCommand(sql);
         using var connection = new NpgsqlConnection();
         Guid[] confirmed = [OutboxMessageIds.New()];
@@ -168,12 +168,12 @@ public sealed partial class OutboxLayoutSqlTests
     [MemberData(nameof(Layouts))]
     public void CopyTargets_MatchTheirColumnLists_InOrder_AndTheFirstTargetIsTheFirstTable(OutboxStorageLayout layout)
     {
-        var sql = OutboxLayoutSql.For(layout);
+        var sql = OutboxLayoutSql.For(layout, TestSchema.Current);
         string[] record = ["id", "type_id", "content_format", "content_encoding", "correlation_id", "traceparent", "metadata", "content"];
         var tables = new List<string>();
         foreach (var target in sql.Copy)
         {
-            var match = Regex.Match(target.Sql, @"^COPY outbox\.(\w+) \(([^)]*)\) FROM STDIN \(FORMAT BINARY\)$");
+            var match = Regex.Match(target.Sql, $@"^COPY {TestSchema.Current}\.(\w+) \(([^)]*)\) FROM STDIN \(FORMAT BINARY\)$");
             Assert.True(match.Success, target.Sql);
             string[] expected = target.Columns == CopyColumns.Record ? record : ["id"];
             Assert.Equal(expected, match.Groups[2].Value.Split(", "));
@@ -319,7 +319,7 @@ public abstract class OutboxLayoutContractTests(LayoutDatabases databases, Outbo
         await using var provider = new ServiceCollection().AddLogging()
             .Configure<OutboxOptions>(static options => options.ReplayWindow = TimeSpan.FromMilliseconds(1))
             .AddSingleton<IOutboxSerializer>(new SystemTextJsonOutboxSerializer(new()))
-            .AddOutboxStorageLayout(Layout).AddNpgsqlOutboxServices(source).BuildServiceProvider();
+            .AddOutboxStorageLayout(Layout).AddTestSchema().AddNpgsqlOutboxServices(source).BuildServiceProvider();
         var strict = provider.GetRequiredService<IOutboxStore>();
         await Task.Delay(20);
 
@@ -446,7 +446,7 @@ public abstract class OutboxLayoutContractTests(LayoutDatabases databases, Outbo
                 options.RetryIntervals = [TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero];
             })
             .AddSingleton<IOutboxSerializer>(new SystemTextJsonOutboxSerializer(new()))
-            .AddOutboxStorageLayout(Layout).AddNpgsqlOutboxServices(source).BuildServiceProvider();
+            .AddOutboxStorageLayout(Layout).AddTestSchema().AddNpgsqlOutboxServices(source).BuildServiceProvider();
         var store = provider.GetRequiredService<IOutboxStore>();
         var letters = new OutboxDeadLetterFilter { FailedBefore = DateTime.UtcNow };
 
@@ -484,7 +484,7 @@ public abstract class OutboxLayoutContractTests(LayoutDatabases databases, Outbo
         await ExecuteAsync($"UPDATE {Tables.State} SET processed_on_utc = NULL WHERE id = ANY($1)", ids[..5]);
         await FailAsync(ids[..5]);
         await ExecuteAsync($"ANALYZE {Tables.FirstInsert}; ANALYZE {Tables.State}");
-        var sql = OutboxLayoutSql.For(Layout);
+        var sql = OutboxLayoutSql.For(Layout, TestSchema.Current);
         foreach (var statement in new[] { sql.CountDeadLetters, sql.ReplayMany })
         {
             var plan = await ScalarAsync<string>("EXPLAIN (FORMAT JSON) " + statement.Replace("$1", "now()", StringComparison.Ordinal)
@@ -524,17 +524,17 @@ public abstract class OutboxLayoutContractTests(LayoutDatabases databases, Outbo
         for (var i = 0; i < 2; i++) Assert.Equal((batchSize, 0), Counts(await dispatcher.DispatchAsync()));
 
         await ExecuteAsync(Layout == OutboxStorageLayout.Split
-            ? """
+            ? TestSchema.In("""
               UPDATE outbox.outbox_message_state s
               SET failed_permanently_on_utc = clock_timestamp(), next_retry_at = NULL, error = 'set aside by hand'
               FROM outbox.outbox_message_records r
               WHERE r.id = s.id AND r.type_id = 42 AND s.processed_on_utc IS NULL AND s.failed_permanently_on_utc IS NULL
-              """
-            : """
+              """)
+            : TestSchema.In("""
               UPDATE outbox.outbox_messages
               SET failed_permanently_on_utc = clock_timestamp(), next_retry_at = NULL, error = 'set aside by hand'
               WHERE type_id = 42 AND processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL
-              """);
+              """));
 
         Assert.Equal((healthy.Length, healthy.Length), Counts(await dispatcher.DispatchAsync()));
         Assert.Equal(healthy, publisher.Messages.Select(message => message.Id).Order());
@@ -542,18 +542,18 @@ public abstract class OutboxLayoutContractTests(LayoutDatabases databases, Outbo
 
         publisher.UnknownTypeId = null;
         await ExecuteAsync(Layout == OutboxStorageLayout.Split
-            ? """
+            ? TestSchema.In("""
               UPDATE outbox.outbox_message_state
               SET failed_permanently_on_utc = NULL, error = NULL, retry_count = 0, next_retry_at = clock_timestamp()
               WHERE failed_permanently_on_utc IS NOT NULL AND processed_on_utc IS NULL AND error = 'set aside by hand'
                 AND id >= outbox.id_upper_bound(statement_timestamp() - interval '30 days')
-              """
-            : """
+              """)
+            : TestSchema.In("""
               UPDATE outbox.outbox_messages
               SET failed_permanently_on_utc = NULL, error = NULL, retry_count = 0, next_retry_at = clock_timestamp()
               WHERE failed_permanently_on_utc IS NOT NULL AND processed_on_utc IS NULL AND error = 'set aside by hand'
                 AND id >= outbox.id_upper_bound(statement_timestamp() - interval '30 days')
-              """);
+              """));
 
         // They go out through the retry lane, not in front of new messages, except the message that had failed by itself.
         Assert.Equal((0, 0), Counts(await dispatcher.DispatchAsync()));
@@ -634,7 +634,7 @@ public sealed class SingleTableOutboxLayoutContractTests(LayoutDatabases databas
 public sealed class SplitOutboxLayoutContractTests(LayoutDatabases databases)
     : OutboxLayoutContractTests(databases, OutboxStorageLayout.Split)
 {
-    private const string Records = "outbox.outbox_message_records";
+    private static readonly string Records = TestSchema.In("outbox.outbox_message_records");
 
     private async Task<Dictionary<Guid, string>> RecordVersionsAsync()
     {
@@ -676,16 +676,16 @@ public sealed class SplitOutboxLayoutContractTests(LayoutDatabases databases)
         await using var transaction = await connection.BeginTransactionAsync();
         // Deltas: the backend's counters can still hold earlier transactions' counts that were not flushed yet.
         var records = await ScalarInAsync(connection, transaction, $"SELECT pg_stat_get_xact_tuples_updated('{Records}'::regclass)");
-        var state = await ScalarInAsync(connection, transaction, "SELECT pg_stat_get_xact_tuples_updated('outbox.outbox_message_state'::regclass)");
-        await ExecuteInAsync(connection, transaction, "UPDATE outbox.outbox_message_state SET failed_permanently_on_utc = NULL, next_retry_at = NULL WHERE id = $1", ids[2]);
-        await using (var complete = new NpgsqlCommand(OutboxLayoutSql.Split.Complete, connection, transaction))
+        var state = await ScalarInAsync(connection, transaction, TestSchema.In("SELECT pg_stat_get_xact_tuples_updated('outbox.outbox_message_state'::regclass)"));
+        await ExecuteInAsync(connection, transaction, TestSchema.In("UPDATE outbox.outbox_message_state SET failed_permanently_on_utc = NULL, next_retry_at = NULL WHERE id = $1"), ids[2]);
+        await using (var complete = new NpgsqlCommand(OutboxLayoutSql.For(OutboxStorageLayout.Split, TestSchema.Current).Complete, connection, transaction))
         {
             complete.Parameters.Add(new NpgsqlParameter<Guid[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid, TypedValue = [ids[2]] });
             await complete.ExecuteNonQueryAsync();
         }
         Assert.Equal(0L, await ScalarInAsync(connection, transaction, $"SELECT pg_stat_get_xact_tuples_updated('{Records}'::regclass)") - records);
         // Two state updates: the reset above and the completion.
-        Assert.Equal(2L, await ScalarInAsync(connection, transaction, "SELECT pg_stat_get_xact_tuples_updated('outbox.outbox_message_state'::regclass)") - state);
+        Assert.Equal(2L, await ScalarInAsync(connection, transaction, TestSchema.In("SELECT pg_stat_get_xact_tuples_updated('outbox.outbox_message_state'::regclass)")) - state);
         await transaction.RollbackAsync();
     }
 
@@ -728,9 +728,9 @@ public sealed class SplitOutboxLayoutContractTests(LayoutDatabases databases)
         // The fresh claim without a lower id bound and with one inside the fresh rows.
         foreach (var (read, index) in new[]
         {
-            (OutboxLayoutSql.Split.FreshRead, "IX_outbox_message_state_fresh"),
-            (OutboxLayoutSql.Split.FreshReadFrom.Replace("$2", $"'{ids[3800]}'", StringComparison.Ordinal), "IX_outbox_message_state_fresh"),
-            (OutboxLayoutSql.Split.DueRead, "IX_outbox_message_state_due"),
+            (OutboxLayoutSql.For(OutboxStorageLayout.Split, TestSchema.Current).FreshRead, "IX_outbox_message_state_fresh"),
+            (OutboxLayoutSql.For(OutboxStorageLayout.Split, TestSchema.Current).FreshReadFrom.Replace("$2", $"'{ids[3800]}'", StringComparison.Ordinal), "IX_outbox_message_state_fresh"),
+            (OutboxLayoutSql.For(OutboxStorageLayout.Split, TestSchema.Current).DueRead, "IX_outbox_message_state_due"),
         })
         {
             var plan = JsonDocument.Parse(await ScalarAsync<string>("EXPLAIN (FORMAT JSON) " + read.Replace("$1", "100", StringComparison.Ordinal)));
@@ -772,7 +772,7 @@ public sealed class OutboxLayoutCrossTests(LayoutDatabases databases, ITestOutpu
     {
         var single = databases.Factory(OutboxStorageLayout.SingleTable);
         await using var source = NpgsqlDataSource.Create(single.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source) { Layout = OutboxStorageLayout.Split };
+        using var store = new NpgsqlPooledOutboxStore(source) { Schema = TestSchema.Current, Layout = OutboxStorageLayout.Split };
         var error = await Assert.ThrowsAsync<PostgresException>(async () => { await using var batch = await store.ReadBatchAsync(10); });
         Assert.Equal(PostgresErrorCodes.UndefinedTable, error.SqlState);
 
@@ -845,9 +845,10 @@ public sealed class OutboxLayoutCrossTests(LayoutDatabases databases, ITestOutpu
         /// <summary>Bytes allocated per batch in this round.</summary>
         public async Task<double> RoundAsync()
         {
-            _store ??= new NpgsqlPooledOutboxStore(_source) { Layout = layout };
+            _store ??= new NpgsqlPooledOutboxStore(_source) { Schema = TestSchema.Current, Layout = layout };
             _provider ??= new Princz.Outbox.Persistence.Npgsql.NpgsqlOutboxUnitOfWorkProvider(_source,
-                TestDataFactory.JsonOutboxSerializer, TimeProvider.System, writerMode: Princz.Outbox.Persistence.Npgsql.OutboxWriterMode.Array, layout: layout);
+                TestDataFactory.JsonOutboxSerializer, TimeProvider.System, writerMode: Princz.Outbox.Persistence.Npgsql.OutboxWriterMode.Array, layout: layout,
+                schema: TestSchema.Current);
             await using (var connection = await _source.OpenConnectionAsync())
             await using (var truncate = new NpgsqlCommand(_tables.Truncate, connection))
                 await truncate.ExecuteNonQueryAsync();

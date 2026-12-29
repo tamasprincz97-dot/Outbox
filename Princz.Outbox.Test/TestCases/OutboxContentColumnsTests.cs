@@ -46,7 +46,7 @@ public sealed class OutboxContentColumnsTests(TestDbInDockerFixture fixture) : T
         await using var context = CreateContext(layout, connectionString);
         await context.Database.MigrateAsync();
         await context.Database.ExecuteSqlRawAsync(
-            "INSERT INTO outbox.outbox_message_types (id, assembly_qualified_type_name) VALUES ({0}, {1})",
+            TestSchema.In("INSERT INTO outbox.outbox_message_types (id, assembly_qualified_type_name) VALUES ({0}, {1})"),
             TestDataFactory.ProductAddedEventTypeId, typeof(ProductAddedEvent).AssemblyQualifiedName!);
         return connectionString;
     }
@@ -100,7 +100,7 @@ public sealed class OutboxContentColumnsTests(TestDbInDockerFixture fixture) : T
                 var mode = writer.StartsWith("array", StringComparison.Ordinal) ? OutboxWriterMode.Array
                     : writer == "copy" ? OutboxWriterMode.Copy : OutboxWriterMode.Batch;
                 return await new NpgsqlOutboxUnitOfWorkProvider(source, serializer, TimeProvider.System, writerMode: mode,
-                    commitWithInsert: writer.EndsWith("-onetrip", StringComparison.Ordinal), layout: layout).CreateUnitOfWorkAsync();
+                    commitWithInsert: writer.EndsWith("-onetrip", StringComparison.Ordinal), layout: layout, schema: TestSchema.Current).CreateUnitOfWorkAsync();
             default:
                 throw new ArgumentOutOfRangeException(nameof(writer));
         }
@@ -146,7 +146,7 @@ public sealed class OutboxContentColumnsTests(TestDbInDockerFixture fixture) : T
             await unit.CommitAsync();
         }
 
-        var records = layout == OutboxStorageLayout.Split ? "outbox.outbox_message_records" : "outbox.outbox_messages";
+        var records = layout == OutboxStorageLayout.Split ? TestSchema.In("outbox.outbox_message_records") : TestSchema.In("outbox.outbox_messages");
         var stored = new Dictionary<Guid, (short Format, short Encoding)>();
         await using (var select = source.CreateCommand($"SELECT id, content_format, content_encoding FROM {records} WHERE id = ANY($1)"))
         {
@@ -158,13 +158,13 @@ public sealed class OutboxContentColumnsTests(TestDbInDockerFixture fixture) : T
         Assert.Equal(((short)OutboxContentFormat.MessagePack, (short)OutboxContentEncoding.MessagePackLz4BlockArray), stored[large.OutboxMessageId]);
 
         // The large message waits in the due lane, so each claim returns one of them.
-        var state = layout == OutboxStorageLayout.Split ? "outbox.outbox_message_state" : "outbox.outbox_messages";
+        var state = layout == OutboxStorageLayout.Split ? TestSchema.In("outbox.outbox_message_state") : TestSchema.In("outbox.outbox_messages");
         await using (var due = source.CreateCommand($"UPDATE {state} SET next_retry_at = now() - interval '1 minute' WHERE id = $1"))
         {
             due.Parameters.AddWithValue(large.OutboxMessageId);
             Assert.Equal(1, await due.ExecuteNonQueryAsync());
         }
-        using var store = new NpgsqlPooledOutboxStore(source) { Layout = layout };
+        using var store = new NpgsqlPooledOutboxStore(source) { Schema = TestSchema.Current, Layout = layout };
         await AssertClaimAsync(store, OutboxReadLane.Fresh, small, OutboxContentEncoding.None);
         await AssertClaimAsync(store, OutboxReadLane.Due, large, OutboxContentEncoding.MessagePackLz4BlockArray);
 
@@ -197,7 +197,7 @@ public sealed class OutboxContentColumnsTests(TestDbInDockerFixture fixture) : T
         var connectionString = _databases[layout];
         await using var source = NpgsqlDataSource.Create(connectionString);
         await using (var type = source.CreateCommand(
-            "INSERT INTO outbox.outbox_message_types (id, assembly_qualified_type_name) VALUES ($1, $2) ON CONFLICT DO NOTHING"))
+            TestSchema.In("INSERT INTO outbox.outbox_message_types (id, assembly_qualified_type_name) VALUES ($1, $2) ON CONFLICT DO NOTHING")))
         {
             type.Parameters.AddWithValue(CorrelatedEventTypeId);
             type.Parameters.AddWithValue(typeof(CorrelatedEvent).AssemblyQualifiedName!);
@@ -220,7 +220,7 @@ public sealed class OutboxContentColumnsTests(TestDbInDockerFixture fixture) : T
             await unit.CommitAsync();
         }
 
-        using var store = new NpgsqlPooledOutboxStore(source) { Layout = layout };
+        using var store = new NpgsqlPooledOutboxStore(source) { Schema = TestSchema.Current, Layout = layout };
         await using (var batch = await store.ReadBatchAsync(10, OutboxReadLane.Fresh))
         {
             Assert.Equal(2, batch.Messages.Count);
@@ -235,7 +235,7 @@ public sealed class OutboxContentColumnsTests(TestDbInDockerFixture fixture) : T
                 serializers.DeserializeMemory(row.Content, typeof(ProductAddedEvent), row.Format, row.Encoding)).Name);
         }
 
-        var records = layout == OutboxStorageLayout.Split ? "outbox.outbox_message_records" : "outbox.outbox_messages";
+        var records = layout == OutboxStorageLayout.Split ? TestSchema.In("outbox.outbox_message_records") : TestSchema.In("outbox.outbox_messages");
         await using var clear = source.CreateCommand($"DELETE FROM {records}");
         await clear.ExecuteNonQueryAsync();
     }
@@ -263,7 +263,7 @@ public sealed class OutboxContentColumnsTests(TestDbInDockerFixture fixture) : T
         var connectionString = _databases[layout];
         await using var source = NpgsqlDataSource.Create(connectionString);
         await using (var type = source.CreateCommand(
-            "INSERT INTO outbox.outbox_message_types (id, assembly_qualified_type_name) VALUES ($1, $2) ON CONFLICT DO NOTHING"))
+            TestSchema.In("INSERT INTO outbox.outbox_message_types (id, assembly_qualified_type_name) VALUES ($1, $2) ON CONFLICT DO NOTHING")))
         {
             type.Parameters.AddWithValue(CorrelatedEventTypeId);
             type.Parameters.AddWithValue(typeof(CorrelatedEvent).AssemblyQualifiedName!);
@@ -306,7 +306,7 @@ public sealed class OutboxContentColumnsTests(TestDbInDockerFixture fixture) : T
         Assert.Equal(55, tracedParent.Length);
         Assert.Equal(3, enqueued.Total);
 
-        var records = layout == OutboxStorageLayout.Split ? "outbox.outbox_message_records" : "outbox.outbox_messages";
+        var records = layout == OutboxStorageLayout.Split ? TestSchema.In("outbox.outbox_message_records") : TestSchema.In("outbox.outbox_messages");
         var stored = new Dictionary<Guid, (string? TraceParent, Guid? Correlation)>();
         await using (var select = source.CreateCommand($"SELECT id, traceparent, correlation_id FROM {records}"))
         await using (var reader = await select.ExecuteReaderAsync())
@@ -323,13 +323,13 @@ public sealed class OutboxContentColumnsTests(TestDbInDockerFixture fixture) : T
         Assert.Equal(expected, stored);
 
         // The correlated row waits in the due lane, so each claim returns its own share.
-        var state = layout == OutboxStorageLayout.Split ? "outbox.outbox_message_state" : "outbox.outbox_messages";
+        var state = layout == OutboxStorageLayout.Split ? TestSchema.In("outbox.outbox_message_state") : TestSchema.In("outbox.outbox_messages");
         await using (var due = source.CreateCommand($"UPDATE {state} SET next_retry_at = now() - interval '1 minute' WHERE id = $1"))
         {
             due.Parameters.AddWithValue(correlated.OutboxMessageId);
             Assert.Equal(1, await due.ExecuteNonQueryAsync());
         }
-        using var store = new NpgsqlPooledOutboxStore(source) { Layout = layout };
+        using var store = new NpgsqlPooledOutboxStore(source) { Schema = TestSchema.Current, Layout = layout };
         var claimed = new Dictionary<Guid, (string?, Guid?)>();
         foreach (var lane in new[] { OutboxReadLane.Fresh, OutboxReadLane.Due })
         {
@@ -352,7 +352,7 @@ public sealed class OutboxContentColumnsTests(TestDbInDockerFixture fixture) : T
         var records = layout == OutboxStorageLayout.Split ? "outbox_message_records" : "outbox_messages";
         var columns = new Dictionary<string, (string Nullable, string? Default)>();
         await using (var command = source.CreateCommand(
-            "SELECT column_name, is_nullable, column_default FROM information_schema.columns WHERE table_schema = 'outbox' AND table_name = $1"))
+            TestSchema.In("SELECT column_name, is_nullable, column_default FROM information_schema.columns WHERE table_schema = 'outbox' AND table_name = $1")))
         {
             command.Parameters.AddWithValue(records);
             await using var reader = await command.ExecuteReaderAsync();
@@ -366,8 +366,8 @@ public sealed class OutboxContentColumnsTests(TestDbInDockerFixture fixture) : T
 
         // A writer must name both content columns, and a traceparent must be a whole W3C value.
         var insert = layout == OutboxStorageLayout.Split
-            ? "INSERT INTO outbox.outbox_message_records (id, type_id, content, content_format, content_encoding, traceparent) VALUES ($1, $2, $3, 1, 0, $4)"
-            : "INSERT INTO outbox.outbox_messages (id, type_id, content, content_format, content_encoding, traceparent) VALUES ($1, $2, $3, 1, 0, $4)";
+            ? TestSchema.In("INSERT INTO outbox.outbox_message_records (id, type_id, content, content_format, content_encoding, traceparent) VALUES ($1, $2, $3, 1, 0, $4)")
+            : TestSchema.In("INSERT INTO outbox.outbox_messages (id, type_id, content, content_format, content_encoding, traceparent) VALUES ($1, $2, $3, 1, 0, $4)");
         await using (var bad = source.CreateCommand(insert))
         {
             bad.Parameters.AddWithValue(OutboxMessageIds.New());
@@ -377,7 +377,7 @@ public sealed class OutboxContentColumnsTests(TestDbInDockerFixture fixture) : T
             var error = await Assert.ThrowsAsync<PostgresException>(() => bad.ExecuteNonQueryAsync());
             Assert.Equal(PostgresErrorCodes.CheckViolation, error.SqlState);
         }
-        await using (var missing = source.CreateCommand($"INSERT INTO outbox.{records} (id, type_id, content) VALUES ($1, $2, $3)"))
+        await using (var missing = source.CreateCommand(TestSchema.In($"INSERT INTO outbox.{records} (id, type_id, content) VALUES ($1, $2, $3)")))
         {
             missing.Parameters.AddWithValue(OutboxMessageIds.New());
             missing.Parameters.AddWithValue(TestDataFactory.ProductAddedEventTypeId);
@@ -401,20 +401,20 @@ public sealed class OutboxContentColumnsTests(TestDbInDockerFixture fixture) : T
             unit.AddOutboxMessage(Message(8));
             await unit.CommitAsync();
         }
-        var state = layout == OutboxStorageLayout.Split ? "outbox.outbox_message_state" : "outbox.outbox_messages";
+        var state = layout == OutboxStorageLayout.Split ? TestSchema.In("outbox.outbox_message_state") : TestSchema.In("outbox.outbox_messages");
         await using (var dead = source.CreateCommand(
             $"UPDATE {state} SET failed_permanently_on_utc = now() WHERE id IN (SELECT id FROM {state} ORDER BY id DESC LIMIT 2)"))
         {
             Assert.Equal(2, await dead.ExecuteNonQueryAsync());
         }
 
-        using var store = new NpgsqlPooledOutboxStore(source) { Layout = layout };
+        using var store = new NpgsqlPooledOutboxStore(source) { Schema = TestSchema.Current, Layout = layout };
 
         var backlog = await store.GetBacklogAsync();
 
         Assert.Equal(2, backlog.DeadLetters);
         Assert.NotNull(backlog.OldestPending);
-        var records = layout == OutboxStorageLayout.Split ? "outbox.outbox_message_records" : "outbox.outbox_messages";
+        var records = layout == OutboxStorageLayout.Split ? TestSchema.In("outbox.outbox_message_records") : TestSchema.In("outbox.outbox_messages");
         await using var clear = source.CreateCommand($"DELETE FROM {records}");
         await clear.ExecuteNonQueryAsync();
     }

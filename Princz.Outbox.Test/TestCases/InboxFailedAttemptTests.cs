@@ -65,7 +65,7 @@ public sealed class InboxFailedAttemptTests(TestDbInDockerFixture fixture) : Tes
         for (var i = 0; i < 6; i++)
         {
             var (id, name) = (OutboxMessageIds.New(), Name());
-            await ProcessAsync(new NpgsqlInboxRepository(i % 2 == 0 ? first : second), group: false, id, session => InsertAsync(session, name));
+            await ProcessAsync(new NpgsqlInboxRepository(i % 2 == 0 ? first : second, schema: TestSchema.Current), group: false, id, session => InsertAsync(session, name));
             Assert.Equal((1, 1), await CountAsync(id, name));
         }
     }
@@ -476,7 +476,7 @@ public sealed class InboxFailedAttemptTests(TestDbInDockerFixture fixture) : Tes
         {
             // One physical connection: a delivery then meets what the failed one left on it.
             var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Maximum Pool Size=1");
-            return new Lease(new NpgsqlInboxRepository(source), source);
+            return new Lease(new NpgsqlInboxRepository(source, schema: TestSchema.Current), source);
         }
 
         var context = Context();

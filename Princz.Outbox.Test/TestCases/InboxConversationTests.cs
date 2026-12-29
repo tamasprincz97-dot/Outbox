@@ -96,7 +96,7 @@ public sealed class InboxConversationTests(RabbitMqPublisherFixture broker, Layo
     [MemberData(nameof(Cases))]
     public async Task AMessagePublishedByAConsumer_ContinuesTheConversation_AsMassTransitDoes(OutboxStorageLayout layout, Inbox inbox, string serializer)
     {
-        var seen = new Seen { Outbox = new OutboxService(new NpgsqlOutboxWriter(Serializer, TimeProvider.System, null, layout)) };
+        var seen = new Seen { Outbox = new OutboxService(new NpgsqlOutboxWriter(Serializer, TimeProvider.System, null, layout, schema: TestSchema.Current)) };
         var factory = databases.Factory(layout);
         var suffix = Guid.NewGuid().ToString("N")[..8];
         var services = new ServiceCollection();

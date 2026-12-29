@@ -20,7 +20,7 @@ public sealed class OutboxFreshClaimBoundTests(TestDbInDockerFixture fixture) : 
     private readonly ManualClock _clock = new(DateTimeOffset.UtcNow);
 
     private NpgsqlPooledOutboxStore Store(NpgsqlDataSource source, bool ignorePendingShare = true) =>
-        new(source) { Layout = TestLayout.Current, TimeProvider = _clock, IgnorePendingShare = ignorePendingShare };
+        new(source) { Schema = TestSchema.Current, Layout = TestLayout.Current, TimeProvider = _clock, IgnorePendingShare = ignorePendingShare };
 
     private NpgsqlDataSource Source() => NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
 
@@ -295,14 +295,14 @@ public sealed class OutboxFreshClaimBoundTests(TestDbInDockerFixture fixture) : 
         await using var source = Source();
         await using var connection = await source.OpenConnectionAsync();
         await using var transaction = await connection.BeginTransactionAsync();
-        await using var command = new NpgsqlCommand("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + OutboxLayoutSql.For(TestLayout.Current).FreshReadFrom,
+        await using var command = new NpgsqlCommand("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + OutboxLayoutSql.For(TestLayout.Current, TestSchema.Current).FreshReadFrom,
             connection, transaction);
         command.Parameters.Add(new NpgsqlParameter<int> { TypedValue = 100 });
         command.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = FreshClaimBound.LowestId(OutboxMessageIds.GetUnixMilliseconds(ids[4900])) });
         using var plan = JsonDocument.Parse((string)(await command.ExecuteScalarAsync())!);
         await transaction.RollbackAsync();
 
-        var table = TestLayout.Tables.State["outbox.".Length..];
+        var table = TestLayout.Tables.State[TestSchema.In("outbox.").Length..];
         var scan = Assert.Single(Nodes(plan.RootElement[0].GetProperty("Plan")),
             n => n.TryGetProperty("Relation Name", out var name) && name.GetString() == table);
         Assert.Equal(TestLayout.Current == OutboxStorageLayout.Split ? "IX_outbox_message_state_fresh" : "IX_outbox_messages_fresh",

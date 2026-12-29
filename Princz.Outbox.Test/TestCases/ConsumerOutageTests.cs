@@ -85,7 +85,7 @@ public sealed class ConsumerOutageTests(ConsumerOutageTests.Database database, R
         await using var source = await PrepareAsync();
         var observer = new OutageObserver();
         var services = new ServiceCollection().AddLogging();
-        services.AddNpgsqlInboxServices(source);
+        services.AddTestSchema().AddNpgsqlInboxServices(source);
         services.AddMassTransit(x =>
         {
             if (group == 1) x.AddConsumer<OutageConsumer>();
@@ -553,7 +553,7 @@ public sealed class ConsumerOutageTests(ConsumerOutageTests.Database database, R
     {
         var source = NpgsqlDataSource.Create(database.TestDbInDocker.ConnectionString);
         await using var command = source.CreateCommand(
-            "CREATE TABLE IF NOT EXISTS outage_rows (message_id uuid NOT NULL); TRUNCATE outage_rows; TRUNCATE outbox.inbox_messages");
+            TestSchema.In("CREATE TABLE IF NOT EXISTS outage_rows (message_id uuid NOT NULL); TRUNCATE outage_rows; TRUNCATE outbox.inbox_messages"));
         await command.ExecuteNonQueryAsync();
         return source;
     }
@@ -638,7 +638,7 @@ public sealed class ConsumerOutageTests(ConsumerOutageTests.Database database, R
     {
         var channel = await connection.CreateChannelAsync();
         await channel.BasicQosAsync(0, 16, false);
-        var handler = new GuideHandler(channel, new NpgsqlInboxRepository(source), poison, nackEverything);
+        var handler = new GuideHandler(channel, new NpgsqlInboxRepository(source, schema: TestSchema.Current), poison, nackEverything);
         var consumer = new AsyncEventingBasicConsumer(channel);
         consumer.ReceivedAsync += handler.OnReceivedAsync;
         await channel.BasicConsumeAsync(queue, autoAck: false, consumer);
@@ -651,7 +651,7 @@ public sealed class ConsumerOutageTests(ConsumerOutageTests.Database database, R
     {
         var channel = await connection.CreateChannelAsync();
         await channel.BasicQosAsync(prefetchSize: 0, prefetchCount: 128, global: false);
-        var handler = new GroupHandler(channel, inbox ?? new NpgsqlInboxRepository(source), poison);
+        var handler = new GroupHandler(channel, inbox ?? new NpgsqlInboxRepository(source, schema: TestSchema.Current), poison);
         var consumer = new AsyncEventingBasicConsumer(channel);
         consumer.ReceivedAsync += handler.OnReceivedAsync;
         await channel.BasicConsumeAsync(queue, autoAck: false, consumer);

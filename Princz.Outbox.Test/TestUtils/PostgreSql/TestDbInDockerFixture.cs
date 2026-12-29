@@ -36,7 +36,7 @@ public class TestDbInDockerFixture : IAsyncLifetime
             await dbContext.Database.EnsureCreatedAsync();
             // What EnsureCreated cannot make (functions, fillfactor; under Split the fresh index, no linking FK).
             await dbContext.Database.ExecuteSqlRawAsync(
-                Princz.Outbox.Persistence.Npgsql.OutboxSchema.PostCreateSql(Princz.Outbox.Persistence.EFCore.OutboxModelLayout.Of(dbContext.Model)));
+                Princz.Outbox.Persistence.Npgsql.OutboxSchema.PostCreateSql(Princz.Outbox.Persistence.EFCore.OutboxModelLayout.Of(dbContext.Model), TestSchema.Current));
         }
         await TestDataFactory.SeedOutboxMessageTypesAsync(TestDbInDocker.TestDbContextFactory);
     }

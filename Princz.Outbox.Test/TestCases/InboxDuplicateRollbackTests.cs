@@ -34,7 +34,7 @@ public sealed class InboxDuplicateRollbackTests(TestDbInDockerFixture fixture) :
     public async Task ThousandConcurrentDuplicates_OnAPoolOfFour_AllFinish_AndReturnTheirConnections()
     {
         await using var source = Source(poolSize: 4, out var pool);
-        var repository = new NpgsqlInboxRepository(source);
+        var repository = new NpgsqlInboxRepository(source, schema: TestSchema.Current);
         var messageId = Guid.NewGuid();
         await using (var first = await repository.BeginProcessingAsync(messageId, consumerId: 7))
         {

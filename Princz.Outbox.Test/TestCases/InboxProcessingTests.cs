@@ -60,7 +60,8 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture, ITestOutputHelp
         {
             await using var connection = await source.OpenConnectionAsync();
             await using var transaction = await connection.BeginTransactionAsync();
-            Assert.Equal(inserted, await NpgsqlInboxInsert.TryInsertAsync(connection, transaction, messageId, 12, CancellationToken.None));
+            Assert.Equal(inserted, await NpgsqlInboxInsert.TryInsertAsync(NpgsqlInboxCommands.For(TestSchema.Current), connection, transaction, messageId, 12, null,
+                CancellationToken.None));
             await transaction.CommitAsync();
         }
     }
@@ -70,7 +71,7 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture, ITestOutputHelp
     {
         var services = new ServiceCollection();
         await using var dataSource = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        services.AddNpgsqlInboxServices(dataSource);
+        services.AddTestSchema().AddNpgsqlInboxServices(dataSource);
         await using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
         await using var first = provider.CreateAsyncScope();
         await using var second = provider.CreateAsyncScope();
@@ -82,7 +83,7 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture, ITestOutputHelp
     public async Task NpgsqlSession_SecondCommit_Throws()
     {
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        await using var session = await new NpgsqlInboxRepository(source).BeginProcessingAsync(Guid.NewGuid(), 13);
+        await using var session = await new NpgsqlInboxRepository(source, schema: TestSchema.Current).BeginProcessingAsync(Guid.NewGuid(), 13);
         Assert.NotNull(session);
         await session.CommitAsync();
 
@@ -320,7 +321,7 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture, ITestOutputHelp
         await using var dataSource = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         if (directNpgsql)
         {
-            services.AddNpgsqlInboxServices(dataSource);
+            services.AddTestSchema().AddNpgsqlInboxServices(dataSource);
         }
         else
         {
@@ -479,20 +480,20 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture, ITestOutputHelp
         {
             var sourceBString = new NpgsqlConnectionStringBuilder(TestDbContextFactory.ConnectionString) { Database = databaseName }.ConnectionString;
             await using var sourceB = NpgsqlDataSource.Create(sourceBString);
-            await using (var setup = sourceB.CreateCommand("""
+            await using (var setup = sourceB.CreateCommand(TestSchema.In("""
                 CREATE SCHEMA outbox;
                 CREATE TABLE outbox.inbox_messages (
                     message_id uuid NOT NULL, consumer_id integer NOT NULL,
                     processed_on_utc timestamptz NOT NULL DEFAULT clock_timestamp(),
                     PRIMARY KEY (message_id, consumer_id));
-                """))
+                """)))
             {
                 await setup.ExecuteNonQueryAsync();
             }
 
             var services = new ServiceCollection();
             services.AddSingleton(sourceA);
-            services.AddNpgsqlInboxServices(sourceB);
+            services.AddTestSchema().AddNpgsqlInboxServices(sourceB);
             var messageId = Guid.NewGuid();
             await using (var provider = services.BuildServiceProvider())
             await using (var scope = provider.CreateAsyncScope())
@@ -504,9 +505,9 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture, ITestOutputHelp
             }
 
             // Disposing the provider must leave both caller-owned sources usable.
-            await using var countA = sourceA.CreateCommand("SELECT count(*) FROM outbox.inbox_messages WHERE message_id = $1");
+            await using var countA = sourceA.CreateCommand(TestSchema.In("SELECT count(*) FROM outbox.inbox_messages WHERE message_id = $1"));
             countA.Parameters.AddWithValue(messageId);
-            await using var countB = sourceB.CreateCommand("SELECT count(*) FROM outbox.inbox_messages WHERE message_id = $1");
+            await using var countB = sourceB.CreateCommand(TestSchema.In("SELECT count(*) FROM outbox.inbox_messages WHERE message_id = $1"));
             countB.Parameters.AddWithValue(messageId);
             Assert.Equal(0L, await countA.ExecuteScalarAsync());
             Assert.Equal(1L, await countB.ExecuteScalarAsync());
@@ -1208,7 +1209,7 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture, ITestOutputHelp
         if (!directNpgsql)
             return Task.FromResult(new RepositoryLease(new EFCoreInboxRepository<FirstMicroserviceDbContext>(TestDbContextFactory.CreateDbContext())));
         var dataSource = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        return Task.FromResult(new RepositoryLease(new NpgsqlInboxRepository(dataSource), dataSource));
+        return Task.FromResult(new RepositoryLease(new NpgsqlInboxRepository(dataSource, schema: TestSchema.Current), dataSource));
     }
 
     private sealed class RepositoryLease(IInboxRepository repository, NpgsqlDataSource? dataSource = null) : IAsyncDisposable

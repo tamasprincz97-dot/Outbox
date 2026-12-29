@@ -1,3 +1,4 @@
+using Princz.Outbox.Test.TestUtils;
 using Microsoft.EntityFrameworkCore;
 using Princz.Outbox.Test.TestUtils.PostgreSql;
 using Xunit;
@@ -14,7 +15,7 @@ public abstract class OutboxChurnFillFactorTests(LayoutDatabases databases, Outb
         await using var db = TestDbContextFactory.CreateDbContext();
         try
         {
-            await db.Database.ExecuteSqlRawAsync(OutboxSchema.ChurnFillFactorSql(Layout, 60));
+            await db.Database.ExecuteSqlRawAsync(OutboxSchema.ChurnFillFactorSql(Layout, 60, schema: TestSchema.Current));
             var options = await db.Database
                 .SqlQueryRaw<string>($"SELECT array_to_string(reloptions, ',') AS \"Value\" FROM pg_class WHERE oid = '{Tables.State}'::regclass")
                 .SingleAsync();
@@ -30,7 +31,7 @@ public abstract class OutboxChurnFillFactorTests(LayoutDatabases databases, Outb
     [InlineData(9)]
     [InlineData(101)]
     public void ChurnFillFactorSql_RejectsAValuePostgreSqlDoesNotAccept(int fillFactor) =>
-        Assert.Throws<ArgumentOutOfRangeException>(() => OutboxSchema.ChurnFillFactorSql(Layout, fillFactor));
+        Assert.Throws<ArgumentOutOfRangeException>(() => OutboxSchema.ChurnFillFactorSql(Layout, fillFactor, schema: TestSchema.Current));
 }
 
 [Collection(SingleTableOutboxChainedReadTests.Name)]

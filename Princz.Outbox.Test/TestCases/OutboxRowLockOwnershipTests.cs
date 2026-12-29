@@ -134,9 +134,9 @@ public abstract class OutboxRowLockOwnershipTests(LayoutDatabases databases, Out
     public async Task SuppressedUpdate_FailsTheCountGuard_AndRollsBackBeforeCommit()
     {
         var ids = await SeedAsync(2);
-        await SqlAsync("""
+        await SqlAsync(TestSchema.In("""
             CREATE FUNCTION outbox.test_skip_update() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
-            """);
+            """));
         try
         {
             await using var source = Source();
@@ -144,25 +144,25 @@ public abstract class OutboxRowLockOwnershipTests(LayoutDatabases databases, Out
             await using (var batch = await store.ReadBatchAsync(10))
             {
                 // Only the second row's update is suppressed, so the first one's would commit without the guard.
-                await SqlAsync($"CREATE TRIGGER test_skip_update BEFORE UPDATE ON {Tables.State} FOR EACH ROW WHEN (OLD.id = '{ids[1]}') EXECUTE FUNCTION outbox.test_skip_update()");
+                await SqlAsync(TestSchema.In($"CREATE TRIGGER test_skip_update BEFORE UPDATE ON {Tables.State} FOR EACH ROW WHEN (OLD.id = '{ids[1]}') EXECUTE FUNCTION outbox.test_skip_update()"));
                 var error = await Assert.ThrowsAsync<InvalidOperationException>(async () => await batch.SaveAsync(ids, default));
                 Assert.Equal(PostgresErrorCodes.DivisionByZero, Assert.IsType<PostgresException>(error.InnerException).SqlState);
             }
             Assert.Equal(0, await CountAsync("processed_on_utc IS NOT NULL"));
         }
-        finally { await SqlAsync($"DROP TRIGGER IF EXISTS test_skip_update ON {Tables.State}; DROP FUNCTION outbox.test_skip_update()"); }
+        finally { await SqlAsync(TestSchema.In($"DROP TRIGGER IF EXISTS test_skip_update ON {Tables.State}; DROP FUNCTION outbox.test_skip_update()")); }
     }
 
     [Fact]
     public async Task DeferredCommitFailure_ReturnsNoAcknowledgement_AndTheMessageIsSentAgain()
     {
         await SeedAsync(1);
-        await SqlAsync($"""
+        await SqlAsync(TestSchema.In($"""
             CREATE FUNCTION outbox.test_reject_commit() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN RAISE EXCEPTION 'injected deferred commit failure' USING ERRCODE = '23514'; END $$;
             CREATE CONSTRAINT TRIGGER test_reject_commit AFTER UPDATE ON {Tables.State}
             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION outbox.test_reject_commit()
-            """);
+            """));
         var publisher = new CountingPublisher();
         await using var source = Source();
         using var store = PooledStore(source);
@@ -171,7 +171,7 @@ public abstract class OutboxRowLockOwnershipTests(LayoutDatabases databases, Out
             var error = await Assert.ThrowsAsync<PostgresException>(async () => await Dispatcher(store, publisher).DispatchAsync());
             Assert.Equal(PostgresErrorCodes.CheckViolation, error.SqlState);
         }
-        finally { await SqlAsync($"DROP TRIGGER test_reject_commit ON {Tables.State}; DROP FUNCTION outbox.test_reject_commit()"); }
+        finally { await SqlAsync(TestSchema.In($"DROP TRIGGER test_reject_commit ON {Tables.State}; DROP FUNCTION outbox.test_reject_commit()")); }
         Assert.Equal(0, await CountAsync("processed_on_utc IS NOT NULL"));
 
         var redelivered = await Dispatcher(store, publisher).DispatchAsync();
@@ -258,7 +258,7 @@ public abstract class OutboxRowLockOwnershipTests(LayoutDatabases databases, Out
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddSingleton<IOutboxPublisher>(publisher);
-        services.AddNpgsqlOutboxServices(source);
+        services.AddTestSchema().AddNpgsqlOutboxServices(source);
         services.AddOutboxStorageLayout(Layout);
         services.Configure<OutboxOptions>(o => { o.BatchSize = 3; o.ConcurrentBatches = 4; o.PublishParallelism = 2; });
         await using var provider = services.BuildServiceProvider();

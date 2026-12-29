@@ -1532,7 +1532,7 @@ public sealed class RabbitMqAmqp10DispatchTests(TestDbInDockerFixture database, 
         }).ToArray();
         var ids = await SeedAsync(IdSpacing, contents);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
+        using var store = new NpgsqlPooledOutboxStore(source) { Schema = TestSchema.Current, Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
 
         var results = await DispatchAllAsync(Dispatcher(store, publisher, PublishTimeout), rounds: 10);
 
@@ -1563,7 +1563,7 @@ public sealed class RabbitMqAmqp10DispatchTests(TestDbInDockerFixture database, 
         var ids = await SeedAsync(IdSpacing, Enumerable.Range(0, Rows)
             .Select(i => i == Oversized ? new byte[RabbitMqPublisherFixture.OversizedBytes] : new[] { (byte)i }).ToArray());
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
+        using var store = new NpgsqlPooledOutboxStore(source) { Schema = TestSchema.Current, Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
 
         var results = await DispatchAllAsync(Dispatcher(store, publisher, PublishTimeout), rounds: 5);
 
@@ -1608,7 +1608,7 @@ public sealed class RabbitMqAmqp10DispatchTests(TestDbInDockerFixture database, 
             .Select(i => oversized.Contains(i) ? new byte[RabbitMqPublisherFixture.OversizedBytes] : new[] { (byte)i }).ToArray());
         var small = Rows - oversized.Length;
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
+        using var store = new NpgsqlPooledOutboxStore(source) { Schema = TestSchema.Current, Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
         var dispatcher = Dispatcher(store, publisher, PublishTimeout);
 
         // An outage leaves rows for a later round, which comes once a replacement is allowed again.
@@ -1658,7 +1658,7 @@ public sealed class RabbitMqAmqp10DispatchTests(TestDbInDockerFixture database, 
             new RabbitMqAmqp10OutboxPublisherOptions { Exchange = exchange, RoutingKey = "bound-to-nothing" });
         await SeedAsync(IdSpacing, Enumerable.Range(0, Rows).Select(i => new[] { (byte)i }).ToArray());
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
+        using var store = new NpgsqlPooledOutboxStore(source) { Schema = TestSchema.Current, Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
 
         var result = await Dispatcher(store, publisher, PublishTimeout).DispatchAsync();
 

@@ -485,7 +485,7 @@ public sealed class NpgsqlOutboxWriterBatchTests(TestDbInDockerFixture fixture) 
     private static void AssertCommands(NpgsqlBatch batch, params NpgsqlBatchCommand[] expected) =>
         Assert.Equal<NpgsqlBatchCommand>(expected, batch.BatchCommands);
 
-    private static NpgsqlOutboxWriter Writer() => new(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, layout: TestLayout.Current);
+    private static NpgsqlOutboxWriter Writer() => new(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, layout: TestLayout.Current, schema: TestSchema.Current);
 
     private static WriterEvent Event() => new(OutboxMessageIds.New(), null, "batch event");
 

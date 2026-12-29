@@ -132,7 +132,7 @@ public abstract class OutboxDispatchTargetCheckTests(LayoutDatabases databases, 
         var services = Services(log);
         services.AddOutboxStorageLayout(Layout);
         services.AddOutboxCompletion(OutboxCompletion.DeleteMessage);
-        services.AddNpgsqlOutboxServices(source);
+        services.AddTestSchema().AddNpgsqlOutboxServices(source);
         services.AddOutboxListenNotify(source);
         services.AddOutboxCleanupService();
         services.Configure<OutboxOptions>(o => o.ProcessedRetentionDuration = TimeSpan.FromDays(3));
@@ -159,12 +159,12 @@ public abstract class OutboxDispatchTargetCheckTests(LayoutDatabases databases, 
         await using var source = NpgsqlDataSource.Create(A);
         var services = Services(log);
         services.AddOutboxStorageLayout(Layout);
-        services.AddNpgsqlOutboxServices(source);
+        services.AddTestSchema().AddNpgsqlOutboxServices(source);
         services.Replace(ServiceDescriptor.Singleton<IOutboxPublisher>(_ => Fail<IOutboxPublisher>()));
         if (!worker)
         {
             // With a store of its own, nothing in this host reads the notifier or the options before the entry does.
-            services.Replace(ServiceDescriptor.Singleton<IOutboxStore>(new NpgsqlPooledOutboxStore(source) { Layout = Layout }));
+            services.Replace(ServiceDescriptor.Singleton<IOutboxStore>(new NpgsqlPooledOutboxStore(source) { Schema = TestSchema.Current, Layout = Layout }));
             foreach (var hosted in services.Where(static d => d.ImplementationType == typeof(OutboxBackgroundService)
                 || d.ImplementationType == typeof(OutboxRetryService) || d.ServiceType == typeof(OutboxWorkerMarker)).ToArray())
                 services.Remove(hosted);
@@ -213,7 +213,7 @@ public abstract class OutboxDispatchTargetCheckTests(LayoutDatabases databases, 
         var log = new LogSink();
         var services = Services(log);
         AddEf(services, Layout, A);
-        services.AddNpgsqlOutboxServices(sourceB);
+        services.AddTestSchema().AddNpgsqlOutboxServices(sourceB);
         services.AddOutboxStorageLayout(Layout);
         await using var provider = services.BuildServiceProvider();
 
@@ -236,7 +236,7 @@ public abstract class OutboxDispatchTargetCheckTests(LayoutDatabases databases, 
             var services = Services(log);
             AddEf(services, Layout, A);
             services.AddOutboxStorageLayout(Layout);
-            if (!context) services.AddStandaloneOutbox(source);
+            if (!context) services.AddTestSchema().AddStandaloneOutbox(source);
             else if (Layout == OutboxStorageLayout.Split)
                 services.AddDbContext<SecondSplitDbContext>(o => o.UseNpgsql(target)).AddStandaloneOutbox<SecondSplitDbContext>();
             else
@@ -257,7 +257,7 @@ public abstract class OutboxDispatchTargetCheckTests(LayoutDatabases databases, 
         await using var sourceA = NpgsqlDataSource.Create(A);
         var log = new LogSink();
         var services = Services(log);
-        services.AddNpgsqlOutboxServices(sourceA);
+        services.AddTestSchema().AddNpgsqlOutboxServices(sourceA);
         services.AddOutboxStorageLayout(Layout);
         AddEf(services, Layout, b, second: true);
         await using var provider = services.BuildServiceProvider();
@@ -275,7 +275,7 @@ public abstract class OutboxDispatchTargetCheckTests(LayoutDatabases databases, 
         await using var dispatchA = NpgsqlDataSource.Create(A);
         var log = new LogSink();
         var services = Services(log);
-        services.AddNpgsqlOutboxServices(sourceB, dispatchDataSource: dispatchA);
+        services.AddTestSchema().AddNpgsqlOutboxServices(sourceB, dispatchDataSource: dispatchA);
         services.AddOutboxStorageLayout(Layout);
         await using var provider = services.BuildServiceProvider();
 
@@ -290,7 +290,7 @@ public abstract class OutboxDispatchTargetCheckTests(LayoutDatabases databases, 
         await using var sourceA = NpgsqlDataSource.Create(A);
         var log = new LogSink();
         var services = Services(log);
-        services.AddNpgsqlOutboxServices(sourceA);
+        services.AddTestSchema().AddNpgsqlOutboxServices(sourceA);
         services.AddOutboxStorageLayout(Layout);
         AddEf(services, OtherLayout, A, second: true);
         await using var provider = services.BuildServiceProvider();
@@ -324,7 +324,7 @@ public abstract class OutboxDispatchTargetCheckTests(LayoutDatabases databases, 
             var log = new LogSink();
             var services = Services(log);
             AddEf(services, Layout, A);
-            services.AddNpgsqlOutboxServices(sourceB);
+            services.AddTestSchema().AddNpgsqlOutboxServices(sourceB);
             services.AddOutboxStorageLayout(Layout);
             await using var provider = services.BuildServiceProvider();
 
@@ -348,8 +348,8 @@ public abstract class OutboxDispatchTargetCheckTests(LayoutDatabases databases, 
         await using var sourceB = NpgsqlDataSource.Create(b);
         var log = new LogSink();
         var services = Services(log);
-        services.AddNpgsqlOutboxServices(sourceA);
-        services.AddNpgsqlOutboxServices(sourceB);
+        services.AddTestSchema().AddNpgsqlOutboxServices(sourceA);
+        services.AddTestSchema().AddNpgsqlOutboxServices(sourceB);
         services.AddOutboxStorageLayout(Layout);
         await using var provider = services.BuildServiceProvider();
 
@@ -368,12 +368,12 @@ public abstract class OutboxDispatchTargetCheckTests(LayoutDatabases databases, 
         await using var sourceA = NpgsqlDataSource.Create(A);
         var log = new LogSink();
         var services = Services(log);
-        services.AddNpgsqlOutboxServices(sourceRemoved);
+        services.AddTestSchema().AddNpgsqlOutboxServices(sourceRemoved);
         services.AddOutboxStorageLayout(Layout);
         services.RemoveAll<IOutboxStore>();
         services.RemoveAll<IOutboxUnitOfWorkProvider>();
         services.RemoveAll<IOutboxRetention>();
-        services.AddNpgsqlOutboxServices(sourceA);
+        services.AddTestSchema().AddNpgsqlOutboxServices(sourceA);
         await using var provider = services.BuildServiceProvider();
 
         await StartAsync(provider);
@@ -390,11 +390,11 @@ public abstract class OutboxDispatchTargetCheckTests(LayoutDatabases databases, 
         await using var sourceA = NpgsqlDataSource.Create(A);
         var log = new LogSink();
         var services = Services(log);
-        services.AddNpgsqlOutboxServices(sourceRemoved);
+        services.AddTestSchema().AddNpgsqlOutboxServices(sourceRemoved);
         services.AddOutboxStorageLayout(Layout);
-        services.Replace(ServiceDescriptor.Singleton<IOutboxStore>(new NpgsqlPooledOutboxStore(sourceA) { Layout = Layout }));
+        services.Replace(ServiceDescriptor.Singleton<IOutboxStore>(new NpgsqlPooledOutboxStore(sourceA) { Schema = TestSchema.Current, Layout = Layout }));
         services.Replace(ServiceDescriptor.Singleton<IOutboxUnitOfWorkProvider>(
-            new NpgsqlOutboxUnitOfWorkProvider(sourceA, TestDataFactory.JsonOutboxSerializer, TimeProvider.System, layout: Layout)));
+            new NpgsqlOutboxUnitOfWorkProvider(sourceA, TestDataFactory.JsonOutboxSerializer, TimeProvider.System, layout: Layout, schema: TestSchema.Current)));
         await using var provider = services.BuildServiceProvider();
 
         await StartAsync(provider);
@@ -411,8 +411,8 @@ public abstract class OutboxDispatchTargetCheckTests(LayoutDatabases databases, 
         var log = new LogSink();
         var services = Services(log);
         services.AddSingleton<IOutboxUnitOfWorkProvider>(
-            new NpgsqlOutboxUnitOfWorkProvider(sourceB, TestDataFactory.JsonOutboxSerializer, TimeProvider.System, layout: Layout));
-        services.AddNpgsqlOutboxServices(sourceA);
+            new NpgsqlOutboxUnitOfWorkProvider(sourceB, TestDataFactory.JsonOutboxSerializer, TimeProvider.System, layout: Layout, schema: TestSchema.Current));
+        services.AddTestSchema().AddNpgsqlOutboxServices(sourceA);
         services.AddOutboxStorageLayout(Layout);
         await using var provider = services.BuildServiceProvider();
 
@@ -430,8 +430,8 @@ public abstract class OutboxDispatchTargetCheckTests(LayoutDatabases databases, 
         var log = new LogSink();
         var services = Services(log);
         services.AddKeyedSingleton<IOutboxUnitOfWorkProvider>("second",
-            new NpgsqlOutboxUnitOfWorkProvider(dispatchA, TestDataFactory.JsonOutboxSerializer, TimeProvider.System, layout: Layout));
-        services.AddNpgsqlOutboxServices(sourceB, dispatchDataSource: dispatchA);
+            new NpgsqlOutboxUnitOfWorkProvider(dispatchA, TestDataFactory.JsonOutboxSerializer, TimeProvider.System, layout: Layout, schema: TestSchema.Current));
+        services.AddTestSchema().AddNpgsqlOutboxServices(sourceB, dispatchDataSource: dispatchA);
         services.AddOutboxStorageLayout(Layout);
         await using var provider = services.BuildServiceProvider();
 
@@ -447,7 +447,7 @@ public abstract class OutboxDispatchTargetCheckTests(LayoutDatabases databases, 
         var log = new LogSink();
         var services = Services(log);
         services.RemoveAll<IOutboxSerializer>();
-        services.AddNpgsqlOutboxServices(sourceA);
+        services.AddTestSchema().AddNpgsqlOutboxServices(sourceA);
         services.AddOutboxStorageLayout(Layout);
         await using var provider = services.BuildServiceProvider();
 
@@ -494,7 +494,7 @@ public abstract class OutboxDispatchTargetCheckTests(LayoutDatabases databases, 
         var log = new LogSink();
         var services = Services(log);
         AddEf(services, Layout, WithThePortInTheHost(A));
-        services.AddNpgsqlOutboxServices(sourceA);
+        services.AddTestSchema().AddNpgsqlOutboxServices(sourceA);
         services.AddOutboxStorageLayout(Layout);
         await using var provider = services.BuildServiceProvider();
 
@@ -579,7 +579,7 @@ public abstract class OutboxDispatchTargetCheckTests(LayoutDatabases databases, 
         var log = new LogSink();
         var services = Services(log);
         AddEf(services, Layout, A);
-        services.AddNpgsqlOutboxServices(sourceB);
+        services.AddTestSchema().AddNpgsqlOutboxServices(sourceB);
         services.AddOutboxStorageLayout(Layout);
         await using var provider = services.BuildServiceProvider();
 
@@ -603,7 +603,7 @@ public abstract class OutboxDispatchTargetCheckTests(LayoutDatabases databases, 
         var log = new LogSink();
         var services = Services(log);
         AddEf(services, Layout, A);
-        services.AddNpgsqlOutboxServices(renamed);
+        services.AddTestSchema().AddNpgsqlOutboxServices(renamed);
         services.AddOutboxStorageLayout(Layout);
         await using var provider = services.BuildServiceProvider();
 
@@ -622,7 +622,7 @@ public abstract class OutboxDispatchTargetCheckTests(LayoutDatabases databases, 
         var log = new LogSink();
         var services = Services(log);
         AddEf(services, Layout, A);
-        services.AddNpgsqlOutboxServices(nowhere);
+        services.AddTestSchema().AddNpgsqlOutboxServices(nowhere);
         services.AddOutboxStorageLayout(Layout);
         await using var provider = services.BuildServiceProvider();
         using var stopping = new CancellationTokenSource(TimeSpan.FromSeconds(2));
@@ -655,7 +655,7 @@ public abstract class OutboxDispatchTargetCheckTests(LayoutDatabases databases, 
         var log = new LogSink();
         var services = Services(log);
         AddEf(services, Layout, A);
-        services.AddNpgsqlOutboxServices(sourceA);
+        services.AddTestSchema().AddNpgsqlOutboxServices(sourceA);
         services.AddOutboxStorageLayout(Layout);
         await using var provider = services.BuildServiceProvider();
 
@@ -672,8 +672,8 @@ public abstract class OutboxDispatchTargetCheckTests(LayoutDatabases databases, 
         var services = Services(log);
         AddEf(services, Layout, A);
         AddEf(services, Layout, A);
-        services.AddNpgsqlOutboxServices(sourceA);
-        services.AddNpgsqlOutboxServices(sourceA);
+        services.AddTestSchema().AddNpgsqlOutboxServices(sourceA);
+        services.AddTestSchema().AddNpgsqlOutboxServices(sourceA);
         services.AddOutboxStorageLayout(Layout);
         await using var provider = services.BuildServiceProvider();
 
@@ -691,7 +691,7 @@ public abstract class OutboxDispatchTargetCheckTests(LayoutDatabases databases, 
         await using var dispatch = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(A) { ApplicationName = "outbox-dispatcher", MaxPoolSize = 7 }.ConnectionString);
         var log = new LogSink();
         var services = Services(log);
-        services.AddNpgsqlOutboxServices(writer, dispatchDataSource: dispatch);
+        services.AddTestSchema().AddNpgsqlOutboxServices(writer, dispatchDataSource: dispatch);
         services.AddOutboxStorageLayout(Layout);
         await using var provider = services.BuildServiceProvider();
 
@@ -709,7 +709,7 @@ public abstract class OutboxDispatchTargetCheckTests(LayoutDatabases databases, 
         var log = new LogSink();
         var services = Services(log);
         AddEf(services, Layout, A);
-        services.AddNpgsqlOutboxServices(throughProxy);
+        services.AddTestSchema().AddNpgsqlOutboxServices(throughProxy);
         services.AddOutboxStorageLayout(Layout);
         await using var provider = services.BuildServiceProvider();
 
@@ -745,7 +745,7 @@ public abstract class OutboxDispatchTargetCheckTests(LayoutDatabases databases, 
         var log = new LogSink();
         var services = Services(log);
         AddEf(services, Layout, A);
-        services.AddNpgsqlOutboxServices(nowhere);
+        services.AddTestSchema().AddNpgsqlOutboxServices(nowhere);
         services.AddOutboxStorageLayout(Layout);
         await using var provider = services.BuildServiceProvider();
         var unobserved = new List<Exception>();
@@ -788,7 +788,7 @@ public abstract class OutboxDispatchTargetCheckTests(LayoutDatabases databases, 
         AddEf(services, Layout, A);
         services.AddSingleton<IDbContextFactory<SecondSingleTableDbContext>>(new ThrowingFactory());
         services.AddOutboxServices<SecondSingleTableDbContext>();
-        services.AddNpgsqlOutboxServices(sourceB);
+        services.AddTestSchema().AddNpgsqlOutboxServices(sourceB);
         services.AddOutboxStorageLayout(Layout);
         await using var provider = services.BuildServiceProvider();
 

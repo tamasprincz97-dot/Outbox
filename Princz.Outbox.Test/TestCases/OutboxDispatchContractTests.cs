@@ -251,7 +251,7 @@ public abstract class OutboxDispatchContractTests(LayoutDatabases databases, Out
 
     private NpgsqlPooledOutboxStore CreateStore()
     {
-        return new NpgsqlPooledOutboxStore(EFCoreOutboxStores.ConnectionTemplate(TestDbContextFactory.CreateDbContext)) { Layout = Layout, Completion = OutboxCompletion.MarkProcessed };
+        return new NpgsqlPooledOutboxStore(EFCoreOutboxStores.ConnectionTemplate(TestDbContextFactory.CreateDbContext)) { Schema = TestSchema.Current, Layout = Layout, Completion = OutboxCompletion.MarkProcessed };
     }
 
     private sealed class RecordingPublisher : IOutboxPublisher

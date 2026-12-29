@@ -91,7 +91,7 @@ public sealed class StandaloneOutboxRetryTests(LayoutDatabases databases) : ICla
             var succeeded = end >= 0 && sequence[end] is Outcome.Stored or Outcome.AlreadyStored;
             var expected = succeeded ? null : outbox.Thrown.OfType<OutboxCommitUnknownException>().LastOrDefault() ?? outbox.Thrown[^1];
             Assert.True(ReferenceEquals(expected, error) && outbox.Ids.Count == attempts && outbox.Ids.Distinct().Count() == 1,
-                $"{string.Join(", ", sequence)}: {error?.GetType().Name ?? "returned"} after {outbox.Ids.Count} attempts");
+                TestSchema.In($"{string.Join(", ", sequence)}: {error?.GetType().Name ?? "returned"} after {outbox.Ids.Count} attempts"));
         }));
     }
 
@@ -121,7 +121,7 @@ public sealed class StandaloneOutboxRetryTests(LayoutDatabases databases) : ICla
         (cs.Host, cs.Port, cs.MaxPoolSize) = ("127.0.0.1", proxy.Port, 1);
         await using var source = NpgsqlDataSource.Create(cs.ConnectionString);
         var services = new ServiceCollection().AddSingleton(NpgsqlOutboxWriterTests.Serializer);
-        services.AddOutboxStorageLayout(layout).AddStandaloneOutbox(source);
+        services.AddOutboxStorageLayout(layout).AddTestSchema().AddStandaloneOutbox(source);
         await using var provider = services.BuildServiceProvider();
         var standalone = provider.GetRequiredService<IStandaloneOutbox>();
         async Task<long> RowsAsync()

@@ -90,14 +90,14 @@ public sealed class LateQueryCanceledTests(CommitDelayDatabases databases) : ICl
     {
         if (commit == "outbox")
         {
-            var outbox = new OutboxService(new NpgsqlOutboxWriter(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, notifier, layout));
+            var outbox = new OutboxService(new NpgsqlOutboxWriter(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, notifier, layout, schema: TestSchema.Current));
             var connection = await source.OpenConnectionAsync();
             var transaction = await connection.BeginTransactionAsync();
             await outbox.For(connection, transaction).InsertAsync(message);
             return (outbox.CommitAsync(connection, transaction).AsTask(), connection.ProcessID, connection);
         }
         var provider = new NpgsqlOutboxUnitOfWorkProvider(source, NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, notifier,
-            writerMode: commit == "array" ? OutboxWriterMode.Array : OutboxWriterMode.Batch, commitWithInsert: true, layout: layout);
+            writerMode: commit == "array" ? OutboxWriterMode.Array : OutboxWriterMode.Batch, commitWithInsert: true, layout: layout, schema: TestSchema.Current);
         var unit = (INpgsqlOutboxUnitOfWork)await provider.CreateUnitOfWorkAsync();
         unit.AddOutboxMessage(message);
         var pid = unit.Connection.ProcessID;

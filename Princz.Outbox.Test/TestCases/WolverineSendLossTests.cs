@@ -342,7 +342,7 @@ public sealed class WolverineSendLossTests(TestDbInDockerFixture database, Rabbi
         {
             var id = Assert.Single(await StoreRowsAsync(1));
             await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-            using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
+            using var store = new NpgsqlPooledOutboxStore(source) { Schema = TestSchema.Current, Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
             var dispatcher = Dispatcher(store, host.Services.GetRequiredService<IOutboxPublisher>(), Patience,
                 options => options.RetryIntervals = [TimeSpan.Zero, TimeSpan.Zero]);
 
@@ -505,7 +505,7 @@ public sealed class WolverineSendLossTests(TestDbInDockerFixture database, Rabbi
         var stopping = linkStopToken ? host.Services.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping : CancellationToken.None;
         await StoreRowsAsync(1);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
+        using var store = new NpgsqlPooledOutboxStore(source) { Schema = TestSchema.Current, Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
         var dispatcher = Dispatcher(store, host.Services.GetRequiredService<IOutboxPublisher>(), Patience);
 
         var dispatch = Task.Run(async () => await dispatcher.DispatchAsync(OutboxReadLane.Fresh, stopping));
@@ -565,13 +565,13 @@ public sealed class WolverineSendLossTests(TestDbInDockerFixture database, Rabbi
         var sent = new List<string?>();
         for (var round = 0; round < 2; round++)
         {
-            using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
+            using var store = new NpgsqlPooledOutboxStore(source) { Schema = TestSchema.Current, Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
             var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var (stopping, held) = (CancellationToken.None, round);
             void AddWorker(IServiceCollection services)
             {
                 services.AddSingleton<IOutboxStore>(store);
-                services.AddNpgsqlOutboxServices(source);
+                services.AddTestSchema().AddNpgsqlOutboxServices(source);
                 services.AddOutboxStorageLayout(TestLayout.Current);
                 services.AddSystemTextJsonSerializer(TestDataFactory.OutboxJsonSerializerOptions);
                 services.AddOutboxProcessorBackgroundService();

@@ -1,3 +1,4 @@
+using Princz.Outbox.Test.TestUtils;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
 using NpgsqlTypes;
@@ -71,7 +72,7 @@ public sealed class NpgsqlBatchCommandResetTests : IAsyncLifetime
     {
         await using var a = await _dataSource.OpenConnectionAsync();
         await using var b = await _dataSource.OpenConnectionAsync();
-        using var buffer = new NpgsqlBatchWriteBuffer(OutboxLayoutSql.Single);
+        using var buffer = new NpgsqlBatchWriteBuffer(OutboxLayoutSql.For(OutboxStorageLayout.SingleTable, TestSchema.Current));
         var content = "{}"u8.ToArray();
         var saved = 0L;
         // Varying counts: a later commit reuses inserts that last ran on the other connection, or were left out.
@@ -92,7 +93,7 @@ public sealed class NpgsqlBatchCommandResetTests : IAsyncLifetime
         var statements = commitWithInsert ? 2 : 1;
         Assert.Equal(statements, await PreparedCount(a));
         Assert.Equal(statements, await PreparedCount(b));
-        await using var stored = _dataSource.CreateCommand("SELECT count(*) FROM outbox.outbox_messages");
+        await using var stored = _dataSource.CreateCommand(TestSchema.In("SELECT count(*) FROM outbox.outbox_messages"));
         Assert.Equal(saved, await stored.ExecuteScalarAsync());
     }
 }

@@ -43,7 +43,7 @@ public abstract class OutboxChainedReadTests(LayoutDatabases databases, OutboxSt
     }
 
     private NpgsqlOutboxStore Store(NpgsqlDataSource source, bool lanes) =>
-        lanes ? new NpgsqlLaneOutboxStore(source, lanes: 2) { Layout = Layout, Completion = OutboxCompletion.MarkProcessed } : PooledStore(source);
+        lanes ? new NpgsqlLaneOutboxStore(source, lanes: 2) { Schema = TestSchema.Current, Layout = Layout, Completion = OutboxCompletion.MarkProcessed } : PooledStore(source);
 
     private static Guid[] IdsOf(IOutboxReadBatch batch) => batch.Messages.Select(m => m.Id).ToArray();
 
@@ -147,7 +147,7 @@ public abstract class OutboxChainedReadTests(LayoutDatabases databases, OutboxSt
             await db.SaveChangesAsync();
         }
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source) { Layout = Layout, Completion = OutboxCompletion.DeleteInline };
+        using var store = new NpgsqlPooledOutboxStore(source) { Schema = TestSchema.Current, Layout = Layout, Completion = OutboxCompletion.DeleteInline };
         var first = await store.ReadBatchAsync(2);
 
         var (saved, next) = await first.SaveAndReadNextAsync(ids[..2], default, batchSize: 2);

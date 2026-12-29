@@ -1,3 +1,4 @@
+using Princz.Outbox.Test.TestUtils;
 using System.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
@@ -49,8 +50,8 @@ public sealed class OutboxMetadataSchemaTests(TestDbInDockerFixture fixture) : T
         await using (var context = OutboxContentColumnsTests.CreateContext(layout, connectionString))
             await context.GetService<IMigrator>().MigrateAsync(Before(layout));
         var source = NpgsqlDataSource.Create(connectionString);
-        if (partitioned) await ExecuteAsync(source, OutboxPartitioning.EnableSql(layout, TimeSpan.FromDays(1), 3));
-        await using var insert = source.CreateCommand($"INSERT INTO outbox.{Table(layout)} (id, type_id, content_format, content_encoding, content) VALUES ($1, 1, 1, 0, '{{}}')");
+        if (partitioned) await ExecuteAsync(source, OutboxPartitioning.EnableSql(layout, TimeSpan.FromDays(1), 3, schema: TestSchema.Current));
+        await using var insert = source.CreateCommand(TestSchema.In($"INSERT INTO outbox.{Table(layout)} (id, type_id, content_format, content_encoding, content) VALUES ($1, 1, 1, 0, '{{}}')"));
         insert.Parameters.AddWithValue(OutboxMessageIds.New());
         await insert.ExecuteNonQueryAsync();
         return (source, connectionString);
@@ -84,15 +85,15 @@ public sealed class OutboxMetadataSchemaTests(TestDbInDockerFixture fixture) : T
     }
 
     /// <summary>The tables that hold payloads: the table, its partitions and the detached ones.</summary>
-    private static Task<List<string>> TablesAsync(NpgsqlDataSource source, OutboxStorageLayout layout, string schema = "outbox") =>
-        ListAsync(source, $"SELECT relname::text FROM pg_class WHERE relnamespace = '{schema}'::regnamespace AND relkind IN ('r', 'p') AND relname ~ '^{Table(layout)}(_p[0-9]+)?$' ORDER BY 1");
+    private static Task<List<string>> TablesAsync(NpgsqlDataSource source, OutboxStorageLayout layout, string? schema = null) =>
+        ListAsync(source, $"SELECT relname::text FROM pg_class WHERE relnamespace = '{schema ?? TestSchema.Current}'::regnamespace AND relkind IN ('r', 'p') AND relname ~ '^{Table(layout)}(_p[0-9]+)?$' ORDER BY 1");
 
-    private static Task<List<string>> WithColumnAsync(NpgsqlDataSource source, string schema = "outbox") =>
+    private static Task<List<string>> WithColumnAsync(NpgsqlDataSource source, string? schema = null) =>
         ListAsync(source, "SELECT c.relname::text FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relkind IN ('r', 'p') " +
-            $"AND c.relnamespace = '{schema}'::regnamespace AND a.attname = 'metadata' AND a.atttypid = 'text'::regtype AND NOT a.attnotnull ORDER BY 1");
+            $"AND c.relnamespace = '{schema ?? TestSchema.Current}'::regnamespace AND a.attname = 'metadata' AND a.atttypid = 'text'::regtype AND NOT a.attnotnull ORDER BY 1");
 
     private static Task<List<string>> PartitionsAsync(NpgsqlDataSource source, OutboxStorageLayout layout) =>
-        ListAsync(source, $"SELECT inhrelid::regclass::text FROM pg_inherits WHERE inhparent = 'outbox.{Table(layout)}'::regclass ORDER BY 1");
+        ListAsync(source, TestSchema.In($"SELECT inhrelid::regclass::text FROM pg_inherits WHERE inhparent = 'outbox.{Table(layout)}'::regclass ORDER BY 1"));
 
     private static async Task<(NpgsqlConnection Connection, NpgsqlTransaction Transaction)> HoldAsync(NpgsqlDataSource source, string sql)
     {
@@ -107,7 +108,7 @@ public sealed class OutboxMetadataSchemaTests(TestDbInDockerFixture fixture) : T
 
     private static async Task CheckAsync(NpgsqlDataSource source, OutboxStorageLayout layout)
     {
-        using var store = new NpgsqlPooledOutboxStore(source) { Layout = layout };
+        using var store = new NpgsqlPooledOutboxStore(source) { Schema = TestSchema.Current, Layout = layout };
         await store.CheckSchemaAsync(true, NullLogger.Instance, default);
     }
 
@@ -121,12 +122,12 @@ public sealed class OutboxMetadataSchemaTests(TestDbInDockerFixture fixture) : T
 
         await MigrateAsync(layout, connectionString);
         await MigrateAsync(layout, connectionString);
-        await ExecuteAsync(source, OutboxSchema.MetadataColumnSql(layout));
+        await ExecuteAsync(source, OutboxSchema.MetadataColumnSql(layout, TestSchema.Current));
 
         Assert.Equal([Table(layout)], await WithColumnAsync(source));
-        Assert.Equal(["1"], await ListAsync(source, $"SELECT count(*)::text FROM outbox.{Table(layout)} WHERE metadata IS NULL"));
+        Assert.Equal(["1"], await ListAsync(source, TestSchema.In($"SELECT count(*)::text FROM outbox.{Table(layout)} WHERE metadata IS NULL")));
         // Without lz4: the library sets it for the payload only.
-        Assert.Equal(["true"], await ListAsync(source, $"SELECT (attcompression = '')::text FROM pg_attribute WHERE attrelid = 'outbox.{Table(layout)}'::regclass AND attname = 'metadata'"));
+        Assert.Equal(["true"], await ListAsync(source, TestSchema.In($"SELECT (attcompression = '')::text FROM pg_attribute WHERE attrelid = 'outbox.{Table(layout)}'::regclass AND attname = 'metadata'")));
     }
 
     /// <summary>
@@ -141,18 +142,18 @@ public sealed class OutboxMetadataSchemaTests(TestDbInDockerFixture fixture) : T
         await using var _ = source;
         var detached = (await PartitionsAsync(source, layout))[0];
         var bounds = Assert.Single(await ListAsync(source, $"SELECT pg_get_expr(relpartbound, oid) FROM pg_class WHERE oid = '{detached}'::regclass"));
-        await ExecuteAsync(source, $"ALTER TABLE outbox.{Table(layout)} DETACH PARTITION {detached}");
+        await ExecuteAsync(source, TestSchema.In($"ALTER TABLE outbox.{Table(layout)} DETACH PARTITION {detached}"));
         // Not a partition of the outbox: a table with such a name, but without the bounds.
-        await ExecuteAsync(source, $"CREATE TABLE outbox.{Table(layout)}_p20200101000000 (id uuid)");
+        await ExecuteAsync(source, TestSchema.In($"CREATE TABLE outbox.{Table(layout)}_p20200101000000 (id uuid)"));
 
         await MigrateAsync(layout, connectionString);
-        await ExecuteAsync(source, OutboxSchema.MetadataColumnSql(layout));
+        await ExecuteAsync(source, OutboxSchema.MetadataColumnSql(layout, TestSchema.Current));
 
         var tables = await TablesAsync(source, layout);
         Assert.True(tables.Remove($"{Table(layout)}_p20200101000000"));
-        Assert.Contains(detached["outbox.".Length..], tables);
+        Assert.Contains(detached[TestSchema.In("outbox.").Length..], tables);
         Assert.Equal(tables, await WithColumnAsync(source));
-        await ExecuteAsync(source, $"ALTER TABLE outbox.{Table(layout)} ATTACH PARTITION {detached} {bounds}");
+        await ExecuteAsync(source, TestSchema.In($"ALTER TABLE outbox.{Table(layout)} ATTACH PARTITION {detached} {bounds}"));
     }
 
     /// <summary>
@@ -166,14 +167,14 @@ public sealed class OutboxMetadataSchemaTests(TestDbInDockerFixture fixture) : T
         var (source, connectionString) = await CreateEarlierAsync(layout, partitioned: true);
         await using var _ = source;
         var partitions = await PartitionsAsync(source, layout);
-        await ExecuteAsync(source, $"ALTER TABLE outbox.{Table(layout)} DETACH PARTITION {partitions[1]}");
-        var (blocker, reading) = await HoldAsync(source, $"SELECT count(*) FROM outbox.{Table(layout)}");
+        await ExecuteAsync(source, TestSchema.In($"ALTER TABLE outbox.{Table(layout)} DETACH PARTITION {partitions[1]}"));
+        var (blocker, reading) = await HoldAsync(source, TestSchema.In($"SELECT count(*) FROM outbox.{Table(layout)}"));
         await using (blocker)
         {
             await using var detacher = await source.OpenConnectionAsync();
             await ExecuteAsync(detacher, "SET statement_timeout = '1s'");
             var cutOff = await Assert.ThrowsAsync<PostgresException>(() =>
-                ExecuteAsync(detacher, $"ALTER TABLE outbox.{Table(layout)} DETACH PARTITION {partitions[0]} CONCURRENTLY"));
+                ExecuteAsync(detacher, TestSchema.In($"ALTER TABLE outbox.{Table(layout)} DETACH PARTITION {partitions[0]} CONCURRENTLY")));
             Assert.Equal(PostgresErrorCodes.QueryCanceled, cutOff.SqlState);
             await ExecuteAsync(detacher, "RESET statement_timeout");
             await reading.RollbackAsync();
@@ -184,9 +185,9 @@ public sealed class OutboxMetadataSchemaTests(TestDbInDockerFixture fixture) : T
         Assert.Equal(PostgresErrorCodes.ObjectNotInPrerequisiteState, SqlStateOf(refused));
         Assert.Contains(partitions[0], refused.ToString(), StringComparison.Ordinal);
         Assert.Empty(await WithColumnAsync(source));
-        Assert.Equal([Before(layout)], await ListAsync(source, "SELECT max(\"MigrationId\") FROM \"__EFMigrationsHistory\""));
+        Assert.Equal([Before(layout)], await ListAsync(source, $"SELECT max(\"MigrationId\") FROM {TestSchema.History}"));
 
-        await ExecuteAsync(source, $"ALTER TABLE outbox.{Table(layout)} DETACH PARTITION {partitions[0]} FINALIZE");
+        await ExecuteAsync(source, TestSchema.In($"ALTER TABLE outbox.{Table(layout)} DETACH PARTITION {partitions[0]} FINALIZE"));
         await MigrateAsync(layout, connectionString);
         Assert.Equal(await TablesAsync(source, layout), await WithColumnAsync(source));
     }
@@ -228,17 +229,17 @@ public sealed class OutboxMetadataSchemaTests(TestDbInDockerFixture fixture) : T
         await using var __ = source;
         await using var runner = await source.OpenConnectionAsync();
         await ExecuteAsync(runner, "SET lock_timeout = '500ms'");
-        var (holder, reading) = await HoldAsync(source, $"SELECT count(*) FROM outbox.{Table(layout)}");
+        var (holder, reading) = await HoldAsync(source, TestSchema.In($"SELECT count(*) FROM outbox.{Table(layout)}"));
         await using (holder)
         {
             var watch = Stopwatch.StartNew();
-            var error = await Assert.ThrowsAsync<PostgresException>(() => ExecuteAsync(runner, OutboxSchema.MetadataColumnSql(layout)));
+            var error = await Assert.ThrowsAsync<PostgresException>(() => ExecuteAsync(runner, OutboxSchema.MetadataColumnSql(layout, TestSchema.Current)));
             Assert.Equal(PostgresErrorCodes.LockNotAvailable, error.SqlState);
             Assert.InRange(watch.Elapsed, TimeSpan.FromSeconds(0.4), TimeSpan.FromSeconds(2.5));
             await reading.RollbackAsync();
         }
         await using var transaction = await runner.BeginTransactionAsync();
-        await ExecuteAsync(runner, OutboxSchema.MetadataColumnSql(layout), transaction);
+        await ExecuteAsync(runner, OutboxSchema.MetadataColumnSql(layout, TestSchema.Current), transaction);
         await using var show = new NpgsqlCommand("SHOW lock_timeout", runner, transaction);
         Assert.Equal("500ms", await show.ExecuteScalarAsync());
         await transaction.CommitAsync();
@@ -252,12 +253,12 @@ public sealed class OutboxMetadataSchemaTests(TestDbInDockerFixture fixture) : T
         var (source, connectionString) = await CreateEarlierAsync(layout, partitioned: false);
         await using var _ = source;
         await MigrateAsync(layout, connectionString);
-        var (holder, locked) = await HoldAsync(source, $"LOCK TABLE outbox.{Table(layout)} IN ACCESS EXCLUSIVE MODE");
+        var (holder, locked) = await HoldAsync(source, TestSchema.In($"LOCK TABLE outbox.{Table(layout)} IN ACCESS EXCLUSIVE MODE"));
         await using (holder)
         {
             await using var runner = await source.OpenConnectionAsync();
             await ExecuteAsync(runner, "SET lock_timeout = '300ms'");
-            await ExecuteAsync(runner, OutboxSchema.MetadataColumnSql(layout));
+            await ExecuteAsync(runner, OutboxSchema.MetadataColumnSql(layout, TestSchema.Current));
             await locked.RollbackAsync();
         }
     }
@@ -269,8 +270,8 @@ public sealed class OutboxMetadataSchemaTests(TestDbInDockerFixture fixture) : T
         var (source, _) = await CreateEarlierAsync(layout, partitioned: true);
         await using var __ = source;
         var detached = (await PartitionsAsync(source, layout))[0];
-        await ExecuteAsync(source, $"ALTER TABLE outbox.{Table(layout)} DETACH PARTITION {detached}");
-        await ExecuteAsync(source, "ALTER SCHEMA outbox RENAME TO \"order\"");
+        await ExecuteAsync(source, TestSchema.In($"ALTER TABLE outbox.{Table(layout)} DETACH PARTITION {detached}"));
+        await ExecuteAsync(source, TestSchema.In("ALTER SCHEMA outbox RENAME TO \"order\""));
 
         await ExecuteAsync(source, OutboxSchema.MetadataColumnSql(layout, "order"));
 
@@ -302,8 +303,8 @@ public sealed class OutboxMetadataSchemaTests(TestDbInDockerFixture fixture) : T
 
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() => CheckAsync(source, layout));
 
-        Assert.Contains($"outbox.{Table(layout)} has no metadata column", error.Message, StringComparison.Ordinal);
-        Assert.Contains(layout == OutboxStorageLayout.Split ? "outbox-split.sql" : "outbox.sql", error.Message, StringComparison.Ordinal);
+        Assert.Contains(TestSchema.In($"outbox.{Table(layout)} has no metadata column"), error.Message, StringComparison.Ordinal);
+        Assert.Contains(TestSchema.Script(layout == OutboxStorageLayout.Split ? "outbox-split.sql" : "outbox.sql"), error.Message, StringComparison.Ordinal);
         Assert.Contains("OutboxSchema.MetadataColumnSql", error.Message, StringComparison.Ordinal);
         await MigrateAsync(layout, connectionString);
         await CheckAsync(source, layout);

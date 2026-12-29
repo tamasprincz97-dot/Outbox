@@ -30,7 +30,7 @@ public sealed class BatchOutboxTests(LayoutDatabases databases) : IClassFixture<
     private string Cs(OutboxStorageLayout layout) => databases.Factory(layout).ConnectionString;
 
     private static IOutbox Outbox(OutboxStorageLayout layout, IOutboxNotifier? notifier) =>
-        new OutboxService(new NpgsqlOutboxWriter(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, notifier, layout));
+        new OutboxService(new NpgsqlOutboxWriter(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, notifier, layout, schema: TestSchema.Current));
 
     private async Task<long> CountAsync(OutboxStorageLayout layout, params Guid[] ids)
     {
@@ -212,7 +212,7 @@ public sealed class BatchOutboxTests(LayoutDatabases databases) : IClassFixture<
             Assert.Equal(0, notifier.Calls);
             if (fail) throw new InvalidOperationException("The handler failed.");
         };
-        var repository = new NpgsqlInboxRepository(source);
+        var repository = new NpgsqlInboxRepository(source, schema: TestSchema.Current);
 
         var run = group
             ? InboxProcessor.ProcessBatchAsync(repository, deliveries, ConsumerId, static (h, s, ct) => h(s, ct), handler).AsTask()
@@ -240,7 +240,7 @@ public sealed class BatchOutboxTests(LayoutDatabases databases) : IClassFixture<
             return ValueTask.CompletedTask;
         };
 
-        await InboxProcessor.ProcessAsync(new NpgsqlInboxRepository(source), Guid.CreateVersion7(), ConsumerId,
+        await InboxProcessor.ProcessAsync(new NpgsqlInboxRepository(source, schema: TestSchema.Current), Guid.CreateVersion7(), ConsumerId,
             static (h, s, ct) => h(s, ct), handler, NullLogger.Instance);
 
         Assert.NotNull(refused);
