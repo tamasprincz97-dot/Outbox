@@ -31,7 +31,9 @@
 # (the same build against itself, a planted delay of 35 ms, a producer that stands still for 1.5 s), 5 the series of pairs in
 # the sparse and the steady cell and a short one on classic queues, 6 the allocation pairs, 7 capacity, 8 the soak with
 # cleanup. A pair is void only for foreign database activity, CPU steal of 1% or more, or a harness error. A void pair is run
-# again at the end of its group, at most three times in a group. A pilot that does not hold ends the session before the pairs.
+# again at the end of its group, at most three times in a group. A full session ends before the pairs when the pilot does not
+# hold, and before the series when a control does not pass, because the series would then prove nothing. With --smoke the
+# verdicts are informative and stop nothing.
 #
 # Exit codes:
 #   0    everything planned ran and passed (the known failure of this library's broker row in the Wolverine 7 build is
@@ -43,6 +45,8 @@
 #   6    the session ran to its end, but a run (also one that hit its time limit, exit 124 or 137), a reset, pg_test_fsync, the
 #        settings query, the counter check, the summary or the removal of the services failed
 #   7    --step4: the checkpoint pilot did not hold, so the pairs were not started (Q22)
+#   8    --step4 without --smoke: a verdict failed or is undecided (series, controls, allocation pairs, soak), also when a run
+#        failed too; or a control did not pass, so the series was not started. summary.md names the verdicts
 #   130  interrupted
 #
 # A framework process may take three times its calculated time plus 5 minutes; then it is ended, recorded with exit 124
@@ -151,7 +155,8 @@ Services: PostgreSQL 17.11 (postgresql.conf, checkpoint_timeout $checkpoint_time
 3 pilot: ${pilot_rate}/s for ${pilot_seconds} s in windows of 60 s. A full session ends here (exit 7) unless a whole checkpoint ran and
   the limits held. Then a direct run of the same length: the longer pair, published and not counted
 4 controls: the same build against itself, $([ "$same_pairs" = 8 ] && echo eight || echo "$same_pairs") pairs in the sparse and in the steady cell; one sparse pair with a planted
-  delay of 35 ms, ${planted_seconds} s; one run at 500/s whose producer stands still for 1.5 s, ${stall_seconds} s
+  delay of 35 ms, ${planted_seconds} s; one run at 500/s whose producer stands still for 1.5 s, ${stall_seconds} s. A full session
+  ends here (exit 8) unless all of them pass
 5 series: $([ "$series_pairs" = 10 ] && echo ten || echo "$series_pairs") pairs, direct and full, in the sparse (10/s, ${sparse_seconds} s) and in the steady cell (${steady_rate}/s, ${steady_seconds} s),
   the order alternating; then $classic_pairs pair(s) in each cell on classic queues, without a verdict
 6 allocation pairs: $memory_pairs, steady, ${memory_seconds} s, with a fixed number of GC heaps
@@ -467,6 +472,14 @@ pilot_holds() {
   [ "$verdict" = holds ] || [ "$mode" = smoke ] \
     || fail 7 "the checkpoint pilot did not hold ($verdict), so the pairs were not started; Q22 asks the owner first"
 }
+controls_hold() {
+  [ "$planning" = 1 ] && return 0
+  local open
+  open=$(python3 "$bench/quiet_run.py" controls "$results") || open="they could not be judged"
+  say "controls: ${open:-passed}"
+  [ -z "$open" ] || [ "$mode" = smoke ] \
+    || fail 8 "the controls did not pass ($open), so the series was not started: its pairs would prove nothing"
+}
 
 run_step4_phases() {
   phase "phase 3: checkpoint pilot and its direct run"
@@ -480,6 +493,7 @@ run_step4_phases() {
   pair planted-sparse 1 "a b" sparse 10 "$planted_seconds" 1 quorum --plant-delay-ms 35
   again planted-sparse 1 "a b" sparse 10 "$planted_seconds" 1 quorum --plant-delay-ms 35
   e2e planted planted-stall 500 "$stall_seconds" 1 quorum --plant-stall-ms 1500
+  controls_hold
 
   phase "phase 5: series"
   both_cells series "$series_pairs" "direct full" quorum "$sparse_seconds" "$steady_seconds"
@@ -621,6 +635,10 @@ finish() {
   rc=$?
   if [ "$rc" = 3 ]; then
     say "some runs ended with exit 0 but left a missing or damaged file; summary.md lists them"
+  elif [ "$rc" = 4 ]; then
+    say "a verdict failed or is undecided; summary.md names them under Failed or disturbed"
+    # A session that stopped early keeps the code of its reason.
+    case "$status" in 0 | 6) status=8 ;; esac
   elif [ "$rc" != 0 ]; then
     say "the summary could not be written; see session.log"
   fi

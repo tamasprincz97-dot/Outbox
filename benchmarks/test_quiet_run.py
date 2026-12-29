@@ -249,12 +249,14 @@ class Pairs(unittest.TestCase):
         report, results = run(seconds=10, entry=entry)
         report.update(scheduledToBusinessCommitMs=dict(mean=mean), businessCommitted=100, gcDynamicAdaptationMode='0',
                       allocationCounterPlausible=True, cpu=dict(allocatedBytes=100 * bytes_),
+                      postgresDisk=dict(otherClients=0, otherDatabaseWrites=0),
                       path='direct' if name.endswith('-direct') else 'outbox')
         report.update(extra.pop('report', {}))
         if exit_code == 0:
             (self.folder / 'e2e' / f'{name}.json').write_text(json.dumps(dict(report=report, results=results)))
         (self.folder / 'e2e' / f'{name}.log').write_text(log)
         self.lines = [line for line in self.lines if line.split('\t')[1] != name]  # a second call replaces the run
+        extra = dict(dict(started=f'{START:%FT%TZ}', ended=f'{START + timedelta(seconds=10):%FT%TZ}'), **extra)
         self.lines.append(row(phase=phase, name=name, exit=exit_code, report=f'e2e/{name}.json', log=f'e2e/{name}.log', **extra))
 
     def series(self, cell='sparse', extra=5.0, count=10):
@@ -262,7 +264,14 @@ class Pairs(unittest.TestCase):
             for arm in ('direct', 'full') if i % 2 else ('full', 'direct'):
                 self.arm(f'series-{cell}-p{i:02}-{arm}', 10.0 + (extra if arm == 'full' else 0), phase=cell)
 
-    def summary(self, preflight=True, **meta):
+    def same(self, **last):
+        for i in range(1, 9):
+            for arm in 'ab' if i % 2 else 'ba':
+                self.arm(f'same-sparse-p{i:02}-{arm}', 10.0, **(last if (i, arm) == (8, 'b') else {}))
+
+    def summary(self, preflight=True, samples=range(-10, 40, 10), **meta):
+        (self.folder / 'stat-samples.tsv').write_text(''.join(
+            f'{START + timedelta(seconds=at):%FT%TZ}\t{stat(at + 10, 10 * at + 100, 0)}\n' for at in samples))
         if preflight:
             (self.folder / 'preflight.txt').write_text('facts')
         write_summary_folder(self.folder, self.lines, dict(dict(mode='step4', machine='test box', exitCode=0), **meta))
@@ -295,9 +304,79 @@ class Pairs(unittest.TestCase):
         self.arm('series-sparse-p10-direct', 10.0)
         self.arm('series-sparse-p10-full', 15.0, exit_code=1, log='Unhandled exception. BrokerUnreachableException: none')
         self.assertIn('Verdict of series-sparse: **undecided**', self.summary())
+        # The harness writes one marker for every check of an effect, whatever the text of the check is.
         (self.folder / 'e2e' / 'series-sparse-p10-full.log').write_text(
-            'Unhandled exception. DrainDeadlineExceededException: Inbox drain timed out with 3 committed messages awaiting settlement.')
+            'EFFECT FAILURE: a text that nobody listed\nUnhandled exception. Outbox.EndToEnd.EffectException: a text that nobody listed')
         self.assertIn('Verdict of series-sparse: **fail**', self.summary())
+        self.assertEqual(q.replacements(self.folder, 'series-sparse', 10), [])
+        # The direct path is not crash-safe and promises nothing, so its lost effect is only a void pair.
+        self.arm('series-sparse-p10-full', 15.0)
+        self.arm('series-sparse-p10-direct', 10.0, exit_code=1, log='EFFECT FAILURE: lost')
+        self.assertIn('Verdict of series-sparse: **undecided**', self.summary())
+
+    def test_a_direct_arm_that_queues_or_falls_behind_fails_the_series(self):
+        # Direct mean 400 ms and full mean 90 ms would hide the cost of the outbox.
+        slow = run(seconds=10, wait=520.0)
+        for name, change in (('wait before commit p99 520.0 ms', None),
+                             ('backlog grows', dict(sustainableScreenReasons=['backlogSlopeFirstHalf: 40 > 5 msg/s']))):
+            with self.subTest(name=name):
+                self.series()
+                self.arm('series-sparse-p10-direct', 400.0, report=change or {})
+                if change is None:
+                    path = self.folder / 'e2e' / 'series-sparse-p10-direct.json'
+                    path.write_text(json.dumps(dict(json.loads(path.read_text()), results=slow[1])))
+                text = self.summary()
+                self.assertIn('Verdict of series-sparse: **fail**', text)
+                self.assertIn(f'series-sparse-p10-direct: {name}', text)
+
+    def test_a_report_of_the_wrong_path_voids_its_pair(self):
+        self.series()
+        self.arm('series-sparse-p10-direct', 10.0, report=dict(path='outbox'))
+        text = self.summary()
+        self.assertIn('void: the report says path outbox (direct)', text)
+        self.assertIn('Verdict of series-sparse: **undecided**', text)
+
+    def test_a_series_without_steal_or_database_evidence_does_not_support_the_promise(self):
+        self.series()
+        for samples in ((), (-10, 0), (-10, 0, 3600)):  # none, one that ended early, one that stood still
+            text = self.summary(samples=samples)
+            self.assertIn('Verdict of series-sparse: **does not count**', text)
+            self.assertIn('not covered: series-sparse-p01-direct (steal)', text)
+        self.arm('series-sparse-p03-full', 15.0, report=dict(postgresDisk=None))
+        text = self.summary()
+        self.assertIn('Verdict of series-sparse: **does not count**', text)
+        self.assertIn('not covered: series-sparse-p03-full (foreign database activity)', text)
+        self.arm('series-sparse-p03-full', 15.0, report=dict(droppedBeforeCommit=1))
+        self.assertIn('Verdict of series-sparse: **fail**', self.summary(samples=()))
+
+    def test_same_build_fails_when_a_run_broke_a_limit(self):
+        self.same(report=dict(droppedBeforeCommit=20_000))
+        text = self.summary()
+        self.assertIn('Verdict of same-sparse: **fail**', text)
+        self.assertIn('same-sparse-p08-b: 20000 dropped', text)
+        self.same(entry=150.0)
+        self.assertIn('Verdict of same-sparse: **fail**', self.summary())
+
+    def test_only_a_full_session_reports_verdicts_that_did_not_pass(self):
+        self.series()
+        self.summary(mode='step4 full')
+        _, unexpected, open_ = q.summary(self.folder)
+        self.assertEqual(unexpected, 0)
+        self.assertIn('same-sparse missing', open_)
+        self.assertIn('soak missing', open_)
+        self.assertNotIn('series-sparse', ' '.join(open_))
+        self.assertEqual(q.main(['quiet_run.py', 'summary', str(self.folder)]), 4)
+        self.assertIn('- verdict of same-sparse: missing', (self.folder / 'summary.md').read_text())
+        self.summary(mode='step4 smoke')
+        self.assertEqual(q.main(['quiet_run.py', 'summary', str(self.folder)]), 0)
+
+    def test_the_controls_are_open_until_each_one_passed(self):
+        self.same()
+        self.summary()
+        self.assertEqual(q.open_controls(self.folder), ['same-steady missing', 'planted-sparse missing', 'planted-stall missing'])
+        self.same(report=dict(droppedBeforeCommit=1))
+        self.summary()
+        self.assertEqual(q.open_controls(self.folder)[0], 'same-sparse fail')
 
     def test_a_full_run_over_a_limit_fails_and_a_direct_run_has_no_such_limit(self):
         self.series(count=9)
@@ -313,9 +392,7 @@ class Pairs(unittest.TestCase):
         self.assertIn('Verdict of series-sparse: **pass**', self.summary(machine='x, WSL2 Ubuntu'))
 
     def test_same_build_and_planted_pairs_are_judged(self):
-        for i in range(1, 9):
-            for arm in 'ab' if i % 2 else 'ba':
-                self.arm(f'same-sparse-p{i:02}-{arm}', 10.0)
+        self.same()
         self.arm('planted-sparse-p01-a', 10.0)
         self.arm('planted-sparse-p01-b', 45.5)
         self.arm('planted-stall', 10.0, phase='planted', report=dict(droppedBeforeCommit=486))
@@ -346,12 +423,25 @@ class Pairs(unittest.TestCase):
                          ['wait before commit p99 150.0 ms in the second half'])
         report.update(cleanups=[dict(startedAtMs=-100.0, durationMs=5.0, processed=1, failed=0, inbox=2, partitionsDropped=0, error=None)],
                       memoryBefore=dict(liveBytes=1_000_000, committedBytes=2_000_000, residentBytes=3_000_000),
-                      memoryAfter=dict(liveBytes=1_500_000, committedBytes=2_000_000, residentBytes=3_000_000), seedRows=10)
+                      memoryAfter=dict(liveBytes=1_500_000, committedBytes=2_000_000, residentBytes=3_000_000), seedRows=10,
+                      duplicateDeliveriesObservedThroughLastAck=3)
         (self.folder / 'e2e' / 'soak.json').write_text(json.dumps(dict(report=report, results=None)))
         self.lines.append(row(phase='soak', name='soak', exit=0, report='e2e/soak.json', log='e2e/soak.log'))
         text = self.summary()
         self.assertIn('| -0.1 | 5.0 | 1 | 0 | 2 | 0 |', text)
         self.assertIn('Live', text)
+        self.assertIn('Verdict of soak: **pass**', text)
+        self.assertIn('Duplicate deliveries up to the last settlement: 3', text)
+        for change, reason in ((dict(cleanups=[]), 'no cleanup ran'),
+                               (dict(cleanups=[dict(report['cleanups'][0], error='deadlock detected')]), 'deadlock detected'),
+                               (dict(droppedBeforeCommit=4), '4 dropped')):
+            with self.subTest(reason=reason):
+                (self.folder / 'e2e' / 'soak.json').write_text(json.dumps(dict(report=dict(report, **change), results=None)))
+                text = self.summary()
+                self.assertIn('Verdict of soak: **fail**', text)
+                self.assertIn(reason, text)
+        (self.folder / 'e2e' / 'soak.json').unlink()
+        self.assertIn('Verdict of soak: **fail**', self.summary())
 
     def test_checkpoints_and_wal_are_shown_by_half(self):
         self.arm('steady-1', 10.0, phase='steady', report=dict(postgresWindow=dict(
@@ -388,9 +478,11 @@ class Pilot(unittest.TestCase):
         report, results = run(seconds=600)
         self.assertEqual(q.pilot_verdict(report, results, q.checkpoints(CHECKPOINT_300_570))[0], 'holds')
 
-    def test_slow_windows_without_a_checkpoint_do_not_count_as_a_checkpoint_verdict(self):
+    def test_slow_windows_without_a_checkpoint_are_no_checkpoint_verdict_and_do_not_hold(self):
         report, results = run(seconds=600, slow=(30_000, 50_000, 250.0, 2.0))
-        self.assertEqual(q.pilot_verdict(report, results, q.checkpoints(CHECKPOINT_300_570))[0], 'holds')
+        verdict, text, _ = q.pilot_verdict(report, results, q.checkpoints(CHECKPOINT_300_570))
+        self.assertEqual(verdict, 'missed without a checkpoint')
+        self.assertIn('0', text)
 
     def test_no_whole_checkpoint_is_undecided(self):
         report, results = run(seconds=600)
@@ -442,10 +534,10 @@ class Pilot(unittest.TestCase):
         self.assertIn('9', text)
         self.assertNotIn("checkpoint's doing", text)
 
-    def test_holds_never_names_a_cause_for_other_windows(self):
+    def test_no_cause_is_named_for_windows_without_a_checkpoint(self):
         report, results = run(seconds=600, slow=(30_000, 50_000, 250.0, 2.0))
         verdict, text, _ = q.pilot_verdict(report, results, q.checkpoints(CHECKPOINT_300_570))
-        self.assertEqual(verdict, 'holds')
+        self.assertEqual(verdict, 'missed without a checkpoint')
         self.assertNotIn("doing", text)
 
     def test_slow_everywhere_is_not_blamed_on_the_checkpoint(self):
@@ -623,7 +715,7 @@ class Summary(unittest.TestCase):
                  framework_run(f, 'r1-w7-broker', 'w7', '7.4.3', 'broker', 'MassTransit', [('MassTransit', 512, 1, 90.0)],
                                npgsql='11.0.0+def', batches='1')]
         write_summary_folder(f, lines)
-        path, unexpected = q.summary(f)
+        path, unexpected, _ = q.summary(f)
         text = path.read_text()
         self.assertIn('no control in the broker lane', text)
         self.assertIn('MassTransit', text.split('no control in the broker lane')[1].split('\n')[0])
@@ -731,7 +823,7 @@ class Summary(unittest.TestCase):
     def test_a_run_without_a_sampler_interval_says_so(self):
         write_summary_folder(self.folder, [self.e2e_row('steady-1', started=f'{START:%Y-%m-%dT%H:%M:%SZ}',
                                                          ended=f'{START + timedelta(seconds=100):%Y-%m-%dT%H:%M:%SZ}')])
-        self.assertIn('No 10 s interval of the sampler (stat-samples.tsv) covers steady-1', q.summary(self.folder)[0].read_text())
+        self.assertIn('The 10 s intervals of the sampler (stat-samples.tsv) do not cover steady-1', q.summary(self.folder)[0].read_text())
 
     def test_failed_facts_are_listed_under_failed(self):
         (self.folder / 'facts').mkdir()
@@ -767,7 +859,7 @@ class Summary(unittest.TestCase):
                  self.e2e_row('steady-4')]
         write_summary_folder(f, lines)
         (f / 'session.json').write_text('{"mode": "fu')
-        path, unexpected = q.summary(f)
+        path, unexpected, _ = q.summary(f)
         part = self.failed_part(path.read_text())
         self.assertIn('steady-1: failed', part)
         self.assertIn('damaged', part)
@@ -814,13 +906,14 @@ case "$1" in
       *list_vhosts*) echo / ;;
       *psql*) echo 1 ;;
     esac ;;
+  logs) [ "$2" != qr-pg ] || cat "$d/pg.log" 2> /dev/null ;;
 esac
 exit 0
 '''
 
 DOTNET_STUB = r'''#!/usr/bin/env python3
 import json, os, re, subprocess, sys, time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 d, args, env = os.environ['STUB_DIR'], sys.argv[1:], os.environ
 def hang(what):
     child = subprocess.Popen(['/bin/sleep', '300'])
@@ -844,8 +937,19 @@ if args[0].endswith('Outbox.EndToEnd.dll'):
     rid = lambda at: f'{ms + at:012x}' + '0' * 20
     results = [dict(messageId=rid(at), scheduledAtMs=at, producerCommitAtMs=at + 1, scheduledToProducerCommitMs=1,
                     producerCommitToFirstHandlerMs=5) for at in (0, 1500)]
-    report = dict(startedAtUtc=now.isoformat(), measurementWindowSeconds=2, admittedMessages=2, droppedBeforeCommit=0,
-                  scheduledToBusinessCommitMs=dict(mean=10.0), businessCommitted=2, cpu=dict(allocatedBytes=2),
+    name = os.path.basename(value('--output'))
+    if name == 'pilot.json':  # one whole checkpoint inside the window of 2 s
+        for at, text in ((.5, 'checkpoint starting: time'), (1.5, 'checkpoint complete: wrote 1 buffers')):
+            open(f'{d}/pg.log', 'a').write(f'{now + timedelta(seconds=at):%Y-%m-%d %H:%M:%S.%f}'[:-3] + f' UTC [1] LOG:  {text}\n')
+    delay = 35 if '--plant-delay-ms' in args and not env.get('STUB_BLIND') else 0
+    if name.startswith('series-') and name.endswith('-full.json'): delay = int(env.get('STUB_EXTRA_MS', '0'))
+    memory = dict(liveBytes=1, committedBytes=1, residentBytes=1)
+    report = dict(startedAtUtc=now.isoformat(), measurementWindowSeconds=2, admittedMessages=2,
+                  droppedBeforeCommit=5 if '--plant-stall-ms' in args else 0, path='direct' if '--path' in args else 'outbox',
+                  scheduledToBusinessCommitMs=dict(mean=10.0 + delay), businessCommitted=2, cpu=dict(allocatedBytes=2),
+                  gcDynamicAdaptationMode='0', allocationCounterPlausible=True, postgresDisk=dict(otherClients=0, otherDatabaseWrites=0),
+                  cleanups=[dict(startedAtMs=1, durationMs=1, processed=1, failed=0, inbox=1, partitionsDropped=0, error=None)] if '--cleanup' in args else None,
+                  memoryBefore=memory, memoryAfter=memory,
                   eventIds='admitted', stall=dict(timeline=[dict(second=0, offered=1, dropped=0), dict(second=1, offered=1, dropped=0)]))
     json.dump(dict(report=report, results=results), open(value('--output'), 'w'))
     if env.get('STUB_E2E_DAMAGED'): open(value('--output'), 'w').write('{"rep')
@@ -974,6 +1078,33 @@ class Shell(unittest.TestCase):
         self.assertEqual(sum('--plant-stall-ms 1500' in line for line in ran), 1)
         self.assertEqual(sum('--seed-rows' in line and '--cleanup 1' in line for line in ran), 1)
         self.assertIn('Verdict of series-sparse', (self.root / 'home/results/summary.md').read_text())
+
+    def full_step4(self, **env):
+        # The quiet check of a full run looks for build processes and load of others; neither belongs to this test.
+        (self.stubs / 'pgrep').write_text('#!/bin/sh\nexit 1\n')
+        (self.stubs / 'pgrep').chmod(0o755)
+        code, text = self.finish(self.start(mode='--step4', QR_MAX_BUSY_PERCENT='100', **env), timeout=600)
+        return code, text, (self.root / 'home/results/summary.md').read_text()
+
+    def test_a_full_step_4_session_that_passes_exits_0(self):
+        code, text, summary = self.full_step4()
+        self.assertEqual(code, 0, text + summary)
+        self.assertIn('ms extra: **pass**', summary)
+
+    def test_a_full_step_4_session_with_a_failed_verdict_exits_8(self):
+        code, text, summary = self.full_step4(STUB_EXTRA_MS='50')
+        self.assertEqual(code, 8, text)
+        self.assertIn('Verdict of series-sparse: **fail**', summary)
+        self.assertNotIn('did not finish', summary)
+        self.assertIn('soak.json', self.read('ran'))
+        self.assertEqual(json.loads((self.root / 'home/results/session.json').read_text())['exitCode'], 8)
+
+    def test_controls_that_do_not_pass_stop_a_full_session_before_the_series(self):
+        code, text, summary = self.full_step4(STUB_BLIND='1')
+        self.assertEqual(code, 8, text)
+        self.assertIn('planted-sparse fail', text)
+        self.assertIn('did not finish', summary)
+        self.assertNotIn('series-', self.read('ran'))
 
     def test_a_smoke_run_that_works_exits_0_and_cleans_an_own_leftover(self):
         home = self.root / 'home'

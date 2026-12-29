@@ -4,8 +4,10 @@
     python3 benchmarks/quiet_run.py fsync-line <pg_test_fsync output> <wal_sync_method>
     python3 benchmarks/quiet_run.py pilot <results folder>                         the pilot's verdict, one word or more
     python3 benchmarks/quiet_run.py replacements <results folder> <group> <pairs>  the numbers of the pairs to run again
+    python3 benchmarks/quiet_run.py controls <results folder>                      the controls that did not pass, or nothing
 
-summary exits with 3 when it was written but a run that ended with exit 0 left a missing or damaged file.
+summary exits with 4 when it was written but a verdict of a full --step4 session failed or is undecided, else with 3 when a
+run that ended with exit 0 left a missing or damaged file.
 
 Every judgement of the session is in this file, so test_quiet_run.py can show that each one turns red. The rules are the
 ones of Q21 and Q22 (docs/design/2026-12-26-adoption-questions-q5-q30.md): commit to handler p99 below 100 ms, wait before
@@ -28,6 +30,8 @@ ID_AGE_LIMIT_MS = 10_000
 WINDOW_S = 60
 # A bad window that begins this soon after a normal checkpoint ended leaves the pilot undecided.
 AFTER_CHECKPOINT_S = 30
+# The sampler reads /proc/stat every 10 s; a longer gap averages a short steal away, so it proves nothing.
+SAMPLE_GAP_S = 30
 
 
 def percentile(values, p):
@@ -128,6 +132,18 @@ def intervals(samples, started, ended):
     return [(a, b) for a, b in zip(samples, samples[1:]) if a[0] < high and b[0] > low]
 
 
+def steal_covered(samples, started, ended):
+    """Whether the sampler looked at the whole run: a sampler that ended early or stood still leaves a hole."""
+    try:
+        low, high = parse_time(started), parse_time(ended)
+    except (ValueError, AttributeError):
+        return False
+    # The times are whole seconds, so an interval that only touches the run counts too.
+    spans = [(a, b) for a, b in zip(samples, samples[1:]) if a[0] <= high and b[0] >= low]
+    return (bool(spans) and spans[0][0][0] <= low and spans[-1][1][0] >= high
+            and all((b[0] - a[0]).total_seconds() <= SAMPLE_GAP_S for a, b in spans))
+
+
 def peak_steal(samples, started, ended):
     """The highest steal of one sampler interval that overlaps [started, ended], as (percent, interval start), or None."""
     shares = [(steal_percent(a[1], b[1]), a[0]) for a, b in intervals(samples, started, ended)]
@@ -216,9 +232,9 @@ def screens(report):
 
 
 def judge_limits(report, phase, figures):
-    if report.get('path') == 'direct':
-        # The limits are for the full path. Dropped events would make the mean of the direct path wrong.
-        return figures, [f"{figures['dropped']} dropped"] if figures['dropped'] else []
+    # The limit from commit to handler is for the full path only. A direct path that drops, queues or falls behind has a wrong
+    # mean, which would hide the cost of the outbox, so everything else holds for it too.
+    direct = report.get('path') == 'direct'
     sparse = phase == 'sparse'
     failed = []
     # Q22: delay and backlog must not grow, in every cell. The harness names a growing backlog in sustainableScreenReasons.
@@ -227,7 +243,7 @@ def judge_limits(report, phase, figures):
         failed.append('backlog grows: ' + '; '.join(growth))
     if figures['dropped']:
         failed.append(f"{figures['dropped']} dropped")
-    if figures['entryP99'] is None or figures['entryP99'] >= LIMIT_MS:
+    if not direct and (figures['entryP99'] is None or figures['entryP99'] >= LIMIT_MS):
         failed.append(f"commit to handler p99 {fmt(figures['entryP99'])} ms")
     if figures['waitP99'] is None or figures['waitP99'] > LIMIT_MS:
         failed.append(f"wait before commit p99 {fmt(figures['waitP99'])} ms")
@@ -237,7 +253,7 @@ def judge_limits(report, phase, figures):
                 failed.append(f'the {name} half has no commit or no scheduled event, so its limits are not shown')
     if not sparse:
         for name, value in zip(('first', 'second'), figures['entryP99Halves']):
-            if value is not None and value >= LIMIT_MS:
+            if not direct and value is not None and value >= LIMIT_MS:
                 failed.append(f'commit to handler p99 {fmt(value)} ms in the {name} half')
         for name, value in zip(('first', 'second'), figures['waitP99Halves']):
             if value is not None and value > LIMIT_MS:
@@ -328,7 +344,8 @@ def pilot_verdict(report, results, all_checkpoints):
                              'tell, so it cannot hold.'), rows
     text = 'A normal checkpoint ran inside the window and no window it touched broke a 100 ms limit or dropped an event.'
     if without:
-        text += f' Windows without a checkpoint ({names(without)}) did; the pilot does not show why.'
+        return 'missed without a checkpoint', (text + f' Windows without a checkpoint ({names(without)}) did; the pilot does not '
+                                               'show why. The pairs would miss the limits too, so it does not hold.'), rows
     return 'holds', text, rows
 
 
@@ -345,14 +362,20 @@ PLANTED_MS = (25, 45)
 ALLOCATION_LIMIT = 10_000
 # Written before the series: only a void pair is run again, in its own order, and at most this many in a group.
 MAX_REPLACEMENTS = 3
-# The harness ends with one of these when an effect is lost, doubled or wrong. Such a full run fails; it is no harness error.
-EFFECT_FAILURES = ('awaiting settlement', 'did not match the committed cohort', 'Delivered payload does not match', 'bench_business')
+# The harness writes this line for every check that finds an event or its effect lost, doubled, wrong or unfinished
+# (EffectFailure.cs). Such a full run fails; it is no harness error.
+EFFECT_MARKER = 'EFFECT FAILURE'
+CONTROLS = ('same-sparse', 'same-steady', 'planted-sparse', 'planted-stall')
+
+
+def broken(failures):
+    return 'fail', 'A run broke a limit, and one is enough: ' + '; '.join(failures) + '.'
 
 
 def series_verdict(differences, failures):
     """The promise of at most 30 ms extra over ten pair differences, and `failures`, the limits that its runs broke."""
     if failures:
-        return 'fail', 'A run broke a limit, and one is enough: ' + '; '.join(failures) + '.'
+        return broken(failures)
     if len(differences) != SERIES_PAIRS:
         return 'undecided', f'{len(differences)} valid pairs, and the rule needs {SERIES_PAIRS}.'
     mean, spread = statistics.mean(differences), statistics.stdev(differences)
@@ -362,8 +385,10 @@ def series_verdict(differences, failures):
             f"{EXTRA_GOAL_MS} ms: {'met' if bound <= EXTRA_GOAL_MS else 'not met'}.")
 
 
-def same_build_verdict(a_first, b_first):
-    """The same build in both arms: the 95% interval of the difference must stay within 5 ms of 0."""
+def same_build_verdict(a_first, b_first, failures=()):
+    """The same build in both arms: the 95% interval of the difference must stay within 5 ms of 0, and no run may break a limit."""
+    if failures:
+        return broken(failures)
     if len(a_first) != SAME_PAIRS / 2 or len(b_first) != SAME_PAIRS / 2:
         return 'undecided', f'{len(a_first)} and {len(b_first)} valid pairs in the two orders, and the rule needs {SAME_PAIRS // 2} in each.'
     differences = a_first + b_first
@@ -391,12 +416,27 @@ def allocation_verdict(differences):
             'A verdict of its own, which does not decide the latency.')
 
 
+def soak_verdict(found):
+    """The soak with cleanup: the limits of its run, and a cleanup that ran and never failed."""
+    if not found['report']:
+        return 'fail', f"The run failed: {found['error']}."
+    cleanups = found['report'].get('cleanups') or []
+    failures = found['limits'] + [f"a cleanup failed: {c['error']}" for c in cleanups if c.get('error')]
+    if not cleanups:
+        failures.append('no cleanup ran')
+    if failures:
+        return 'fail', '; '.join(failures) + '.'
+    if found['void']:
+        return 'undecided', 'The run was disturbed: ' + '; '.join(found['void']) + '.'
+    return 'pass', f'{len(cleanups)} cleanups ran without an error, and the run kept the limits.'
+
+
 def inspect(folder, run, stat_samples, wsl):
     """What one end-to-end run left: its report and figures, the limits it broke (limits), why the host or others disturbed
     it (reasons), and the reasons that void its pair (void): foreign database activity, CPU steal, a harness error."""
     path = folder / run['report'] if run.get('report') else None
     found = dict(run=run, name=run['name'], report=None, results=None, figures=None, limits=[], reasons=[], void=[], share=None,
-                 error=None, unexpected=False)
+                 error=None, unexpected=False, uncovered=[])
     loaded = load_report(path) if run['exit'] == '0' and path else None
     try:
         if loaded:
@@ -422,7 +462,7 @@ def inspect(folder, run, stat_samples, wsl):
         found['error'] = reason
         log = folder / run['log'] if run.get('log') else None
         text = log.read_text(encoding='utf-8', errors='replace') if log and log.is_file() else ''
-        lost = not run['name'].endswith('-direct') and any(sign in text for sign in EFFECT_FAILURES)
+        lost = not run['name'].endswith('-direct') and EFFECT_MARKER in text
         found['limits' if lost else 'void'] = [reason]
         return found
     disk = report.get('postgresDisk') or {}
@@ -435,6 +475,13 @@ def inspect(folder, run, stat_samples, wsl):
     found['void'] = host_reasons(dict(run, notes=''), stat_samples, wsl) + foreign
     if 'CHECKPOINT before the run failed' in (run.get('notes') or ''):
         found['void'].append('CHECKPOINT before the run failed')
+    pair = PAIR.match(run['name'])
+    if pair and report.get('path') != ('direct' if pair[3] == 'direct' else 'outbox'):
+        found['void'].append(f"the report says path {report.get('path')}")
+    if not steal_covered(stat_samples, run.get('started'), run.get('ended')):
+        found['uncovered'].append('steal')
+    if disk.get('otherClients') is None or disk.get('otherDatabaseWrites') is None:
+        found['uncovered'].append('foreign database activity')
     if run['phase'] == 'memory':
         if report.get('gcDynamicAdaptationMode') != '0':
             found['void'].append('the number of GC heaps was not fixed')
@@ -478,13 +525,19 @@ def group_verdict(group, pairs):
     """The verdict of a group of pairs, or None for the pairs that are published without one."""
     valid = [p for p in pairs if p['valid']]
     differences = [p['difference'] for p in valid]
+    # A void run decides nothing, so its limits do not count either. A lost effect is no reason to void.
+    failures = [f"{found['name']}: {limit}" for p in pairs for found in p['arms'].values() if not found['void']
+                for limit in found['limits']]
     if group.startswith('series-'):
-        # A void run decides nothing, so its limits do not count either. A lost effect is no reason to void.
-        failures = [f"{found['name']}: {limit}" for p in pairs for found in p['arms'].values() if not found['void']
-                    for limit in found['limits']]
-        return series_verdict(differences, failures)
+        verdict = series_verdict(differences, failures)
+        uncovered = [f"{found['name']} ({', '.join(found['uncovered'])})" for p in valid for found in p['arms'].values()
+                     if found['uncovered']]
+        if verdict[0] == 'pass' and uncovered:
+            # Without the evidence nobody knows whether the pair should have been void.
+            return 'does not count', f"Runs not covered: {'; '.join(uncovered)}. {verdict[1]}"
+        return verdict
     if group.startswith('same-'):
-        return same_build_verdict(*([p['difference'] for p in valid if p['first'] == arm] for arm in 'ab'))
+        return same_build_verdict(*([p['difference'] for p in valid if p['first'] == arm] for arm in 'ab'), failures)
     if group.startswith('planted-'):
         return planted_verdict(differences[0] if differences else None)
     if group.startswith('memory-'):
@@ -492,10 +545,43 @@ def group_verdict(group, pairs):
     return None
 
 
-def pairs_section(inspected, runs, meta, preflight, pilot_text):
+def judge_session(inspected, meta, preflight):
+    """Every verdict of a --step4 session by name: (verdict, text)."""
+    verdicts = {}
+    for group, pairs in pair_groups(inspected).items():
+        verdict = group_verdict(group, pairs)
+        if verdict and 'WSL2' in meta.get('machine', '') and not preflight and group.startswith('series-'):
+            verdict = 'does not count', 'A series on WSL2 needs its preflight.txt, and this folder has none. ' + verdict[1]
+        if verdict:
+            verdicts[group] = verdict
+    for found in inspected:
+        if found['name'] == 'planted-stall':
+            dropped = (found['report'] or {}).get('droppedBeforeCommit')
+            verdicts['planted-stall'] = ('pass' if dropped else 'fail', 'The producer stood still for 1.5 s, and the harness '
+                                         f"reported {'nothing' if dropped is None else dropped} dropped events; it must report some.")
+        if found['run']['phase'] == 'soak':
+            verdicts['soak'] = soak_verdict(found)
+    return verdicts
+
+
+def not_passed(verdicts, names):
+    return [f'{name} {verdict}' for name in names for verdict in [verdicts.get(name, ('missing',))[0]] if verdict != 'pass']
+
+
+def open_controls(folder):
+    """The controls of a running session that did not pass. The series would prove nothing after one of them."""
+    folder = Path(folder)
+    meta = read_json(folder / 'session.json') or {}
+    samples = read_stat_samples(folder)
+    runs = [r for r in read_runs(folder) if r['name'].startswith(('same-', 'planted-'))]
+    inspected = [inspect(folder, r, samples, 'WSL2' in meta.get('machine', '')) for r in runs]
+    return not_passed(judge_session(inspected, meta, True), CONTROLS)
+
+
+def pairs_section(inspected, runs, meta, verdicts, pilot_text):
     """The part of the summary for step 4, or nothing when the session holds no pairs."""
     groups = pair_groups(inspected)
-    out, verdicts = [], {}
+    out = []
     if not groups:
         return out
     out += ['## Pairs with and without the outbox (step 4)', '',
@@ -517,30 +603,22 @@ def pairs_section(inspected, runs, meta, preflight, pilot_text):
                        f"{fmt(p['difference'], digits)} | {fmt(p999[0])} / {fmt(p999[1])} | "
                        f"{fmt((report(other).get('producerCommitToFirstHandlerMs') or {}).get('mean'), 2)} | "
                        f"{'void: ' + '; '.join(p['void']) if p['void'] else 'counts' if p['valid'] else 'failed'} |")
-        verdict = group_verdict(group, pairs)
-        if verdict and 'WSL2' in meta.get('machine', '') and not preflight and group.startswith('series-'):
-            verdict = 'does not count', 'A series on WSL2 needs its preflight.txt, and this folder has none. ' + verdict[1]
+        verdict = verdicts.get(group)
         out += ['', f'Verdict of {group}: **{verdict[0]}**. {verdict[1]}' if verdict else f'{group} is published without a verdict.', '']
-        if verdict:
-            verdicts[group] = verdict[0]
-    for found in inspected:
-        if found['name'] == 'planted-stall':
-            dropped = (found['report'] or {}).get('droppedBeforeCommit')
-            verdicts['planted-stall'] = 'pass' if dropped else 'fail'
-            out += [f"Verdict of planted-stall: **{verdicts['planted-stall']}**. The producer stood still for 1.5 s, and the harness "
-                    f"reported {'nothing' if dropped is None else dropped} dropped events; it must report some.", '']
+    if 'planted-stall' in verdicts:
+        out += ['Verdict of planted-stall: **{}**. {}'.format(*verdicts['planted-stall']), '']
     by_name = {found['name']: found for found in inspected}
     longer = [pair_value(by_name.get(name)) for name in ('pilot-direct', 'pilot')]
     if None not in longer:
         out += [f'The longer pair, with a checkpoint in it: direct {fmt(longer[0], 2)} ms, full {fmt(longer[1], 2)} ms, difference '
                 f'{fmt(longer[1] - longer[0], 2)} ms. It is published and does not count among the ten.', '']
     # The promise needs both cells, and controls that show that the harness sees a difference.
-    needed = {name: verdicts.get(name, 'missing') for name in ('series-sparse', 'series-steady', 'same-sparse', 'same-steady',
-                                                               'planted-sparse', 'planted-stall')}
-    needed['counters'] = next(('pass' if r['exit'] == '0' else 'fail' for r in runs if r['phase'] == 'counters'), 'missing')
-    needed['pilot'] = 'pass' if pilot_text == 'holds' else pilot_text or 'missing'
-    open_ = [f'{name} {verdict}' for name, verdict in needed.items() if verdict != 'pass']
-    failed = 'fail' in (needed['series-sparse'], needed['series-steady'])
+    open_ = not_passed(verdicts, ('series-sparse', 'series-steady', *CONTROLS))
+    open_ += [f"counters {verdict}" for verdict in [next(('pass' if r['exit'] == '0' else 'fail' for r in runs
+                                                          if r['phase'] == 'counters'), 'missing')] if verdict != 'pass']
+    if pilot_text != 'holds':
+        open_.append(f"pilot {pilot_text or 'missing'}")
+    failed = any(verdicts.get(name, ('missing',))[0] == 'fail' for name in ('series-sparse', 'series-steady'))
     out += [f"The promise of at most {EXTRA_LIMIT_MS} ms extra: **{'fail' if failed else 'not shown' if open_ else 'pass'}**."
             + (f" Not passed: {', '.join(open_)}." if open_ else '')
             + (' A smoke run decides nothing.' if 'smoke' in meta.get('mode', '') else ''), '']
@@ -560,13 +638,16 @@ def half_section(inspected):
             *(f"| {name} | {cells(w['firstHalf'])} | {cells(w['secondHalf'])} |" for name, w in rows), '']
 
 
-def soak_section(inspected):
+def soak_section(inspected, verdicts):
     out = []
     for found in inspected:
+        if found['run']['phase'] != 'soak':
+            continue
         report = found['report'] or {}
+        out += [f"## Cleanup and memory of {found['name']}", '', 'Verdict of soak: **{}**. {}'.format(*verdicts['soak']), '']
         if not report.get('cleanups'):
             continue
-        out += [f"## Cleanup and memory of {found['name']}", '',
+        out += [f"Duplicate deliveries up to the last settlement: {report.get('duplicateDeliveriesObservedThroughLastAck')}.", '',
                 f"{report.get('seedRows')} published messages and as many inbox markers ran out of their retention evenly during the run.", '',
                 '| Start, s | Duration, ms | Processed | Failed | Inbox | Partitions dropped |', '|---|---|---|---|---|---|']
         out += [f"| {fmt(c['startedAtMs'] / 1000)} | {fmt(c['durationMs'])} | {c['processed']} | {c['failed']} | {c['inbox']} | "
@@ -743,6 +824,8 @@ def control_drift(cells, library, lane):
 
 
 def summary(folder):
+    """Writes summary.md. Returns its path, the number of runs that ended with exit 0 but left a missing or damaged file, and
+    the verdicts of a full --step4 session that did not pass."""
     folder = Path(folder)
     runs = read_runs(folder)
     disturbed_list = []
@@ -763,8 +846,9 @@ def summary(folder):
     planned = planned_path.read_text(encoding='utf-8').split() if planned_path.is_file() else []
     done = {r['name'] for r in runs}
     missing = [name for name in planned if name not in done]
-    # Exit 6 means that the session ran to its end and some runs failed; they are listed below.
-    unfinished = meta.get('interrupted') or meta.get('exitCode') not in (0, 6, None)
+    # Exit 6 and 8 mean that the session ran to its end and some runs or verdicts failed; they are listed below. Exit 8 before
+    # that end means that the controls stopped it.
+    unfinished = meta.get('interrupted') or meta.get('exitCode') not in (0, 6, None) and not (meta.get('exitCode') == 8 and not missing)
     if unfinished:
         what = 'it was interrupted' if meta.get('interrupted') else f"it ended with exit {meta.get('exitCode')}"
         out += [f"This session did not finish: {what}" + (f", after: {meta['lastMessage']}" if meta.get('lastMessage') else '')
@@ -861,8 +945,13 @@ def summary(folder):
                 for c in all_checkpoints if overlaps(c, start_s, end_s)] or ['- none']
         out += ['']
 
-    out += pairs_section(inspected, runs, meta, (folder / 'preflight.txt').is_file(), verdict)
-    out += soak_section(inspected)
+    verdicts = judge_session(inspected, meta, (folder / 'preflight.txt').is_file())
+    out += pairs_section(inspected, runs, meta, verdicts, verdict)
+    out += soak_section(inspected, verdicts)
+    open_verdicts = []
+    if (meta.get('mode') or '').startswith('step4') and 'smoke' not in meta['mode']:
+        open_verdicts = not_passed(verdicts, ('series-sparse', 'series-steady', *CONTROLS, 'memory-steady', 'soak'))
+        disturbed_list += ['verdict of {}: {}'.format(*item.split(' ', 1)) for item in open_verdicts]
     cells, failed_rows, versions, disturbed_rows = frameworks(folder, runs, stat_samples, wsl)
     zero_exit = {r['name'] for r in runs if r['phase'] == 'frameworks' and r['exit'] == '0'}
     unexpected += sum(1 for item in failed_rows if item.split(':')[0] in zero_exit)
@@ -927,13 +1016,13 @@ def summary(folder):
     out += [f'- {item}' for item in disturbed_list] or ['- none']
     # Missing evidence must not read as a quiet host.
     uncovered = [r['name'] for r in runs if r['phase'] not in ('counters', 'facts') and r.get('started') and r.get('ended')
-                 and not intervals(stat_samples, r['started'], r['ended'])]
+                 and not steal_covered(stat_samples, r['started'], r['ended'])]
     out += ['', '## What these figures may decide', '',
             '- Allocation and counts (drops, duplicates) are results on any host. Times and rates are leads unless the host is '
             'quiet Linux with steal below 1% for the whole run, as benchmark-rules.md says; keep preflight.txt and facts/ '
             'with any figure.',
             *(['- The steal counter of /proc/stat never moved on this host (WSL2), so steal is not measurable here.'] if steal_unmeasurable else []),
-            *([f"- No 10 s interval of the sampler (stat-samples.tsv) covers {', '.join(uncovered)}, so the steal of each "
+            *([f"- The 10 s intervals of the sampler (stat-samples.tsv) do not cover {', '.join(uncovered)}, so the steal of each "
                '10 s of these runs was not checked.'] if uncovered else []),
             '- The quiet check and the steal column see only this Linux machine. Load on a Windows host under WSL2 is not detected.',
             *([] if has_pairs else ['- No figure here measures "at most 30 ms extra": that needs the ten pairs of quiet-run.sh --step4.']),
@@ -941,14 +1030,14 @@ def summary(folder):
             '- The capacity runs show whether 3,000 events per second with 5 per commit kept both limits here. They do not block a release (C9).',
             '- The framework rows are a lead for step 7, not its verdict.', '']
     (folder / 'summary.md').write_text('\n'.join(out), encoding='utf-8')
-    return folder / 'summary.md', unexpected
+    return folder / 'summary.md', unexpected, open_verdicts
 
 
 def main(argv):
     if len(argv) == 3 and argv[1] == 'summary':
-        path, unexpected = summary(argv[2])
+        path, unexpected, open_verdicts = summary(argv[2])
         print(path)
-        return 3 if unexpected else 0
+        return 4 if open_verdicts else 3 if unexpected else 0
     if len(argv) == 4 and argv[1] == 'fsync-line':
         print(fsync_line(Path(argv[2]).read_text(encoding='utf-8', errors='replace'), argv[3]) or '')
         return 0
@@ -958,6 +1047,9 @@ def main(argv):
         loaded = load_report(folder / run['report']) if run and run['exit'] == '0' else None
         print(pilot_verdict(*loaded, checkpoints((folder / 'pg.log').read_text(encoding='utf-8', errors='replace')))[0]
               if loaded else 'failed')
+        return 0
+    if len(argv) == 3 and argv[1] == 'controls':
+        print(', '.join(open_controls(argv[2])))
         return 0
     if len(argv) == 5 and argv[1] == 'replacements':
         print(' '.join(str(number) for number in replacements(argv[2], argv[3], int(argv[4]))))
