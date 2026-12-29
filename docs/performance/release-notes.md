@@ -218,6 +218,8 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
 
 ## Changes since 0.2.0
 
+- Added documentation: [Switching a running service from MassTransit's outbox and inbox](../switch-from-masstransit.md), with the
+  import of MassTransit's duplicate marks, the way back and a checklist for each phase. Tests: `SwitchFromMassTransitGuideTests`.
 - Added: `RabbitMqMassTransitTopology.DeclareAsync(connection, types)` in `Princz.Outbox.Transport.RabbitMq`, an optional
   step that declares the exchanges and bindings MassTransit 8.5's own RabbitMQ publisher declares for the given types, and
   never deletes any. With it a MassTransit consumer of an interface or a base class receives what the direct publisher

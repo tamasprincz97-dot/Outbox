@@ -1947,6 +1947,7 @@ its claim.
 
 **Do not use the filter beside MassTransit's own `UseEntityFrameworkOutbox` on the same context.** Both open a transaction
 on the context, so every delivery fails, because the connection is already in a transaction. Use one of the two.
+[Switching from MassTransit's outbox](switch-from-masstransit.md) moves a running service from one to the other.
 
 ### Wolverine handlers
 

@@ -21,6 +21,7 @@
     <PackageReference Include="Testcontainers.PostgreSql" />
     <PackageReference Include="MassTransit.RabbitMQ" />
     <PackageReference Include="MassTransit.Newtonsoft" />
+    <PackageReference Include="MassTransit.EntityFrameworkCore" />
     <!-- ci/test-npgsql-11.sh: the library stays built against the lowest Npgsql it declares, the tests run with this one. -->
     <PackageReference Include="Npgsql" VersionOverride="$(NpgsqlTestVersion)" Condition="'$(NpgsqlTestVersion)' != ''" />
     <PackageReference Include="WolverineFx.RabbitMQ" />

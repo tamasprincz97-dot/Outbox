@@ -48,6 +48,8 @@
     <PackageVersion Include="MassTransit" Version="[$(MassTransitFloor),9.0)" />
     <PackageVersion Include="MassTransit.RabbitMQ" Version="[$(MassTransitTestVersion),9.0)" />
     <PackageVersion Include="MassTransit.Newtonsoft" Version="[$(MassTransitTestVersion),9.0)" />
+    <!-- Test only: MassTransit's own outbox and inbox, for the guide that moves a service away from them. -->
+    <PackageVersion Include="MassTransit.EntityFrameworkCore" Version="[$(MassTransitTestVersion),9.0)" />
     <!-- The Wolverine publisher relies on how Wolverine 6 builds its sending agents, counts send attempts and maps envelopes.
          Raise the limit only after the Wolverine tests pass on version 7. -->
     <PackageVersion Include="WolverineFx" Version="[6.59.1,7.0)" />
