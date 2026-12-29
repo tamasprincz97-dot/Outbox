@@ -826,7 +826,7 @@ function Write-Summary {
         'half p99 med/max summarize the worse half-window p99 per run. dropped med is the median number of dropped offers per run.'
         'met screen: runs with no dropped offer, no growing backlog and both half-window p99 values within 100 ms.'
         'syncs/s, ms/sync and write tx/sync are medians of the WAL counters over the loaded part of each run.'
-        'disturbed: runs during which another client, a checkpoint or another database shared the server; the medians leave them out.'
+        'disturbed: runs during which another client or another database shared the server; the medians leave them out. A checkpoint does not disturb a run.'
         # Format-Table shows only the first ten columns of an object unless told to show them all.
         ($table | Format-Table -Property * -AutoSize | Out-String -Width 250)
         if ($diagnostics.Count) {
@@ -1139,7 +1139,7 @@ try {
     # itself stops keeping up. Every run gets a fresh tmpfs server, so one run's rows and WAL never add to the next: at
     # 8,000 events/s a 60 s window writes roughly 4 GB of rows and up to about 5 GB of WAL. A tmpfs more than 75 % full
     # after a run ends the phase as a capacity stop, before a fuller one crashes PostgreSQL. Kafka is stopped and RabbitMQ
-    # keeps its data in memory, so the memory limits fit the VM. A run with a checkpoint inside its window is disturbed.
+    # keeps its data in memory, so the memory limits fit the VM. A checkpoint inside a window is counted and does not disturb the run.
     if ('MemoryLadder' -in $Phase) {
         try {
             Enter-MemoryServers

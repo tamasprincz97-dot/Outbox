@@ -30,9 +30,9 @@ public sealed class OutboxWalWatcherTests(WalDbInDockerFixture fixture) : IClass
         }
     }
 
-    private NpgsqlWalOutboxNotifier Watcher(string? application = null) => new(
+    private NpgsqlWalOutboxNotifier Watcher(string? application = null, Microsoft.Extensions.Logging.ILogger? logger = null) => new(
         application is null ? ConnectionString : new NpgsqlConnectionStringBuilder(ConnectionString) { ApplicationName = application }.ConnectionString,
-        Layout, publication: "outbox_wal_" + Guid.NewGuid().ToString("N")[..12]) { StatusInterval = TimeSpan.FromMilliseconds(300) };
+        Layout, publication: "outbox_wal_" + Guid.NewGuid().ToString("N")[..12], logger: logger) { StatusInterval = TimeSpan.FromMilliseconds(300) };
 
     // No notify channel and no notifier: nothing but the write-ahead log tells the watcher about a commit.
     private NpgsqlOutboxUnitOfWorkProvider Provider(NpgsqlDataSource source) =>
@@ -120,10 +120,14 @@ public sealed class OutboxWalWatcherTests(WalDbInDockerFixture fixture) : IClass
         await using var source = NpgsqlDataSource.Create(ConnectionString);
         using var patience = new CancellationTokenSource(TimeSpan.FromSeconds(40));
         string slot;
-        await using (var watcher = Watcher(application))
+        var log = new WakeConnectionLog();
+        Assert.Null(WakeConnectionLog.Gauge("wal")); // no watcher runs, so there is no sample
+        await using (var watcher = Watcher(application, log))
         {
             await watcher.WaitAsync(patience.Token);
             Assert.Equal(1, watcher.Connections);
+            Assert.Empty(log.Reconnects);
+            Assert.Equal(1, WakeConnectionLog.Gauge("wal"));
 
             await using (var kill = source.CreateCommand(
                 $"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = '{application}' AND backend_type = 'walsender'"))
@@ -132,6 +136,7 @@ public sealed class OutboxWalWatcherTests(WalDbInDockerFixture fixture) : IClass
             }
             // A commit may have been missed with the connection, so the failure itself wakes the worker.
             await watcher.WaitAsync(patience.Token);
+            Assert.Equal(0, WakeConnectionLog.Gauge("wal"));
             while (watcher.Connections < 2) await Task.Delay(50, patience.Token);
             await watcher.WaitAsync(patience.Token); // the reconnect's own signal
 
@@ -139,7 +144,13 @@ public sealed class OutboxWalWatcherTests(WalDbInDockerFixture fixture) : IClass
             await CommitOneAsync(Provider(source), 2);
             await woken.WaitAsync(TimeSpan.FromSeconds(5));
             slot = watcher.SlotName!;
+            // The loss itself is no failed attempt.
+            var reconnect = Assert.Single(log.Reconnects);
+            Assert.Contains(watcher.Publication, reconnect);
+            Assert.Contains("after 0 failed attempts", reconnect);
+            Assert.Equal(1, WakeConnectionLog.Gauge("wal"));
         }
+        Assert.Null(WakeConnectionLog.Gauge("wal"));
 
         // The slot is temporary: the server drops it with the connection, so a stopped watcher holds no WAL.
         await using var slots = source.CreateCommand($"SELECT count(*) FROM pg_replication_slots WHERE slot_name = '{slot}'");

@@ -41,6 +41,11 @@ internal static partial class Program
                     throw new InvalidOperationException("admitted: the id made before the run is accepted.");
             }
 
+            var kept = groups[0].Select(static row => row.Message.OutboxMessageId).ToArray();
+            workload.Admit(groups[0]);
+            if (!kept.SequenceEqual(groups[0].Select(static row => row.Message.OutboxMessageId)))
+                throw new InvalidOperationException($"{mode}: a group offered again got new ids.");
+
             // Consumers validate deliveries while the schedule still admits groups.
             using var admittedGroups = new BlockingCollection<Observation[]>();
             var admission = Task.Run(() =>
@@ -63,7 +68,7 @@ internal static partial class Program
             admission.GetAwaiter().GetResult();
         }
 
-        Console.WriteLine("Event ids carry the admission time, --event-ids upfront keeps the old ids, and both admit events alike.");
+        Console.WriteLine("Event ids carry the admission time and are kept on a retry, --event-ids upfront keeps the old ids, and both admit events alike.");
         return 0;
 
         Observation Deliver(Workload workload, Observation row) =>
@@ -76,7 +81,7 @@ internal static partial class Program
                 workload.Validate(message.OutboxMessageId, workload.ContentType, serializer.Serialize(message).Content);
                 return false;
             }
-            catch (InvalidDataException)
+            catch (EffectException)
             {
                 return true;
             }

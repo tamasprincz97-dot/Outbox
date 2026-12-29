@@ -137,7 +137,7 @@ services.AddInboxServices<ShippingDbContext>();
 
 **Warning: the dedicated context has its own transaction.** Only writes through the session commit with the inbox marker. A plain MassTransit consumer behind `InboxFilter<T>` does not get the session. When it saves through its own injected context, that save commits separately: if the delivery fails afterwards, the business row stays without a marker, and the redelivery writes it a second time. Changes that it only tracks on its own context are never saved by the inbox. This comes from the dedicated context and not from the pool, so `AddDbContextFactory` has the same property. Choose one of these:
 
-- **`InboxFilter<T>` with a plain consumer:** `AddInboxServices()`, and the consumer injects the same scoped `OutboxDbContext`, or a derived context registered as that instance (`services.AddScoped<OutboxDbContext>(sp => sp.GetRequiredService<ShippingDbContext>())`). This context is not the dedicated one, so the pooled factory above does not apply to it.
+- **`InboxFilter<T>` with a plain consumer:** `AddInboxServicesOnSharedContext<ShippingDbContext>()`, and the consumer injects the same scoped `ShippingDbContext`. This context is not the dedicated one, so the pooled factory above does not apply to it.
 - **`AddInboxServices<TContext>()`:** derive from `InboxConsumer<T>` and write through `session.DbContext`, which is null when the session belongs to another backend. With the Npgsql inbox use `session.Transaction` and its connection.
 
 A pooled context outlives the delivery, so check these points before you enable it:
@@ -250,11 +250,11 @@ Text from a very small vocabulary is worse for lz4: 8 KB of JSON built from 20 w
 
 ## Retention
 
-`ProcessedRetentionDuration`, `FailedRetentionDuration` and `InboxRetentionDuration` must be positive and at most `OutboxOptions.MaxRetentionDuration` (36,500 days). `InboxRetentionDuration` must also be at least `FailedRetentionDuration`, and its default is 32 days (7 at first, then 30), two more than that of dead letters: `ReplayAsync` can resend any dead letter still stored, and a replayed message whose inbox row cleanup already deleted is processed twice. Validation sees one service's options only, so when the producer is another service, set the consumer's inbox retention by hand. Make it longer than the producer's failed retention by the longest outage, retry and queue time you expect: equal values pass validation but leave no margin, because the marker is written before the message is dead-lettered ([inbox transactions](../guide.md#inbox-transactions)).
+`ProcessedRetentionDuration`, `FailedRetentionDuration` and `InboxRetentionDuration` must be positive and at most `OutboxOptions.MaxRetentionDuration` (36,500 days). `ReplayWindow` says how old a message may be, by the time in its id, for `ReplayAsync` to send it again; it is `FailedRetentionDuration` unless you set it. `InboxRetentionDuration` must also be at least `ReplayWindow`, and its default is 32 days (7 at first, then 30), two more than the window: a replayed message whose inbox row cleanup already deleted is processed twice. Validation sees one service's options only, so when the producer is another service, set the consumer's inbox retention by hand. Make it longer than the producer's replay window by the longest outage, retry and queue time you expect: equal values pass validation but leave no margin, because the marker is written before the message is dead-lettered ([inbox transactions](../guide.md#inbox-transactions)).
 
 ## Direct RabbitMQ binary default and explicit codecs
 
-Package `Princz.Outbox.Serialization.MessagePack`, one of the 15 packages `ci/pack.sh` packs.
+Package `Princz.Outbox.Serialization.MessagePack`, one of the 16 packages `ci/pack.sh` packs.
 
 ```csharp
 using Princz.Outbox;

@@ -100,6 +100,7 @@ public sealed class NpgsqlWalOutboxNotifier : IOutboxNotifier, IAsyncDisposable,
     private async Task WatchAsync(CancellationToken ct)
     {
         var failures = 0;
+        using var wake = new OutboxWakeConnection(OutboxWakeConnection.Wal);
         while (!ct.IsCancellationRequested)
         {
             try
@@ -111,8 +112,11 @@ public sealed class NpgsqlWalOutboxNotifier : IOutboxNotifier, IAsyncDisposable,
                 var slot = await connection.CreatePgOutputReplicationSlot("outbox_wal_" + Guid.NewGuid().ToString("N"),
                     temporarySlot: true, slotSnapshotInitMode: LogicalSlotSnapshotInitMode.NoExport, cancellationToken: ct);
                 SlotName = slot.Name;
+                wake.Set(true);
+                // The first failure after a connection is its loss, not an attempt.
+                var again = Interlocked.Increment(ref _connections) > 1;
+                if (again || failures > 0) OutboxLogger.LogWalWatchReconnected(_logger, Publication, again ? failures - 1 : failures);
                 failures = 0;
-                Interlocked.Increment(ref _connections);
                 // Anything committed while nobody watched. The slot streams from its creation, so nothing after this is missed.
                 _local.SignalNewMessages();
                 using var confirming = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -144,6 +148,7 @@ public sealed class NpgsqlWalOutboxNotifier : IOutboxNotifier, IAsyncDisposable,
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
             catch (Exception ex)
             {
+                wake.Set(false);
                 var delay = TimeSpan.FromSeconds(Math.Min(30, 1 << Math.Min(failures++, 5)));
                 OutboxLogger.LogWalWatchFailed(_logger, ex, Publication, delay);
                 // A commit may have been missed with the connection.

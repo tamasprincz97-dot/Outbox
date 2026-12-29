@@ -308,6 +308,27 @@ public abstract class OutboxLayoutContractTests(LayoutDatabases databases, Outbo
         Assert.Equal(Content(1), published.Content);
     }
 
+    [Fact]
+    public async Task Replay_RefusesADeadLetterOlderThanTheWindow_WhichStaysStored()
+    {
+        var ids = await SeedAsync(1);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        await using (var batch = await store.ReadBatchAsync(10))
+            await batch.SaveAsync(default, new OutboxRetry[] { new(ids[0], 0, "boom", null) });
+        await using var provider = new ServiceCollection().AddLogging()
+            .Configure<OutboxOptions>(static options => options.ReplayWindow = TimeSpan.FromMilliseconds(1))
+            .AddSingleton<IOutboxSerializer>(new SystemTextJsonOutboxSerializer(new()))
+            .AddOutboxStorageLayout(Layout).AddNpgsqlOutboxServices(source).BuildServiceProvider();
+        var strict = provider.GetRequiredService<IOutboxStore>();
+        await Task.Delay(20);
+
+        Assert.Equal(ids[0], (await Assert.ThrowsAsync<OutboxReplayTooOldException>(async () => await strict.ReplayAsync(ids[0]))).MessageId);
+        Assert.Equal(0, await strict.ReplayAsync(OutboxMessageIds.New()));
+        Assert.Equal("boom", Assert.Single(await store.GetDeadLettersAsync(10)).Error);
+        Assert.Equal(1, await store.ReplayAsync(ids[0]));
+    }
+
     // docs/monitoring.md, "Rows that cannot be sent": both statements are the document's.
     [Fact]
     public async Task RowsThatCannotBeSent_AreSetAsideAndBroughtBack_WithTheDocumentedStatements()
@@ -350,11 +371,13 @@ public abstract class OutboxLayoutContractTests(LayoutDatabases databases, Outbo
               UPDATE outbox.outbox_message_state
               SET failed_permanently_on_utc = NULL, error = NULL, retry_count = 0, next_retry_at = clock_timestamp()
               WHERE failed_permanently_on_utc IS NOT NULL AND processed_on_utc IS NULL AND error = 'set aside by hand'
+                AND id >= outbox.id_upper_bound(statement_timestamp() - interval '30 days')
               """
             : """
               UPDATE outbox.outbox_messages
               SET failed_permanently_on_utc = NULL, error = NULL, retry_count = 0, next_retry_at = clock_timestamp()
               WHERE failed_permanently_on_utc IS NOT NULL AND processed_on_utc IS NULL AND error = 'set aside by hand'
+                AND id >= outbox.id_upper_bound(statement_timestamp() - interval '30 days')
               """);
 
         // They go out through the retry lane, not in front of new messages, except the message that had failed by itself.

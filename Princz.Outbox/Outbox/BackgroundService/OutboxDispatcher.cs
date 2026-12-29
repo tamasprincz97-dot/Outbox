@@ -61,6 +61,8 @@ public sealed class OutboxDispatcher(
     // in id order, so a later full read with an unknown row at or below it brings back rows that no other process took
     // meanwhile. Boxed, so it is read and replaced atomically; it is replaced only when such a read releases its rows.
     private StrongBox<Guid>? _releasedUnknownUpTo;
+    // 1 after the poll woke an idle worker, until the next fresh read takes it (outbox.messages_found_by_poll).
+    private int _wokenByPoll;
     // NoDestination:Unavailable with OutboxPublishResult.DestinationMissing.
     private enum PublishState : byte { Unfinished, Published, Failed, Rejected, Unavailable, Outage, Interrupted, UnknownType, NoDestination }
     // Type ids already logged as unknown, each with its boxed id for the counter's tag and the error text a deferral stores
@@ -108,6 +110,7 @@ public sealed class OutboxDispatcher(
         IOutboxReadBatch owned;
         // Five clock readings per batch: each phase ends where the next one starts.
         var readEnded = transactionStarted;
+        var foundByPoll = lane == OutboxReadLane.Fresh && Interlocked.Exchange(ref _wokenByPoll, 0) != 0;
         var chainedRead = false;
         if (chain?.Next is { } claimed)
         {
@@ -154,6 +157,7 @@ public sealed class OutboxDispatcher(
                 StartBatchActivity(batch, lane, chainedRead ? chain!.ClaimStarted : transactionStarted,
                     chainedRead ? chain!.ClaimCompleted : readEnded, chainedRead);
             OutboxInstrumentation.MessagesAcquired.Add(count);
+            if (foundByPoll) CountFoundByPoll(batch);
             // Inside the try, so the batch is still disposed if the observer throws.
             if (count >= _options.BatchSize) fullRead?.OnFullRead();
             // publishToken fires on the deadline or a host stop; ct alone tells them apart (a stop releases, a deadline fails).
@@ -623,6 +627,31 @@ public sealed class OutboxDispatcher(
     {
         if (Activity.Current is { OperationName: BatchSpanName } activity && ReferenceEquals(activity.Source, OutboxInstrumentation.ActivitySource))
             activity.Dispose();
+    }
+
+    /// <summary>Tells the next fresh read that the poll caused it, and no signal.</summary>
+    internal void WokenByPoll() => Volatile.Write(ref _wokenByPoll, 1);
+
+    private void CountFoundByPoll(IReadOnlyList<OutboxStoredMessage> batch)
+    {
+        if (!OutboxInstrumentation.MessagesFoundByPoll.Enabled) return;
+        var now = _timeProvider.GetUtcNow().ToUnixTimeMilliseconds();
+        int young = 0, middle = 0, old = 0;
+        for (var i = 0; i < batch.Count; i++)
+        {
+            var age = now - OutboxMessageIds.GetUnixMilliseconds(batch[i].Id);
+            if (age < 1_000) young++;
+            else if (age <= 10_000) middle++;
+            else old++;
+        }
+        Count(young, "under_1s");
+        Count(middle, "1s_to_10s");
+        Count(old, "over_10s");
+
+        static void Count(int messages, string age)
+        {
+            if (messages > 0) OutboxInstrumentation.MessagesFoundByPoll.Add(messages, new KeyValuePair<string, object?>("outbox.id_age", age));
+        }
     }
 
     /// <summary>Enqueue-to-completion age of each completed message: now minus the time in its id. Skipped without a listener.</summary>

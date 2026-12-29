@@ -65,11 +65,13 @@ jobs:
         run: |
           bash -n benchmarks/quiet-run.sh
           bash benchmarks/quiet-run.sh --plan
+          bash benchmarks/quiet-run.sh --step4 --plan
       - name: End-to-end harness checks
         run: |
           dotnet build -c Release benchmarks/Outbox.EndToEnd
           dotnet run -c Release --no-build --project benchmarks/Outbox.EndToEnd -- --check-counters
           dotnet run -c Release --no-build --project benchmarks/Outbox.EndToEnd -- --check-event-ids
+          dotnet run -c Release --no-build --project benchmarks/Outbox.EndToEnd -- --check-allocations
       # The default build (Wolverine 6.59.1) is not built anywhere else either; 7.4.3 is the one with its own code path.
       - name: Comparisons against Wolverine 7
         run: dotnet build -c Release benchmarks/Outbox.Comparisons -p:WolverineVersion=7.4.3

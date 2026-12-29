@@ -170,15 +170,23 @@ public sealed class OutboxOptions
     public TimeSpan ProcessedRetentionDuration { get; set; } = TimeSpan.FromDays(7);
 
     /// <summary>
-    /// How long dead-lettered outbox rows are kept. Default: 30 days.
-    /// This is the replay window: ReplayAsync can resend any dead letter still stored.
+    /// How long dead-lettered outbox rows are kept. Default: 30 days. <see cref="ReplayWindow"/> says how old one may be to be sent again.
     /// </summary>
     public TimeSpan FailedRetentionDuration { get; set; } = TimeSpan.FromDays(30);
 
     /// <summary>
+    /// How old a message may be, by the creation time in its id, for <c>IOutboxStore.ReplayAsync</c> to send it again. An older dead
+    /// letter is refused with <see cref="OutboxReplayTooOldException"/> and stays stored. Null (the default) means
+    /// <see cref="FailedRetentionDuration"/>. Must be at most <see cref="InboxRetentionDuration"/>.
+    /// </summary>
+    public TimeSpan? ReplayWindow { get; set; }
+
+    internal TimeSpan EffectiveReplayWindow => ReplayWindow ?? FailedRetentionDuration;
+
+    /// <summary>
     /// How long processed inbox rows are kept for deduplication. Default: 32 days, the 30 days of
-    /// <see cref="FailedRetentionDuration"/> and 2 days of margin.
-    /// Must be at least <see cref="FailedRetentionDuration"/>: a replayed message whose inbox row was already deleted is processed twice.
+    /// <see cref="ReplayWindow"/> and 2 days of margin; the cleanup service logs a warning when the margin is smaller.
+    /// Must be at least <see cref="ReplayWindow"/>: a replayed message whose inbox row was already deleted is processed twice.
     /// Equal values leave no margin, because the inbox row is written before the message is dead-lettered. The margin is no
     /// guarantee: a message that waits longer than this in a broker queue, or is resent later, finds no inbox row either.
     /// </summary>
@@ -273,11 +281,14 @@ internal sealed class OutboxOptionsValidator : IValidateOptions<OutboxOptions>
         if (options.InboxRetentionDuration > OutboxOptions.MaxRetentionDuration)
             return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.InboxRetentionDuration)} must be at most {OutboxOptions.MaxRetentionDuration.TotalDays} days.");
 
+        if (options.ReplayWindow <= TimeSpan.Zero)
+            return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.ReplayWindow)} must be positive when set.");
+
         // A replayed dead letter must still find its inbox row, or the consumer processes it a second time.
-        if (options.InboxRetentionDuration < options.FailedRetentionDuration)
+        if (options.InboxRetentionDuration < options.EffectiveReplayWindow)
         {
             return ValidateOptionsResult.Fail(
-                $"{nameof(OutboxOptions.InboxRetentionDuration)} must be at least {nameof(OutboxOptions.FailedRetentionDuration)}, the window in which dead letters can be replayed.");
+                $"{nameof(OutboxOptions.InboxRetentionDuration)} must be at least {nameof(OutboxOptions.ReplayWindow)} ({nameof(OutboxOptions.FailedRetentionDuration)} when it is not set), the age up to which dead letters can be replayed.");
         }
 
         // PeriodicTimer, Task.Delay and CancelAfter accept at most uint.MaxValue - 1 milliseconds (about 49.7 days). A longer

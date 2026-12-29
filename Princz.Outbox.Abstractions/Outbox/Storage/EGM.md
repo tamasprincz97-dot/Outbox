@@ -23,7 +23,9 @@ unless they say that the code enforces them.
   [Princz.Outbox.Persistence.Npgsql/Outbox/Storage/OutboxStorageLayout.cs:DueRead]
 - `IOutboxStore.GetDeadLettersAsync(int limit, ...)` lists dead-lettered rows, and `ReplayAsync(Guid id, ...)` puts one
   back with no retries spent. `ReplayAsync` returns the number of rows put back. The built-in stores return 0, and do
-  not throw, when the id is not a dead letter. [IOutboxStore.cs:ReplayAsync]
+  not throw, when the id is not a dead letter. For a dead letter older than the replay window they throw
+  `OutboxReplayTooOldException` and leave it as it is. [IOutboxStore.cs:ReplayAsync]
+  [OutboxReplayTooOldException.cs:OutboxReplayTooOldException]
 - `IOutboxStore.GetBacklogAsync` returns an `OutboxBacklog`, which the worker exports as gauges.
   [IOutboxStore.cs:GetBacklogAsync]
 - `IOutboxReadBatch` is an `IAsyncDisposable` with the `Messages` of one claimed batch.
