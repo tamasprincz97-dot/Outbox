@@ -36,6 +36,13 @@ internal static partial class Program
             {
                 // RabbitMQ's flow control blocks a whole connection, so the 0.9.1 publisher can use a separate one.
                 await using var publishing = settings.SeparateConnection ? await factory.CreateConnectionAsync(ct) : null;
+                if (settings.Direct)
+                {
+                    await using var sender = new DirectSender(publishing ?? connection, queue, workload);
+                    await MeasureAsync(database, workload, settings, queue, null, ReceiveAsync, ct, sender);
+                    return;
+                }
+
                 await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(publishing ?? connection,
                     new RabbitMqOutboxPublisherOptions
                     {
