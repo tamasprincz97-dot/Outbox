@@ -103,7 +103,7 @@ internal static class Program
     // OutboxStorageLayout.cs, lines 115-120 at 8e043cd) with LIMIT 100 in place of $1. Keep it in step with that member.
     // {0} is empty for the claim as shipped, or the diagnostic lower bound of --claim after-last.
     private const string ReadSql = """
-        SELECT id, type_id, retry_count, octet_length(content), content, content_format, content_encoding, convert_to(traceparent, 'UTF8'), correlation_id, pg_column_size(content)
+        SELECT id, type_id, retry_count, octet_length(content), content, content_format, content_encoding, convert_to(traceparent, 'UTF8'), correlation_id, pg_column_size(content), convert_to(metadata, 'UTF8')
         FROM outbox.outbox_messages
         WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NULL{0}
         ORDER BY id LIMIT 100 FOR NO KEY UPDATE SKIP LOCKED

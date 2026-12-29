@@ -593,8 +593,10 @@ public sealed class RabbitMqPublisherFastPathTests
         internal Task NackAsync(ulong tag) => BasicNacksAsync!(this, new BasicNackEventArgs(tag, multiple: false, requeue: false));
 
         /// <summary>Returns the message with <paramref name="id"/> as unroutable, as the broker would before its ack.</summary>
-        internal Task ReturnAsync(Guid id) => BasicReturnAsync is { } handler
-            ? handler(this, new BasicReturnEventArgs(312, "NO_ROUTE", "", "well", new BasicProperties { MessageId = id.ToString("D") }, ReadOnlyMemory<byte>.Empty))
+        internal Task ReturnAsync(Guid id) => ReturnAsync(new BasicProperties { MessageId = id.ToString("D") });
+
+        internal Task ReturnAsync(IReadOnlyBasicProperties properties) => BasicReturnAsync is { } handler
+            ? handler(this, new BasicReturnEventArgs(312, "NO_ROUTE", "", "well", properties, ReadOnlyMemory<byte>.Empty))
             : Task.CompletedTask;
 
         internal async Task ShutDownAsync(ShutdownEventArgs reason)

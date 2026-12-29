@@ -262,6 +262,8 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
         var trace = message.TraceParent.IsEmpty ? null : Encoding.ASCII.GetString(message.TraceParent.Span);
 
         headers[NatsOutboxHeaders.MessageId] = id;
+        var wireId = message.WireId;
+        if (wireId != message.Id) headers[NatsOutboxHeaders.OutsideMessageId] = id = wireId.ToString("D");
         headers[NatsOutboxHeaders.Type] = wire?.TypeName ?? OutboxWireText.TypeName(message.TypeId);
         headers[NatsOutboxHeaders.ContentType] = contentType;
         if (OutboxContentTypes.ContentEncoding(message.Encoding) is { } encoding) headers[NatsOutboxHeaders.ContentEncoding] = encoding;
@@ -274,7 +276,7 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
             var value = header.Value switch
             {
                 OutboxWireValue.Constant => header.Constant,
-                OutboxWireValue.RowId => id,
+                OutboxWireValue.MessageId => id,
                 OutboxWireValue.CorrelationId => correlation,
                 OutboxWireValue.TraceParent => trace,
                 _ => ThrowHelper.ThrowArgumentOutOfRangeException<string?>(nameof(wire)),

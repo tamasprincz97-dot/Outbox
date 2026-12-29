@@ -194,3 +194,80 @@ BEGIN
 END $EF$;
 COMMIT;
 
+START TRANSACTION;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261229000000_OutboxMetadataColumn') THEN
+    DO $metadata$
+    DECLARE
+        v_table regclass := format('%I.%I', 'outbox', 'outbox_messages')::regclass;
+        v_lock_timeout text := current_setting('lock_timeout');
+        v_limit_ms int := (SELECT CASE WHEN setting::int BETWEEN 1 AND 5000 THEN setting::int ELSE 5000 END
+            FROM pg_catalog.pg_settings WHERE name = 'lock_timeout');
+        v_start timestamptz := clock_timestamp();
+        v_left_ms int;
+        v_part regclass;
+        v_pending text;
+        v_detached regclass[];
+    BEGIN
+        -- A detached partition is a table of its own that carries the bounds of its time in the name and in a CHECK.
+        v_detached := ARRAY(SELECT c.oid::regclass FROM pg_catalog.pg_class c
+            WHERE c.relnamespace = 'outbox'::regnamespace AND c.relkind = 'r' AND NOT c.relispartition
+              AND c.relname ~ ('^outbox_messages_p' || repeat('[0-9]', 14) || '$')
+              AND EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k
+                  WHERE k.conrelid = c.oid AND k.contype = 'c' AND k.conname = c.relname || '_bounds')
+            ORDER BY c.oid);
+        IF NOT EXISTS (SELECT 1 FROM unnest(v_detached || v_table) AS t(oid) WHERE NOT EXISTS (
+            SELECT 1 FROM pg_catalog.pg_attribute a WHERE a.attrelid = t.oid AND a.attname = 'metadata' AND NOT a.attisdropped)) THEN
+            RETURN;
+        END IF;
+
+        PERFORM set_config('lock_timeout', v_limit_ms::text, true);
+        EXECUTE format('LOCK TABLE ONLY %s IN ACCESS EXCLUSIVE MODE', v_table);
+        -- ADD COLUMN skips such a partition, and its detach could then not be finished on PostgreSQL 18.
+        SELECT string_agg(inhrelid::regclass::text, ', ') INTO v_pending
+            FROM pg_catalog.pg_inherits WHERE inhparent = v_table AND inhdetachpending;
+        IF v_pending IS NOT NULL THEN
+            RAISE EXCEPTION 'outbox: the detach of % is not finished, so the metadata column was not added', v_pending
+                USING ERRCODE = '55000', HINT = 'Finish it with ALTER TABLE ... DETACH PARTITION ... FINALIZE, or let the '
+                    'cleanup of a running dispatcher do it, and run this again.';
+        END IF;
+        -- Read again under the lock: a detach may have finished, or cleanup dropped a table, while this waited.
+        FOR v_part IN
+            SELECT c.oid::regclass FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_inherits i ON i.inhrelid = c.oid
+            WHERE i.inhparent = v_table
+               OR (c.relnamespace = 'outbox'::regnamespace AND c.relkind = 'r' AND NOT c.relispartition
+                   AND c.relname ~ ('^outbox_messages_p' || repeat('[0-9]', 14) || '$')
+                   AND EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k
+                       WHERE k.conrelid = c.oid AND k.contype = 'c' AND k.conname = c.relname || '_bounds'))
+            ORDER BY c.oid
+        LOOP
+            v_left_ms := v_limit_ms - (extract(epoch FROM clock_timestamp() - v_start) * 1000)::int;
+            IF v_left_ms < 1 THEN
+                RAISE EXCEPTION 'outbox: the metadata column was not added, because its locks took longer than % ms', v_limit_ms
+                    USING ERRCODE = '55P03';
+            END IF;
+            PERFORM set_config('lock_timeout', v_left_ms::text, true);
+            EXECUTE format('LOCK TABLE ONLY %s IN ACCESS EXCLUSIVE MODE', v_part);
+            IF NOT (SELECT relispartition FROM pg_catalog.pg_class WHERE oid = v_part) THEN
+                EXECUTE format('ALTER TABLE %s ADD COLUMN IF NOT EXISTS metadata text', v_part);
+            END IF;
+        END LOOP;
+        EXECUTE format('ALTER TABLE %s ADD COLUMN IF NOT EXISTS metadata text', v_table);
+        PERFORM set_config('lock_timeout', v_lock_timeout, true);
+    END
+    $metadata$;
+
+    END IF;
+END $EF$;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261229000000_OutboxMetadataColumn') THEN
+    INSERT INTO "__EFMigrationsHistory" ("MigrationId", "ProductVersion")
+    VALUES ('20261229000000_OutboxMetadataColumn', '10.0.8');
+    END IF;
+END $EF$;
+COMMIT;
+

@@ -16,7 +16,7 @@ public sealed class NpgsqlBatchWriteBufferTests
         [.. Enumerable.Range(0, count).Select(i => new OutboxContentMetadata(
             OutboxMessageIds.New(), 1, i == badOffsetAt ? Content.Length + 1 : i * 16, 16, OutboxContentEncoding.None, OutboxContentFormat.Raw, "00-trace"))];
 
-    // The insert parameters in their declared order: id, type, format, encoding, correlation, traceparent, content.
+    // The insert parameters in their declared order: id, type, format, encoding, correlation, traceparent, content, metadata.
     private static void AssertReleased(IEnumerable<NpgsqlBatchCommand> inserts)
     {
         foreach (var insert in inserts)

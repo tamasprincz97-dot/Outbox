@@ -89,6 +89,6 @@ public abstract class InboxBatchConsumer<T>(IInboxRepository inboxRepository) : 
     /// </summary>
     protected abstract Task ConsumeMessages(IReadOnlyList<T> messages, IInboxBatchProcessingSession session, CancellationToken ct);
 
-    /// <summary>The dedup key's consumer half; see <see cref="InboxConsumer{T}.ConsumerId"/>. Override it with a fixed value to keep the id across a rename.</summary>
+    /// <summary>The dedup key's consumer half; see <see cref="InboxConsumer{T}.ConsumerId"/>. <see cref="InboxConsumerId.Name"/> keeps the id across a rename.</summary>
     protected virtual int ConsumerId => InboxConsumerId.Of(GetType());
 }

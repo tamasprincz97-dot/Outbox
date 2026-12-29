@@ -26,7 +26,7 @@ in the namespace `Princz.Outbox.Transport.MassTransit`.
   [MassTransitOutboxPublisher.cs:TryGetTypeFromId]
 - Content that deserializes to null throws `InvalidOperationException`, and nothing is published.
   [MassTransitOutboxPublisher.cs:ThrowInvalidOperationException]
-- The MassTransit message id is always the outbox row id, so the transport, the outbox and the inbox carry the same id.
+- The MassTransit message id is the outside id, else the outbox row id, so the transport, the outbox and the inbox carry the same id.
   [MassTransitOutboxPublisher.cs:MessageId]
 - This class sets the MassTransit correlation id only when the row has one.
   [MassTransitOutboxPublisher.cs:CorrelationId]

@@ -168,7 +168,7 @@ Internal rules for changes to this code:
 - A batch and an isolated retry flush the producer. The flush covers the whole producer, so concurrent batches on one
   publisher can wait for each other. Its exceptions are ignored, because outcomes come through the waiters.
   [KafkaDekafOutboxPublisher.cs:FlushAsync]
-- Each record carries `message-id`, `type` and `content-type`. It carries `content-encoding`, `correlation-id` and
+- Each record carries `message-id` (the outside id, else the row id), `type` and `content-type`. It carries `content-encoding`, `correlation-id` and
   `traceparent` when the row has them, followed by the headers of the wire format. The `type` value is the type id as
   text, unless the wire format names a type. [KafkaDekafDelivery.cs:Fill]
 - `PublishAloneAsync` builds its isolated producer on demand. Concurrent first calls can each run `configure`; only

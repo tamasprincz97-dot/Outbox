@@ -23,8 +23,9 @@ PostgreSQL store and the transport packages. The contracts behind the batch are 
 - The batch is the `IOutboxContentLease` of its messages, except with strict leases, where each batch gets a lease
   object of its own. `Retain()` keeps the slab valid after the batch ends. The batch implements it explicitly, so call
   it through `OutboxStoredMessage.ContentLease`. [OutboxMessageBatch.cs:Retain]
-- Internal: `Lease`, `ReservePayload`, `ReserveTraceParent` and `Add` let the PostgreSQL store fill a reused batch while
-  it reads rows. [OutboxMessageBatch.cs:ReservePayload]
+- Internal: `Lease`, `ReservePayload`, `ReserveAfter` and `Add` let the PostgreSQL store fill a reused batch while
+  it reads rows. The metadata bytes of a row, when it has any, follow its traceparent in the slab.
+  [OutboxMessageBatch.cs:ReservePayload]
 - Internal: `IOutboxBatchIds.CopyIdsTo(Span<Guid> destination)` copies all ids in one call, for the dispatcher.
   [OutboxMessageBatch.cs:IOutboxBatchIds]
 - Internal: `OutboxPayloadHold` is the reference count over a slab. [OutboxPayloadHold.cs:OutboxPayloadHold]

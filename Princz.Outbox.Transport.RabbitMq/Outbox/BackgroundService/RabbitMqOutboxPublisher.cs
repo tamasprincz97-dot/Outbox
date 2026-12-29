@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using Microsoft.Extensions.Logging;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
 using RabbitMQ.Client.Exceptions;
@@ -61,7 +62,7 @@ public sealed class RabbitMqOutboxPublisherOptions
 /// The caller owns the connection and topology.
 /// Each message's content-type and content-encoding come from its row's stored format and encoding, not from its bytes; an
 /// explicit ContentType overrides the content type. Raw JSON consumers need raw-JSON configuration.
-/// Each message also carries: message-id (the row id), type (the type id), timestamp (the time in the id, in seconds),
+/// Each message also carries: message-id (the outside id when the row has one, else the row id), type (the type id), timestamp (the time in the id, in seconds),
 /// correlation-id (only for a row with a stored correlation id) and a <c>traceparent</c> header (only for a row enqueued under a
 /// recorded Activity).
 /// With <see cref="RabbitMqOutboxPublisherOptions.WireFormats"/>, a registered type is sent in its MassTransit or Wolverine
@@ -99,6 +100,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
     private readonly IOutboxSerializer? _serializer;
     // Every channel of this publisher is opened with it, the replacements too.
     private readonly bool _zeroCopy;
+    private readonly ILogger? _logger;
     // Null keeps every path as without wire formats; checked once per send.
     private readonly OutboxWireCache<RabbitMqWireFormat>? _wire;
     OutboxWireFormats? IOutboxWireFormatsPublisher.WireFormats => _wire?.Formats;
@@ -130,9 +132,10 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
     private readonly AsyncEventHandler<ShutdownEventArgs> _onShutdown;
 
     private RabbitMqOutboxPublisher(IConnection connection, RabbitMqConfirmedChannel[] channels, RabbitMqOutboxPublisherOptions options,
-        OutboxWireCache<RabbitMqWireFormat>? wire)
+        OutboxWireCache<RabbitMqWireFormat>? wire, ILogger? logger)
     {
         _connection = connection;
+        _logger = logger;
         _slots = Array.ConvertAll(channels, static channel => new ChannelSlot(channel));
         _exchange = new CachedString(options.Exchange);
         _routingKey = new CachedString(options.RoutingKey);
@@ -168,9 +171,13 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
         connection.ConnectionShutdownAsync += _onShutdown;
     }
 
+    public static ValueTask<RabbitMqOutboxPublisher> CreateAsync(IConnection connection,
+        RabbitMqOutboxPublisherOptions options, CancellationToken ct = default) => CreateAsync(connection, options, null, ct);
+
+    /// <summary><see cref="CreateAsync(IConnection, RabbitMqOutboxPublisherOptions, CancellationToken)"/> with the log of the host.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    public static async ValueTask<RabbitMqOutboxPublisher> CreateAsync(IConnection connection,
-        RabbitMqOutboxPublisherOptions options, CancellationToken ct = default)
+    internal static async ValueTask<RabbitMqOutboxPublisher> CreateAsync(IConnection connection,
+        RabbitMqOutboxPublisherOptions options, ILogger? logger, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(connection);
         Validate(options);
@@ -184,11 +191,11 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
             {
 #pragma warning disable CS0618 // Keep the configured opt-in working during deprecation.
                 channels[created] = new RabbitMqConfirmedChannel(
-                    await connection.CreateChannelAsync(RabbitMqConfirmedChannel.Options, ct), options.ZeroCopyBody);
+                    await connection.CreateChannelAsync(RabbitMqConfirmedChannel.Options, ct), options.ZeroCopyBody, logger);
 #pragma warning restore CS0618
             }
 
-            return new RabbitMqOutboxPublisher(connection, channels, options, wire);
+            return new RabbitMqOutboxPublisher(connection, channels, options, wire, logger);
         }
         catch
         {
@@ -786,7 +793,8 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                 return true;
             // The broker has not answered this destination's earlier messages on the channel: nothing was sent. Plain Unavailable,
             // not a missing destination: the queue exists, and when no destination answers the dispatcher must see an outage.
-            case RabbitMqDestinationStalledException:
+            // Nor is anything known against a message whose publish number came back under another id.
+            case RabbitMqDestinationStalledException or RabbitMqUnmatchedReturnException:
                 result = OutboxPublishResult.Unavailable(ex.Message);
                 return true;
             // A broker nack belongs to this message.
@@ -820,7 +828,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
             // disposing, and is what removes a closed channel from the connection's recovery list.
             if (closed is not null) await closed.Channel.AbortAsync(CancellationToken.None);
             var channel = new RabbitMqConfirmedChannel(
-                await _connection.CreateChannelAsync(RabbitMqConfirmedChannel.Options, ct), _zeroCopy);
+                await _connection.CreateChannelAsync(RabbitMqConfirmedChannel.Options, ct), _zeroCopy, _logger);
             slot.Current = channel;
             return channel;
         }

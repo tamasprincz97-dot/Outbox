@@ -26,6 +26,9 @@ package wraps the processor in consumer base classes and a consume filter.
   from the id. `sentTimes` must be as long as `messageIds`, or `ArgumentException`. [InboxProcessor.cs:Start]
   [InboxProcessor.cs:StartBatch]
 - `InboxConsumerId.Of(Type consumerType)` returns the default consumer id of a type. [InboxConsumerId.cs:Of]
+- `InboxConsumerId.Name(Type consumerType, string name)` makes that id the hash of a fixed name, for this process. Call it at
+  startup. It throws `InvalidOperationException` when the type is in use with another id, or another type has the same id.
+  [InboxConsumerId.cs:Name] [InboxConsumerId.cs:Shared]
 - Internal: `InboxConsumerId.Hash(Type)` computes the id cached by `Of(Type)`. Tests and benchmarks use
   `StableName(Type)` to build the equivalent name and `Of(string)` to hash a name directly.
   [InboxConsumerId.cs:Hash] [InboxConsumerId.cs:StableName]
@@ -65,9 +68,9 @@ package wraps the processor in consumer base classes and a consume filter.
   is a 32-bit FNV-1a hash over the UTF-16 code units, low byte first. [InboxConsumerId.cs:FnvOffsetBasis]
 - `Hash(Type)` must hash exactly the characters that `StableName(Type)` returns. [InboxConsumerId.cs:StableName]
 - Renaming or moving a consumer type changes its id, and messages that are still inside the inbox retention window are
-  then processed again. To keep the id, store the old value as a constant. [InboxConsumerId.cs:InboxConsumerId]
+  then processed again. `Name` with the old full name keeps the id. [InboxConsumerId.cs:Name]
 - Two consumers of one message whose names hash to the same id share markers, so one skips what the other processed.
-  Nothing detects this. The odds are about n^2 / 2^33 for n consumers. [InboxConsumerId.cs:InboxConsumerId]
+  Only a type with a `Name` is compared with the others in use. The odds are about n^2 / 2^33 for n consumers. [InboxConsumerId.cs:InboxConsumerId]
 - Only one unkeyed `IInboxRepository` can be registered. Repeating the same registration does nothing; a different
   provider, data source or lock-wait timeout, or a repository registered by other means, throws
   `InvalidOperationException`. [InboxRepositoryRegistration.cs:InvalidOperationException]

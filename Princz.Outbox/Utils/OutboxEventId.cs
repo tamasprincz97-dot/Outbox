@@ -71,4 +71,20 @@ internal static class OutboxEventId
     // Optimized from the first call: unoptimized (tier-0) code boxes a value-type event here, about 56 B per enqueue.
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static Guid? CorrelationOf<T>(T message) => message is IOutboxCorrelated ? ((IOutboxCorrelated)message).CorrelationId : null;
+
+    /// <summary>
+    /// The row's metadata for the outside id <paramref name="messageId"/> of a publishing call: null without one, so nothing is
+    /// allocated. An <see cref="IOutboxEvent"/> refuses it, because its own id is the message id.
+    /// </summary>
+    internal static string? MetadataOf<T>(T message, Guid? messageId) where T : notnull
+    {
+        if (messageId is not { } id)
+            return null;
+        if (id == Guid.Empty)
+            ThrowHelper.ThrowArgumentException(nameof(OutboxPublishOptions.MessageId), "The message id is empty.");
+        if (message is IOutboxEvent)
+            ThrowHelper.ThrowArgumentException(nameof(OutboxPublishOptions.MessageId), $"{message.GetType().Name} carries its own id, which "
+                + $"is its message id. Leave {nameof(OutboxPublishOptions)}.{nameof(OutboxPublishOptions.MessageId)} unset.");
+        return OutboxMetadata.Format(id);
+    }
 }

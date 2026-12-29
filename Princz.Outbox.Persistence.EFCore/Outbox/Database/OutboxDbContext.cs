@@ -37,7 +37,6 @@ public class OutboxDbContext : DbContext, IOutboxDbContext
 
     protected override void ConfigureConventions(ModelConfigurationBuilder configurationBuilder)
     {
-        // No automatic foreign-key indexes anywhere in the model, including a derived context's own entities.
         configurationBuilder.AddOutboxConventions();
     }
 }

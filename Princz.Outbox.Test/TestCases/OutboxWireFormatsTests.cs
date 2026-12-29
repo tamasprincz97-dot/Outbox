@@ -7,6 +7,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Princz.Outbox.Serialization.MessagePack;
+using Princz.Outbox.Test.TestUtils;
 using Princz.Outbox.Test.WireContracts;
 using Wolverine.Util;
 using Xunit;
@@ -448,6 +449,17 @@ namespace Princz.Outbox.Test.TestCases
                 WriteEnvelope(envelope, row));
             // The same row gives the same bytes on every attempt.
             Assert.Equal(WriteEnvelope(envelope, row), WriteEnvelope(envelope, row));
+        }
+
+        [Fact]
+        public void Envelope_OfARowWithAnOutsideId_CarriesIt_AndKeepsTheTimeOfTheRow()
+        {
+            var envelope = new MassTransitEnvelope(["urn:message:A:B"]);
+            var row = Row("{\"a\":1}");
+            var outside = Guid.NewGuid();
+
+            Assert.Equal(WriteEnvelope(envelope, row).Replace(row.Id.ToString("D"), outside.ToString("D"), StringComparison.Ordinal),
+                WriteEnvelope(envelope, row.WithOutsideId(outside)));
         }
 
         [Fact]

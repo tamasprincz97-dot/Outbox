@@ -54,6 +54,43 @@ look like a duplicate of the first. Adding the same event twice fails the transa
 primary key. `OutboxMessageIds.New()` makes a ULID, which is time-ordered too and works equally well. Only the
 injectable `IOutboxMessageIdGenerator`, its generator classes and the writer constructors that took one were removed.
 
+### A message id from outside
+
+A message without `IOutboxEvent` can carry a second id, one that somebody outside expects: the id of a request, or the
+message id of the system that you replace. Pass it in the options of the publishing calls:
+
+```csharp
+await outbox.For(connection, transaction).InsertAsync(message, options: new() { MessageId = requestId }, ct);
+outbox.For(db).Stage(message, options: new() { MessageId = requestId });
+await standalone.PublishInNewTransactionAsync(message, options: new() { MessageId = requestId }, ct);
+```
+
+- **What it changes.** Consumers see the outside id as the message id, on every transport, and it is their inbox key.
+  Everything inside the outbox keeps the event id: the row, the order, the retries, the age and replay. The call returns
+  the event id.
+- **What it does not change.** The times on the wire (`timestamp`, `creation-time`, `sentTime`) are the time of the row. A
+  message without an outside id goes out byte for byte as before.
+- **Any id but `Guid.Empty` is allowed,** also a random one. An `IOutboxEvent` has one id everywhere, so the call refuses a
+  `MessageId` for it.
+- **The library does not look for repeats.** Two messages with the same outside id are both sent, and a consumer with an
+  inbox handles the first one only. That is the purpose when the id recognises a repeated request.
+- **Give no outside id when nobody needs one.** Random ids are spread over the whole index of the inbox table, which costs
+  the consumer more WAL than ids in time order. When you make the id yourself, use `Guid.CreateVersion7()`. Never replace an
+  id that recognises repeats only to get a better order.
+- **In a consumer without MassTransit** use the call that takes the sent time, because the outside id can hold no time or a
+  wrong one ([Consumers on other transports](#consumers-on-other-transports)).
+- **NATS** carries it in a header of its own, `message-id` (`NatsOutboxHeaders.OutsideMessageId`), and only when there is
+  one. `Nats-Msg-Id` stays the event id, because JetStream drops a second message with the same one. A consumer takes
+  `message-id` when it is there and `Nats-Msg-Id` otherwise. A consumer that reads only `Nats-Msg-Id` sees the event id, so
+  change the consumers before the producers.
+- **RabbitMQ (AMQP 0.9.1)** also gets the header `MT-Outbox-Seq`, a number of the sending channel. The publisher uses it to
+  recognise a message that the broker returns. Consumers ignore it.
+
+The id is stored in the column `metadata` of the row, as text, for example
+`{"v":1,"messageId":"5f2f3c1e-8c0a-4f0e-9a53-0d6a3e1f7b11"}`; it is NULL for every other message. The names in it belong to
+the library. Every dispatcher must run a version that knows the column before a producer uses outside ids
+([Upgrading the database](performance/release-notes.md#upgrading-the-database)).
+
 ## Register message types
 
 Every event type needs a stable integer id, stored in each row. Register each type once at startup, in every process
@@ -296,12 +333,16 @@ The caller owns a supplied data source. Apply the EF migrations before processin
 idempotent deployment scripts; a test compares them with the migrations. The package `Princz.Outbox.Persistence.Npgsql`
 has both in its folder `sql`: after a restore, look in `~/.nuget/packages/princz.outbox.persistence.npgsql/<version>/sql`.
 A host that runs the worker refuses to start while a table of its layout is missing, and names the table and the script.
+It also refuses while the `metadata` column is missing, and names the ways to add it. A host with only `AddOutboxWriter()`
+has no such check: its first event fails with 42703 (`column "metadata" ... does not exist`), and its transaction rolls back.
 When the database cannot be reached at the start, the host starts with a warning. The check then runs every 5 s until the
 database answers, and a missing table is logged as a critical error; the host goes on, and its worker recovers once the
 table exists.
 PostgreSQL 14 or later is required, and the tests run against 17. Bring-your-own contexts call
 `modelBuilder.AddOutboxEntities(layout)` (the entity no longer carries `[EntityTypeConfiguration]`), need the corresponding model migration in
-their own migration assembly, and run `OutboxSchema.PostCreateSql(layout)` once after it.
+their own migration assembly, and run `OutboxSchema.PostCreateSql(layout)` once after it. An existing one that upgrades
+from 0.2.0 runs `OutboxSchema.MetadataColumnSql(layout)` in place of the generated `AddColumn`
+([Upgrading the database](performance/release-notes.md#upgrading-the-database)).
 
 One host dispatches one outbox: the first of these registrations decides which database and layout the worker reads. A
 context registered with `AddOutboxServices<T>()` for another database or layout, or a writer from
@@ -453,7 +494,8 @@ worker pauses for 2, 4 and then 5 seconds.
 A row whose payload encoding this version does not know is never handed to a publisher. It is treated like a row of an
 `UnknownType`: released or deferred, never charged, and counted in `outbox.unknown_type`. A newer version that knows the
 encoding sends it. The encoding numbers belong to the library, so a serializer of your own must not store a number that
-`OutboxContentEncoding` does not name.
+`OutboxContentEncoding` does not name. A row whose `metadata` names a higher format version than this process knows waits in
+the same way. A row whose `metadata` cannot be read at all is a dead letter at once: no version could send it.
 
 On the retry lane a batch has no fresh message to prove the broker reachable, so its `Unavailable`
 messages, publish timeouts included, are charged unless a fresh batch of this process met an outage
@@ -573,50 +615,28 @@ joined is disposed before the save ends, the save still succeeds and signals at 
 
 ### Indexes on your own foreign keys
 
-A context that derives from `OutboxDbContext`, or calls `AddOutboxConventions()` in its `ConfigureConventions`, has EF
-Core's `ForeignKeyIndexConvention` removed for the whole model. No foreign key gets an automatic index then, also not on
-the application's own tables. Joins and cascading deletes on such a key read the whole table. For a one-to-one relation
-the missing index is the unique one, so the database accepts a second row for the same parent: a second invoice for the
-same order was stored on both layouts, where a plain context refuses it with 23505. An existing context that starts to
-derive from `OutboxDbContext` gets `DropIndex` for these indexes in its next migration.
+EF Core gives every foreign key of the application's own tables an index, also in a context that derives from
+`OutboxDbContext` or calls `AddOutboxConventions()`. Up to 0.2.0 the library removed these indexes from the whole model.
+Joins and cascading deletes on such a key then read the whole table. For a one-to-one relation the missing index is the
+unique one, so the database accepted a second row for the same parent, for example a second invoice for the same order. The
+outbox and inbox tables have no foreign keys, and their indexes did not change.
 
-Write the indexes in the model:
+An application that used one of these contexts gets `CreateIndex` for the missing indexes in its next migration, and
+`DropIndex` where it wrote one with `HasIndex` under another name. Before you deploy it:
 
-```csharp
-protected override void OnModelCreating(ModelBuilder modelBuilder)
-{
-    base.OnModelCreating(modelBuilder);
-    modelBuilder.Entity<Order>().HasIndex(o => o.CustomerId);
-    modelBuilder.Entity<Invoice>().HasIndex(i => i.OrderId).IsUnique(); // one-to-one: one invoice per order
-}
-```
+- **Put these indexes in a migration of their own**, after the one that adds the `metadata` column
+  ([Upgrading the database](performance/release-notes.md#upgrading-the-database)). A migration is one transaction: with
+  both in one, the outbox stays locked while the indexes are built.
+- **Large tables:** a plain index build blocks the writers of that table while it runs. Write the index in the model with
+  `HasIndex(...).IsCreatedConcurrently()`.
+- **One-to-one relations:** a unique index cannot be built while double rows exist, so look for them first:
 
-Each of these other ways out gives the same model as a plain context:
-
-- In a derived context, override `ConfigureConventions` and do not call the base method. The base method does nothing else.
-- In a bring-your-own context, leave out the call to `AddOutboxConventions()`. The library's own tables get the same
-  indexes with and without it.
-- Put the convention back after the base call. It needs `using Microsoft.EntityFrameworkCore.Metadata.Conventions;`,
-  `using Microsoft.EntityFrameworkCore.Metadata.Conventions.Infrastructure;` and `using Microsoft.Extensions.DependencyInjection;`:
-
-  ```csharp
-  protected override void ConfigureConventions(ModelConfigurationBuilder configurationBuilder)
-  {
-      base.ConfigureConventions(configurationBuilder);
-      configurationBuilder.Conventions.Add(services => new ForeignKeyIndexConvention(
-          services.GetRequiredService<ProviderConventionSetBuilderDependencies>()));
-  }
+  ```sql
+  SELECT order_id, count(*) FROM invoices WHERE order_id IS NOT NULL GROUP BY order_id HAVING count(*) > 1;
   ```
 
-The next migration then contains `CreateIndex`. Build an index on a large table with `IsCreatedConcurrently()`, in a
-migration of its own: a plain index build blocks the writers of that table while it runs. A unique index cannot be built
-while double rows exist, so look for them first:
-
-```sql
-SELECT order_id, count(*) FROM invoices WHERE order_id IS NOT NULL GROUP BY order_id HAVING count(*) > 1;
-```
-
-A migration that brings these indexes back is planned.
+To keep a foreign key without an index, remove the convention yourself in `ConfigureConventions`:
+`configurationBuilder.Conventions.Remove<ForeignKeyIndexConvention>()`.
 
 ### Retrying with EF Core
 
@@ -1068,7 +1088,8 @@ injected one: `outbox.For(session.GetDbContext<ShopDbContext>()).Stage(message)`
   when you call `Stage`, so a later change of the object is not stored. Right after the call the event is a tracked
   `OutboxMessageEntity`, so a test of application code needs no database.
 - **The event id.** `Stage` returns the id the event has if the transaction commits. A message with `IOutboxEvent` keeps its
-  own id; another gets a new one, or the one you pass with `Stage(message, eventId)`. An id that the context already holds,
+  own id; another gets a new one, or the one you pass with `Stage(message, eventId)`. `Stage(message, options)` also takes
+  [a message id from outside](#a-message-id-from-outside). An id that the context already holds,
   also through `AddPendingMessage(dbContext, message)`, is refused before anything is added, and the context stays usable.
   The other order is not refused: `AddPendingMessage` after `Stage` with the same id makes every save of the context fail.
 - **The dispatcher is woken** once the save is committed: right after a save without a transaction, at the commit of a
@@ -1134,7 +1155,8 @@ await outbox.CommitAsync(connection, transaction, ct);   // commits, then wakes 
 
 - **The handle.** `For(connection, transaction)` returns a struct and allocates nothing. Use it only for this transaction.
   `InsertAsync(message)` returns the id the event has if the transaction commits: the id of an `IOutboxEvent`, a new one, or
-  the one you pass with `InsertAsync(message, eventId)`. `InsertManyAsync([a, b])` inserts messages of any registered types
+  the one you pass with `InsertAsync(message, eventId)`. `InsertAsync(message, options)` also takes
+  [a message id from outside](#a-message-id-from-outside); the list calls do not. `InsertManyAsync([a, b])` inserts messages of any registered types
   with one statement and returns their ids in order; a list of structs or a query goes in as `[.. items]`. Each ordinary
   message gets a new id there, so a retry that depends on event ids uses `InsertAsync` with an id for each message, or a
   unique business key. The content, the trace and the correlation id are read at the call.
@@ -1275,12 +1297,13 @@ What a call means. The receipt holds the `EventId` and the `Result`:
 | `Stored` | This call stored the message. |
 | `AlreadyStored` | An earlier call stored the same message under this id. The two were compared. |
 | `OutboxCommitUnknownException` | The insert was sent and its answer was lost, timed out or was canceled. The message may be stored, or may still be. `EventIds` holds the id, also one that the library made: repeat the call with it. |
-| `InvalidOperationException` through the task | Another message is stored under the id, or the same message serialized to other bytes; the error says whether the type, the format or the content differs. Or the two cannot be compared, or the row stays hidden. This call stored nothing. |
+| `InvalidOperationException` through the task | Another message is stored under the id, or the same message serialized to other bytes; the error says whether the type, the format, the content or the outside message id differs. Or the two cannot be compared, or the row stays hidden. This call stored nothing. |
 | `OperationCanceledException` | Canceled before the insert was sent. This call stored nothing. |
 | Another error, for example a transient `NpgsqlException` | This call stored nothing. An earlier attempt with an unknown outcome stays unknown. |
 
-- **The comparison** covers the type, the format and the content before compression, so a new compression setting between
-  two attempts changes nothing. The trace and the correlation id are not compared. A serializer of your own that
+- **The comparison** covers the type, the format, the content before compression and the
+  [message id from outside](#a-message-id-from-outside), so a new compression setting between two attempts changes nothing.
+  To repeat a call with such an id, pass the same `EventId` and `MessageId` in the options. The trace and the correlation id are not compared. A serializer of your own that
   compresses must override `IOutboxSerializer.TryDecompress`; without it such a repeat fails instead of guessing.
 - **The same bytes at every attempt.** A message that you repeat with its id must serialize to the same bytes each time. A
   value that is computed while it is serialized (a time, a random number), a `HashSet` that was built again, and other
@@ -1603,8 +1626,22 @@ has the measurement, the conditions, and which handlers join the dedicated conte
 The dedup key is the message's outbox id (uuid) plus the consumer's `ConsumerId`, a stable
 32-bit hash of its full type name. Renaming or moving a consumer class changes the id, so
 messages still inside the inbox retention window would be processed again; two consumers
-of one message whose names collide would share markers. Override `ConsumerId` with a fixed
-value in either case. `InboxConsumerId.Of(typeof(X))` is X's default `ConsumerId`, so a consumer
+of one message whose names collide would share markers. Give each consumer a fixed name at startup, before the bus
+starts:
+
+```csharp
+InboxConsumerId.Name(typeof(ShipOrderConsumer), "Shop.Shipping.ShipOrderConsumer");
+```
+
+For a consumer that already has markers, use the full type name that it has today: the id then stays the same, and so do
+the markers. For a closed generic class, `Type.FullName` is not that name, because it has the assembly versions of the type
+arguments. `Name` refuses it, and the error says the name to use. An `InboxConsumer<T>` without a name logs that name once, at its first message (`InboxBatchConsumer<T>` has no
+logger and does not). After that, rename or move the class and leave the name as it is. Every use of
+`InboxConsumerId.Of(typeof(X))` returns the id of the name, in an `InboxFilter<T>` or with another client too. The start fails with
+`InvalidOperationException` when two named consumers of one process have the same id, or when a name comes after the
+consumer's first use. A collision with a consumer without a name is found when both have been used, and two consumers without names
+are not compared. An override of `ConsumerId` with a fixed value still works, and the name does not change it.
+`InboxConsumerId.Of(typeof(X))` is X's default `ConsumerId`, so a consumer
 that moves between MassTransit and another client keeps its markers when it passes the old type's
 id, or the value of its override.
 
@@ -1975,7 +2012,8 @@ mapping such a message twice. It does that for a mapper of your own too, except 
 mapper of your own for Pulsar: those must not make up an id.
 
 **The consumer number** is `InboxConsumerId.Of(handlerType)`, as for the other consumers. It changes when the class is renamed or
-moved, and old messages would then run again. Give the old number for such a class, and null for a handler that stays outside:
+moved, and old messages would then run again. `InboxConsumerId.Name` keeps it, when you call it before the host starts. Or give
+the old number for such a class. Null is for a handler that stays outside:
 
 ```csharp
 opts.UseHandlerInbox<ShippingDbContext>(handler =>
@@ -2200,19 +2238,21 @@ and allow the broker to redeliver it. For Kafka, do not advance the partition of
 `InboxProcessor.ProcessAsync(repository, messageId, consumerId, handler, state, logger, ct)` is the
 flow of `InboxConsumer<T>` for any client (RabbitMQ.Client, Confluent.Kafka, NATS JetStream):
 
-- **The id comes from the transport.** The publishers send the row id as `message-id` (AMQP 0.9.1),
-  `KafkaOutboxHeaders.MessageId` or `NatsOutboxHeaders.MessageId`, in "D" text. With the AMQP 1.0
+- **The id comes from the transport.** The publishers send the row id, or the outside id of a message that
+  [has one](#a-message-id-from-outside), as `message-id` (AMQP 0.9.1) or `KafkaOutboxHeaders.MessageId`, in "D" text. On
+  NATS take `NatsOutboxHeaders.OutsideMessageId` when it is there, else `NatsOutboxHeaders.MessageId`. With the AMQP 1.0
   publisher's `IdFormat = Uuid`, an AMQP 0.9.1 reader sees `urn:uuid:` before the id. Strip it
   before you parse the id: the handlers below do not, and would reject every such message.
   A missing or empty id is poison, and so is a body that does not decode: reject either without
   requeueing. `ProcessAsync` throws `ArgumentException` for `Guid.Empty` before any database work.
-- **An id from another producer.** For an id that this library did not make, call the overload that takes the transport's
+- **An id from another producer, or an outside id.** For an id that this library did not make, call the overload that takes the transport's
   sent time, `ProcessAsync(repository, messageId, sentTime, consumerId, handler, state, logger, ct)` (pass null when the
   message has none), or `ProcessBatchAsync(repository, messageIds, sentTimes, ...)`. The age then comes from the sent time
   and never from the id: a random id can look like a time. The other calls read the time from the id.
 - **One scope per delivery.** The EF repository is scoped and the Npgsql one shared, so resolve
   `IInboxRepository` from a scope you create for the delivery.
-- **The consumer id** is a fixed value or `InboxConsumerId.Of(typeof(YourConsumer))`.
+- **The consumer id** is a fixed value or `InboxConsumerId.Of(typeof(YourConsumer))`, which `InboxConsumerId.Name` can fix
+  to a name.
 - **No closure.** Pass what the handler needs as `state` and make the handler a static lambda. The
   handler writes through `session.Transaction` (or `session.DbContext` for EF) and never commits.
 - **Acknowledge after the task completes**, a duplicate included (the handler did not run and the
@@ -2958,7 +2998,7 @@ services.AddOutboxWireFormats(formats);   // start-up check of each type's seria
 var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new() { WireFormats = formats }); // same instance, or the start-up check fails
 ```
 
-- **What is sent.** The MassTransit envelope (`application/vnd.masstransit+json`) holds `messageId` (the row id),
+- **What is sent.** The MassTransit envelope (`application/vnd.masstransit+json`) holds `messageId` (the outside id, else the row id),
   `correlationId` when stored, `messageType` (the type's URN, then its base classes and interfaces, so interface
   consumers match), the stored JSON unchanged as `message`, and `sentTime` (the time in the row id, so every attempt sends
   the same bytes). MassTransit and Wolverine's MassTransit interop mode read `MT-Activity-Id`, and Wolverine native
@@ -3017,7 +3057,7 @@ There are two ways to reach MassTransit consumers. `MassTransitOutboxPublisher` 
 `IOutboxSerializer` (by the row's stored format and encoding) and hands the object to MassTransit's `Publish`, so the bus serializes it again with its
 own serializer and its publish topology, filters and conventions apply. The direct publisher with a MassTransit wire format
 (`RabbitMqOutboxPublisher`) never builds the object: it writes the envelope around the stored JSON, sends it to the queue or
-exchange you name, declares nothing, and rejects rows not stored as plain JSON. Both send the row id as the message id,
+exchange you name, declares nothing, and rejects rows not stored as plain JSON. Both send the row id, or the outside id, as the message id,
 the stored correlation id, and the stored traceparent as `MT-Activity-Id`; with a listener on MassTransit's activity
 source the bus replaces that header with its own send activity, which continues the stored trace. The consumer of the
 direct path reads an envelope with only `messageId`, `correlationId`, `messageType`, `message` and `sentTime`, and a
@@ -3104,7 +3144,7 @@ publisher sent a message. A message with a delivery delay also carries the heade
 
 | Stored row | AMQP 1.0 | Seen over AMQP 0.9.1 |
 |---|---|---|
-| id | `message-id`: "D" text, or a UUID with `IdFormat = Uuid` | `message_id` (with `Uuid`: `urn:uuid:` and the id) |
+| outside id, else the id | `message-id`: "D" text, or a UUID with `IdFormat = Uuid` | `message_id` (with `Uuid`: `urn:uuid:` and the id) |
 | type id | `subject` and the annotation `x-basic-type` | `type` |
 | time in the id | `creation-time`, milliseconds; absent for an id that carries no valid date | `timestamp`, seconds |
 | format | `content-type` | `content_type` |
@@ -3155,7 +3195,7 @@ publisher sent a message. A message with a delivery delay also carries the heade
 
 ## Direct Kafka and NATS JetStream publishing
 
-Register the selected publisher as a singleton `IOutboxPublisher` before adding the outbox services. Both send stored bytes. Consumers need the matching decoder and can deduplicate deliveries on the row id with `InboxProcessor` (see [Consumers on other transports](#consumers-on-other-transports)). See `KafkaOutboxHeaders` and `NatsOutboxHeaders` for the wire metadata.
+Register the selected publisher as a singleton `IOutboxPublisher` before adding the outbox services. Both send stored bytes. Consumers need the matching decoder and can deduplicate deliveries on the message id with `InboxProcessor` (see [Consumers on other transports](#consumers-on-other-transports)). See `KafkaOutboxHeaders` and `NatsOutboxHeaders` for the wire metadata.
 
 ```csharp
 using Confluent.Kafka;
@@ -3181,7 +3221,7 @@ services.AddSingleton<IOutboxPublisher>(sp => new NatsOutboxPublisher(
     new NatsOutboxPublisherOptions { Subject = "outbox.events" }));
 ```
 
-Register the host-owned `INatsConnection` and provision a JetStream stream that captures the subject. A PubAck says that the stream took the message, not that a consumer will get it, and the row then counts as published. A stream with interest retention drops a message at once when no consumer exists for its subject, also when consumers for other subjects exist, so create the durable consumers first. A stream with limits deletes the oldest messages when a limit is reached, also unread ones (with `max_msgs` 1, 3 messages were confirmed and 1 was left). Set `max_age` above your longest consumer outage: it deletes unread messages also with `discard: new`. Set the size limits above it too, or use `discard: new`: the stream then refuses a message at the limit, and the publisher reports `Unavailable`. The row is tried again, but can become a dead letter when the stream stays full beside other traffic. With `SubjectForType` or wire formats, a subject that no stream captures (no responders) is a missing destination: charged beside a published message, otherwise not charged and deferred once such rows fill half of a full read. With one subject it pauses dispatch as an outage would. The publisher waits for a PubAck and sends the row id as `Nats-Msg-Id`, which enables stream deduplication within its configured window. Dispose the publisher before closing the connection. [Transport options](performance/options.md#kafka-and-nats-jetstream-publishers)
+Register the host-owned `INatsConnection` and provision a JetStream stream that captures the subject. A PubAck says that the stream took the message, not that a consumer will get it, and the row then counts as published. A stream with interest retention drops a message at once when no consumer exists for its subject, also when consumers for other subjects exist, so create the durable consumers first. A stream with limits deletes the oldest messages when a limit is reached, also unread ones (with `max_msgs` 1, 3 messages were confirmed and 1 was left). Set `max_age` above your longest consumer outage: it deletes unread messages also with `discard: new`. Set the size limits above it too, or use `discard: new`: the stream then refuses a message at the limit, and the publisher reports `Unavailable`. The row is tried again, but can become a dead letter when the stream stays full beside other traffic. With `SubjectForType` or wire formats, a subject that no stream captures (no responders) is a missing destination: charged beside a published message, otherwise not charged and deferred once such rows fill half of a full read. With one subject it pauses dispatch as an outage would. The publisher waits for a PubAck and sends the row id as `Nats-Msg-Id`, which enables stream deduplication within its configured window; an outside id goes into the header `message-id`. Dispose the publisher before closing the connection. [Transport options](performance/options.md#kafka-and-nats-jetstream-publishers)
 
 NATS writes header values with the connection's `NatsOpts.HeaderEncoding`, which is ASCII by default, and would send a
 letter it cannot hold as '?'. So the publisher throws when it is created if `ContentType`, or a format's type name or constant

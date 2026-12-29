@@ -19,7 +19,8 @@ messages the context claimed and which rows it added. Nested saves can replace a
   with `TryAdd`. [OutboxWriterServiceCollectionExtensions.cs:AddOutboxWriter]
 - `For(outbox, db)` is a public extension of `IOutbox`. It returns a `DbContextOutbox` for a context with `IOutboxDbContext`
   and an outbox interceptor, and throws otherwise. [DbContextOutbox.cs:For]
-- `DbContextOutbox` is a public readonly struct. `Stage<T>(message)` and `Stage<T>(message, eventId)` add the message as a
+- `DbContextOutbox` is a public readonly struct. `Stage<T>(message)`, `Stage<T>(message, eventId)` and
+  `Stage<T>(message, options)` add the message as a
   tracked `OutboxMessageEntity` and return its event id. An empty handle refuses every call, and so does a handle whose
   pooled context went back. [DbContextOutbox.cs:Stage]
 - `UseOutbox(builder, serviceProvider)` is a public extension that attaches the registered interceptor to the options

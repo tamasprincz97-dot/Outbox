@@ -32,7 +32,7 @@ internal struct KafkaDekafRecordHeaders
         out byte[]? key, KafkaDekafWireFormat? wire = null)
     {
         _headers.Clear();
-        stored.Id.TryFormat(_id, out _, "D");
+        stored.WireId.TryFormat(_id, out _, "D");
         _headers.Add(new Header(KafkaDekafOutboxHeaders.MessageId, _id));
         _headers.Add(new Header(KafkaDekafOutboxHeaders.Type, type));
         _headers.Add(new Header(KafkaDekafOutboxHeaders.ContentType, contentType));
@@ -60,7 +60,7 @@ internal struct KafkaDekafRecordHeaders
                 ReadOnlyMemory<byte> value = header.Value switch
                 {
                     OutboxWireValue.Constant => header.Constant,
-                    OutboxWireValue.RowId => _id,
+                    OutboxWireValue.MessageId => _id,
                     OutboxWireValue.CorrelationId => stored.CorrelationId is null ? default : _correlationId,
                     OutboxWireValue.TraceParent => _traceParent.AsMemory(0, traceParent.Length),
                     _ => ThrowHelper.ThrowArgumentOutOfRangeException<ReadOnlyMemory<byte>>(nameof(wire)),

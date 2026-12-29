@@ -205,6 +205,43 @@ public sealed class OutboxDispatcherDetailTests
         Assert.DoesNotContain(logger.Messages, m => m.Contains($"type id {typeId} ", StringComparison.Ordinal));
     }
 
+    /// <summary>
+    /// Metadata of a higher version waits like an unknown type; invalid metadata is a dead letter at once. No publisher sees
+    /// either, not even a publisher that takes the whole batch, and the neighbours are published.
+    /// </summary>
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(4, false)]
+    [InlineData(4, true)]
+    public async Task MetadataOfANewerVersion_SpendsNoRetry_AndInvalidMetadata_IsADeadLetterAtOnce(int parallelism, bool batchPublish)
+    {
+        var typeId = UniqueTypeId();
+        var store = new MemoryOutboxStore(5, typeId);
+        store.Messages[1] = store.Messages[1].WithMetadata("""{"v":2}""");
+        store.Messages[2] = store.Messages[2].WithMetadata("{}");
+        store.Messages[3] = store.Messages[3].WithOutsideId(Guid.NewGuid());
+        var publisher = new SeenBatchPublisher();
+        var logger = new ListLogger();
+        using var unknown = new ScopedCounter("outbox.unknown_type", Scope, "outbox.type_id");
+        var dispatcher = Dispatcher(store, publisher, logger, batchPublish: batchPublish, parallelism: parallelism);
+
+        var fresh = await InScope(() => dispatcher.DispatchAsync());
+        await InScope(() => dispatcher.DispatchAsync(OutboxReadLane.Due));
+
+        Assert.Equal([(byte)0, (byte)0, (byte)3, (byte)3, (byte)4, (byte)4], publisher.Seen.Order());
+        Assert.Equal(3, fresh.Acknowledged);
+        Assert.False(fresh.PublisherUnavailable);
+        Assert.Equal(2, unknown.Total);
+        // Fresh: the newer row is only released. Due: it is put off, without a retry.
+        var invalid = Assert.Single(store.Batches[0].Failures!);
+        Assert.Equal((store.Messages[2].Id, "The row's metadata is not valid."), (invalid.Id, invalid.Error));
+        Assert.Null(invalid.RetryAfter);
+        var newer = Assert.Single(store.Batches[1].Failures!, failure => failure.Id == store.Messages[1].Id);
+        Assert.Equal(-1, newer.RetryCount);
+        Assert.Contains("newer format", newer.Error, StringComparison.Ordinal);
+        Assert.DoesNotContain(logger.Messages, m => m.Contains($"type id {typeId} ", StringComparison.Ordinal));
+    }
+
     /// <summary>A new encoding must be added to the dispatcher too, or its rows would wait forever.</summary>
     [Fact]
     public void EveryNamedEncoding_IsKnown_AndItsNeighboursAreNot()

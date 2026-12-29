@@ -8,7 +8,7 @@ using Princz.Outbox.Threading;
 namespace Princz.Outbox.Transport.MassTransit;
 
 /// <summary>
-/// Preserves MassTransit's normal message serialization and transport contract. The message carries the row id as its
+/// Preserves MassTransit's normal message serialization and transport contract. The message carries the outside id, else the row id, as its
 /// message id, a stored correlation id, and a stored traceparent as the trace a MassTransit consumer continues. While the
 /// broker is down the bus retries the send itself, so a publish waits until <c>ct</c> ends it and throws
 /// <see cref="OperationCanceledException"/>, which the dispatcher counts as <see cref="OutboxPublishStatus.Unavailable"/>.
@@ -62,7 +62,7 @@ public sealed class MassTransitOutboxPublisher(IPublishEndpoint endpoint, IOutbo
         {
             using (parent)
             {
-                send = endpoint.Publish(payload, type, new MessageIdPipe(message.Id, message.CorrelationId, traceParent,
+                send = endpoint.Publish(payload, type, new MessageIdPipe(message.WireId, message.CorrelationId, traceParent,
                     !MessageTypeHelper.AllowsNoSubscribers(message.TypeId)), ct);
                 // MassTransit declares a type's topology at its first publish, and that step can ignore the token when the broker
                 // stops in the middle of it. The dispatcher's timeout must still end the wait.
@@ -88,7 +88,7 @@ public sealed class MassTransitOutboxPublisher(IPublishEndpoint endpoint, IOutbo
         return OutboxPublishResult.Published;
     }
 
-    /// <summary>Sends the row id as MassTransit's message id, so the transport carries the same id as the outbox and the inbox,
+    /// <summary>Sends the outside id of the row, else the row id, as MassTransit's message id, which is the consumer's inbox key;
     /// a stored correlation id as MassTransit's correlation id, and a stored traceparent as the header a MassTransit consumer
     /// continues its trace from. With <paramref name="mandatory"/> on RabbitMQ it sets <c>Mandatory</c>.</summary>
     private sealed class MessageIdPipe(Guid id, Guid? correlationId, string? traceParent, bool mandatory) : IPipe<PublishContext>

@@ -24,6 +24,11 @@ public sealed class OutboxMessageEntity
     public string? TraceParent { get; set; }
     /// <summary>Business correlation (<see cref="IOutboxCorrelated"/>); null for events without one.</summary>
     public Guid? CorrelationId { get; set; }
+    /// <summary>
+    /// What the wire needs beside the other columns, as JSON text whose format belongs to the library, now an outside message
+    /// id (<see cref="OutboxPublishOptions.MessageId"/>); null for a message that needs nothing. Do not write it yourself.
+    /// </summary>
+    public string? Metadata { get; set; }
     public DateTime? ProcessedOnUtc { get; set; }
     public string? Error { get; set; }
     public int RetryCount { get; set; }           // incremented on each failed publish attempt
@@ -167,6 +172,13 @@ public sealed class OutboxMessageConfiguration(OutboxStorageLayout layout = Outb
             .HasColumnType("bytea")
             .IsRequired(true);
 
+        // Immutable and nullable, so on records under Split. Last, where ALTER TABLE ADD COLUMN puts it (OutboxSchema.MetadataColumnSql).
+        builder.Property(e => e.Metadata)
+            .HasColumnName("metadata")
+            .HasColumnOrder(ColumnOrder.Metadata)
+            .HasColumnType("text")
+            .IsRequired(false);
+
         // The dispatch state holds its column default at every insert, so EF leaves it out of the INSERT instead of sending
         // five parameters per row (owner decision O-6). No schema change; updates still write these columns.
         foreach (var state in DispatchState)
@@ -211,6 +223,6 @@ public sealed class OutboxMessageConfiguration(OutboxStorageLayout layout = Outb
     private static class ColumnOrder
     {
         public const int Id = 0, ProcessedOnUtc = 1, NextRetryAt = 2, FailedPermanentlyOnUtc = 3, TypeId = 4, ContentFormat = 5,
-            ContentEncoding = 6, RetryCount = 7, Error = 8, CorrelationId = 9, TraceParent = 10, Content = 11;
+            ContentEncoding = 6, RetryCount = 7, Error = 8, CorrelationId = 9, TraceParent = 10, Content = 11, Metadata = 12;
     }
 }

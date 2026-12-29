@@ -52,7 +52,7 @@ public readonly struct DbContextOutbox
     /// with this id, also one added with AddPendingMessage. Or another interceptor calls this while a save runs without a
     /// transaction under <c>AutoTransactionBehavior.Never</c>. Nothing is staged, and the context stays usable.
     /// </exception>
-    public Guid Stage<T>(T message) where T : notnull => StageCore(message, null);
+    public Guid Stage<T>(T message) where T : notnull => StageCore(message, null, null);
 
     /// <summary>
     /// Stages <paramref name="message"/> under <paramref name="eventId"/>, for a caller that made the id before a first attempt.
@@ -60,9 +60,24 @@ public readonly struct DbContextOutbox
     /// </summary>
     /// <exception cref="ArgumentException"><paramref name="eventId"/> is empty, or differs from the id of the message.</exception>
     /// <exception cref="InvalidOperationException">As for <see cref="Stage{T}(T)"/>.</exception>
-    public Guid Stage<T>(T message, Guid eventId) where T : notnull => StageCore(message, eventId);
+    public Guid Stage<T>(T message, Guid eventId) where T : notnull => StageCore(message, eventId, null);
 
-    private Guid StageCore<T>(T message, Guid? given) where T : notnull
+    /// <summary>
+    /// Stages <paramref name="message"/> with <paramref name="options"/>: the event id, and the outside message id
+    /// that goes on the wire. Otherwise as <see cref="Stage{T}(T)"/>; the call returns the event id. Write the
+    /// name of the argument, <c>options: new() { ... }</c>, because a bare <c>new()</c> does not tell which overload is meant.
+    /// </summary>
+    /// <exception cref="ArgumentNullException"><paramref name="message"/> or <paramref name="options"/> is null.</exception>
+    /// <exception cref="ArgumentException">The event id is empty or differs from the id of the message; the message id is
+    /// empty, or the message is an <see cref="IOutboxEvent"/>, whose own id goes on the wire. Otherwise as
+    /// <see cref="Stage{T}(T)"/>.</exception>
+    public Guid Stage<T>(T message, OutboxPublishOptions options) where T : notnull
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        return StageCore(message, options.EventId, options.MessageId);
+    }
+
+    private Guid StageCore<T>(T message, Guid? given, Guid? messageId) where T : notnull
     {
         ArgumentNullException.ThrowIfNull(message);
         if (_db is null || _rows is null)
@@ -76,7 +91,7 @@ public readonly struct DbContextOutbox
         if (own is not null && given is not null && own != given)
             ThrowHelper.ThrowArgumentException("eventId", $"{message.GetType().Name} carries its own id, which differs from {given}.");
         var eventId = given ?? own ?? OutboxMessageIds.New();
-        OutboxSaveChangesInterceptor.Stage(_db, _rows, message, eventId);
+        OutboxSaveChangesInterceptor.Stage(_db, _rows, message, eventId, OutboxEventId.MetadataOf(message, messageId));
         return eventId;
     }
 }

@@ -69,12 +69,12 @@ internal static class Amqp10Messages
         if (ContentEncoding(message.Encoding) is { } contentEncoding) properties.ContentEncoding = contentEncoding;
         if (wire is null && idFormat == RabbitMqAmqp10IdFormat.Uuid)
         {
-            properties.SetMessageId(message.Id);
+            properties.SetMessageId(message.WireId);
             if (message.CorrelationId is { } correlation) properties.SetCorrelationId(correlation);
         }
         else
         {
-            properties.MessageId = message.Id.ToString("D");
+            properties.MessageId = message.WireId.ToString("D");
             if (message.CorrelationId is { } correlation) properties.CorrelationId = correlation.ToString("D");
         }
         var native = new Message
@@ -98,7 +98,7 @@ internal static class Amqp10Messages
                 var value = header.Value switch
                 {
                     OutboxWireValue.Constant => header.Constant,
-                    OutboxWireValue.RowId => properties.MessageId,
+                    OutboxWireValue.MessageId => properties.MessageId,
                     OutboxWireValue.CorrelationId => properties.CorrelationId,
                     OutboxWireValue.TraceParent => trace,
                     _ => ThrowHelper.ThrowArgumentOutOfRangeException<object?>(nameof(wire)),

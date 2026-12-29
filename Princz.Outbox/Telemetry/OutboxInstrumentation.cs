@@ -247,6 +247,16 @@ public static class OutboxInstrumentation
             description: "Dispatch attempts that found the broker unavailable and spent no retries.");
 
     /// <summary>
+    /// Messages that RabbitMQ (AMQP 0.9.1) returned as unroutable and that fit no message in flight. Expected 0. A message whose
+    /// publish number such a return carries is sent again, not published. Instrument name: <c>outbox.unmatched_returns</c>.
+    /// </summary>
+    public static readonly Counter<long> UnmatchedReturns =
+        Meter.CreateCounter<long>(
+            "outbox.unmatched_returns",
+            unit: MessagesUnit,
+            description: "Messages RabbitMQ returned as unroutable that fit no message in flight.");
+
+    /// <summary>
     /// Number of outbox rows this process could not publish because it has no type registered for their type id, tagged with
     /// <c>outbox.type_id</c>; they are released or deferred without spending a retry. Expected briefly during a rolling
     /// deploy; alert when it keeps rising, because no running version can publish those rows.

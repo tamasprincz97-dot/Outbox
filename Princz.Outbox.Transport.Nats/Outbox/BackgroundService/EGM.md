@@ -31,7 +31,7 @@ duplicate window. All types are in the namespace `Princz.Outbox.Transport.Nats`.
   (1000 and above) to a content type. [NatsOutboxPublisherOptions.cs:Serializer]
 - The option `AckTimeout` sets how long a publish waits for the PubAck. Null means the connection's
   `NatsOpts.RequestTimeout`. [NatsOutboxPublisherOptions.cs:AckTimeout]
-- `NatsOutboxHeaders` is a public static class with the header names for consumers: `Nats-Msg-Id`, `type`,
+- `NatsOutboxHeaders` is a public static class with the header names for consumers: `Nats-Msg-Id`, `message-id`, `type`,
   `content-type`, `content-encoding`, `correlation-id` and `traceparent`. [NatsOutboxHeaders.cs:NatsOutboxHeaders]
 - `FillHeaders` and `Classify` are internal static methods that write the headers and map a PubAck reply to an outcome.
   [NatsOutboxPublisher.cs:FillHeaders]
@@ -131,6 +131,8 @@ Lifetime and shared state:
 ## Side Effects
 - Each send makes one NATS request. The wire format's subject takes precedence over `SubjectForType`, which falls
   back to `Subject`. [NatsOutboxPublisher.cs:RequestAsync]
+- `Nats-Msg-Id` is always the row id, because JetStream drops a second message with the same one. An outside id goes into
+  `message-id`, which is absent otherwise. [NatsOutboxHeaders.cs:OutsideMessageId]
 - Each message carries `Nats-Msg-Id`, `type` and `content-type`. It carries `content-encoding`, `correlation-id` and
   `traceparent` when the row has them, and the headers of the wire format. The `type` value is the type id as
   text, unless the wire format names a type. [NatsOutboxPublisher.cs:FillHeaders]

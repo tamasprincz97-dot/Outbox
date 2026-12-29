@@ -31,7 +31,7 @@ public sealed partial class OutboxSaveChangesInterceptor
         return rows;
     }
 
-    internal static void Stage<T>(DbContext db, StagedRows rows, T message, Guid eventId) where T : notnull
+    internal static void Stage<T>(DbContext db, StagedRows rows, T message, Guid eventId, string? metadata) where T : notnull
     {
         var type = message.GetType();
         if (!MessageTypeHelper.IsRegistered(type))
@@ -55,6 +55,7 @@ public sealed partial class OutboxSaveChangesInterceptor
             ContentEncoding = encoding,
             TraceParent = OutboxEventId.CurrentTraceParent(),
             CorrelationId = OutboxEventId.CorrelationOf(message),
+            Metadata = metadata,
         };
         // An event the context holds through AddPendingMessage: its save would add a second row with the id. Looked at outside
         // the lock below, so the two locks are never held together.
