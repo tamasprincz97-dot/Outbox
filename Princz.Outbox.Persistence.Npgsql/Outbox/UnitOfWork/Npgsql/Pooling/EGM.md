@@ -29,6 +29,9 @@ Both types are internal. This directory declares no public type.
 - `BindBatchCommand(content)` on the Array buffer slices the payloads like `Bind` and returns a new positional insert as an
   `NpgsqlBatchCommand`, for the unit's commit that runs a business command in the same batch.
   [NpgsqlArrayWriteBuffer.cs:BindBatchCommand]
+- `BindInsertIfAbsent(connection)` on the Array buffer binds the insert of the one-line call without a transaction, for one
+  message. `Single` gives the columns of that message for the comparison with a stored row.
+  [NpgsqlArrayWriteBuffer.cs:BindInsertIfAbsent]
 - `NpgsqlBatchWriteBuffer(OutboxLayoutSql sql)` holds the Batch writer's reusable `NpgsqlBatch`. `NpgsqlOutboxUnitOfWork`
   rents one only for the duration of a commit. [NpgsqlBatchWriteBuffer.cs:NpgsqlBatchWriteBuffer]
 - `Bind(connection, transaction, rows, content, end)` on the Batch buffer fills one insert per `OutboxContentMetadata`

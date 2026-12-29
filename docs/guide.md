@@ -1151,6 +1151,97 @@ may be stored. Repeat it only when a unique business key or the event ids stop a
 `InnerException`. The units of work of `AddNpgsqlOutboxServices` follow the same rules for their own commits (see the
 release notes); the EF Core unit of work and the inbox sessions keep their errors.
 
+### One message without business data
+
+A message that belongs to no business data, for example a request to rebuild a search index, needs no transaction of
+yours. `IStandaloneOutbox` stores it in a transaction of its own and wakes the dispatcher:
+
+```csharp
+// using Princz.Outbox;
+// standalone: the injected IStandaloneOutbox
+await standalone.PublishInNewTransactionAsync(new RefreshSearchIndex(shopId), ct);
+```
+
+Register it once, for the database that your host dispatches:
+
+```csharp
+services.AddStandaloneOutbox(dataSource);         // Npgsql; with Split tables call AddOutboxStorageLayout too
+services.AddStandaloneOutbox<ShopDbContext>();    // EF Core; the table layout comes from the model
+```
+
+Use one of the two; a second registration throws. Each works alone, also in a job process without a dispatcher, and needs
+only the serializer and the registered message types.
+
+**When not to use it.**
+
+- Not for a message about business data. It stays when the business transaction rolls back. Use
+  `outbox.For(db).Stage(message)` or `outbox.For(connection, transaction).InsertAsync(message)`. The library cannot notice
+  your open transaction. Only a visible `TransactionScope` is refused.
+- Not in an inbox handler. Publish through the session, so that the message and the marker commit together.
+- Not for a job that can run twice, on two servers or again after a crash. An event id does not stop the second run once
+  the first row is deleted; such a job needs a row of its own for each run.
+
+An ordinary message gets a new event id for each call, so calling again sends a second message. To repeat a call after a
+lost answer, make the id once and pass it to every attempt:
+
+```csharp
+// using System.Data.Common; using System.Runtime.ExceptionServices;
+var eventId = OutboxMessageIds.New();              // once, before the first attempt
+OutboxCommitUnknownException? unknown = null;
+for (var attempt = 1; ; attempt++)
+{
+    try
+    {
+        if (attempt > 1) await Task.Delay(TimeSpan.FromSeconds(attempt - 1 + Random.Shared.NextDouble()), ct);   // not all at once
+        await standalone.PublishInNewTransactionAsync(message, eventId, ct);
+        return;
+    }
+    catch (OutboxCommitUnknownException ex) when (attempt < 3) { unknown = ex; }
+    catch (DbException ex) when (ex.IsTransient && attempt < 3) { }   // for example: the server is still restarting
+    // A later cancellation or error must not hide that an earlier attempt may have stored the message.
+    catch (Exception ex) when (unknown is not null && ex is not OutboxCommitUnknownException)
+    {
+        // ex is not part of what is thrown, so log it here.
+        ExceptionDispatchInfo.Throw(unknown);   // keeps its stack trace
+    }
+}
+```
+
+What a call means. The receipt holds the `EventId` and the `Result`:
+
+| Result | Meaning |
+|---|---|
+| `Stored` | This call stored the message. |
+| `AlreadyStored` | An earlier call stored the same message under this id. The two were compared. |
+| `OutboxCommitUnknownException` | The insert was sent and its answer was lost, timed out or was canceled. The message may be stored, or may still be. `EventIds` holds the id, also one that the library made: repeat the call with it. |
+| `InvalidOperationException` through the task | Another message is stored under the id, or the same message serialized to other bytes; the error says whether the type, the format or the content differs. Or the two cannot be compared, or the row stays hidden. This call stored nothing. |
+| `OperationCanceledException` | Canceled before the insert was sent. This call stored nothing. |
+| Another error, for example a transient `NpgsqlException` | This call stored nothing. An earlier attempt with an unknown outcome stays unknown. |
+
+- **The comparison** covers the type, the format and the content before compression, so a new compression setting between
+  two attempts changes nothing. The trace and the correlation id are not compared. A serializer of your own that
+  compresses must override `IOutboxSerializer.TryDecompress`; without it such a repeat fails instead of guessing.
+- **The same bytes at every attempt.** A message that you repeat with its id must serialize to the same bytes each time. A
+  value that is computed while it is serialized (a time, a random number), a `HashSet` that was built again, and other
+  options or another version of the serializer can change them, and the call then fails as for another message. Do not
+  answer that error with a new id: that stores a second message, and both are sent.
+- **How long an id protects.** Only while the first row exists. After the dispatcher or the cleanup deleted it, the same
+  id is stored and sent again, and only the inbox of a consumer still drops the copy. With `DeleteMessage` or `DeleteInline`
+  that is right after the message was sent.
+- **Mistakes are thrown by the call,** before there is a task: a type that is not registered, an empty id, an id out of
+  range, an id that differs from the one of an `IOutboxEvent`, and a call inside a `TransactionScope`.
+- **Repeats.** The call repeats nothing by itself, except once after `40001`, which a stricter default isolation level
+  gives. The execution strategy of EF Core is not used, so both registrations throw the same errors and the loop works
+  with both.
+- **The time limit** of each round trip is the command timeout of the connection, or 30 s when that is 0. Silence while the
+  insert is still being prepared is a transient `NpgsqlException`, because nothing was sent.
+- **Triggers** that drop rows on the outbox tables are not supported.
+- **With EF Core** each call takes a context from a new scope, or from your `IDbContextFactory<TContext>` when the scope has
+  none, and gives it back after every outcome. Values that a request sets on its context, such as a tenant, are missing
+  there. Do not use it for a context that chooses its database or schema from such a value.
+- **The database role** needs `INSERT` and `SELECT` on the outbox tables. Do not pass a dispatch data source with
+  `synchronous_commit=off`: a crash of PostgreSQL could lose a message that was reported as stored.
+
 ### EF Core save rules
 
 For a typical operation, make the business changes, call `AddPendingMessage(dbContext, message)` for each event, then

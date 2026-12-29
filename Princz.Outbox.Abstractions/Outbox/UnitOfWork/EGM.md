@@ -24,6 +24,10 @@ without a commit does.
   committed or may still commit. `EventIds` holds the ids where the call knows them; it is empty after `outbox.CommitAsync`
   and the units of work. It is not transient on purpose. The constructor is public, so an application can test its own
   retry loop. [OutboxCommitUnknownException.cs:OutboxCommitUnknownException]
+- `IStandaloneOutbox.PublishInNewTransactionAsync(message, ct)` and `(message, eventId, ct)` store one message without
+  business data in a transaction of their own. They return an `OutboxPublishReceipt` with the `EventId` and an
+  `OutboxStoreResult`: `Stored` or `AlreadyStored`. The enum has no member for 0, so a default receipt does not read as a
+  success. [IStandaloneOutbox.cs:PublishInNewTransactionAsync] [IStandaloneOutbox.cs:OutboxStoreResult]
 
 - `OutboxPublishOptions` (public, sealed) holds the ids of one publishing call: `EventId`, and `MessageId`, the id that
   consumers see instead. The calls of `outbox.For(...)` take it; the units of work do not.

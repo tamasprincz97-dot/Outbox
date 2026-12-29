@@ -92,6 +92,19 @@ internal sealed class OutboxLayoutSql
     /// <summary>InsertUnnestPositional with a format per row: <c>$4</c> becomes a <c>smallint[]</c>, unnested last.</summary>
     internal string InsertUnnestFormatsPositional => field ??= PerRowFormat(InsertUnnestPositional, "$4::smallint", "$7::bytea[]", "$4::smallint[]");
 
+    /// <summary>
+    /// InsertUnnestPositional that does nothing for an id that is stored, for the one-line call; its row count says which. Under
+    /// Split the state row follows the record that was inserted.
+    /// </summary>
+    internal string InsertIfAbsent => field ??= Layout == OutboxStorageLayout.Split
+        ? Once(Once(InsertUnnestPositional, "correlation_id, content))", "correlation_id, content)\n    ON CONFLICT (id) DO NOTHING RETURNING id)"),
+            "SELECT * FROM unnest($1::uuid[])", "SELECT id FROM r")
+        : InsertUnnestPositional + "\nON CONFLICT (id) DO NOTHING";
+
+    /// <summary>What the one-line call compares with a message whose id is stored. $1 = id; type_id int, content_format smallint,
+    /// content_encoding smallint, content bytea.</summary>
+    internal string StoredMessage => field ??= $"SELECT type_id, content_format, content_encoding, content FROM outbox.{Tables[0]} WHERE id = $1";
+
     private static string PerRowFormat(string sql, string scalar, string lastArray, string formats) =>
         Once(Once(Once(sql, scalar + ",", "u.format,"), lastArray + ")", $"{lastArray}, {formats})"),
             "correlation_id, content)", "correlation_id, content, format)");

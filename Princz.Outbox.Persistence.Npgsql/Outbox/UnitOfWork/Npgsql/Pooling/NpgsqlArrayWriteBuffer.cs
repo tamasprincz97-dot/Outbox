@@ -33,6 +33,8 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
     // Each shape has a twin with a format per row, for a commit whose rows differ in format (per-type serializers). A
     // commit with one format, which is every commit without per-type serializers, sends the scalar shape as before.
     private NpgsqlCommand? _insert, _insertAndEnd, _insertFormats, _insertFormatsAndEnd;
+    // The one-line call's insert, which commits by itself and leaves a stored id alone.
+    private NpgsqlCommand? _insertIfAbsent;
     private NpgsqlCommand? _bound;
 
     internal int Count => _ids.Count;
@@ -99,6 +101,22 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
     }
 
     /// <summary>
+    /// Binds the insert of the buffer's one message for the one-line call: without a transaction, so that PostgreSQL commits it
+    /// by itself, and without effect when the id is stored.
+    /// </summary>
+    internal NpgsqlCommand BindInsertIfAbsent(NpgsqlConnection connection)
+    {
+        Fill(Payload.WrittenMemory);
+        _bound = _insertIfAbsent ??= Create(sql.InsertIfAbsent, named: false, perRowFormat: false);
+        SetFormat(_bound.Parameters);
+        return _bound.Bind(connection, null);
+    }
+
+    /// <summary>The columns of the buffer's one message that the one-line call compares with a stored row.</summary>
+    internal (int TypeId, OutboxContentFormat Format, OutboxContentEncoding Encoding, ReadOnlyMemory<byte> Content) Single =>
+        (_types[0], (OutboxContentFormat)_formats[0], (OutboxContentEncoding)_encodings[0], Payload.WrittenMemory);
+
+    /// <summary>
     /// The positional insert as a batch command over this unit's payloads, for a batch that runs a business command first.
     /// It is built for each commit: a pooled one would keep the statement of the connection it last ran on, and would have
     /// to be reset before every commit, as <see cref="NpgsqlBatchWriteBuffer"/> does. The buffer keeps no reference to it.
@@ -150,6 +168,7 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
         _insertAndEnd?.Dispose();
         _insertFormats?.Dispose();
         _insertFormatsAndEnd?.Dispose();
+        _insertIfAbsent?.Dispose();
         Payload.Dispose();
     }
 }

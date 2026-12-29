@@ -2,9 +2,9 @@
 
 ## Overview
 
-This directory groups the PostgreSQL implementation of the outbox. Its three source files hold the injected service of the
-publishing calls, `IOutbox.cs`, the handle of an Npgsql transaction, `TransactionOutbox.cs`, and the handle of a caller's
-batch, `BatchOutbox.cs`. A producer saves
+This directory groups the PostgreSQL implementation of the outbox. Its four source files hold the injected service of the
+publishing calls, `IOutbox.cs`, the handle of an Npgsql transaction, `TransactionOutbox.cs`, the handle of a caller's
+batch, `BatchOutbox.cs`, and the one-line call without a transaction, `StandaloneOutbox.cs`. A producer saves
 messages through a unit of work. The dispatcher in `Princz.Outbox` then claims them through a store, publishes them, and
 saves the outcomes through the same store. A notifier shortens the time between those two steps, and retention in the store
 removes finished rows.
@@ -31,6 +31,9 @@ in BackgroundService connect the parts.
   `For(session, batch)`, the Npgsql inbox session. Each call runs the batch's commands again and the insert after them, as
   `NpgsqlOutboxWriter.InsertAsync(batch, ...)` does; nothing refuses a second call. `default` refuses every call.
   [BatchOutbox.cs:Writer]
+- `StandaloneOutbox` (internal, abstract) implements `IStandaloneOutbox`. A subclass only opens the connection of one call and
+  returns it with a lease: `NpgsqlStandaloneOutbox` here, from a data source, and `EFCoreStandaloneOutbox<TContext>` in the EF
+  Core package. [StandaloneOutbox.cs:OpenAsync]
 
 ## Invariants
 
@@ -41,6 +44,11 @@ in BackgroundService connect the parts.
   unknown one. [IOutbox.cs:CommitAsync]
 - `For(session)` accepts only a session of the Npgsql inbox repository; the error for another session names
   `GetDbContext`. [IOutbox.cs:For]
+- `StandaloneOutbox` returns the buffer and the lease after every outcome, and swallows an error of the lease, because the
+  outcome is known by then. It wakes the dispatcher after `Stored` and after `AlreadyStored`, never after an error. It
+  refuses inside a `TransactionScope`. [StandaloneOutbox.cs:StoreAsync]
+  [Princz.Outbox.Test/TestCases/StandaloneOutboxTests.cs:TheConnectionIsReturned_AfterEveryOutcome]
+  [Princz.Outbox.Test/TestCases/StandaloneOutboxTests.cs:AFailureAfterTheCommit_DoesNotHideIt]
 
 ## Subdirectories & Boundaries
 

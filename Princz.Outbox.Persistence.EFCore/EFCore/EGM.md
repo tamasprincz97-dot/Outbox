@@ -54,6 +54,12 @@ messages the context claimed and which rows it added. Nested saves can replace a
   the context's messages, removes the open attempt's event handlers and releases the ambient messages that attempt claimed.
   It does not use `FinishSave`, which keeps the messages for a retry. [OutboxSaveChangesInterceptor.cs:DropPendingMessages]
   [Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs:DroppedAttempt_LeavesNoFailureHandlerOnTheContext]
+- `AddStandaloneOutbox<TContext>()` registers `IStandaloneOutbox` on the database of a context. Each call takes `TContext` from
+  a new scope, or from `IDbContextFactory<TContext>` when the scope has none, opens its connection through
+  `IRelationalConnection`, so that no execution strategy wraps the error, and gives everything back. It refuses a context
+  with an open connection. [OutboxWriterServiceCollectionExtensions.cs:AddStandaloneOutbox]
+  [EFCoreStandaloneOutbox.cs:OpenAsync]
+  [Princz.Outbox.Test/TestCases/StandaloneOutboxTests.cs:AContextThatOnlyAHandWrittenFactoryGives_Works_AndIsDisposed]
 
 ## Invariants
 
