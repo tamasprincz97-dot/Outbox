@@ -37,6 +37,8 @@ cached gauge values are internal, and so is `TraceParentUtf8`.
   [OutboxInstrumentation.cs:UnknownTypes]
 - `outbox.unmatched_returns` counts messages that RabbitMQ returned and that fit no message in flight. Expected 0.
   [OutboxInstrumentation.cs:UnmatchedReturns]
+- `outbox.copied_headers_dropped` counts headers of a consumed message that a message published meanwhile could not take over.
+  [OutboxInstrumentation.cs:CopiedHeadersDropped]
 - `outbox.messages_purged`, tagged by `kind` (`processed`, `failed` or `inbox`), counts individual row deletions.
   It excludes rows removed by dropping a partition. A flat counter alone does not mean cleanup has stalled.
   [OutboxInstrumentation.cs:MessagesPurged]

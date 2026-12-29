@@ -90,6 +90,35 @@ The id is stored in the column `metadata` of the row, as text, for example
 the library. Every dispatcher must run a version that knows the column before a producer uses outside ids
 ([Upgrading the database](performance/release-notes.md#upgrading-the-database)).
 
+### Message headers
+
+The same options carry headers for the consumer and a correlation id:
+
+```csharp
+await outbox.For(connection, transaction).InsertAsync(message, options: new()
+{
+    CorrelationId = orderId,
+    Headers = new Dictionary<string, object> { ["tenant"] = "north", ["attempt"] = 1L },
+}, ct);
+```
+
+- **Values** are `string`, `long`, `double`, `bool`, `Guid` or `DateTimeOffset`. The last two travel as text, and `bool` as the text
+  `True` or `False` outside a MassTransit envelope. Any other type (an `int` too), null, NaN, infinity and text with U+0000 are
+  refused at the call. So are more than 32 KiB of headers together: all properties of a RabbitMQ message must fit into one frame.
+- **Names** have 1 to 255 bytes in UTF-8 and no control character. Names that differ only in case are one header, and the last
+  value counts. The names of the library, the frameworks and the broker are refused, for example `MT-...`, `Nats-...`, `type`,
+  `id`, `message-id` and `traceparent`.
+- **What the outbox cannot send** is refused too: a request id, a response or fault address and an expiry. A signature over the
+  whole MassTransit envelope is not supported, and the library cannot notice one, because the envelope is written only at the
+  dispatch. Sign the body bytes instead.
+- **Every transport sends the headers or reports the message as `Failed`.** NATS cannot carry a name with a space, a colon or a
+  letter outside ASCII, nor a value with a line break or with a space at its start or end. It carries a value with letters outside
+  ASCII only when the connection sets `HeaderEncoding` to UTF-8.
+- **A repeated `PublishInNewTransactionAsync`** with the same `EventId` compares the headers too, in whatever order they were given.
+
+Headers are stored in the column `metadata` with version 2. Every dispatcher must know that version before the first such message
+([Upgrading the database](performance/release-notes.md#upgrading-the-database)).
+
 ## Register message types
 
 Every event type needs a stable integer id, stored in each row. Register each type once at startup, in every process
@@ -2571,7 +2600,7 @@ var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new() { Wi
 ```
 
 - **What is sent.** The MassTransit envelope (`application/vnd.masstransit+json`) holds `messageId` (the outside id, else the row id),
-  `correlationId` when stored, `messageType` (the type's URN, then its base classes and interfaces, so interface
+  `correlationId`, `conversationId`, `initiatorId` and `headers` when stored, `messageType` (the type's URN, then its base classes and interfaces, so interface
   consumers match), the stored JSON unchanged as `message`, and `sentTime` (the time in the row id, so every attempt sends
   the same bytes). MassTransit and Wolverine's MassTransit interop mode read `MT-Activity-Id`, and Wolverine native
   reads `parent-id`. Wolverine raw JSON carries the standard `traceparent` header only, so Wolverine does not populate
@@ -2579,6 +2608,28 @@ var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new() { Wi
   `message-id` and `correlation-id` are the row's on every format. Names are computed for top-level, non-generic types
   without a naming attribute; any other type throws at registration and names the override (`Urns`, `EntityName`,
   `TypeName`). Queue names are never computed: pass the consumer's.
+- **MassTransit's own content (optional).** An unchanged consumer can depend on what a MassTransit 8.5 producer sends besides the
+  body: ids, addresses, headers and the JSON style. Two settings give it that, and both are needed:
+
+  ```csharp
+  // Where messages are stored
+  services.AddOutboxSerializers(defaultSerializer, s => s.For<OrderPlaced>(SystemTextJsonOutboxSerializer.CreateMassTransit()));
+  // Where they are sent, and in every host that declares the formats
+  formats.MassTransit<OrderPlaced>(m => m.Publish().NativeContent(new Uri("rabbitmq://broker/orders"), "order-service"));
+  ```
+
+  `CreateMassTransit` writes camelCase, `decimal` as text at every depth and all members of an object behind an interface. It takes
+  the correlation id by MassTransit's rule: the one in the options, `CorrelatedBy<Guid>`, else the first property of type `Guid` named
+  `CorrelationId`, `EventId` or `CommandId`. Give a rule of your own with `CorrelateBy<T>(...)`. `NativeContent` adds the conversation id
+  and the addresses, and to raw JSON the headers with the ids and `MT-Host-Info`, without which `context.Host` is null there. Other
+  readers of the queue must accept `decimal` as text. The remaining differences are listed in
+  [interop/masstransit](../interop/masstransit/README.md#with-masstransits-own-content).
+- **Publishing inside a MassTransit consumer.** With `CreateMassTransit`, a message that is published while `InboxFilter`,
+  `InboxConsumer` or `InboxBatchConsumer` handles another one takes over its conversation id and its headers, and has its
+  correlation id, else its request id, as the initiator id. This ends with the delivery: work that the handler started and did not
+  await takes nothing over afterwards. Names of the library, the framework and the transport are not copied, so a header of your
+  own that is named `id` or `type` is not copied either. A header that cannot be stored is left out and counted in
+  `outbox.copied_headers_dropped`, and the publish goes on. Wolverine handlers copy nothing.
 - **The consumer's side.** A MassTransit consumer of an interface needs the concrete type's exchange bound to the
   interface exchange. Set `DeployPublishTopology = true` and register the concrete publish topology with
   `cfg.Publish<ConcreteMessage>(_ => { })` on the consuming bus. A MassTransit raw JSON format needs

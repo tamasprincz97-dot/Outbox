@@ -16,6 +16,11 @@ namespace `Princz.Outbox`. Register them with `AddSystemTextJsonSerializer` or `
 -
   `SystemTextJsonOutboxSerializer.CreateSourceGenerated(JsonSerializerOptions options, params JsonSerializerContext[] contexts)`
   creates it with source-generated metadata. [SystemTextJsonOutboxSerializer.cs:CreateSourceGenerated]
+- `SystemTextJsonOutboxSerializer.CreateMassTransit(options)` creates one that writes MassTransit 8.5's JSON (camelCase, `decimal` as
+  text, every member behind an interface) and makes the writers store MassTransit's correlation id and what a consumed message
+  hands on. `CorrelateBy<T>(rule)` replaces the correlation rule of one type.
+  [SystemTextJsonOutboxSerializer.cs:CreateMassTransit] [SystemTextJsonOutboxSerializer.cs:CorrelateBy]
+  [MassTransitContent.cs:CorrelationOf]
 - `new OutboxSerializers(IOutboxSerializer defaultSerializer, Action<OutboxSerializersBuilder> configure)` creates the
   combined serializer. It runs `configure` at once. [OutboxSerializers.cs:OutboxSerializers]
 - `OutboxSerializersBuilder.For<T>(IOutboxSerializer serializer)` and

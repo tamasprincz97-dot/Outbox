@@ -23,6 +23,10 @@ Public types are `OutboxWireFormats`, `MassTransitWireFormat`, `WolverineWireFor
 - `MassTransitWireFormat` chooses a destination with `SendToQueue`, `Publish`, `ToExchange` or `ToTopic`, and adjusts
   the message with `RawJson`, `Urns`, `EntityName` and `RetryMissingDestinationAfter`.
   [OutboxWireFormatBuilders.cs:MassTransitWireFormat]
+- `NativeContent(hostAddress, sourceName)` adds the source and destination address and a conversation id for every message, and to
+  `RawJson` the id headers and an empty `MT-Host-Info`. It needs a RabbitMQ destination. The start fails when the type's serializer was
+  not made by `CreateMassTransit`. [OutboxWireFormatBuilders.cs:NativeContent]
+  [OutboxWireFormatsServiceCollectionExtensions.cs:NeedsMassTransitSerializer]
 - On RabbitMQ the MassTransit body is the envelope, or with `RawJson` the stored JSON with an `MT-MessageType` header.
   Both RabbitMQ forms carry `MT-Activity-Id` when the row has a traceparent.
   On Kafka it is always the stored JSON with the header `MessageId`, and with `CorrelationId` and `MT-Activity-Id` when
