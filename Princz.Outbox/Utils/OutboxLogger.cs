@@ -11,6 +11,9 @@ internal static partial class OutboxLogger
     [LoggerMessage(Level = LogLevel.Debug, Message = "Inbox message with messageId: {MessageId} was already processed, skipping message")]
     internal static partial void LogInboxDuplicateMessage(ILogger logger, Guid messageId);
 
+    [LoggerMessage(Level = LogLevel.Information, Message = "Inbox consumer {ConsumerType} has no fixed name, so its id {ConsumerId} changes when the class is renamed or moved, and messages that it processed run again. To keep the id, call InboxConsumerId.Name(typeof(...), \"{Name}\") at startup")]
+    internal static partial void LogInboxConsumerUnnamed(ILogger logger, Type consumerType, int consumerId, string name);
+
     [LoggerMessage(Level = LogLevel.Information, Message = "OutboxBackgroundService starting...")]
     internal static partial void LogStarting(ILogger logger);
 

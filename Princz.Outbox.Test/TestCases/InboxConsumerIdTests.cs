@@ -55,6 +55,31 @@ public class InboxConsumerIdTests
         }
     }
 
+    private sealed class Renamed;
+    private sealed class Impostor;
+    private sealed class Unnamed;
+
+    [Fact]
+    public void Name_KeepsTheIdOfTheOldTypeName_AndRefusesASecondConsumerWithIt()
+    {
+        const string old = "Shop.OldNamespace.OldConsumer";
+        var id = InboxConsumerId.Name(typeof(Renamed), old);
+
+        Assert.Equal(InboxConsumerId.Of(old), id);
+        Assert.Equal(id, InboxConsumerId.Of(typeof(Renamed)));
+        Assert.Equal(id, InboxConsumerId.Name(typeof(Renamed), old)); // A second host in the process.
+        Assert.Throws<InvalidOperationException>(() => InboxConsumerId.Name(typeof(Impostor), old));
+        Assert.Throws<InvalidOperationException>(() => InboxConsumerId.Name(typeof(Renamed), "another"));
+        // A consumer without a name, on either side.
+        var unnamed = InboxConsumerId.Of(typeof(Unnamed));
+        Assert.Throws<InvalidOperationException>(() => InboxConsumerId.Name(typeof(Impostor), typeof(Unnamed).FullName!));
+        Assert.Equal(unnamed, InboxConsumerId.Name(typeof(Unnamed), typeof(Unnamed).FullName!));
+        InboxConsumerId.Name(typeof(Impostor), typeof(Late).FullName!);
+        Assert.Throws<InvalidOperationException>(() => InboxConsumerId.Of(typeof(Late)));
+    }
+
+    private sealed class Late;
+
     [Fact]
     public void ConsumerId_OfTwoConsumersOfOneMessage_IsEachOnesOwn_InAnyOrder()
     {

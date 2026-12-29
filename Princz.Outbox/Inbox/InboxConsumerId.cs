@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using Microsoft.Extensions.Logging;
 
 namespace Princz.Outbox;
 
@@ -10,9 +11,9 @@ namespace Princz.Outbox;
 /// </summary>
 /// <remarks>
 /// The value is stored in every inbox row, so it never changes between versions; tests pin it. Renaming or moving a consumer
-/// type changes its id and re-admits messages still inside the inbox retention window; to keep an id across a rename, store
-/// today's value as a constant. Two consumers of one message whose names hash alike share markers, so one skips what the
-/// other processed; the odds are about n^2 / 2^33 for n consumers.
+/// type changes its id and re-admits messages still inside the inbox retention window; <see cref="Name"/> keeps the id across a
+/// rename. Two consumers of one message whose names hash alike share markers, so one skips what the
+/// other processed; the odds are about n^2 / 2^33 for n consumers. Only a consumer with a <see cref="Name"/> is checked for it.
 /// </remarks>
 public static class InboxConsumerId
 {
@@ -20,6 +21,9 @@ public static class InboxConsumerId
     // every consumer type alive, so a collectible assembly's consumer cannot unload; use a ConditionalWeakTable if consumers
     // ever come from one. N28 measured an array of the seen types scanned by reference: faster only up to about 4 types.
     private static readonly ConcurrentDictionary<Type, int> Ids = new();
+
+    // The types that Name gave an id, by id.
+    private static readonly ConcurrentDictionary<int, Type> Named = new();
 
     private const uint FnvOffsetBasis = 2166136261u;
     private const uint FnvPrime = 16777619u;
@@ -31,11 +35,54 @@ public static class InboxConsumerId
     /// nothing after the first for that type.
     /// </summary>
     /// <exception cref="ArgumentNullException"><paramref name="consumerType"/> is null.</exception>
+    /// <exception cref="InvalidOperationException">The type has no <see cref="Name"/>, and another type's name has the same id.</exception>
     public static int Of(Type consumerType)
     {
         ArgumentNullException.ThrowIfNull(consumerType);
-        return Ids.GetOrAdd(consumerType, static type => Hash(type));
+        return Ids.GetOrAdd(consumerType, static type => Unshared(type, Hash(type)));
     }
+
+    /// <summary>As <see cref="Of(Type)"/>; the first use of a type without a <see cref="Name"/> logs the call that keeps its id.</summary>
+    internal static int Of(Type consumerType, ILogger logger)
+    {
+        if (Ids.TryGetValue(consumerType, out var id)) return id;
+        id = Of(consumerType);
+        OutboxLogger.LogInboxConsumerUnnamed(logger, consumerType, id, StableName(consumerType));
+        return id;
+    }
+
+    /// <summary>
+    /// Gives a consumer type a fixed name and returns its id, which <see cref="Of(Type)"/> returns from then on. The class can
+    /// then be renamed or moved without a change of its id. The first name of a consumer that already has markers must be its
+    /// present full type name, which gives the present id. Call it at startup, before the consumer's first message.
+    /// </summary>
+    /// <param name="consumerType">The consumer's type.</param>
+    /// <param name="name">The name, compared by its exact characters. Never change it.</param>
+    /// <exception cref="ArgumentException"><paramref name="name"/> is null or blank.</exception>
+    /// <exception cref="InvalidOperationException">The type is already in use with another id, or another consumer type in
+    /// this process has the same id: one of the two would skip what the other processed.</exception>
+    public static int Name(Type consumerType, string name)
+    {
+        ArgumentNullException.ThrowIfNull(consumerType);
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        var id = Unshared(consumerType, Of(name));
+        foreach (var (type, used) in Ids)
+        {
+            if (used == id && type != consumerType) throw Shared(consumerType, type, id);
+        }
+        if (Ids.GetOrAdd(consumerType, id) is var present && present != id)
+            throw new InvalidOperationException(
+                $"Inbox consumer {consumerType} is already in use with the id {present}, so the name '{name}' (id {id}) comes too late or is a second name.");
+        Named.TryAdd(id, consumerType);
+        return id;
+    }
+
+    // An id that Name gave to another type is refused.
+    private static int Unshared(Type type, int id) =>
+        Named.TryGetValue(id, out var other) && other != type ? throw Shared(type, other, id) : id;
+
+    private static InvalidOperationException Shared(Type type, Type other, int id) => new(
+        $"Inbox consumers {type} and {other} have the same id {id}, so one would skip what the other processed. Give one of them another name with InboxConsumerId.Name.");
 
     internal static int Of(string name) => unchecked((int)Append(FnvOffsetBasis, name));
 
