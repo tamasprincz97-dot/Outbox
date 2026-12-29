@@ -46,6 +46,8 @@ in the namespace `Princz.Outbox.Transport.MassTransit`.
   shared bus channel, each affected in-flight publish that throws a non-cancellation exception is charged as
   `Failed`, including messages that did not cause the failure. [MassTransitOutboxPublisher.cs:PublishAsync]
   [Princz.Outbox/Outbox/BackgroundService/OutboxDispatcher.cs:Threw]
+- After 128 sends that passed their token and have not ended, it sends nothing more and answers `Unavailable`, because the bus
+  holds each of them without a bound of its own. [MassTransitOutboxPublisher.cs:MaxAbandonedSends]
 - While the broker is down, the bus retries the send itself, so a publish waits until the token ends it with
   `OperationCanceledException`. The dispatcher counts that as `Unavailable`. This is documented behaviour of the bus and
   the dispatcher. [MassTransitOutboxPublisher.cs:OperationCanceledException]
