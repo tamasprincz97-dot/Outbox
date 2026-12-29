@@ -214,19 +214,20 @@ public sealed class OutboxHeadersTests
     {
         var serializer = SystemTextJsonOutboxSerializer.CreateMassTransit();
         var ended = new TaskCompletionSource();
-        Task<OutboxConsumedMessage?>? late = null;
-        async Task<OutboxConsumedMessage?> LateAsync()
+        var conversation = Guid.NewGuid();
+        Task<OutboxConsumedMessage.Content?>? late = null;
+        async Task<OutboxConsumedMessage.Content?> LateAsync()
         {
             await ended.Task;
             return OutboxConsumedMessage.For(serializer);
         }
         async Task DeliverAsync()
         {
-            using var consumed = new OutboxConsumedMessage(Guid.NewGuid(), null, [new("tenant", "north")]);
+            using var consumed = new OutboxConsumedMessage(new OutboxConsumedMessage.Content(conversation, null, [new("tenant", "north")]));
             OutboxConsumedMessage.SetCurrent(consumed);
             late = LateAsync();
             await Task.Yield();
-            Assert.Same(consumed, OutboxConsumedMessage.For(serializer));
+            Assert.Equal(conversation, OutboxConsumedMessage.For(serializer)?.ConversationId);
         }
 
         await DeliverAsync();

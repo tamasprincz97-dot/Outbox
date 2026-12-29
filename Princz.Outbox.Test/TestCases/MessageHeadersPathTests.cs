@@ -107,8 +107,9 @@ public sealed class MessageHeadersPathTests(LayoutDatabases databases) : IClassF
     [MemberData(nameof(Layouts))]
     public async Task InsideAConsumer_EveryWayToPublish_StoresTheConversationTheInitiatorAndTheHeaders(OutboxStorageLayout layout)
     {
-        OutboxConsumedMessage.SetCurrent(new(Conversation, Initiator, [new("attempt", 1), new("ratio", 2.0), new("tenant", "\u00e9szak"),
-            new("MT-Outbox-Seq", 9L), new("traceparent", "x")]));
+        OutboxConsumedMessage.SetCurrent(new(new OutboxConsumedMessage.Content(Conversation, Initiator,
+            [new("attempt", 1), new("ratio", 2.0), new("tenant", "\u00e9szak"),
+            new("MT-Outbox-Seq", 9L), new("traceparent", "x")])));
         foreach (var id in await PublishAsync(layout, Native))
             Assert.Equal("""{"v":2,"messageId":"5f2f3c1e-8c0a-4f0e-9a53-0d6a3e1f7b11",""" + Origin + Headers, (await RowAsync(layout, id)).Metadata);
 
@@ -155,7 +156,7 @@ public sealed class MessageHeadersPathTests(LayoutDatabases databases) : IClassF
     [MemberData(nameof(Layouts))]
     public async Task InsideAConsumer_AnotherSerializer_TakesNothingOver(OutboxStorageLayout layout)
     {
-        OutboxConsumedMessage.SetCurrent(new(Conversation, Initiator, [new("tenant", "north")]));
+        OutboxConsumedMessage.SetCurrent(new(new OutboxConsumedMessage.Content(Conversation, Initiator, [new("tenant", "north")])));
         await using var db = Context(layout, NpgsqlOutboxWriterTests.Serializer);
         var id = new OutboxService(new NpgsqlOutboxWriter(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, null, layout)).For(db).Stage(new InvoiceIssued("1"));
         await db.SaveChangesAsync();

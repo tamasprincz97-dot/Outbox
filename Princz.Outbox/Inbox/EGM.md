@@ -32,8 +32,8 @@ package wraps the processor in consumer base classes and a consume filter.
 - Internal: `InboxRepositoryRegistration.Add(services, provider, dataSource, lockWaitMilliseconds, descriptor)`
   registers the `IInboxRepository` for the Npgsql and EF Core packages. [InboxRepositoryRegistration.cs:Add]
 - Internal: `OutboxConsumedMessage` is the message that a MassTransit inbox class handles now. It flows with the async call, and only
-  writers with a serializer of `CreateMassTransit` read it. The inbox class disposes it when the delivery ends, so work that a
-  handler did not await takes nothing over. [OutboxConsumedMessage.cs:SetCurrent] [OutboxConsumedMessage.cs:Dispose]
+  writers with a serializer of `CreateMassTransit` read it. It reads the delivery at the first such publish. The inbox
+  class disposes it when the delivery ends, so work that a handler did not await takes nothing over. [OutboxConsumedMessage.cs:SetCurrent] [OutboxConsumedMessage.cs:Dispose]
 
 ## Invariants
 - Acknowledge a delivery, or every delivery of a group, only after the returned task has completed successfully. After

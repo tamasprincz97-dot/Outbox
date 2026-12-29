@@ -20,12 +20,15 @@ internal static class InboxMessage
     /// </summary>
     internal static OutboxConsumedMessage Flow(ConsumeContext context)
     {
-        var message = new OutboxConsumedMessage(context.ConversationId, context.CorrelationId ?? context.RequestId, Headers(context.Headers));
+        var message = new OutboxConsumedMessage(context, static delivery =>
+        {
+            var consumed = (ConsumeContext)delivery;
+            return new(consumed.ConversationId, consumed.CorrelationId ?? consumed.RequestId, Headers(consumed.Headers));
+        });
         OutboxConsumedMessage.SetCurrent(message);
         return message;
     }
 
-    // Lazy, so a handler that publishes nothing reads no header.
     private static IEnumerable<KeyValuePair<string, object>> Headers(Headers headers)
     {
         foreach (var header in headers.GetAll()) yield return header;
