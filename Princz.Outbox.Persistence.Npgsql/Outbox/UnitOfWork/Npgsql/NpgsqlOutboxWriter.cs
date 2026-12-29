@@ -27,7 +27,7 @@ namespace Princz.Outbox.Persistence.Npgsql;
 /// <param name="layout">The table layout of the outbox schema.</param>
 /// <param name="maxIdClockSkew">How far ahead of the clock an id may be; default <see cref="OutboxOptions.DefaultMaxIdClockSkew"/>.</param>
 /// <param name="maxIdAge">How old an id may be; null for no limit (<see cref="OutboxOptions.MaxIdAge"/>).</param>
-public sealed class NpgsqlOutboxWriter(
+public sealed partial class NpgsqlOutboxWriter(
     IOutboxSerializer serializer,
     TimeProvider timeProvider,
     IOutboxNotifier? notifier = null,
@@ -36,6 +36,7 @@ public sealed class NpgsqlOutboxWriter(
     TimeSpan? maxIdAge = null)
 {
     // OutboxLayoutSql.For throws for an undefined layout, so a wrong value fails when the writer is built.
+    private readonly OutboxLayoutSql _sql = OutboxLayoutSql.For(layout);
     private readonly ObjectPool<NpgsqlArrayWriteBuffer> _buffers = NpgsqlOutboxUnitOfWorkProvider.ArrayBufferPool(OutboxLayoutSql.For(layout));
     private readonly TimeSpan _maxIdClockSkew = maxIdClockSkew ?? OutboxOptions.DefaultMaxIdClockSkew;
 
@@ -209,50 +210,77 @@ public sealed class NpgsqlOutboxWriter(
             return;
 
         NpgsqlArrayWriteBuffer? buffer = null;
-        NpgsqlBatchCommand? insert = null;
+        if (messages.Count > 0)
+        {
+            buffer = _buffers.Get();
+            try { Serialize(buffer, messages); }
+            catch
+            {
+                _buffers.Return(buffer);
+                throw;
+            }
+        }
+        if (commands is not null)
+        {
+            await ExecuteBatchAsync(connection, transaction, batch!, buffer, session, true, ct);
+            return;
+        }
         // Taken before anything is sent: the caller may change its collection once the events are serialized.
-        var count = 0;
+        var count = buffer!.Count;
         try
         {
-            if (messages.Count > 0)
+            var command = buffer.Bind(connection, transaction, buffer.Payload.WrittenMemory, end: false);
+            await command.EnsurePreparedAsync(ct);
+            await command.ExecuteNonQueryAsync(ct);
+        }
+        finally
+        {
+            _buffers.Return(buffer);
+        }
+        OutboxInstrumentation.CountEnqueued(count);
+        if (session is not null)
+            session.Inserted = this;
+    }
+
+    /// <summary>
+    /// Appends the insert of the serialized events in <paramref name="buffer"/>, if any, to the caller's <paramref name="batch"/>,
+    /// sends it, and returns <paramref name="result"/>. Takes the buffer back whatever the outcome. A session wakes the dispatcher
+    /// after its commit when the call inserted events.
+    /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<TResult> ExecuteBatchAsync<TResult>(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        NpgsqlBatch batch, NpgsqlArrayWriteBuffer? buffer, NpgsqlInboxRepository.ProcessingSession? session, TResult result,
+        CancellationToken ct)
+    {
+        var commands = batch.BatchCommands;
+        NpgsqlBatchCommand? insert = null;
+        var count = buffer?.Count ?? 0;
+        try
+        {
+            if (session is not null)
+                (batch.Connection, batch.Transaction) = (connection, transaction);
+            Unprepare(commands);
+            // Npgsql registers a command's statement on the connection before it checks the next command's parameters,
+            // and a parameter error leaves the earlier statements registered but never sent, so every later call with
+            // their texts fails there. Prepared one at a time, a command with an error registers nothing.
+            if (commands.Count > 1)
             {
-                buffer = _buffers.Get();
-                Serialize(buffer, messages);
-                count = buffer.Count;
-            }
-            if (commands is null)
-            {
-                var command = buffer!.Bind(connection, transaction, buffer.Payload.WrittenMemory, end: false);
-                await command.EnsurePreparedAsync(ct);
-                await command.ExecuteNonQueryAsync(ct);
-            }
-            else
-            {
-                if (session is not null)
-                    (batch!.Connection, batch.Transaction) = (connection, transaction);
-                Unprepare(commands);
-                // Npgsql registers a command's statement on the connection before it checks the next command's parameters,
-                // and a parameter error leaves the earlier statements registered but never sent, so every later call with
-                // their texts fails there. Prepared one at a time, a command with an error registers nothing.
-                if (commands.Count > 1)
+                await using var one = new NpgsqlBatch(connection, transaction);
+                for (var i = 0; i < commands.Count; i++)
                 {
-                    await using var one = new NpgsqlBatch(connection, transaction);
-                    for (var i = 0; i < commands.Count; i++)
-                    {
-                        one.BatchCommands.Add(commands[i]);
-                        try { await one.PrepareAsync(ct); }
-                        finally { one.BatchCommands.Clear(); }
-                    }
+                    one.BatchCommands.Add(commands[i]);
+                    try { await one.PrepareAsync(ct); }
+                    finally { one.BatchCommands.Clear(); }
                 }
-                if (buffer is not null)
-                {
-                    insert = buffer.BindBatchCommand(buffer.Payload.WrittenMemory);
-                    commands.Add(insert);
-                }
-                await batch!.PrepareAsync(ct);
-                // Reads every result and throws the insert's error or timeout, which disposing a reader would not.
-                await batch.ExecuteNonQueryAsync(ct);
             }
+            if (buffer is not null)
+            {
+                insert = buffer.BindBatchCommand(buffer.Payload.WrittenMemory);
+                commands.Add(insert);
+            }
+            await batch.PrepareAsync(ct);
+            // Reads every result and throws the insert's error or timeout, which disposing a reader would not.
+            await batch.ExecuteNonQueryAsync(ct);
         }
         finally
         {
@@ -260,19 +288,17 @@ public sealed class NpgsqlOutboxWriter(
             // unbinds the pooled command, before their memory goes back. The caller's commands leave unprepared, so a
             // command run later in a batch of its own does not carry this connection's statement name to another one, and
             // a batch passed with a session leaves without the session's connection, so it can be passed in the next one.
-            if (commands is not null)
-            {
-                if (insert is not null) commands.Remove(insert);
-                Unprepare(commands);
-                if (session is not null) (batch!.Connection, batch.Transaction) = (null, null);
-            }
+            if (insert is not null) commands.Remove(insert);
+            Unprepare(commands);
+            if (session is not null) (batch.Connection, batch.Transaction) = (null, null);
             if (buffer is not null) _buffers.Return(buffer);
         }
         if (count == 0)
-            return;
-        OutboxInstrumentation.MessagesEnqueued.Add(count);
+            return result;
+        OutboxInstrumentation.CountEnqueued(count);
         if (session is not null)
             session.Inserted = this;
+        return result;
     }
 
     // A command prepared on another physical connection keeps the statement name of that connection, which can name another
@@ -301,6 +327,237 @@ public sealed class NpgsqlOutboxWriter(
             buffer.Add(id, typeId, offset, writer.WrittenCount - offset, encoding, typeSerializer.Format,
                 OutboxEventId.CurrentTraceParent(), OutboxEventId.CorrelationOf(message));
         }
+    }
+
+    /// <summary>
+    /// Serializes one message of any registered type and inserts it, for <see cref="TransactionOutbox"/>. Its id is
+    /// <paramref name="eventId"/>, the id of an <see cref="IOutboxEvent"/>, or a new one. Every mistake is thrown before there is
+    /// a task; cancellation and database errors arrive through it.
+    /// </summary>
+    internal ValueTask<Guid> InsertOneAsync<T>(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        NpgsqlInboxRepository.ProcessingSession? session, T message, Guid? eventId, CancellationToken ct) where T : notnull
+    {
+        // Not ThrowIfNull, which takes an object and could box a struct message.
+        if (message is null) ThrowHelper.ThrowArgumentNullException(nameof(message));
+        EnsureActive(connection, transaction);
+        var buffer = SerializeOne(message, eventId, "InsertManyAsync", out var id);
+        if (ct.IsCancellationRequested)
+        {
+            _buffers.Return(buffer);
+            return ValueTask.FromCanceled<Guid>(ct);
+        }
+        return SendAsync(connection, transaction, buffer, session, id, ct);
+    }
+
+    /// <summary>
+    /// Serializes messages of any registered types and inserts them with one statement, for <see cref="TransactionOutbox"/>. Each
+    /// gets the id of its <see cref="IOutboxEvent"/> or a new one. An empty collection sends nothing. Errors as for
+    /// <see cref="InsertOneAsync{T}"/>.
+    /// </summary>
+    internal ValueTask<Guid[]> InsertManyAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        NpgsqlInboxRepository.ProcessingSession? session, IReadOnlyCollection<object> messages, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(messages);
+        EnsureActive(connection, transaction);
+        if (messages.Count == 0)
+            return ct.IsCancellationRequested ? ValueTask.FromCanceled<Guid[]>(ct) : new([]);
+        var buffer = SerializeMany(messages, out var ids);
+        if (ct.IsCancellationRequested)
+        {
+            _buffers.Return(buffer);
+            return ValueTask.FromCanceled<Guid[]>(ct);
+        }
+        return SendAsync(connection, transaction, buffer, session, ids, ct);
+    }
+
+    /// <summary>
+    /// Serializes one message of any registered type and sends it with the commands of <paramref name="batch"/>, for
+    /// <see cref="BatchOutbox"/>, as <see cref="InsertAsync(NpgsqlBatch, IReadOnlyCollection{IOutboxEvent}, CancellationToken)"/>
+    /// does. With a <paramref name="session"/>, its connection and transaction are set on the batch for the call. Ids and errors as
+    /// for <see cref="InsertOneAsync{T}"/>.
+    /// </summary>
+    internal ValueTask<Guid> ExecuteAndInsertOneAsync<T>(NpgsqlBatch batch, NpgsqlInboxRepository.ProcessingSession? session,
+        T message, Guid? eventId, CancellationToken ct) where T : notnull
+    {
+        if (message is null) ThrowHelper.ThrowArgumentNullException(nameof(message));
+        var (connection, transaction) = EnsureBatch(batch, session);
+        var buffer = SerializeOne(message, eventId, "ExecuteAndInsertManyAsync", out var id);
+        if (ct.IsCancellationRequested)
+        {
+            _buffers.Return(buffer);
+            return ValueTask.FromCanceled<Guid>(ct);
+        }
+        return ExecuteBatchAsync(connection, transaction, batch, buffer, session, id, ct);
+    }
+
+    /// <summary>
+    /// Serializes messages of any registered types and sends their insert with the commands of <paramref name="batch"/>, for
+    /// <see cref="BatchOutbox"/>. An empty collection still runs the commands. Ids and errors as for <see cref="InsertManyAsync"/>.
+    /// </summary>
+    internal ValueTask<Guid[]> ExecuteAndInsertManyAsync(NpgsqlBatch batch, NpgsqlInboxRepository.ProcessingSession? session,
+        IReadOnlyCollection<object> messages, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(messages);
+        var (connection, transaction) = EnsureBatch(batch, session);
+        if (messages.Count == 0 && batch.BatchCommands.Count == 0)
+            return ct.IsCancellationRequested ? ValueTask.FromCanceled<Guid[]>(ct) : new([]);
+        Guid[] ids = [];
+        var buffer = messages.Count == 0 ? null : SerializeMany(messages, out ids);
+        if (ct.IsCancellationRequested)
+        {
+            if (buffer is not null) _buffers.Return(buffer);
+            return ValueTask.FromCanceled<Guid[]>(ct);
+        }
+        return ExecuteBatchAsync(connection, transaction, batch, buffer, session, ids, ct);
+    }
+
+    // Every check of InsertAsync(batch, ...) and InsertAsync(session, batch, ...), before there is a task.
+    private static (NpgsqlConnection Connection, NpgsqlTransaction Transaction) EnsureBatch(NpgsqlBatch batch,
+        NpgsqlInboxRepository.ProcessingSession? session)
+    {
+        NpgsqlConnection connection;
+        NpgsqlTransaction transaction;
+        if (session is null)
+        {
+            if (batch.Connection is null || batch.Transaction is null)
+                ThrowHelper.ThrowArgumentException(nameof(batch), "Set the batch's Connection to an open connection and its Transaction to that connection's active transaction.");
+            (connection, transaction) = (batch.Connection, batch.Transaction);
+        }
+        else
+        {
+            (connection, transaction) = (session.Connection, session.NpgsqlTransaction);
+            if ((batch.Connection is { } own && !ReferenceEquals(own, connection))
+                || (batch.Transaction is { } ownTransaction && !ReferenceEquals(ownTransaction, transaction)))
+                ThrowHelper.ThrowArgumentException(nameof(batch), "The batch has another connection or transaction than the session. Leave them unset: the call sets the session's.");
+        }
+        _ = transaction.IsolationLevel;
+        if (!ReferenceEquals(transaction.Connection, connection))
+            ThrowHelper.ThrowArgumentException(nameof(batch), "Pass an active transaction from the supplied connection.");
+        var commands = batch.BatchCommands;
+        for (var i = 0; i < commands.Count; i++)
+            if (commands[i] is null) ThrowHelper.ThrowArgumentException(nameof(batch), "The batch holds a null command.");
+        if ((connection.FullState & (ConnectionState.Executing | ConnectionState.Fetching)) != 0)
+            ThrowHelper.ThrowInvalidOperationException("The batch's connection is running another command.");
+        return (connection, transaction);
+    }
+
+    // A pooled buffer that holds the one message, or none when a check throws.
+    private NpgsqlArrayWriteBuffer SerializeOne<T>(T message, Guid? eventId, string callForMany, out Guid id) where T : notnull
+    {
+        var type = message.GetType();
+        EnsureRegistered(type, message, callForMany);
+        id = EventId(message, eventId);
+        OutboxMessageIds.EnsureTimeOrdered(id, timeProvider.GetUtcNow(), _maxIdClockSkew, maxIdAge);
+        var buffer = _buffers.Get();
+        try
+        {
+            var writer = buffer.Payload;
+            var typeSerializer = serializer.For(type);
+            var offset = writer.WrittenCount;
+            // Serialize<T> only for the exact type: a message held as an interface keeps all its fields. No box for a struct.
+            var encoding = typeof(T) == type ? typeSerializer.Serialize(message, writer) : typeSerializer.Serialize(message, type, writer);
+            buffer.Add(id, MessageTypeHelper.GetIdFromType(type), offset, writer.WrittenCount - offset, encoding, typeSerializer.Format,
+                OutboxEventId.CurrentTraceParent(), OutboxEventId.CorrelationOf(message));
+            return buffer;
+        }
+        catch
+        {
+            _buffers.Return(buffer);
+            throw;
+        }
+    }
+
+    // A pooled buffer that holds the messages of a collection that is not empty, or none when a check throws.
+    private NpgsqlArrayWriteBuffer SerializeMany(IReadOnlyCollection<object> messages, out Guid[] ids)
+    {
+        ids = new Guid[messages.Count];
+        var buffer = _buffers.Get();
+        try
+        {
+            var writer = buffer.Payload;
+            var now = timeProvider.GetUtcNow();
+            var count = 0;
+            foreach (var message in messages)
+            {
+                if (message is null) ThrowHelper.ThrowArgumentNullException(nameof(messages), "The collection holds a null message.");
+                if (count == ids.Length) ThrowHelper.ThrowArgumentException(nameof(messages), "The collection holds more messages than its Count.");
+                var type = message.GetType();
+                EnsureRegistered(type, message, null);
+                var id = EventId(message, null);
+                OutboxMessageIds.EnsureTimeOrdered(id, now, _maxIdClockSkew, maxIdAge);
+                var typeSerializer = serializer.For(type);
+                var offset = writer.WrittenCount;
+                var encoding = typeSerializer.Serialize(message, type, writer);
+                buffer.Add(id, MessageTypeHelper.GetIdFromType(type), offset, writer.WrittenCount - offset, encoding,
+                    typeSerializer.Format, OutboxEventId.CurrentTraceParent(), OutboxEventId.CorrelationOf(message));
+                ids[count++] = id;
+            }
+            if (count != ids.Length) ThrowHelper.ThrowArgumentException(nameof(messages), "The collection holds fewer messages than its Count.");
+            return buffer;
+        }
+        catch
+        {
+            _buffers.Return(buffer);
+            throw;
+        }
+    }
+
+    private static void EnsureActive(NpgsqlConnection connection, NpgsqlTransaction transaction)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        ArgumentNullException.ThrowIfNull(transaction);
+        _ = transaction.IsolationLevel;
+        if (!ReferenceEquals(transaction.Connection, connection))
+            ThrowHelper.ThrowArgumentException(nameof(transaction), "Pass an active transaction from the supplied connection.");
+    }
+
+    private static void EnsureRegistered<T>(Type type, T message, string? callForMany) where T : notnull
+    {
+        if (MessageTypeHelper.IsRegistered(type))
+            return;
+        ThrowHelper.ThrowInvalidOperationException(message is System.Collections.IEnumerable and not string
+            ? $"{type.FullName} is a collection, not a registered message type." + (callForMany is null ? "" : $" Pass several messages to {callForMany}.")
+            : $"The message type {type.FullName} is not registered. Register it with AddType<{type.Name}>(id); a derived type needs a "
+                + "registration of its own.");
+    }
+
+    // Optimized from the first call, as OutboxEventId.CorrelationOf: unoptimized code would box a struct message here.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static Guid EventId<T>(T message, Guid? eventId) where T : notnull
+    {
+        if (eventId == Guid.Empty)
+            ThrowHelper.ThrowArgumentException(nameof(eventId), "The event id is empty.");
+        if (message is not IOutboxEvent)
+            return eventId ?? OutboxMessageIds.New();
+        var own = ((IOutboxEvent)message).OutboxMessageId;
+        if (own == Guid.Empty)
+            ThrowHelper.ThrowArgumentException(nameof(message), $"{message.GetType().Name}.{nameof(IOutboxEvent.OutboxMessageId)} is not set. "
+                + "Give every event its own id, for example OutboxMessageIds.New().");
+        if (eventId is { } id && id != own)
+            ThrowHelper.ThrowArgumentException(nameof(eventId), $"{message.GetType().Name} carries its own id, which differs from {id}.");
+        return own;
+    }
+
+    /// <summary>Inserts the serialized messages with the pooled command and returns <paramref name="result"/>.</summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<TResult> SendAsync<TResult>(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        NpgsqlArrayWriteBuffer buffer, NpgsqlInboxRepository.ProcessingSession? session, TResult result, CancellationToken ct)
+    {
+        var count = buffer.Count;
+        try
+        {
+            var command = buffer.Bind(connection, transaction, buffer.Payload.WrittenMemory, end: false);
+            await command.EnsurePreparedAsync(ct);
+            await command.ExecuteNonQueryAsync(ct);
+        }
+        finally
+        {
+            _buffers.Return(buffer);
+        }
+        OutboxInstrumentation.CountEnqueued(count);
+        if (session is not null)
+            session.Inserted = this;
+        return result;
     }
 
     /// <summary>

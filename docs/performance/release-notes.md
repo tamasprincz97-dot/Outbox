@@ -160,6 +160,61 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   with staged events under `AutoTransactionBehavior.Never` without a transaction throws, also when another interceptor
   stages the event while the save runs. `session.GetDbContext<TContext>()`
   returns the context of an EF Core inbox session for a handler.
+- Added: `outbox.For(connection, transaction).InsertAsync(message)` inserts an event of any registered type in an Npgsql
+  transaction of your own, and `outbox.CommitAsync(connection, transaction)` commits it and wakes the dispatcher
+  ([Inserting an event in an Npgsql transaction](../guide.md#inserting-an-event-in-an-npgsql-transaction)).
+  `InsertManyAsync` inserts several messages of different types with one statement. `outbox.For(session)` does the same in
+  the transaction of an Npgsql inbox session, which wakes the dispatcher after its commit. `outbox.NotifyCommitted()` wakes it
+  after a commit that the library does not see. `outbox.CommitAsync` fails on a transaction that PostgreSQL has aborted, looks
+  at the token only before the `COMMIT`, and refuses to run inside a `TransactionScope`. Without `AddOutboxStorageLayout` the
+  handles write `SingleTable`, also in an application with only EF Core.
+- Added: `outbox.For(batch).ExecuteAndInsertAsync(message)` runs the commands of your `NpgsqlBatch` and inserts the event
+  after them in one round trip, and `ExecuteAndInsertManyAsync` does so for several messages. `outbox.For(session, batch)`
+  does the same in an Npgsql inbox handler and sets the connection and the transaction of the session on the batch for the
+  call. Nothing is committed. Every call runs the commands again, so a second call on one batch runs them twice.
+- Added: `IStandaloneOutbox.PublishInNewTransactionAsync(message)` stores one message without business data in a transaction
+  of its own and wakes the dispatcher
+  ([One message without business data](../guide.md#one-message-without-business-data)). Register it with
+  `AddStandaloneOutbox(dataSource)` or `AddStandaloneOutbox<TContext>()`. With an event id a repeated call returns
+  `AlreadyStored` after a comparison with the stored message, and fails when that is another message. A lost answer throws
+  `OutboxCommitUnknownException` with the event id. It refuses to run inside a `TransactionScope`.
+- Added: `IOutboxSerializer.TryDecompress`, which that comparison uses. It has a default that knows only uncompressed content,
+  so a serializer of your own still compiles; override it when that serializer compresses.
+- Added: `AddInboxServicesOnSharedContext<TContext>()` runs the EF Core inbox on the context of the scope, for any
+  `IOutboxDbContext`, so that what injected repositories write and stage commits with the marker
+  ([The inbox on the context of the scope](../guide.md#the-inbox-on-the-context-of-the-scope)). The new call
+  refuses a transient context, and a context that already tracks entities or holds events before the claim.
+  `AddInboxServices()` shares `OutboxDbContext` without these checks and is unchanged. `AddInboxServices<TContext>()` keeps a
+  context of its own.
+- Documentation: the guide has tested samples for a transaction under a retrying strategy, for
+  [a scheduled job that can run twice](../guide.md#a-scheduled-job-that-can-run-twice), for
+  [layered applications](../guide.md#layered-applications) and for
+  [tests of code that publishes](../guide.md#testing-code-that-publishes). The EF Core handler sample now uses
+  `session.GetDbContext` and `Stage`.
+- Changed: a commit with an unknown outcome throws the new `OutboxCommitUnknownException` (package
+  Princz.Outbox.Abstractions), with the original error as its `InnerException`. It is not transient. This holds for
+  `outbox.CommitAsync` and for the commits of the Npgsql units of work (`AddNpgsqlOutboxServices`, every writer mode, with
+  and without `CommitWithInsert`): a lost answer, a silent server, a connection ended by the server, and a cancellation that
+  the server reports after the transaction has ended. Before, these arrived as a transient `NpgsqlException` or as a plain
+  cancellation. **A retry loop that catches only `NpgsqlException` with `IsTransient` no longer sees a lost answer to the
+  `COMMIT`**: name `OutboxCommitUnknownException` there, and repeat only when a unique business key or the event ids stop a
+  second effect. A certain failure keeps its error: an error that PostgreSQL reports, also `40001` or a deferred `23505` at
+  the `COMMIT`, and a cancellation while the transaction is still open. The EF Core unit of work and the inbox sessions keep
+  their present errors.
+- Changed: both retry loops of [Retrying with the Npgsql writer](../guide.md#retrying-with-the-npgsql-writer), the business
+  key and the transaction status, now catch `OutboxCommitUnknownException` beside a transient `NpgsqlException` and repeat
+  after it, or ask how the transaction ended. A loop copied from an earlier version of the guide lets a lost answer to the
+  `COMMIT` through to its caller: add the exception to its filter. Both loops now also keep that exception until a later
+  attempt or check has settled the outcome, and throw it again when a cancellation or another error comes first. Before,
+  a token canceled while a loop waited or checked turned the unknown outcome into a plain cancellation, which says that
+  nothing was stored.
+- Changed: the Npgsql units of work send their separate `COMMIT` without the caller's token, and with a time limit of its
+  own: the command timeout of the connection, or 30 s when that is 0. The token still cancels what comes before, also the
+  preparation of the commit statements on a new physical connection, which has the same time limit and stores nothing
+  when it fails. With `Command Timeout=0` a commit to a silent server waited without end. The commit also checks, in the same round trip, that
+  PostgreSQL has not aborted the transaction. With `CommitWithInsert` the token still goes with the batch.
+- Fixed: a metrics listener that throws no longer turns a stored event into an error. The EF Core interceptor kept such an
+  event and could store it again with the next save.
 - Fixed: `UseOutboxDispatchSettings` threw `MissingMethodException` with Npgsql 11, which removed the `Multiplexing`
   setting. It now turns multiplexing off by name, only where Npgsql knows the setting. A CI job runs the tests with
   Npgsql 11 against the library built with Npgsql 10.0.3, without the tests that need WolverineFx.Postgresql 6.

@@ -38,6 +38,8 @@ are in packages of their own.
 - `OutboxContentTypes` holds the header constants and the mappings `ContentType`, `ContentEncoding`, `TryGetFormat` and
   `TryGetEncoding`. The two `TryGet` methods are for a consumer that reads the headers of a message sent by a direct
   publisher. [OutboxContentFormat.cs:OutboxContentTypes]
+- `TryDecompress(data, encoding, out plain)` gives the content before compression, for the comparison of the one-line call. The
+  default knows only `None`; a serializer that compresses overrides it. [IOutboxSerializer.cs:TryDecompress]
 
 ## Invariants
 - The numeric values of both enums are stored in rows. Never renumber them, or existing rows are read in the wrong

@@ -5,6 +5,7 @@ using Princz.Outbox.Test.TestContainers;
 using Xunit;
 using Princz.Outbox.Persistence.EFCore;
 using Princz.Outbox.Persistence.Npgsql;
+using Testcontainers.PostgreSql;
 
 namespace Princz.Outbox.Test.TestUtils.PostgreSql;
 
@@ -25,18 +26,22 @@ public sealed class SplitTestDbContext(DbContextOptions<SplitTestDbContext> opti
 /// <see cref="OutboxSchema.PostCreateSql"/>) and seeded with the test message type. Shared, as a collection fixture, by the
 /// per-layout subclasses of one suite; each subclass uses only its own layout's database.
 /// </summary>
-public sealed class LayoutDatabases : IAsyncLifetime
+public class LayoutDatabases : IAsyncLifetime
 {
-    private sealed class Container : DbInDocker;
+    private sealed class Container(Func<PostgreSqlBuilder, PostgreSqlBuilder> configure) : DbInDocker(configure);
 
-    private readonly Container _container = new();
+    private Container _container = null!;
     private readonly Dictionary<OutboxStorageLayout, TestDbContextFactory<FirstMicroserviceDbContext>> _factories = new();
 
     public TestDbContextFactory<FirstMicroserviceDbContext> Factory(OutboxStorageLayout layout) => _factories[layout];
 
+    /// <summary>Server settings a derived fixture needs.</summary>
+    protected virtual PostgreSqlBuilder Configure(PostgreSqlBuilder builder) => builder;
+
     public async Task InitializeAsync()
     {
         await ParallelTestHelper.ConcurrentDockerContainersSemaphore.WaitAsync();
+        _container = new(Configure);
         await _container.InitializeAsync();
         await using var administrator = new NpgsqlConnection(_container.ConnectionString);
         await administrator.OpenAsync();

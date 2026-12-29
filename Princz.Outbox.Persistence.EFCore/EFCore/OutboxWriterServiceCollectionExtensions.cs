@@ -54,7 +54,7 @@ public static class OutboxWriterServiceCollectionExtensions
         }
 
         services.TryAddSingleton(TimeProvider.System);
-        services.TryAddSingleton<Npgsql.IOutbox, Npgsql.OutboxService>();
+        services.TryAddSingleton<Npgsql.IOutbox>(static sp => new Npgsql.OutboxService(sp));
         services.TryAddSingleton(sp =>
         {
             var serializer = sp.GetRequiredService<IOutboxSerializer>();
@@ -74,6 +74,30 @@ public static class OutboxWriterServiceCollectionExtensions
         });
         return services;
     }
+
+    /// <summary>
+    /// Registers <see cref="IStandaloneOutbox"/>, the one-line call for a message without business data, on the database of
+    /// <typeparamref name="TContext"/>. Each call takes a context from a new scope, uses only its connection and gives both back.
+    /// Any registration of the context works, the pooled ones included; when the scope has none, an
+    /// <see cref="IDbContextFactory{TContext}"/> of the application is asked. The table layout comes from the model. It works
+    /// alone, also in a job process without a dispatcher and without <see cref="UseOutbox"/>; it needs a registered
+    /// <see cref="IOutboxSerializer"/> and message types, which <see cref="AddOutboxWriter"/> brings.
+    /// </summary>
+    /// <remarks>
+    /// <para>Values that the application sets on the context of a request, such as a tenant, are missing in the new scope, and with
+    /// a pooled context they can be those of an earlier request. Do not use it for a context that chooses its database or schema
+    /// from such a value.</para>
+    /// <para>The errors are those of <c>AddStandaloneOutbox(dataSource)</c>: the execution strategy of the context is not used, so it
+    /// neither repeats the call nor wraps an error. A context that comes with an open connection is refused. The database role
+    /// needs INSERT and SELECT on the outbox tables. A host that runs the worker logs an Error at start when this database or layout
+    /// is not the one that it dispatches.</para>
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">An <see cref="IStandaloneOutbox"/> is already registered.</exception>
+    public static IServiceCollection AddStandaloneOutbox<TContext>(this IServiceCollection services) where TContext : DbContext, IOutboxDbContext =>
+        Npgsql.NpgsqlOutboxServiceCollectionExtensions.AddStandaloneOutbox(services, $"{nameof(AddStandaloneOutbox)}<{typeof(TContext).Name}>",
+            static sp => new EFCoreStandaloneOutbox<TContext>(sp.GetRequiredService<IServiceScopeFactory>(),
+                Npgsql.OutboxService.NewWriter(sp, EFCoreStandaloneOutbox<TContext>.Layout(sp))),
+            EFCoreStandaloneOutbox<TContext>.Target);
 
     /// <summary>Adds the interceptor that <see cref="AddOutboxWriter"/> registered to this context's options.</summary>
     public static DbContextOptionsBuilder UseOutbox(this DbContextOptionsBuilder builder, IServiceProvider serviceProvider) =>
