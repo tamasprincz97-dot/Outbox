@@ -91,7 +91,7 @@ public static class NpgsqlOutboxServiceCollectionExtensions
                 ? (writer.DataSource.CreateConnection(), writer.Layout)
                 : null));
         services.TryAddSingleton(TimeProvider.System);
-        services.TryAddSingleton<IOutbox, OutboxService>();
+        services.TryAddSingleton<IOutbox>(static sp => new OutboxService(sp));
 #pragma warning disable CS0618 // Keep existing Lanes configurations working during deprecation.
         services.TryAddSingleton<IOutboxStore>(sp => Configure(connections == OutboxDispatchConnections.Lanes
             ? new NpgsqlLaneOutboxStore(dispatchDataSource ?? dataSource, Lanes(sp))

@@ -78,6 +78,8 @@ cached gauge values are internal, and so is `TraceParentUtf8`.
   [Princz.Outbox/Outbox/BackgroundService/OutboxDispatcher.cs:CountFoundByPoll]
 - Internal: a notifier's loop holds one `OutboxWakeConnection` while it runs and calls `Set` at each change.
   [OutboxWakeConnection.cs:Set]
+- Internal: writers count through `CountEnqueued`. It and `RecordCommit` swallow what a metrics listener throws, because
+  the messages can be committed already. [OutboxInstrumentation.cs:CountEnqueued]
 - The gauges `outbox.oldest_pending_age` (seconds) and `outbox.dead_letters` show the backlog. With the built-in stores
   the dead-letter gauge stops at 10001, so read that value as 10001 or more. [OutboxInstrumentation.cs:OldestPendingAge]
   [OutboxInstrumentation.cs:DeadLetters]

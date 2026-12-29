@@ -933,7 +933,9 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         Assert.True(waiting, "The insert did not reach the lock.");
 
         await proxy.DisposeAsync();
-        await Assert.ThrowsAnyAsync<NpgsqlException>(() => commit);
+        // The caller cannot know that the row commits, so the outcome is unknown (A6), with Npgsql's error inside.
+        var unknown = await Assert.ThrowsAsync<OutboxCommitUnknownException>(() => commit);
+        Assert.IsAssignableFrom<NpgsqlException>(unknown.InnerException);
         await blockTransaction.RollbackAsync();
 
         await using var saved = source.CreateCommand($"SELECT count(*) FROM {Tables.State} WHERE id = $1");

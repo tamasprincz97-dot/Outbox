@@ -20,6 +20,11 @@ without a commit does.
 - `IOutboxUnitOfWork.CommitAsync(CancellationToken ct = default)` commits the transaction.
   [IOutboxUnitOfWork.cs:CommitAsync]
 
+- `OutboxCommitUnknownException(eventIds, innerException)` (public, sealed) says that a commit the library sent may have
+  committed or may still commit. `EventIds` holds the ids where the call knows them; it is empty after `outbox.CommitAsync`
+  and the units of work. It is not transient on purpose. The constructor is public, so an application can test its own
+  retry loop. [OutboxCommitUnknownException.cs:OutboxCommitUnknownException]
+
 ## Invariants
 - `TK` must be the runtime type of the event. Passing an event as its base class or as an interface throws
   `ArgumentException`, because the stored type id comes from `TK`. The implementations check it; this directory only

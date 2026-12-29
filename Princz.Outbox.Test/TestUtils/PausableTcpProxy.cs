@@ -63,6 +63,10 @@ internal sealed class PausableTcpProxy : IAsyncDisposable
         }
     }
 
+    /// <summary>Closes new connections at once for <paramref name="refuseFor"/>, and keeps the open ones.</summary>
+    public void RefuseNewConnections(TimeSpan refuseFor) =>
+        Interlocked.Exchange(ref _refuseUntil, Environment.TickCount64 + (long)refuseFor.TotalMilliseconds);
+
     private void Track(Task task)
     {
         lock (_gate) _running.Add(task);
