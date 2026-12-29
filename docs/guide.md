@@ -1668,6 +1668,9 @@ The invoice, the event and the marker commit together, or none of them. A repeat
   use a retry of the endpoint or a redelivery, which start each attempt in a new scope.
 - **No service in the handler may call `ChangeTracker.Clear()`.** It drops what the others changed and staged, and the marker
   still commits.
+- **`AddInboxServices()` without a type argument** also uses the scope's `OutboxDbContext`, but checks neither of the first two
+  rules. A transient context, or an entity loaded before the claim and then retried, loses work there without an error. Use
+  `AddInboxServicesOnSharedContext<OutboxDbContext>()` to get the checks.
 - `session.GetDbContext<TContext>()` returns the same object, so handlers of both kinds can stand side by side.
 - An unknown commit keeps EF Core's own error, as in every inbox session. Do not acknowledge then: the redelivery finds the marker
   and skips the handler, or does the work when nothing was stored.
