@@ -118,6 +118,10 @@ class MeasuredRun(unittest.TestCase):
         self.assertEqual('failed', self.judge([(101, 5, 120)] * 11 + good[11:])['status'])
         self.assertEqual('failed', self.judge(good[11:] + [(5, 101, 120)] * 11)['status'])
 
+    def test_exactly_100_ms_passes_before_the_commit_and_fails_after_it(self):
+        self.assertEqual('passed', self.judge([(100, 5, 120)] * 1000)['status'])
+        self.assertEqual('failed', self.judge([(5, 100, 120)] * 1000)['status'])
+
     def test_a_half_counts_but_not_in_the_sparse_cell(self):
         late = [(5, 5, 20)] * 992 + [(5, 200, 220)] * 8  # 0.8% of the run, 1.6% of its second half
         self.assertEqual('failed', self.judge(late)['status'])
@@ -186,6 +190,49 @@ class HighestRate(unittest.TestCase):
         self.assertEqual('undecided', rules.rate_claim(top, top / 1.2)[0])    # this library may hold more
         self.assertEqual('reached', rules.rate_claim(top, top / 2)[0])
         self.assertIn('at least', rules.rate_claim(top, top / 2)[1])
+
+
+class Recovery(unittest.TestCase):
+    """One event per second, 1,000 ticks a second. The broker was away from 100 s to 200 s."""
+
+    def recovery(self, latency, seconds=600, waits=lambda s: 1, broken=(), good=300):
+        events = {s: dict(id=str(s), state='committed', due=s * 1000, committed=s * 1000 + waits(s)) for s in range(seconds)}
+        effects = [dict(order_id=str(s), message_id=str(s), handled=e['committed'] + latency(s)) for s, e in events.items() if s not in broken]
+        done = {e['message_id']: e['handled'] + 1 for e in effects}
+        return rules.recovery(events, effects, done, 1000, 200_000, good)
+
+    @staticmethod
+    def outage(second):
+        """Events of the outage are handled at 230 s, those that follow wait behind them until 250 s."""
+        return 230_000 - second * 1000 if 100 <= second < 200 else 40_000 if 200 <= second < 210 else 5
+
+    def test_an_outage_run_with_a_dropped_event_fails(self):
+        found = dict(backlogSeconds=1.0, normalSeconds=2.0)
+        self.assertEqual('passed', rules.outage_status(10, [], found, 0))
+        self.assertEqual('failed', rules.outage_status(10, [], found, 1))
+        self.assertEqual('failed', rules.outage_status(10, ['lost 1'], found, 0))
+        self.assertEqual('failed', rules.outage_status(10, [], found | dict(normalSeconds=None), 0))
+        self.assertEqual('void', rules.outage_status(0, [], found, 1))
+
+    def test_both_times_count_from_the_return_of_the_broker(self):
+        found = self.recovery(self.outage)
+        self.assertEqual(200, found['backlog'])
+        self.assertAlmostEqual(30, found['backlogSeconds'], delta=0.1)
+        # Good from the interval that starts 10 s after the return, and then for 300 s.
+        self.assertEqual(310, found['normalSeconds'])
+
+    def test_a_relapse_starts_the_good_minutes_again(self):
+        self.assertEqual(360, self.recovery(lambda s: 5000 if s == 255 else self.outage(s))['normalSeconds'])
+
+    def test_the_wait_before_the_commit_counts_too(self):
+        self.assertEqual(360, self.recovery(self.outage, waits=lambda s: 500 if s == 255 else 1)['normalSeconds'])
+
+    def test_without_five_good_minutes_there_is_no_time(self):
+        self.assertIsNone(self.recovery(self.outage, seconds=450)['normalSeconds'])
+
+    def test_an_event_without_an_effect_is_not_normal_and_leaves_no_recovery_time(self):
+        self.assertEqual(360, self.recovery(self.outage, broken=(255,))['normalSeconds'])
+        self.assertIsNone(self.recovery(self.outage, broken=(150,))['backlogSeconds'])
 
 
 class Pairs(unittest.TestCase):
