@@ -48,9 +48,9 @@ run() { # part
 
 interrupted=0; trap 'interrupted=1' INT TERM
 if [ "$mode" != plan ]; then
-  # Everything is built before the first run. quiet-run.sh builds its own harness.
+  # Everything is built before the first run, and no build server stays behind: it would void every run. quiet-run.sh builds its own.
   for name in $(for part in "${parts[@]}"; do [ "$part" = step4 ] || project "$part"; done | sort -u); do
-    dotnet build -c Release "$compare/$name" -v quiet -nologo || { echo "the build of $name failed" >&2; exit 5; }
+    dotnet build -c Release "$compare/$name" -v quiet -nologo --disable-build-servers || { echo "the build of $name failed" >&2; exit 5; }
   done
   mkdir -p "$results"
 fi
