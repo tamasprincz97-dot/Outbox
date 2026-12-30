@@ -422,6 +422,7 @@ public sealed class OutboxDispatcher(
                     var claimStarted = OutboxInstrumentation.ActivitySource.HasListeners() ? Stopwatch.GetTimestamp() : 0;
                     var chained = await owned.SaveAndReadNextAsync(successes.AsMemory(0, successful), failures.AsMemory(0, failedCount),
                         _options.BatchSize, saveToken);
+                    saved = true;
                     outcome = chained.Saved;
                     chain.Next = chained.Next;
                     if (chained.Next is not null)
@@ -433,6 +434,7 @@ public sealed class OutboxDispatcher(
                 else
                 {
                     outcome = await owned.SaveAsync(successes.AsMemory(0, successful), failures.AsMemory(0, failedCount), saveToken);
+                    saved = true;
                 }
             }
             catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
@@ -448,7 +450,6 @@ public sealed class OutboxDispatcher(
                 saveEnded = Stopwatch.GetTimestamp();
                 OutboxInstrumentation.OutboxSaveDuration.Record(Stopwatch.GetElapsedTime(publishEnded, saveEnded).TotalMilliseconds);
             }
-            saved = true;
             // Only now is a dead letter certain: a save that fails rolls the batch back.
             if (deadLettered > 0) LogDeadLetters(batch, failures.AsSpan(0, failedCount));
             RecordAgeAtPublish(successes.AsSpan(0, successful));

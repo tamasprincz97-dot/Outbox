@@ -195,7 +195,7 @@ internal sealed class OutboxIsolation(IOutboxIsolatingPublisher publisher, IOutb
     private async Task ProbeAsync(OutboxDestination destination, OutboxDispatcher dispatcher, CancellationToken ct)
     {
         var walk = destination.Walk;
-        var putOffVersion = destination.PutOffVersion;
+        if (walk.At is null) walk.PutOffVersion = destination.PutOffVersion;
         var claim = await ClaimAsync(1, destination.Mark, walk.At, ct);
         if (claim.Batch.Messages.Count == 0)
         {
@@ -213,15 +213,13 @@ internal sealed class OutboxIsolation(IOutboxIsolatingPublisher publisher, IOutb
                 walk.Restart();
                 return;
             }
-            // A batch that put rows off may still be saving them (or finished saving while ClaimAsync ran): wait for those rows
-            // instead of ending the pause and stranding them until the sweep.
-            if (destination.HasPendingOrNewPutOff(putOffVersion, out var probeNow))
+            // A batch that put rows off may still be saving them (or finished saving since the walk started): wait for those rows
+            // instead of ending the pause and stranding them until the sweep. The check and pause end share one lock.
+            if (!destination.TryEndPauseIfEmpty(walk.PutOffVersion, out var probeNow))
             {
                 walk.DueAt = probeNow ? 0 : NextProbe(destination);
                 walk.Restart();
-                return;
             }
-            destination.EndPause(answered: false);
             return;
         }
         var early = new OutboxEarlyRead { Next = claim.Batch, Probe = destination };
@@ -312,6 +310,8 @@ internal sealed class OutboxIsolation(IOutboxIsolatingPublisher publisher, IOutb
         /// <summary>Stopwatch timestamp of the next log line about the same pause.</summary>
         internal long RemindAt;
         internal OutboxEarlyPosition? At;
+        /// <summary>The destination's put-off version when this walk started at the first waiting row.</summary>
+        internal long PutOffVersion;
         /// <summary>The place in <see cref="OutboxIsolationTimes.Probes"/>.</summary>
         internal int Probes;
         /// <summary>The walk began at the first waiting row.</summary>
@@ -444,24 +444,35 @@ internal sealed class OutboxDestination(OutboxIsolation isolation, string name) 
         if (wake) isolation.Wake();
     }
 
-    internal bool HasPendingOrNewPutOff(long seenVersion, out bool probeNow)
+    /// <summary>
+    /// Atomically checks for in-flight or newer put-off saves and ends the pause when none exist. Keeping both under one lock
+    /// prevents a concurrent save from committing while the destination still looks paused and then missing an immediate release.
+    /// </summary>
+    internal bool TryEndPauseIfEmpty(long seenVersion, out bool probeNow)
     {
+        DateTimeOffset since;
         lock (_gate)
         {
             if (_putOffVersion != seenVersion)
             {
                 probeNow = true;
-                return true;
+                return false;
             }
             if (_savingPutOff > 0)
             {
                 _probeAfterSave = true;
                 probeNow = false;
-                return true;
+                return false;
             }
             probeNow = false;
-            return false;
+            if (!_paused) return true;
+            since = _pausedAt;
+            _probeNow = false;
+            _probeAfterSave = false;
+            Volatile.Write(ref _paused, false);
         }
+        isolation.PauseEnded(this, since, answered: false);
+        return true;
     }
 
     internal bool TakeReleaseAfterSave()
@@ -506,19 +517,32 @@ internal sealed class OutboxDestination(OutboxIsolation isolation, string name) 
         lock (_gate)
         {
             if (OwnFailureLocked(sequence)) return true;
-            if (recordPutOff) _savingPutOff++;
-            if (_paused || sequence <= _pausedUpTo) return false;
+            if (_paused || sequence <= _pausedUpTo)
+            {
+                if (recordPutOff) _savingPutOff++;
+                return false;
+            }
+            var pausedAt = isolation.Now;
             _pausedUpTo = Volatile.Read(ref _sent);
             _pausedSince = Stopwatch.GetTimestamp();
-            _pausedAt = isolation.Now;
+            _pausedAt = pausedAt;
             _newPause = true;
             // A late answer from before this pause is no reason to probe at once.
             _probeNow = false;
             _probeAfterSave = false;
             _releaseAfterSave = false;
             Volatile.Write(ref _paused, true);
+            if (recordPutOff) _savingPutOff++;
         }
-        isolation.PauseStarted(this);
+        try
+        {
+            isolation.PauseStarted(this);
+        }
+        catch
+        {
+            if (recordPutOff) EndPutOff(saved: false);
+            throw;
+        }
         return false;
     }
 
@@ -562,6 +586,8 @@ internal sealed class OutboxDestination(OutboxIsolation isolation, string name) 
         lock (_gate)
         {
             since = _pausedAt;
+            _probeNow = false;
+            _probeAfterSave = false;
             Volatile.Write(ref _paused, false);
         }
         isolation.PauseEnded(this, since, answered);
