@@ -94,6 +94,19 @@ class Faults(unittest.TestCase):
         self.assertTrue(rules.speed_allowed('direct', {'stop-after-commit': 'failed', 'no-route': 'failed'}, faults)[0])
         self.assertFalse(rules.speed_allowed('direct', {'stop-after-commit': 'void'}, faults)[0])
 
+    def test_only_the_tuned_native_arm_keeps_its_speed_result_after_losing_events_without_a_queue(self):
+        faults = ('stop-after-commit', 'no-route')
+
+        def allowed(arm, fault, problems):
+            status = rules.judge_fault(arm, fault, True, '', problems)[0]
+            return rules.speed_allowed(arm, dict.fromkeys(faults, 'passed') | {fault: status}, faults)
+        self.assertEqual((True, rules.QUEUES_FIRST), allowed('native-tuned', 'no-route', self.lost))
+        self.assertEqual((True, ''), allowed('native-tuned', 'no-route', []))
+        self.assertFalse(allowed('native-tuned', 'no-route', self.lost + [('doubled', 8, 'x')])[0])
+        self.assertFalse(allowed('native-tuned', 'stop-after-commit', self.lost)[0])
+        for arm in ('native-default', 'library-native', 'library-library'):
+            self.assertFalse(allowed(arm, 'no-route', self.lost)[0])
+
     def test_the_control_accepts_only_the_planted_fault(self):
         self.assertTrue(rules.control_result('', [])[0])
         self.assertFalse(rules.control_result('', self.lost)[0])
@@ -164,19 +177,28 @@ class HighestRate(unittest.TestCase):
             (passed, failed), count, runs = self.search(limit)
             self.assertEqual(None if limit < 0 else limit, passed)
             self.assertEqual(limit + 1 if limit + 1 < len(rules.GRID) else None, failed)
-            self.assertLessEqual(count, 18)
+            self.assertLessEqual(count, 8)
             if passed is not None:
                 self.assertEqual(['passed'] * 3, runs[passed])
 
     def test_all_three_runs_must_pass(self):
         middle = rules.next_step({})[1]
-        self.assertEqual(('run', middle), rules.next_step({middle: ['passed', 'passed']}))
-        self.assertLess(rules.next_step({middle: ['passed', 'passed', 'failed']})[1], middle)
-        self.assertGreater(rules.next_step({middle: ['passed'] * 3})[1], middle)
+        self.assertGreater(rules.next_step({middle: ['passed']})[1], middle)  # one pass is enough to look higher
+        above = {middle + 1: ['failed']}
+        self.assertEqual(('run', middle), rules.next_step(above | {middle: ['passed', 'passed']}))
+        self.assertEqual(('result', middle, middle + 1), rules.next_step(above | {middle: ['passed'] * 3}))
+        self.assertLess(rules.next_step(above | {middle: ['passed', 'passed', 'failed']})[1], middle)
+
+    def test_a_rate_that_fails_its_confirmation_sends_the_search_down_again(self):
+        runs = {10: ['passed'], 15: ['passed', 'failed'], 16: ['failed']}
+        self.assertEqual(('run', 12), rules.next_step(runs))
+        self.assertEqual(('run', 14), rules.next_step(runs | {14: ['passed', 'passed']}))
+        self.assertEqual(('result', 14, 15), rules.next_step(runs | {14: ['passed'] * 3}))
 
     def test_void_runs_do_not_count(self):
         middle = rules.next_step({})[1]
-        self.assertEqual(('run', middle), rules.next_step({middle: ['void', 'passed', 'void', 'passed']}))
+        self.assertEqual(('run', middle), rules.next_step({middle: ['void']}))
+        self.assertEqual(('run', middle), rules.next_step({middle: ['void', 'passed', 'void', 'passed'], middle + 1: ['failed']}))
 
     def test_the_main_result(self):
         self.assertEqual('reached', rules.rate_claim(1500, 1000)[0])
@@ -314,14 +336,17 @@ class Frameworks(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 runner.main(['session', '--plan', '--framework', name])
             plans.append(out.getvalue())
-        self.assertIn('9 rows', plans[0])
-        self.assertIn('6 rows', plans[1])
+        self.assertIn('3 rows', plans[0])
+        self.assertIn('2 rows', plans[1])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            runner.main(['session', '--plan', '--every-row'])
+        self.assertIn('9 rows', out.getvalue())
 
 
 class Session(unittest.TestCase):
     LIMITS = {'direct': 1000, 'native-default': 0, 'native-tuned': 500, 'library-native': 900, 'library-library': 900}
 
-    def summary(self, faults=None, control=True, void=(), limits=None, cpu_late=()):
+    def summary(self, faults=None, control=True, void=(), limits=None, cpu_late=(), every_row=False):
         """The summary of a session whose runs are made up: an arm holds every rate up to its limit."""
         statuses = {a: {f: dict(status='passed', reason='') for f in runner.FAULTS} for a in runner.ARMS}
         statuses['direct']['stop-after-commit']['status'] = 'failed'
@@ -336,7 +361,7 @@ class Session(unittest.TestCase):
                         cpuWindow=dict(carriedIn=0, endedAfter=int(arm in cpu_late)),
                         cpuMsPerEvent=dict(producer=1, dispatcher=0.2 if arm.startswith('library') else 1, consumer=1, postgresql=1, broker=1))
 
-        options = mock.Mock(seconds=120, sparse_seconds=300, steady_rate=500)
+        options = mock.Mock(seconds=120, sparse_seconds=300, steady_rate=500, every_row=every_row)
         with (tempfile.TemporaryDirectory() as folder, mock.patch.multiple(
                 runner, Servers=lambda nodes: contextlib.nullcontext(), run_control=lambda *_: control,
                 run_faults=lambda *_: statuses, measure=measure), contextlib.redirect_stdout(io.StringIO())):
@@ -347,7 +372,9 @@ class Session(unittest.TestCase):
         text = self.summary()
         self.assertIn('library-native, 1.5 times the tuned native path: reached', text)
         self.assertIn("**library-library, schedule to the consumer's commit:** library faster", text)
-        self.assertIn('| native-default | none | 100 |', text)
+        self.assertNotIn('| native-default | none | 100 |', text)
+        self.assertEqual({'native-tuned', 'library-native', 'library-library'}, set(self.runs))
+        self.assertIn('| native-default | none | 100 |', self.summary(every_row=True))
         self.assertIn('Version 9 was not run', text)
 
     def test_a_session_of_wolverine(self):
@@ -358,7 +385,7 @@ class Session(unittest.TestCase):
         self.assertNotIn('MassTransit', text)
         self.assertIn('**library-library, one message at a time (C21):** reached', text)
         # Wolverine sends in the producer anyway, so that is what this library's dispatcher in the producer is compared with.
-        self.assertIn('library-library, dispatch in the producer, 1.5 times the tuned native path: reached', text)
+        self.assertIn('library-library, dispatch in the producer, 1.5 times the tuned native path: reached', self.summary(every_row=True))
         self.assertIn('one message at a time (C21): undecided', self.summary({('native-tuned', 'no-route'): 'failed'}))
 
     def test_the_single_message_is_judged_against_wolverine_only(self):
@@ -379,12 +406,34 @@ class Session(unittest.TestCase):
         self.assertIn('**library-native, CPU time:** missed: 27% less', text)  # the other arm still gets its result
 
     def test_the_summary_says_why_a_rate_failed(self):
-        self.assertIn('- native-default, 100 per second: made up', self.summary())
+        self.assertIn('- native-default, 100 per second: made up', self.summary(every_row=True))
 
     def test_an_arm_that_failed_a_fault_gets_no_run(self):
         text = self.summary({('library-native', 'no-route'): 'failed'})
         self.assertIn('**library-native gets no speed result:** no-route: failed', text)
         self.assertNotIn('library-native', self.runs)
+
+    def test_a_native_arm_that_needs_its_queues_first_is_compared_and_marked(self):
+        text = self.summary({('native-tuned', 'no-route'): rules.QUEUES_FIRST})
+        self.assertIn('- native-tuned, no-route: failed, counts only where every queue exists first. planted', text)
+        self.assertIn('library-native, 1.5 times the tuned native path: reached', text)
+        self.assertIn("**library-library, schedule to the consumer's commit:** library faster", text)
+        self.assertEqual(3, text.count('**Only where every queue exists before the first event.**'))  # the rates and both cells
+        self.assertNotIn('**Only where', self.summary())
+
+    def test_an_arm_whose_pair_failed_gets_no_further_pair(self):
+        def steady_runs():
+            return {a: self.runs[-60:].count(a) for a in ('native-tuned', 'library-native', 'library-library')}
+        self.summary()
+        self.assertEqual({'native-tuned': 10, 'library-native': 10, 'library-library': 10},
+                         {a: n // 2 for a, n in steady_runs().items()})  # both cells
+        whole = len(self.runs)
+        text = self.summary(limits={'library-library': 450})
+        self.assertIn("**library-native, schedule to the consumer's commit:** library faster", text.split('## Pairs, steady')[1])
+        self.assertEqual(1, text.split('## Pairs, steady')[1].count('library-library 10.00 ms'))
+        text = self.summary(limits={'native-tuned': 450})
+        self.assertEqual(['library-library', 'library-native', 'native-tuned'], sorted(self.runs[-3:]))
+        self.assertLess(len(self.runs), whole - 20)
 
     def test_a_failed_control_stops_the_session(self):
         self.assertIn('nothing was compared', self.summary(control=False))

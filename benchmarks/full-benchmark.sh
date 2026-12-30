@@ -4,7 +4,7 @@
 #
 #   bash benchmarks/full-benchmark.sh [--smoke | --plan] [part ...]
 #
-# Parts, in this order, all without an argument: step4 outage masstransit wolverine6 wolverine7 cap
+# Parts, in this order: step4 outage masstransit wolverine6 wolverine7 cap. Without an argument all but wolverine6.
 #   step4        quiet-run.sh --step4, with the EF Core inbox and the poll of 1 s
 #   outage       MassTransit 8 and EF Core with this library on both sides: brokers down for an hour, then silent for 10 minutes
 #   the others   framework_comparison.py session: faults, highest rates and pairs against the outbox of that framework
@@ -21,7 +21,7 @@ for argument in "$@"; do
     *) sed -n '5,7p' "$0" >&2; exit 2 ;;
   esac
 done
-[ ${#parts[@]} -gt 0 ] || parts=(step4 outage masstransit wolverine6 wolverine7 cap)
+[ ${#parts[@]} -gt 0 ] || parts=(step4 outage masstransit wolverine7 cap)
 
 bench=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 compare=$bench/Outbox.FrameworkComparison

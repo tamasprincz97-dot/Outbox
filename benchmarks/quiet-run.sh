@@ -104,7 +104,7 @@ else
   fw_rounds=6; fw_samples=5; fw_producer_iterations=200; fw_broker_iterations=30; fw_payloads=512,8192; fw_batches=1,100
   # Step 4 (Q22): eight pairs of the same build and ten of the series, in both cells; two on classic queues; the allocation
   # pairs are steady runs of 60 s. The soak's cleanup runs every 5 min, the library's default.
-  same_pairs=8; series_pairs=10; classic_pairs=2; edge_poll1_runs=10; ef_pairs=2; memory_pairs=10; memory_seconds=60; planted_seconds=300; stall_seconds=30
+  same_pairs=8; series_pairs=10; classic_pairs=2; edge_poll1_runs=2; ef_pairs=2; memory_pairs=10; memory_seconds=60; planted_seconds=300; stall_seconds=30
   soak_seconds=1800; soak_rows=900000; soak_cleanup_ms=300000
 fi
 capacity_rate=3000

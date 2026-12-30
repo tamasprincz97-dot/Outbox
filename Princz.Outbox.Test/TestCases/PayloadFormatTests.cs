@@ -164,7 +164,21 @@ public sealed class PayloadFormatTests
         var runtimeWritten = serializer.Serialize(order, typeof(FormatOrderPlaced), runtimeBuffer);
         var byRuntimeType = serializer.Serialize(order, typeof(FormatOrderPlaced));
         // Both runtime-type overloads write the same bytes.
-        Assert.Equal(byRuntimeType.Content, runtimeBuffer.WrittenSpan.ToArray());
+        var array = byRuntimeType.Content.AsSpan();
+        var writer = runtimeBuffer.WrittenSpan;
+        if (!array.SequenceEqual(writer))
+        {
+            // Capture the shape of the mismatch before another serialization. Never print the payload.
+            static string Describe(ReadOnlySpan<byte> bytes) =>
+                $"{bytes.Length} bytes, {bytes.Length - 1 - bytes.LastIndexOfAnyExcept((byte)0)} trailing zeros";
+
+            Assert.Fail($"{name} runtime-type overloads first differ at zero-based offset {array.CommonPrefixLength(writer)}. " +
+                $"Returned array ({Describe(array)}), buffer writer ({Describe(writer)}). " +
+                $"Generic writer matches array={buffer.WrittenSpan.SequenceEqual(array)}, " +
+                $"matches runtime writer={buffer.WrittenSpan.SequenceEqual(writer)}. " +
+                $".NET {Environment.Version}, MemoryPack {typeof(MemoryPackSerializer).Assembly.GetName().Version}, " +
+                $"Npgsql {typeof(Npgsql.NpgsqlConnection).Assembly.GetName().Version}.");
+        }
         foreach (var (bytes, rowEncoding) in new OutboxSerializedContent[]
                  { serializer.Serialize(order), byRuntimeType, new(buffer.WrittenSpan.ToArray(), written), new(runtimeBuffer.WrittenSpan.ToArray(), runtimeWritten) })
         {

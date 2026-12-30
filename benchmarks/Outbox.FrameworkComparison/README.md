@@ -118,15 +118,18 @@ Each command takes `--framework`. Results go to `~/outbox-framework-comparison/<
 that). Each run has a folder of its own with the settings, the log and the ledger of each process, and `*.active.json`: the
 settings read back from the running process. A session writes `summary.md`.
 
-**Duration.** What a full session takes at most by calculation. Repeated void runs come on top, at most three for each run.
+**Duration.** What a full session takes at most by calculation. Repeated void runs come on top, at most three for each run, and
+so does a rate that passes once and fails when it is confirmed.
 `session --plan` prints it; `--seconds`, `--sparse-seconds`, `--steady-rate` and `--outage-seconds` change it.
 
 | Framework | Control and faults | Highest rates | Pairs | Together |
 |---|---|---|---|---|
-| `masstransit` | 2.0 h | 7.7 h | 4.3 h | 14.0 h |
-| `wolverine6` | 1.3 h | 6.8 h | 4.3 h | 12.4 h |
-| `wolverine7` | 1.3 h | 5.1 h | 2.9 h | 9.3 h |
-| `cap` | 2.1 h | 6.8 h | 4.3 h | 13.3 h |
+| `masstransit` | 2.0 h | 1.1 h | 4.3 h | 7.5 h |
+| `wolverine6` | 1.3 h | 1.1 h | 4.3 h | 6.8 h |
+| `wolverine7` | 1.3 h | 0.8 h | 2.9 h | 4.9 h |
+| `cap` | 2.1 h | 1.1 h | 4.3 h | 7.6 h |
+
+`../full-benchmark.sh` leaves out `wolverine6` unless it is named (decided on 2026-12-30).
 
 ## Fault tests
 
@@ -167,6 +170,26 @@ framework that sends itself is cut off from the broker during `producer-switched
 Not covered: the loss of one node of a cluster (the fault tests use one broker), a lost disk, and a network that drops packets
 without closing the connection.
 
+### Results of 2026-12-29 and 2026-12-30
+
+One run for each fault and arm on a busy machine, with the versions of this folder. They say what is lost or doubled, and nothing
+about speed. The two library arms (`library-native`, `library-library`) passed all 11 faults with each framework; Wolverine 7 has
+only `library-native`.
+
+| Framework | `native-default` failed | `native-tuned` failed |
+|---|---|---|
+| MassTransit 8 | `no-route` (lost 20 of 20) | none |
+| Wolverine 6 and 7 | `no-route` (lost 20 of 20), and see the note | `no-route` (lost 20 of 20), and see the note |
+| CAP 10 | `no-route` (lost 20 of 20), `long-outage` (lost 112), and one event doubled in `broker-restart`, `database-restart` and both kills of the consumer | `no-route` (lost 20 of 20) |
+
+- **Note:** of the native arms of Wolverine only `no-route` is listed here. For CAP the table covers nine faults; the two that kill
+  the sender (`stop-after-commit`, `kill-between-send-and-save`) ran earlier, and only the result of the library arms was kept.
+- `library-library` of CAP failed `producer-switched` once through a fault of the harness, which was repaired, and then passed.
+- `no-route` matters where a sender can start before the queues and bindings exist. RabbitMQ confirms an event that no queue takes,
+  unless the sender sets `mandatory`. Whoever creates every queue first does not meet this loss.
+- **Consequence:** the speed of `native-tuned` of Wolverine and CAP counts only where every queue exists before the first event. See
+  [Measured runs](#measured-runs).
+
 ## Outage runs
 
 `outage` runs MassTransit 8 and EF Core with this library on both sides (`library-library`; `--arms` changes that) on three RabbitMQ
@@ -194,16 +217,25 @@ the harness finds exactly the planted fault. A session stops when the control fa
 
 - **Arms that count.** An arm needs every fault test passed, else it gets no speed result and the summary says why. `direct` is
   the exception: it is a reference.
+- **`native-tuned` and `no-route`** (decided by the owner on 2026-12-30, before any measured run). When this arm lost events in
+  `no-route`, and nothing else went wrong in any fault test, it is compared all the same. The summary then says above the rates and
+  the pairs that they count only where every queue exists before the first event. Any other fault still takes the speed result, and
+  so does `no-route` for every other arm. In a measured run the consumer has made its queues before the producer starts, and a run
+  that loses an event fails.
 - **Limits.** p99 from the schedule to the commit at most 100 ms and from the commit to the handler below 100 ms, in the run and in
   each half of it, no dropped event, no wrong effect and no backlog that outlives the run by two minutes. Below 100 events per second
   the halves are not judged.
 - **Highest rate.** The grid is fixed: 100 per second and then steps of 10%. A step passes when three runs pass. The arms take
-  turns, one run each. The search halves the grid, so it takes a higher rate to be harder than a lower one.
+  turns, one run each. The search halves the grid, so it takes a higher rate to be harder than a lower one. One pass is
+  enough to try a higher rate; the rate that becomes the result needs all three.
+- **Which rows.** The search covers the arms of the main result: `native-tuned` and the library arms. `--every-row` adds `direct`,
+  `native-default` and the modes below.
 - **Main result.** At least 1.5 times the highest rate of `native-tuned`. A side that passes the last rate of the grid may hold
   more: it is then undecided, unless this library already has 1.5 times.
 - **Pairs.** At a sparse and at a steady rate, ten rounds in alternating order. "Faster" needs nine of ten pairs and a median gain
   of 5% in the mean time from the schedule to the consumer's commit. **Only pairs in which both runs passed count,** and all ten
-  must, else the cell is undecided: the mean of a run with lost, dropped or late events says nothing.
+  must, else the cell is undecided: the mean of a run with lost, dropped or late events says nothing. So after a pair that does not
+  count, the arm gets no further pair in that cell.
 - **CPU time.** Producer, dispatcher and consumer together, and beside it PostgreSQL and the broker. The claim needs 30% less in
   the median of the ten pairs, and is not made when in the median pair the servers rise by more than was saved. The time is read
   when the first measured event is due and one second after the producer's last commit. A run in which a measured event ended after
