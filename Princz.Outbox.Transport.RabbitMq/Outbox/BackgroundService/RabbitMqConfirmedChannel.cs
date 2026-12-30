@@ -304,13 +304,16 @@ internal sealed class RabbitMqConfirmedChannel
         }
     }
 
-    /// <summary>Adds the destinations of all watched sends without an answer.</summary>
+    /// <summary>
+    /// Adds the destinations of the watched sends that still wait for an answer. Not those of abandoned ones: they were added when
+    /// their wait ended, or were reported silent, and may have answered elsewhere since.
+    /// </summary>
     internal void AddDestinations(System.Collections.Concurrent.ConcurrentDictionary<string, byte> names)
     {
         lock (_gate)
         {
             foreach (var waiter in Unsettled())
-                if (waiter.Watch is { } watch) names.TryAdd(watch.Destination, 0);
+                if (waiter is { Abandoned: false, Watch: { } watch }) names.TryAdd(watch.Destination, 0);
         }
     }
 

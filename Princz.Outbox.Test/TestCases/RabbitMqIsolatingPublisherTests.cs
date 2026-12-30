@@ -97,6 +97,27 @@ public sealed class RabbitMqIsolatingPublisherTests
         Assert.All(broker.SentTo("sick").Skip(1), sent => Assert.Same(broker.Connections[1], sent.On));
     }
 
+    /// <summary>
+    /// The healthy message passes its limit later than the one that holds the channel, so its silence is looked into a second time,
+    /// after it has been answered over the side connection. That must not make its destination a suspect again.
+    /// </summary>
+    [Fact]
+    public async Task HeldChannel_JudgedASecondTime_MakesNoAnsweredDestinationASuspectAgain()
+    {
+        var broker = new ScriptedRabbitMq { HungQueuesHoldTheChannel = true };
+        broker.Hang("sick");
+        await using var publisher = await CreateAsync(broker);
+        var sick = SendAsync(publisher, Sick);
+        await Polling.WaitUntil(() => broker.SentTo("sick").Length == 1, "the queue holds the channel");
+        await Task.Delay(Times.Question / 3);
+
+        Assert.Equal(OutboxPublishStatus.Published, (await SendAsync(publisher, Well)).Status);
+        Assert.Equal(OutboxPublishStatus.NoAnswer, (await sick).Status);
+        // Longer than the second look can take.
+        await Task.Delay(Times.Question * 2);
+        Assert.Equal(["queue sick"], publisher.Suspects);
+    }
+
     [Fact]
     public async Task ConnectionThatStandsStill_IsReplacedAtOnce_AndTheHealthyMessagesArrive()
     {
