@@ -212,7 +212,8 @@ internal static partial class Program
 
     private static async Task MeasureAsync(BenchmarkDatabase database, Workload workload, Settings settings, string resourceName,
         IOutboxPublisher? publisher, Func<IServiceProvider, CancellationToken, Task> receive, CancellationToken ct,
-        DirectSender? direct = null)
+        DirectSender? direct = null, Action<IServiceCollection>? registerPublisher = null, Func<int>? readConnectionsOpened = null,
+        string? hangQueue = null)
     {
         var source = database.Business;
         var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings { DisableDefaults = true });
@@ -221,10 +222,11 @@ internal static partial class Program
         builder.Services.AddSingleton(workload.Serializer);
         // The library's startup entry with the settings of this run.
         builder.Logging.AddFilter("Princz.Outbox.Persistence.Npgsql.OutboxSchemaCheck", LogLevel.Information);
-        if (publisher is null) builder.Services.AddSingleton(source); // the direct arm: no outbox, no dispatcher, no inbox marker
+        if (publisher is null && registerPublisher is null) builder.Services.AddSingleton(source); // the direct arm: no outbox, no dispatcher, no inbox marker
         else
         {
-            builder.Services.AddSingleton(publisher);
+            if (registerPublisher is not null) registerPublisher(builder.Services);
+            else builder.Services.AddSingleton(publisher!);
             ConfigureInbox(builder.Services, source, settings);
             if (database.WorkerWake is { } workerWake) builder.Services.AddSingleton(workerWake);
             builder.Services.AddOutboxStorageLayout(database.Layout);
@@ -253,118 +255,178 @@ internal static partial class Program
             options.ClaimWithSave = settings.ClaimWithSave;
             options.CommitWithInsert = settings.CommitWithInsert;
             options.PollInterval = TimeSpan.FromMilliseconds(settings.PollMilliseconds);
+            if (settings.DestinationTimeoutMilliseconds > 0)
+                options.DestinationTimeout = TimeSpan.FromMilliseconds(settings.DestinationTimeoutMilliseconds);
         });
-        MessageTypeHelper.Add(1, typeof(BenchmarkEvent));
+        MessageTypeHelper.Add(HealthyTypeId, typeof(BenchmarkEvent));
+        MessageTypeHelper.Add(HangingTypeId, typeof(HangingBenchmarkEvent));
 
-        using var host = builder.Build();
-        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        using var dispatchTrace = settings.DispatchTraceEvery > 0 ? new DispatchTrace(settings.DispatchTraceEvery) : null;
-        using var batchSizes = new DispatchBatchSizes();
-        using var inboxMetrics = new InboxMetrics();
-        var statementsNote = database.StatementsNote;
-        await host.StartAsync(stop.Token);
-        var receiver = receive(host.Services, stop.Token);
-        long startedAt;
-        PgCounters countersBefore;
-        ProducerRun producerRun;
-        RunSnapshot afterWarmup;
-        ScopeBoundary afterDatabaseCheck;
-        ScopeBoundary verificationEnd;
-        ProducerSampler? sampler = null;
-        ProcessMemory? memoryBefore = null, memoryAfter = null;
-        PostgresWindow? postgresWindow = null;
+        var host = builder.Build();
         try
         {
-            // Only the in-process arm shares the worker's notifier. Poll and WAL producers send no notification.
-            var options = host.Services.GetRequiredService<IOptions<OutboxOptions>>().Value;
-            var producer = direct is not null ? null : settings.WakeMode == "in-process" ? host.Services.GetRequiredService<IOutboxUnitOfWorkProvider>()
-                : new NpgsqlOutboxUnitOfWorkProvider(source, workload.Serializer, host.Services.GetRequiredService<TimeProvider>(),
-                    database.ProducerWake, settings.OutboxWriter, options.CommitWithInsert, database.Layout,
-                    options.MaxIdClockSkew, options.MaxIdAge);
-            CommitGroup commit = direct is not null
-                ? (group, _, token) => CommitDirectAsync(source, direct, group, settings, token)
-                : (group, recordStages, token) => CommitGroupAsync(producer!, group, settings.OneBusinessWritePerTransaction, recordStages, token);
-            if (settings.ProbeProducerRollback)
-                await ProbeProducerRollbackAsync(source, producer!, workload.All[0].Message.Text, settings, stop.Token);
-
-            if (settings.Warmup > 0)
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            using var dispatchTrace = settings.DispatchTraceEvery > 0 ? new DispatchTrace(settings.DispatchTraceEvery) : null;
+            using var batchSizes = new DispatchBatchSizes();
+            using var inboxMetrics = new InboxMetrics();
+            var statementsNote = database.StatementsNote;
+            await host.StartAsync(stop.Token);
+            IsolationMetrics? isolationMetrics = null;
+            if (settings.DestinationTimeoutMilliseconds > 0)
             {
-                await WaitOrThrowAsync(ProduceWarmupAsync(commit, workload, settings, stop.Token), receiver, stop);
-                await CheckDatabaseAsync(source, workload.Warmup, settings, stop.Token);
+                var state = host.Services.GetRequiredService<OutboxDispatchState>();
+                if (state.Isolation is not { Running: true })
+                    throw new InvalidOperationException("Destination isolation was requested, but OutboxIsolation is not running.");
+                var isolatingPublisher = (IOutboxIsolatingPublisher)host.Services.GetRequiredService<IOutboxPublisher>();
+                isolationMetrics = new IsolationMetrics(state, isolatingPublisher.GetDestination(HealthyTypeId),
+                    hangQueue is null ? null : isolatingPublisher.GetDestination(HangingTypeId));
+            }
+            var receiver = receive(host.Services, stop.Token);
+            long startedAt;
+            PgCounters countersBefore;
+            ProducerRun producerRun;
+            RunSnapshot afterWarmup;
+            ScopeBoundary afterDatabaseCheck;
+            ScopeBoundary verificationEnd;
+            ProducerSampler? sampler = null;
+            ProcessMemory? memoryBefore = null, memoryAfter = null;
+            PostgresWindow? postgresWindow = null;
+            IsolationReport? isolationReport = null;
+            object? hangReport = null;
+            Task<HangResult>? hangTask = null;
+            try
+            {
+                // Only the in-process arm shares the worker's notifier. Poll and WAL producers send no notification.
+                var options = host.Services.GetRequiredService<IOptions<OutboxOptions>>().Value;
+                var producer = direct is not null ? null : settings.WakeMode == "in-process" ? host.Services.GetRequiredService<IOutboxUnitOfWorkProvider>()
+                    : new NpgsqlOutboxUnitOfWorkProvider(source, workload.Serializer, host.Services.GetRequiredService<TimeProvider>(),
+                        database.ProducerWake, settings.OutboxWriter, options.CommitWithInsert, database.Layout,
+                        options.MaxIdClockSkew, options.MaxIdAge);
+                CommitGroup commit = direct is not null
+                    ? (group, _, token) => CommitDirectAsync(source, direct, group, settings, token)
+                    : (group, recordStages, token) => CommitGroupAsync(producer!, group, settings.OneBusinessWritePerTransaction, recordStages, token);
+                if (settings.ProbeProducerRollback)
+                    await ProbeProducerRollbackAsync(source, producer!, workload.All[0].Message.Text, settings, stop.Token);
+
+                if (settings.Warmup > 0)
+                {
+                    await WaitOrThrowAsync(ProduceWarmupAsync(commit, workload, settings, stop.Token), receiver, stop);
+                    await CheckDatabaseAsync(source, workload.Warmup, settings, stop.Token);
+                }
+
+                if (settings.ProducerDiagnostics)
+                    sampler = ProducerSampler.Open(database.ConnectionString);
+                // Only this database's entries, through the run's own connection: the disturbance check counts other clients.
+                statementsNote ??= await TryStatementsCommandAsync(source,
+                    $"SELECT pg_stat_statements_reset(0, {RunDatabaseOid}, 0)", stop.Token);
+                if (workload.WindowOpensAt is { } opens) await WaitForWindowAsync(opens, stop.Token);
+                if (settings.Cleanup) memoryBefore = ProcessMemory.AfterFullCollection();
+                countersBefore = await ReadPgCountersAsync(source, stop.Token);
+                var edge = await ReadWindowEdgeAsync(source, stop.Token);
+                // Box-pool and GC counters after the warm-up's database check, or before the measured run without a warm-up.
+                afterWarmup = RunSnapshot.Take();
+                startedAt = Stopwatch.GetTimestamp();
+                sampler?.Start();
+                dispatchTrace?.Start();
+                batchSizes.Start();
+                inboxMetrics.Start();
+                isolationMetrics?.Start();
+                var measured = ProduceMeasuredAsync(commit, workload, settings, startedAt, stop.Token);
+                hangTask = settings.HangDurationSeconds > 0
+                    ? new HangController(source, settings, isolationMetrics!).RunAsync(startedAt, stop.Token) : null;
+                var window = settings.OfferedRate > 0 ? SampleWindowAsync(source, edge, startedAt, settings, stop.Token) : null;
+                await WaitOrThrowAsync(hangTask is null ? measured : WaitWithHangAsync(measured, hangTask, stop), receiver, stop);
+                // ProduceMeasuredAsync has taken the load and drain boundaries (review finding 4). Everything from here is
+                // verification: the same checks as before, measured as their own scope.
+                producerRun = await measured;
+                var hangResult = hangTask is null ? null : await hangTask;
+                sampler?.Stop();
+                batchSizes.Stop();
+                inboxMetrics.Stop();
+                if (window is not null) postgresWindow = await window;
+                if (settings.Cleanup) memoryAfter = ProcessMemory.AfterFullCollection();
+                await CheckDatabaseAsync(source, workload.All.Where(static row => row.ProducerCommitAt != 0).ToArray(),
+                    settings, stop.Token);
+                isolationMetrics?.Stop();
+                if (isolationMetrics is not null)
+                {
+                    var audit = await AuditOutboxStateAsync(source, settings, stop.Token);
+                    var activePublisher = host.Services.GetRequiredService<IOutboxPublisher>().GetType().Name;
+                    isolationReport = isolationMetrics.Capture(settings, activePublisher, readConnectionsOpened?.Invoke() ?? 0, audit);
+                }
+                if (hangResult is not null)
+                {
+                    var admittedMeasured = workload.Measured.Where(static row => row.ProducerCommitAt != 0).ToArray();
+                    hangReport = BuildHangReport(admittedMeasured, workload, settings, startedAt, hangResult, isolationMetrics!.PauseEndedAt);
+                }
+                // The window's end before the scopes were split, kept for the reports' ...IncludingVerification values.
+                afterDatabaseCheck = ScopeBoundary.Take();
+                if (settings.ProbeInboxReplay)
+                    await ProbeInboxReplayAsync(source, host.Services, workload, settings, stop.Token);
+                if (settings.ProbeBrokerRedelivery)
+                    workload.VerifyBrokerReplay();
+                verificationEnd = ScopeBoundary.Take();
+            }
+            finally
+            {
+                // Repeats the stops above for a run that failed before them.
+                sampler?.Stop();
+                batchSizes.Stop();
+                inboxMetrics.Stop();
+                isolationMetrics?.Stop();
+                await stop.CancelAsync();
+                if (hangTask is not null)
+                {
+                    try { await hangTask; }
+                    catch (Exception) { /* Restart cleanup already ran in HangController; original failure propagates. */ }
+                }
+                try { await receiver; }
+                catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+                finally
+                {
+                    if (isolationMetrics is not null) await isolationMetrics.DisposeAsync();
+                    using var shutdown = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                    await host.StopAsync(shutdown.Token);
+                }
             }
 
-            if (settings.ProducerDiagnostics)
-                sampler = ProducerSampler.Open(database.ConnectionString);
-            // Only this database's entries, through the run's own connection: the disturbance check counts other clients.
-            statementsNote ??= await TryStatementsCommandAsync(source,
-                $"SELECT pg_stat_statements_reset(0, {RunDatabaseOid}, 0)", stop.Token);
-            if (workload.WindowOpensAt is { } opens) await WaitForWindowAsync(opens, stop.Token);
-            if (settings.Cleanup) memoryBefore = ProcessMemory.AfterFullCollection();
-            countersBefore = await ReadPgCountersAsync(source, stop.Token);
-            var edge = await ReadWindowEdgeAsync(source, stop.Token);
-            // Box-pool and GC counters after the warm-up's database check, or before the measured run without a warm-up.
-            afterWarmup = RunSnapshot.Take();
-            startedAt = Stopwatch.GetTimestamp();
-            sampler?.Start();
-            dispatchTrace?.Start();
-            batchSizes.Start();
-            inboxMetrics.Start();
-            var measured = ProduceMeasuredAsync(commit, workload, settings, startedAt, stop.Token);
-            var window = settings.OfferedRate > 0 ? SampleWindowAsync(source, edge, startedAt, settings, stop.Token) : null;
-            await WaitOrThrowAsync(measured, receiver, stop);
-            // ProduceMeasuredAsync has taken the load and drain boundaries (review finding 4). Everything from here is
-            // verification: the same checks as before, measured as their own scope.
-            producerRun = await measured;
-            sampler?.Stop();
-            batchSizes.Stop();
-            inboxMetrics.Stop();
-            if (window is not null) postgresWindow = await window;
-            if (settings.Cleanup) memoryAfter = ProcessMemory.AfterFullCollection();
-            await CheckDatabaseAsync(source, workload.All.Where(static row => row.ProducerCommitAt != 0).ToArray(),
-                settings, stop.Token);
-            // The window's end before the scopes were split, kept for the reports' ...IncludingVerification values.
-            afterDatabaseCheck = ScopeBoundary.Take();
-            if (settings.ProbeInboxReplay)
-                await ProbeInboxReplayAsync(source, host.Services, workload, settings, stop.Token);
-            if (settings.ProbeBrokerRedelivery)
-                workload.VerifyBrokerReplay();
-            verificationEnd = ScopeBoundary.Take();
+            // The PostgreSQL window is wider than the process scopes: from before the measured start until after the host stopped
+            // (load, drain, verification, probes and host shutdown), and MeasureDiskAsync reads the counters after closing the
+            // pools and a further pause. Its per-second figures divide by this span. The report says so in postgresDiskScope.
+            var loadSeconds = Elapsed(startedAt, Stopwatch.GetTimestamp()) / 1000;
+            var disk = await MeasureDiskAsync(database, countersBefore, loadSeconds, settings.Output, ct);
+            if (statementsNote is null && settings.Output is not null)
+            {
+                statementsNote = await SaveStatementsAsync(source, Path.ChangeExtension(settings.Output, ".statements.csv"), ct);
+                // The view keeps a fixed number of entries across runs; clearing this run's entries leaves room for the next.
+                if (statementsNote is null &&
+                    await TryStatementsCommandAsync(source, $"SELECT pg_stat_statements_reset(0, {RunDatabaseOid}, 0)", ct) is not null)
+                    statementsNote = "The statements file was written, but clearing this run's pg_stat_statements entries after it failed.";
+            }
+            var producerDiagnostics = sampler is null ? null : await sampler.WriteAsync(workload, startedAt, settings.Output!, ct);
+            await WriteReportAsync(workload, settings, resourceName, startedAt, producerRun, database.DispatchSynchronousCommit,
+                dispatchTrace?.Capture(startedAt), disk, new ScopeBoundary(startedAt, afterWarmup),
+                afterDatabaseCheck, verificationEnd, batchSizes.Capture(), inboxMetrics.Capture(), statementsNote, producerDiagnostics,
+                new RunExtras(postgresWindow, settings.Cleanup ? ((TimedRetention)host.Services.GetRequiredService<IOutboxRetention>()).Capture(startedAt) : null,
+                    memoryBefore, memoryAfter, isolationReport, hangReport), ct);
         }
         finally
         {
-            // Repeats the stops above for a run that failed before them.
-            sampler?.Stop();
-            batchSizes.Stop();
-            inboxMetrics.Stop();
-            await stop.CancelAsync();
-            try { await receiver; }
-            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
-            finally
-            {
-                using var shutdown = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-                await host.StopAsync(shutdown.Token);
-            }
+            if (host is IAsyncDisposable asyncHost) await asyncHost.DisposeAsync();
+            else host.Dispose();
         }
+    }
 
-        // The PostgreSQL window is wider than the process scopes: from before the measured start until after the host stopped
-        // (load, drain, verification, probes and host shutdown), and MeasureDiskAsync reads the counters after closing the
-        // pools and a further pause. Its per-second figures divide by this span. The report says so in postgresDiskScope.
-        var loadSeconds = Elapsed(startedAt, Stopwatch.GetTimestamp()) / 1000;
-        var disk = await MeasureDiskAsync(database, countersBefore, loadSeconds, settings.Output, ct);
-        if (statementsNote is null && settings.Output is not null)
+    private static async Task WaitWithHangAsync(Task measured, Task<HangResult> hangTask, CancellationTokenSource stop)
+    {
+        var first = await Task.WhenAny(measured, hangTask);
+        if (first == hangTask && hangTask.IsFaulted)
         {
-            statementsNote = await SaveStatementsAsync(source, Path.ChangeExtension(settings.Output, ".statements.csv"), ct);
-            // The view keeps a fixed number of entries across runs; clearing this run's entries leaves room for the next.
-            if (statementsNote is null &&
-                await TryStatementsCommandAsync(source, $"SELECT pg_stat_statements_reset(0, {RunDatabaseOid}, 0)", ct) is not null)
-                statementsNote = "The statements file was written, but clearing this run's pg_stat_statements entries after it failed.";
+            await stop.CancelAsync();
+            try { await measured; }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+            await hangTask;
         }
-        var producerDiagnostics = sampler is null ? null : await sampler.WriteAsync(workload, startedAt, settings.Output!, ct);
-        await WriteReportAsync(workload, settings, resourceName, startedAt, producerRun, database.DispatchSynchronousCommit,
-            dispatchTrace?.Capture(startedAt), disk, new ScopeBoundary(startedAt, afterWarmup),
-            afterDatabaseCheck, verificationEnd, batchSizes.Capture(), inboxMetrics.Capture(), statementsNote, producerDiagnostics,
-            new RunExtras(postgresWindow, settings.Cleanup ? ((TimedRetention)host.Services.GetRequiredService<IOutboxRetention>()).Capture(startedAt) : null,
-                memoryBefore, memoryAfter), ct);
+        await Task.WhenAll(measured, hangTask);
     }
 
     private const string RunDatabaseOid = "(SELECT oid FROM pg_database WHERE datname = current_database())";
@@ -443,7 +505,8 @@ internal static partial class Program
         string CheckpointCompletionTarget);
 
     /// <summary>What only some runs record; the report shows null for the rest.</summary>
-    private sealed record RunExtras(PostgresWindow? Window, CleanupRun[]? Cleanups, ProcessMemory? MemoryBefore, ProcessMemory? MemoryAfter);
+    private sealed record RunExtras(PostgresWindow? Window, CleanupRun[]? Cleanups, ProcessMemory? MemoryBefore, ProcessMemory? MemoryAfter,
+        IsolationReport? Isolation = null, object? Hang = null);
 
     private static async Task<WindowEdge> ReadWindowEdgeAsync(NpgsqlDataSource source, CancellationToken ct)
     {
@@ -623,10 +686,11 @@ internal static partial class Program
 
     private static double Percentile(double[] sorted, double p) => sorted[(int)Math.Ceiling(sorted.Length * p) - 1];
 
-    private sealed class Observation(BenchmarkEvent message, bool measured)
+    private sealed class Observation(BenchmarkEvent message, bool measured, bool isHanging = false)
     {
         public BenchmarkEvent Message { get; set; } = message;
         public bool Measured { get; } = measured;
+        public bool IsHanging { get; } = isHanging;
         public long ScheduledAt;
         public long OfferedAt;
         public long ProducerAdmittedAt;
@@ -668,6 +732,10 @@ internal static partial class Program
         // of a call, nor a call that finished after the settlement.
         private PayloadValidation _validated;
         private PayloadValidation _validatedAtLatestAck;
+        private int _healthyRepeats;
+        private int _hangingRepeats;
+        private int _healthyRepeatsAtLatestAck;
+        private int _hangingRepeatsAtLatestAck;
         private int _expectedMeasuredAcks = -1;
         private Observation? _brokerReplayRow;
         private int _brokerReplayHandlerAttempts;
@@ -685,6 +753,8 @@ internal static partial class Program
         public TaskCompletionSource WarmupDone { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource MeasuredDone { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int DuplicateDeliveriesObservedThroughLastAck { get; private set; }
+        public int HealthyDuplicatesThroughLastAck { get; private set; }
+        public int HangingDuplicatesThroughLastAck { get; private set; }
         public PayloadValidation? ValidationThroughLastAck { get; private set; }
 
         public Workload(IOutboxSerializer serializer, string messageText, string? fixtureSha256, Settings settings)
@@ -693,8 +763,16 @@ internal static partial class Program
             Serializer = serializer;
             FixtureSha256 = fixtureSha256;
             InboxGroupSizes = new int[settings.InboxBatch + 1];
+            var share = settings.HangSharePercent;
+            bool IsHangingIndex(int position) => share > 0 && ((position + 1) * share) / 100 > (position * share) / 100;
             All = [.. Enumerable.Range(0, settings.Warmup + settings.Messages).Select(index =>
-                new Observation(new BenchmarkEvent(OutboxMessageIds.New(), messageText), index >= settings.Warmup))];
+            {
+                var measured = index >= settings.Warmup;
+                var position = measured ? index - settings.Warmup : index;
+                // Warmup uses both queues evenly enough to open and warm every publisher channel before the hang starts.
+                var hanging = share > 0 && (measured ? IsHangingIndex(position) : position % 2 == 1);
+                return new Observation(new BenchmarkEvent(OutboxMessageIds.New(), messageText), measured, hanging);
+            })];
             Warmup = All[..settings.Warmup];
             Measured = All[settings.Warmup..];
             // Sized for every event up front, so adding at admission never grows the map during the measured run.
@@ -730,9 +808,20 @@ internal static partial class Program
             if (!_expected.TryGetValue(transportId, out var row) || contentType != ContentType || body.Length != Bytes)
                 throw new EffectException($"Unexpected broker delivery {transportId} ({contentType}, {body.Length} bytes).");
             object? decodedEvent;
-            try { decodedEvent = Serializer.DeserializeMemory(body, typeof(BenchmarkEvent), Serializer.Format, OutboxContentEncoding.None); }
+            try
+            {
+                var targetType = row.IsHanging ? typeof(HangingBenchmarkEvent) : typeof(BenchmarkEvent);
+                decodedEvent = Serializer.DeserializeMemory(body, targetType, Serializer.Format, OutboxContentEncoding.None);
+            }
             catch (Exception ex) { throw new EffectException($"Delivered payload of the event {transportId} cannot be read.", ex); }
-            if (decodedEvent is not BenchmarkEvent message || message != row.Message)
+            var matches = decodedEvent switch
+            {
+                HangingBenchmarkEvent hanging when row.IsHanging =>
+                    hanging.OutboxMessageId == row.Message.OutboxMessageId && hanging.Text == row.Message.Text,
+                BenchmarkEvent healthy when !row.IsHanging => healthy == row.Message,
+                _ => false
+            };
+            if (!matches)
                 throw new EffectException($"Delivered payload does not match the event {transportId}.");
             var allocated = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
             var decoded = Stopwatch.GetTimestamp();
@@ -748,8 +837,15 @@ internal static partial class Program
                 }
 
                 if (row.Measured)
+                {
                     _validated = new PayloadValidation(_validated.Calls + 1, _validated.DecodedBodyBytes + body.Length,
                         _validated.Repeats + (repeat ? 1 : 0), _validated.AllocatedBytes + allocated);
+                    if (repeat)
+                    {
+                        if (row.IsHanging) _hangingRepeats++;
+                        else _healthyRepeats++;
+                    }
+                }
             }
 
             if (repeat && ReferenceEquals(row, Volatile.Read(ref _brokerReplayRow)))
@@ -869,6 +965,8 @@ internal static partial class Program
                 {
                     _measuredAcks++;
                     _validatedAtLatestAck = _validated;
+                    _healthyRepeatsAtLatestAck = _healthyRepeats;
+                    _hangingRepeatsAtLatestAck = _hangingRepeats;
                     FinishMeasuredIfReady();
                 }
                 else if (++_warmupAcks == Warmup.Length)
@@ -882,6 +980,8 @@ internal static partial class Program
                 return;
             // A paced producer can announce the admitted count after the last settlement. The copy still ends at that settlement.
             DuplicateDeliveriesObservedThroughLastAck = (int)_validatedAtLatestAck.Calls - _measuredAcks;
+            HealthyDuplicatesThroughLastAck = _healthyRepeatsAtLatestAck;
+            HangingDuplicatesThroughLastAck = _hangingRepeatsAtLatestAck;
             ValidationThroughLastAck = _validatedAtLatestAck;
             MeasuredDone.TrySetResult();
         }
@@ -893,4 +993,5 @@ public sealed record BenchmarkEvent(Guid OutboxMessageId, string Text) : IOutbox
 
 [JsonSourceGenerationOptions(JsonSerializerDefaults.Web)]
 [JsonSerializable(typeof(BenchmarkEvent))]
+[JsonSerializable(typeof(HangingBenchmarkEvent))]
 internal partial class BenchmarkJsonContext : JsonSerializerContext;

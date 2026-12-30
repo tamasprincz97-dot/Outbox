@@ -1,7 +1,7 @@
 # The services of benchmarks/quiet-run.sh: its own project, container names, ports and volumes, so it never touches the
 # services of compose.yml or of anybody else on the machine. quiet-run.sh starts and removes them; it sets the variables.
 #   PostgreSQL 17.11 with postgresql.conf, checkpoints by time (QR_CHECKPOINT_TIMEOUT, 5min in a full run), checkpoints logged
-#   RabbitMQ 4.4 as a cluster of three nodes on one machine and one disk, reached through qr-r1 only
+#   RabbitMQ 4.4 as a cluster of three nodes on one machine and one disk (qr-r1, and qr-r3 for --hang)
 #   Every container carries the session's token (QR_TOKEN), so a second session can tell that the names are taken.
 name: outbox-quiet-run
 
@@ -52,6 +52,7 @@ services:
     <<: *rabbit
     hostname: r3
     container_name: qr-r3
+    ports: ["127.0.0.1:${QR_AMQP_R3_PORT:-26674}:5672"]
     volumes:
       - ./quiet-run.rabbitmq.conf:/etc/rabbitmq/conf.d/90-quiet-run.conf:ro
       - r3:/var/lib/rabbitmq

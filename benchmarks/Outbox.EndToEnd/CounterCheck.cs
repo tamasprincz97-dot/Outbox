@@ -70,6 +70,28 @@ internal static partial class Program
             Verify($"overlap {round}", workload, null);
         }
 
+        // Per-destination duplicate counters split healthy and hanging repeats cleanly.
+        var splitSettings = Settings.Parse(["--messages", "10", "--warmup", "0", "--producer-batch", "1", "--offered-rate", "10",
+            "--rabbit-queue", "quorum", "--destination-timeout-ms", "1000", "--hang-share-percent", "20", "--hang-after-seconds", "0",
+            "--hang-duration-seconds", "1", "--hang-node", "qr-r3"]);
+        var splitWorkload = new Workload(serializer, text, null, splitSettings);
+        splitWorkload.Admit(splitWorkload.Measured);
+        var hangingRow = splitWorkload.Measured.First(static r => r.IsHanging);
+        var healthyRow = splitWorkload.Measured.First(static r => !r.IsHanging);
+        splitWorkload.ExpectMeasuredAcks(2);
+        var hangingBody = serializer.Serialize(new HangingBenchmarkEvent(hangingRow.Message.OutboxMessageId, hangingRow.Message.Text)).Content;
+        var healthyBody = serializer.Serialize(healthyRow.Message).Content;
+        splitWorkload.Validate(hangingRow.Message.OutboxMessageId, splitWorkload.ContentType, hangingBody);
+        splitWorkload.Validate(hangingRow.Message.OutboxMessageId, splitWorkload.ContentType, hangingBody);
+        splitWorkload.Validate(hangingRow.Message.OutboxMessageId, splitWorkload.ContentType, hangingBody);
+        splitWorkload.Acknowledged(hangingRow);
+        splitWorkload.Validate(healthyRow.Message.OutboxMessageId, splitWorkload.ContentType, healthyBody);
+        splitWorkload.Validate(healthyRow.Message.OutboxMessageId, splitWorkload.ContentType, healthyBody);
+        splitWorkload.Acknowledged(healthyRow);
+        if (splitWorkload.HealthyDuplicatesThroughLastAck != 1 || splitWorkload.HangingDuplicatesThroughLastAck != 2
+            || splitWorkload.DuplicateDeliveriesObservedThroughLastAck != 3)
+            throw new InvalidOperationException($"Per-destination duplicates wrong: healthy={splitWorkload.HealthyDuplicatesThroughLastAck}, hanging={splitWorkload.HangingDuplicatesThroughLastAck}, total={splitWorkload.DuplicateDeliveriesObservedThroughLastAck}.");
+
         Console.WriteLine("The counters of the payload check are consistent.");
         return 0;
 

@@ -3,12 +3,12 @@
 > **Newer version:** [the design, version 2](2026-12-29-design-v2.md) counts where the two differ.
 > This document stays for the full design of step 6.
 
-State on 2026-12-29: **decided. Of the parts in section 12, 6.1 to 6.3 are built.** The owner took the recommended
-answer to each of the questions O1 to O6 and wants all six parts of [section 12](#12-parts), after step 5.7.
-On 2026-12-30 the owner limited 0.3.0 to RabbitMQ over AMQP 0.9.1 (6.1 to 6.3 and 6.6), off by default, without test 16.
-Corrected on 2026-12-30 after two reviews
-([section 14](#14-changes-after-the-two-reviews)). Written against `main` at `48d560e`. It answers
-[section 5 of the guide](2026-12-28-steps-3-to-8-guide.md#5-step-6-isolation), which step 6 starts with (W24 in the
+State on 2026-12-29: **decided. Of the parts in section 12, 6.1 to 6.3 and the tools and shared-host runs of 6.6 are built.**
+The owner took the recommended answer to each of the questions O1 to O6 and wants all six parts of [section 12](#12-parts), after
+step 5.7. On 2026-12-30 the owner limited 0.3.0 to RabbitMQ over AMQP 0.9.1 (6.1 to 6.3 and 6.6), off by default, without test 16.
+The 100 ms verdict and the 500/s run of 6.6 wait for the owner's quiet Linux machine ([section 16](#16-long-hang-checks-part-66)).
+Corrected on 2026-12-30 after two reviews ([section 14](#14-changes-after-the-two-reviews)). Written against `main` at `48d560e`.
+It answers [section 5 of the guide](2026-12-28-steps-3-to-8-guide.md#5-step-6-isolation), which step 6 starts with (W24 in the
 [adoption design](2026-12-26-adoption-questions-q5-q30.md)).
 
 Every fact carries a mark. **Run:** seen in a run; "run, guide" means a run that the guide reports, "run, T1" to "run, T12" a
@@ -328,12 +328,13 @@ In T6 to T12 no row was stored as published without a confirmation.
 
 **Not proven:**
 
-- **Speed**, with and without a fault. The timer for each send, the way back after a long pause and the size of the retry lane
-  need the harness of step 4.
+- **Speed**, on a quiet Linux host, with and without a fault. Part 6.6 ran on a shared cloud VM at 10/s and gave leads only
+  ([section 16](#16-long-hang-checks-part-66)); the 100 ms verdict at 500/s waits for a quiet Linux machine.
 - **AMQP 1.0, NATS, Kafka below the dispatcher.** Only their questions were run, with the bare clients (section 15).
-- **A hang longer than 40 s.** So the refusal after 65 s, the replaced side channel before the 32nd message and the second round
-  after 15 minutes were not seen with these rules.
-- **The times.** The trials used a tenth of the 15 minutes, of the 60 s between probes and of the sweep.
+- **A hang longer than 40 s at full rate.** Part 6.6 ran 10-minute and 16-minute hangs on RabbitMQ 0.9.1 at 10/s on a shared
+  VM with the real 15-minute, 1-hour, 5 s to 60 s probe and 60 s sweep times, proving the second round (58 rows put off for
+  1 hour), zero lost events, zero spent attempts and zero dead letters ([section 16](#16-long-hang-checks-part-66)). A replaced
+  side channel before the 32nd message and full-rate load during a long pause were not run.
 - **The full limit in the retry lane** (rule 2, third line). In T9 no row was charged with or without it. It is a precaution.
 - **The start point of the early claim** (section 7). The guide's run without one read about 5,000 pages behind 300,000 rows of
   another paused destination.
@@ -605,3 +606,65 @@ so the times are rough and there are no speed figures. "No answer" means none wi
 **Not run:** a disk alarm of RabbitMQ, a server that freezes instead of ending, a cut network, limits of an account or a stream on
 NATS, a full disk or a lost controller on Kafka, a check stream or check topic on the broken server, and the cost of a second
 producer.
+
+## 16. Long-hang checks (part 6.6)
+
+### What was built
+
+- `benchmarks/Outbox.EndToEnd` gained isolation and hang flags (`--destination-timeout-ms`, `--hang-share-percent`,
+  `--hang-after-seconds`, `--hang-duration-seconds`, `--hang-node`, and `OUTBOX_COMPARISON_HANG_AMQP`) using the factory-based
+  `AddRabbitMqOutboxPublisher` overload over AMQP 0.9.1.
+- The healthy 3-member quorum queue is led on `qr-r1` (`x-queue-leader-locator=client-local`). The hanging 2-member quorum
+  queue is declared through `qr-r3` (port `26674`, `QR_AMQP_R3_PORT`), so stopping `qr-r3` removes its majority while healthy
+  queues keep theirs. Before healing `qr-r3`, the harness snapshots `Paused` and second-round rows through the partial indexes.
+- `benchmarks/quiet-run.sh --hang` (with `--smoke` and `--plan`) runs both 10-minute (600 s) and 16-minute (960 s) hangs on
+  `SingleTable` and `Split` layouts (default `500/s`, `10,000` warm-up, 10% hanging, `--destination-timeout-ms 1000`, 10 s
+  before hang, 30 s of load after heal, draining until the last hanging event commits and settles). `benchmarks/quiet_run.py`
+  evaluates correctness on any host and leaves the 100 ms verdict undecided when `QR_SHARED_HOST=1` or host steal exceeds 1%.
+  `benchmarks/full-benchmark.sh` adds `hang` as a runnable part.
+
+### Race condition repaired during 6.6 smoke testing
+
+In the first Docker smoke run (`hang-10m-split`), a late confirmation (`AnsweredLate`) arrived before `SaveAsync` committed the
+`PutOff` rows. `OutboxIsolation.ProbeAsync` found zero marked rows and ended the pause without starting a release, stranding 35
+rows for 50.4 s until the 60 s sweep.
+
+Repaired in `OutboxIsolation.cs` and `OutboxDispatcher.cs` by tracking in-flight `PutOff` saves per destination so a probe
+waits until the save completes and a pause that ended during a save still triggers an immediate release. Two regression tests
+in `Princz.Outbox.Test/TestCases/OutboxIsolationTests.cs` guard both paths.
+
+### Shared-host runs (2026-12-30, run)
+
+Host: shared 4-vCPU KVM Linux VM (`Intel Xeon @ 2.00GHz`, 16 GB RAM, kernel `6.18.65`), PostgreSQL 17.11 and three RabbitMQ 4.4
+nodes on one disk (`pg_test_fsync` `fdatasync`: `342.182 ops/sec`, `2922 usecs/op`), `max_wal_size 8GB`,
+`checkpoint_timeout 5min`, `checkpoint_completion_target 0.9`, 8 KiB JSON, `--destination-timeout-ms 1000`, 10% hanging.
+Command: `QR_SHARED_HOST=1 QR_HANG_RATE=10 QR_WARMUP=200 bash benchmarks/quiet-run.sh --hang` (rate lowered to 10/s for the
+shared disk; `0` dropped offers across all four runs; `6,400` admitted in each 10 m run and `10,000` in each 16 m run).
+
+`Dup H/B` is duplicate deliveries (healthy / hanging). `Paused/2nd` is the pre-heal snapshot (`Paused` rows / rows with
+`next_retry_at > now() + 30 min`). `Put-off B/H` is `outbox.messages_put_off` (hanging / healthy).
+
+| Run | Layout | Hang, s | Healthy p50/p95/p99, ms | 1st 10 s, ms | Wait p99, ms | Dup H/B | Paused/2nd | Put-off B/H | Correct |
+|---|---|---|---|---|---|---|---|---|---|
+| hang-10m-single | single | 600/601.8 | 17.0 / 67.9 / 517.3 | 1427.1 | 155.0 | 1 / 3 | 602 / 0 | 614 / 21 | fail |
+| hang-10m-split | split | 600/600.5 | 16.4 / 56.5 / 429.7 | 1209.7 | 180.2 | 0 / 4 | 600 / 0 | 609 / 0 | pass |
+| hang-16m-single | single | 960/960.4 | 18.2 / 336.5 / 3594.4 | 2855.5 | 3440.0 | 19 / 4 | 960 / 58 | 1039 / 100 | fail |
+| hang-16m-split | split | 960/960.5 | 17.8 / 92.9 / 571.1 | 1236.3 | 270.7 | 0 / 4 | 960 / 58 | 1039 / 0 | pass |
+
+What these runs show:
+
+- **Counts across all four runs (results):** `connectionsOpened = 2`, `0` lost events, `0` retries (`retriedRowsAtEnd = 0`,
+  `messagesRetried = 0`), `0` dead letters (`deadLettersAtEnd = 0`, `messagesFailedPermanently = 0`). After `qr-r3` restarted,
+  the pause ended in `8.5` to `12.0 s` and every hanging event committed and settled by `28.2` to `29.5 s` after heal (at the
+  end of the 30 s post-heal load window).
+- **Second round (result):** in both 16-minute runs, `58` rows reached the second round (`next_retry_at > now() + 30 min`)
+  before heal and `1,039` hanging put-offs exceeded the `960` hanging messages admitted during the hang, confirming the
+  15-minute then 1-hour backoff under real time.
+- **Healthy pauses on `SingleTable`:** in `hang-10m-single` and `hang-16m-single`, shared-disk stalls delayed PostgreSQL
+  commits (`scheduledToProducerCommitMs` max `1615.0 ms` in 10 m; `8826.6 ms` in 16 m) and RabbitMQ quorum WAL syncs past the
+  1 s `DestinationTimeout` while `BasicQos` still answered from memory. That caused one brief healthy pause (`0.68 s`, 21
+  healthy put-offs) in 10 m and two (max `7.70 s`, 100 healthy put-offs) in 16 m, failing the `healthyDestinationEverPaused`
+  gate on those two runs. Both `Split` runs had zero healthy pauses and passed correctness.
+- **Latency (leads only):** all four runs saw `0.58%` to `1.04%` overall CPU steal (`1.49%` to `2.59%` in 10 s windows). The
+  `< 100 ms` healthy p99 verdict and the full `500/s` run on both layouts remain for a quiet Linux host via
+  `bash benchmarks/quiet-run.sh --hang`.

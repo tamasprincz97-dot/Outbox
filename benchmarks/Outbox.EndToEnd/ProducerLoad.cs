@@ -170,7 +170,10 @@ internal static partial class Program
                 if (row.ProducerAdmittedAt == 0)
                     row.ProducerAdmittedAt = started;
                 events[index] = row.Message;
-                unit.AddOutboxMessage(row.Message);
+                if (row.IsHanging)
+                    unit.AddOutboxMessage(new HangingBenchmarkEvent(row.Message.OutboxMessageId, row.Message.Text));
+                else
+                    unit.AddOutboxMessage(row.Message);
             }
 
             if (stages is not null) stages.Prepared = Stopwatch.GetTimestamp();
