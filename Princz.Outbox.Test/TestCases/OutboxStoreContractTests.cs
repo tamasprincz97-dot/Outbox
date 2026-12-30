@@ -641,18 +641,21 @@ public abstract class PooledOutboxStoreContractTests(LayoutDatabases databases, 
             return (GC.GetTotalAllocatedBytes(precise: true) - before) / (double)Batches;
         }
 
-        // Paired rounds, as in OutboxLayoutCrossTests: adjacent rounds share the noise of other tests' work.
-        var differences = new List<double>();
+        // The counter is process-wide, so work that other tests left behind can only add to a round. The lowest round of each
+        // side is therefore the closest to its own cost; a median of pairs failed when that work met three of the six.
+        var (stays, moves) = (new List<double>(), new List<double>());
         for (var round = 0; round < 7; round++)
         {
             var stay = await RoundAsync(staying, alternates: false);
             var move = await RoundAsync(moving, alternates: true);
-            if (round > 0) differences.Add(move - stay); // round 0 prepares both connections and warms the JIT
+            if (round == 0) continue; // it prepares both connections and warms the JIT
+            stays.Add(stay);
+            moves.Add(move);
         }
-        differences.Sort();
-        var difference = differences[differences.Count / 2];
-        // ponytail: process-wide counter; the rewrite this guards against cost about 575 B per moved save.
-        Assert.True(difference < 200, $"Per batch, moving minus staying: median {difference:F0} B; pairs {string.Join(", ", differences.Select(d => d.ToString("F0")))}.");
+        var difference = moves.Min() - stays.Min();
+        // The rewrite this guards against cost about 575 B per moved save.
+        Assert.True(difference < 200, $"Per batch, the lowest round moving minus the lowest staying: {difference:F0} B; "
+            + $"staying {string.Join(", ", stays.Select(d => d.ToString("F0")))}; moving {string.Join(", ", moves.Select(d => d.ToString("F0")))}.");
     }
 }
 

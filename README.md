@@ -407,6 +407,8 @@ Route 1 is the default. Take route 2 or 3 when the dispatcher already runs that 
 
 [Choosing how to publish to MassTransit consumers](docs/guide.md#choosing-how-to-publish-to-masstransit-consumers) compares routes 1 and 2 with the allocation measured on 2026-11-27 and says when each fits.
 
+A service that already runs MassTransit's own outbox and inbox can move over step by step, and back: [Switching from MassTransit's outbox](docs/switch-from-masstransit.md).
+
 Every route needs a registered serializer, for example `AddSystemTextJsonSerializer(new(JsonSerializerDefaults.Web))` as in the quick start; the examples below leave it out. For routes 1 and 3 store the consumed types as plain JSON without a string enum converter, because the consumer reads the stored JSON as it is. Route 2 reads each row with that serializer and MassTransit writes it again, so any stored format works. The examples use these events:
 
 ```csharp

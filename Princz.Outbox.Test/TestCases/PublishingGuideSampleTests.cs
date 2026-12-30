@@ -127,12 +127,16 @@ public sealed class PublishingGuideSampleTests(PublishingGuideSampleTests.ShopDa
     public sealed class StockDbContext(DbContextOptions<StockDbContext> options) : SampleDbContext(options);
 
     /// <summary>One database for each layout, with the outbox, the inbox and the tables of the samples.</summary>
-    public sealed class ShopDatabases : IAsyncLifetime
+    public class ShopDatabases : IAsyncLifetime
     {
         private readonly LayoutDatabases _server = new();
         private readonly Dictionary<OutboxStorageLayout, string> _connectionStrings = [];
 
         public string this[OutboxStorageLayout layout] => _connectionStrings[layout];
+
+        /// <summary>The context whose model makes the tables.</summary>
+        protected virtual SampleDbContext Context(string connectionString) =>
+            new ShopDbContext(new DbContextOptionsBuilder<ShopDbContext>().UseNpgsql(connectionString).Options);
 
         public async Task InitializeAsync()
         {
@@ -145,7 +149,7 @@ public sealed class PublishingGuideSampleTests(PublishingGuideSampleTests.ShopDa
                 await using (var create = source.CreateCommand($"CREATE DATABASE {name}"))
                     await create.ExecuteNonQueryAsync();
                 _connectionStrings[layout] = new NpgsqlConnectionStringBuilder(server) { Database = name }.ConnectionString;
-                await using var db = new ShopDbContext(new DbContextOptionsBuilder<ShopDbContext>().UseNpgsql(_connectionStrings[layout]).Options);
+                await using var db = Context(_connectionStrings[layout]);
                 await db.Database.EnsureCreatedAsync();
                 await db.Database.ExecuteSqlRawAsync(OutboxSchema.PostCreateSql(layout, schema: TestSchema.Current));
             }
@@ -1280,19 +1284,23 @@ public sealed class PublishingGuideSampleTests(PublishingGuideSampleTests.ShopDa
     [InlineData("### Change data and publish an event in an EF Core handler")]
     [InlineData("### The inbox on the context of the scope")]
     [InlineData("## Several services in one database")]
-    public void EverySampleOfTheGuide_IsInTheTests(string heading)
+    public void EverySampleOfTheGuide_IsInTheTests(string heading) => AssertSamplesAreInTheTests("guide.md", heading);
+
+    /// <summary>Checks the C# samples of one section of a document in docs/, or of the whole document without a heading.</summary>
+    internal static void AssertSamplesAreInTheTests(string document, string? heading = null)
     {
         var root = AppContext.BaseDirectory;
-        while (!File.Exists(Path.Combine(root, "docs", "guide.md")))
-            root = Path.GetDirectoryName(root) ?? throw new FileNotFoundException("docs/guide.md was not found above the test output.");
+        while (!File.Exists(Path.Combine(root, "docs", document)))
+            root = Path.GetDirectoryName(root) ?? throw new FileNotFoundException($"docs/{document} was not found above the test output.");
         static string Normalize(IEnumerable<string> lines) =>
             string.Join('\n', lines.Select(l => l.Trim()).Where(l => l.Length > 0 && !l.StartsWith("//", StringComparison.Ordinal)));
         var tests = Directory.GetFiles(Path.Combine(root, "Princz.Outbox.Test", "TestCases"), "*Outbox*Tests.cs")
             .Append(Path.Combine(root, "Princz.Outbox.Test", "TestCases", "PublishingGuideSampleTests.cs"))
+            .Append(Path.Combine(root, "Princz.Outbox.Test", "TestCases", "SwitchFromMassTransitGuideTests.cs"))
             .Select(f => "\n" + Normalize(File.ReadLines(f)) + "\n").ToList();
-        var guide = File.ReadAllLines(Path.Combine(root, "docs", "guide.md"));
-        var start = Array.IndexOf(guide, heading);
-        Assert.True(start >= 0, $"docs/guide.md has no section \"{heading}\".");
+        var guide = File.ReadAllLines(Path.Combine(root, "docs", document));
+        var start = heading is null ? 0 : Array.IndexOf(guide, heading);
+        Assert.True(start >= 0, $"docs/{document} has no section \"{heading}\".");
 
         var parts = new List<string>();
         var current = new List<string>();
@@ -1307,7 +1315,7 @@ public sealed class PublishingGuideSampleTests(PublishingGuideSampleTests.ShopDa
             }
             else if (inSample && text.Length == 0) Flush();
             else if (inSample) current.Add(line);
-            else if (!inFence && line.StartsWith('#')) break;
+            else if (!inFence && heading is not null && line.StartsWith('#')) break;
         }
         void Flush()
         {

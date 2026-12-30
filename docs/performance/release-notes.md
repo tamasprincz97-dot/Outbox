@@ -230,6 +230,10 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   start.
 - Changed: `AddOutboxListenNotify` and `AddOutboxWalWatcher` have `null` as the default of their name argument. It means the name
   that belongs to the schema, which for `outbox` is the one of before.
+- Changed: several public methods and constructors have one more optional argument for the schema. Source code compiles as before,
+  but an assembly that was compiled against 0.2.0 must be compiled again.
+- Added documentation: [Switching a running service from MassTransit's outbox and inbox](../switch-from-masstransit.md), with the
+  import of MassTransit's duplicate marks, the way back and a checklist for each phase. Tests: `SwitchFromMassTransitGuideTests`.
 - Added: `RabbitMqMassTransitTopology.DeclareAsync(connection, types)` in `Princz.Outbox.Transport.RabbitMq`, an optional
   step that declares the exchanges and bindings MassTransit 8.5's own RabbitMQ publisher declares for the given types, and
   never deletes any. With it a MassTransit consumer of an interface or a base class receives what the direct publisher
