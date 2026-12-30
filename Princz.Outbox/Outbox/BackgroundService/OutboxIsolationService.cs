@@ -15,6 +15,7 @@ internal sealed class OutboxIsolationService(
     ILogger<OutboxIsolationService> logger,
     OutboxPipeline pipeline,
     IServiceProvider services,
+    OutboxDispatchState state,
     TimeProvider? timeProvider = null) : Microsoft.Extensions.Hosting.BackgroundService
 {
     private readonly TimeProvider _timeProvider = timeProvider ?? TimeProvider.System;
@@ -32,6 +33,7 @@ internal sealed class OutboxIsolationService(
         _dispatcher = pipeline.Dispatcher;
         // ! The setting is on, so the dispatcher has it; its constructor refuses what cannot support it.
         _dispatcher.Isolation!.Start();
+        state.Isolation = _dispatcher.Isolation;
         return base.StartAsync(cancellationToken);
     }
 
@@ -41,6 +43,7 @@ internal sealed class OutboxIsolationService(
         var dispatcher = _dispatcher!;
         var isolation = dispatcher.Isolation!;
         var errors = 0;
+        isolation.Show();
         try
         {
             while (true)
@@ -59,5 +62,9 @@ internal sealed class OutboxIsolationService(
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+        finally
+        {
+            isolation.Hide();
+        }
     }
 }

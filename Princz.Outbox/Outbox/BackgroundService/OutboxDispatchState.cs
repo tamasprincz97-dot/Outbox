@@ -49,6 +49,15 @@ public sealed class OutboxDispatchState
     /// </summary>
     public DateTimeOffset? OldestPendingWrittenAt => Read(ref _oldestPendingWritten);
 
+    /// <summary>
+    /// The destinations that this process has paused because they give no answer while the broker does
+    /// (<see cref="OutboxOptions.DestinationTimeout"/>); empty without that setting. Another process can pause others.
+    /// </summary>
+    public IReadOnlyList<OutboxPausedDestination> PausedDestinations => Isolation?.Paused() ?? [];
+
+    /// <summary>Set once, when the loop starts that ends the pauses.</summary>
+    internal OutboxIsolation? Isolation { get; set; }
+
     internal void WorkerStarted(DateTimeOffset now) => Volatile.Write(ref _workerStarted, now.UtcTicks);
 
     /// <summary>
@@ -68,3 +77,8 @@ public sealed class OutboxDispatchState
     private static DateTimeOffset? Read(ref long ticks) =>
         Volatile.Read(ref ticks) is var value and not 0 ? new DateTimeOffset(value, TimeSpan.Zero) : null;
 }
+
+/// <summary>A destination that is paused, by the name its publisher or <see cref="OutboxOptions.DestinationForType"/> gives it.</summary>
+/// <param name="Name">The name.</param>
+/// <param name="Since">When the pause began (UTC). A restart of the process starts it again.</param>
+public sealed record OutboxPausedDestination(string Name, DateTimeOffset Since);

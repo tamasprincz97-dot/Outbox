@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Diagnostics.Metrics;
+using Microsoft.Extensions.Logging;
 
 namespace Princz.Outbox;
 
@@ -10,10 +12,17 @@ namespace Princz.Outbox;
 /// </summary>
 /// <remarks>The pauses live in this process only. Rows that wait are found again by their mark, after a restart by the first sweep.</remarks>
 #pragma warning disable CA1001 // Lives as long as its dispatcher, which is not disposable; the semaphore never makes a wait handle.
-internal sealed class OutboxIsolation(IOutboxIsolatingPublisher publisher, IOutboxEarlyClaimStore store, OutboxOptions options)
+internal sealed class OutboxIsolation(IOutboxIsolatingPublisher publisher, IOutboxEarlyClaimStore store, OutboxOptions options, ILogger logger, TimeProvider clock)
 #pragma warning restore CA1001
 {
     private const int FirstReleases = 10, LargestRelease = 100;
+    /// <summary>Where the count for <c>outbox.messages_paused</c> ends: more says no more to an operator.</summary>
+    private const int MostCounted = 10_001;
+    private const long NotCounted = -1;
+    private static readonly TimeSpan CountLimit = TimeSpan.FromSeconds(5);
+    // Those whose loop runs, for the gauges, which belong to the process.
+    private static readonly ConcurrentDictionary<OutboxIsolation, byte> s_shown = new();
+    private long _pausedMessages = NotCounted;
     private readonly ConcurrentDictionary<int, OutboxDestination> _byType = new();
     private readonly ConcurrentDictionary<string, OutboxDestination> _byName = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _wake = new(0);
@@ -28,7 +37,7 @@ internal sealed class OutboxIsolation(IOutboxIsolatingPublisher publisher, IOutb
 
     /// <summary>Null when the options leave isolation off.</summary>
     /// <exception cref="InvalidOperationException">It is on, and the publisher, the store or another option cannot support it.</exception>
-    internal static OutboxIsolation? Create(IOutboxPublisher publisher, IOutboxStore store, OutboxOptions options)
+    internal static OutboxIsolation? Create(IOutboxPublisher publisher, IOutboxStore store, OutboxOptions options, ILogger logger, TimeProvider clock)
     {
         if (!options.IsolatesDestinations) return null;
         const string Setting = $"{nameof(OutboxOptions)}.{nameof(OutboxOptions.DestinationTimeout)}";
@@ -44,7 +53,7 @@ internal sealed class OutboxIsolation(IOutboxIsolatingPublisher publisher, IOutb
             throw new InvalidOperationException($"{Setting} is set, but {store.GetType().Name} cannot claim waiting rows early: it does not " +
                 $"implement {nameof(IOutboxEarlyClaimStore)}. Remove the setting or use a built-in store.");
         }
-        return new OutboxIsolation(isolating, early, options);
+        return new OutboxIsolation(isolating, early, options, logger, clock);
     }
 
     internal void Start() => Running = true;
@@ -72,6 +81,66 @@ internal sealed class OutboxIsolation(IOutboxIsolatingPublisher publisher, IOutb
 
     internal void Wake() => _wake.Release();
 
+    internal DateTimeOffset Now => clock.GetUtcNow();
+
+    internal void PauseStarted(OutboxDestination destination)
+    {
+        Wake();
+        OutboxLogger.LogDestinationPaused(logger, destination.Name);
+    }
+
+    internal void PauseEnded(OutboxDestination destination, DateTimeOffset since, bool answered)
+    {
+        if (answered) OutboxLogger.LogDestinationAnswers(logger, destination.Name, Now - since);
+        else OutboxLogger.LogPauseWithoutMessages(logger, destination.Name, Now - since);
+    }
+
+    /// <summary>The destinations paused now.</summary>
+    internal List<OutboxPausedDestination> Paused()
+    {
+        var paused = new List<OutboxPausedDestination>();
+        foreach (var (_, destination) in _byName)
+            if (destination.PausedSince is { } since) paused.Add(new(destination.Name, since));
+        return paused;
+    }
+
+    /// <summary>Lets the gauges report this one while its loop runs; without the loop nothing would end what they show.</summary>
+    internal void Show() => s_shown.TryAdd(this, 0);
+
+    internal void Hide() => s_shown.TryRemove(this, out _);
+
+    /// <summary>The seconds of each pause. Two dispatchers of one process that pause the same name give its longest pause.</summary>
+    internal static IEnumerable<Measurement<double>> ReadPauses()
+    {
+        var seconds = new Dictionary<string, double>(StringComparer.Ordinal);
+        foreach (var (isolation, _) in s_shown)
+        {
+            foreach (var pause in isolation.Paused())
+                seconds[pause.Name] = Math.Max((isolation.Now - pause.Since).TotalSeconds, seconds.GetValueOrDefault(pause.Name));
+        }
+        return seconds.Select(static pause => new Measurement<double>(pause.Value, new KeyValuePair<string, object?>(OutboxInstrumentation.DestinationTag, pause.Key)));
+    }
+
+    /// <summary>The last count of the marked rows; the highest one when several dispatchers run in this process.</summary>
+    internal static IEnumerable<Measurement<long>> ReadPausedMessages()
+    {
+        var most = NotCounted;
+        foreach (var (isolation, _) in s_shown) most = Math.Max(most, Volatile.Read(ref isolation._pausedMessages));
+        return most == NotCounted ? [] : [new Measurement<long>(most)];
+    }
+
+    /// <summary>For the gauge only, so a failure takes its value away and disturbs nothing else.</summary>
+    private async Task CountPausedAsync(CancellationToken ct)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(CountLimit);
+        try { Volatile.Write(ref _pausedMessages, await store.CountPausedAsync(MostCounted, deadline.Token)); }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            Volatile.Write(ref _pausedMessages, NotCounted);
+        }
+    }
+
     /// <summary>Waits for the time of the next turn, or for a pause that starts or a late answer.</summary>
     internal Task WaitAsync(TimeSpan time, CancellationToken ct) => _wake.WaitAsync(time, ct);
 
@@ -87,9 +156,18 @@ internal sealed class OutboxIsolation(IOutboxIsolatingPublisher publisher, IOutb
             var walk = destination.Walk;
             // Read before the news of a pause: one that begins between the two waits for the next round.
             var paused = destination.IsPaused;
-            if (destination.TakeNewPause(out var since)) walk.StartProbes(since + Ticks(Times.Probes[0]));
+            if (destination.TakeNewPause(out var since))
+            {
+                walk.StartProbes(since + Ticks(Times.Probes[0]));
+                walk.RemindAt = since + Ticks(Times.Reminder);
+            }
             if (paused)
             {
+                if (walk.RemindAt <= Stopwatch.GetTimestamp() && destination.PausedSince is { } start)
+                {
+                    walk.RemindAt = Stopwatch.GetTimestamp() + Ticks(Times.Reminder);
+                    OutboxLogger.LogDestinationStillPaused(logger, destination.Name, Now - start);
+                }
                 if (destination.TakeProbeNow()) walk.DueAt = 0;
                 if (walk.IsDue) await ProbeAsync(destination, dispatcher, ct);
             }
@@ -102,7 +180,11 @@ internal sealed class OutboxIsolation(IOutboxIsolatingPublisher publisher, IOutb
         if (_sweep.IsDue)
         {
             // The next sweep starts one period after this one, however long its release takes.
-            if (!_sweep.Releases) _sweep.StartRelease(_sweep.At, Stopwatch.GetTimestamp() + Ticks(Times.Sweep));
+            if (!_sweep.Releases)
+            {
+                _sweep.StartRelease(_sweep.At, Stopwatch.GetTimestamp() + Ticks(Times.Sweep));
+                await CountPausedAsync(ct);
+            }
             await ReleaseAsync(_sweep, null, dispatcher, ct);
         }
         return Shorter(wait, _sweep.DueIn);
@@ -116,6 +198,7 @@ internal sealed class OutboxIsolation(IOutboxIsolatingPublisher publisher, IOutb
         if (claim.Batch.Messages.Count == 0)
         {
             await claim.Batch.DisposeAsync();
+            OutboxInstrumentation.CountEarlyClaim(0, default);
             walk.SawMark |= claim.Found;
             walk.At = claim.Reached;
             // More rows to look at: in the next round, so that one long backlog does not hold back the others.
@@ -128,14 +211,14 @@ internal sealed class OutboxIsolation(IOutboxIsolatingPublisher publisher, IOutb
                 walk.Restart();
                 return;
             }
-            destination.EndPause();
+            destination.EndPause(answered: false);
             return;
         }
         var early = new OutboxEarlyRead { Next = claim.Batch, Probe = destination };
-        await dispatcher.DispatchAsync(OutboxReadLane.Due, early, null, ct);
+        OutboxInstrumentation.CountEarlyClaim(1, await dispatcher.DispatchAsync(OutboxReadLane.Due, early, null, ct));
         if (early.Answered)
         {
-            destination.EndPause();
+            destination.EndPause(answered: true);
             walk.StartRelease(null, 0);
         }
         else if (early.BrokerSilent)
@@ -167,11 +250,12 @@ internal sealed class OutboxIsolation(IOutboxIsolatingPublisher publisher, IOutb
         if (claimed == 0)
         {
             await claim.Batch.DisposeAsync();
+            OutboxInstrumentation.CountEarlyClaim(0, default);
         }
         else
         {
             var early = new OutboxEarlyRead { Next = claim.Batch };
-            await dispatcher.DispatchAsync(OutboxReadLane.Due, early, null, ct);
+            OutboxInstrumentation.CountEarlyClaim(claimed, await dispatcher.DispatchAsync(OutboxReadLane.Due, early, null, ct));
             if (early.BrokerSilent)
             {
                 walk.DueAt = Stopwatch.GetTimestamp() + Ticks(Times.BrokerSilent);
@@ -215,6 +299,8 @@ internal sealed class OutboxIsolation(IOutboxIsolatingPublisher publisher, IOutb
 
         /// <summary>Stopwatch timestamp of the next turn; 0 is now.</summary>
         internal long DueAt;
+        /// <summary>Stopwatch timestamp of the next log line about the same pause.</summary>
+        internal long RemindAt;
         internal OutboxEarlyPosition? At;
         /// <summary>The place in <see cref="OutboxIsolationTimes.Probes"/>.</summary>
         internal int Probes;
@@ -275,6 +361,8 @@ internal sealed record OutboxIsolationTimes
     /// <summary>How long a row is put off, and how long once its event is older than that.</summary>
     internal TimeSpan PutOff { get; init; } = TimeSpan.FromMinutes(15);
     internal TimeSpan PutOffAgain { get; init; } = TimeSpan.FromHours(1);
+    /// <summary>How often the log repeats a pause that lasts.</summary>
+    internal TimeSpan Reminder { get; init; } = TimeSpan.FromMinutes(5);
 }
 
 /// <summary>One destination: the order in which its sends began and were answered, its last answer time, and its pause.</summary>
@@ -287,7 +375,17 @@ internal sealed class OutboxDestination(OutboxIsolation isolation, string name) 
     private long _pausedUpTo;
     private long _answerTicks;
     private long _pausedSince;
+    // The same moment on the application's clock, for what an operator sees.
+    private DateTimeOffset _pausedAt;
     private bool _paused, _newPause, _probeNow;
+
+    internal string Name => name;
+
+    /// <summary>When the present pause began; null without one.</summary>
+    internal DateTimeOffset? PausedSince
+    {
+        get { lock (_gate) return _paused ? _pausedAt : null; }
+    }
 
     /// <summary>The error text of its waiting rows, as the store keeps it.</summary>
     internal string Mark { get; } = OutboxErrorText.ForStorage(IOutboxEarlyClaimStore.MarkPrefix + name);
@@ -332,12 +430,13 @@ internal sealed class OutboxDestination(OutboxIsolation isolation, string name) 
             if (_paused || sequence <= _pausedUpTo) return false;
             _pausedUpTo = Volatile.Read(ref _sent);
             _pausedSince = Stopwatch.GetTimestamp();
+            _pausedAt = isolation.Now;
             _newPause = true;
             // A late answer from before this pause is no reason to probe at once.
             _probeNow = false;
             Volatile.Write(ref _paused, true);
         }
-        isolation.Wake();
+        isolation.PauseStarted(this);
         return false;
     }
 
@@ -374,9 +473,16 @@ internal sealed class OutboxDestination(OutboxIsolation isolation, string name) 
         }
     }
 
-    internal void EndPause()
+    /// <param name="answered">False when the pause ends because no message waits for the destination.</param>
+    internal void EndPause(bool answered)
     {
-        lock (_gate) Volatile.Write(ref _paused, false);
+        DateTimeOffset since;
+        lock (_gate)
+        {
+            since = _pausedAt;
+            Volatile.Write(ref _paused, false);
+        }
+        isolation.PauseEnded(this, since, answered);
     }
 }
 

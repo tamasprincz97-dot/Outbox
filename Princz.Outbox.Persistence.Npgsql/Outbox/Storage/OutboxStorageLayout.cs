@@ -106,6 +106,15 @@ internal sealed class OutboxLayoutSql
     /// </summary>
     internal string EarlyRead => field ??= Once(DueRead, "next_retry_at <= statement_timestamp()",
         $"next_retry_at > statement_timestamp() AND id = ANY($2::uuid[]) AND {MarkSql("$3", "$4")}");
+    /// <summary>How many of the first <see cref="EarlyWalkRows"/> waiting rows carry a mark, at most $1.</summary>
+    internal string CountPaused => field ??= $"""
+        SELECT count(*)::int FROM (
+            SELECT FROM (
+                SELECT error FROM {Prefix}{Tables[^1]}
+                WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NOT NULL
+                ORDER BY next_retry_at, id LIMIT {EarlyWalkRows}) waiting
+            WHERE starts_with(error, '{IOutboxEarlyClaimStore.MarkPrefix}') LIMIT $1) marked
+        """;
     /// <summary>The most waiting rows that one early claim looks at.</summary>
     internal const int EarlyWalkRows = 100_000;
     // A mark is one text, or, when that is NULL, every text that starts as marks do but for the given ones.

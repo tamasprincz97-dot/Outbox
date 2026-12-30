@@ -292,6 +292,58 @@ public static class OutboxInstrumentation
             unit: MessagesUnit,
             description: "Outbox messages put off without spending a retry because this process cannot send them now.");
 
+    internal const string DestinationTag = "outbox.destination";
+
+    /// <summary>
+    /// For each destination that this process has paused, the seconds since the pause began, tagged <c>outbox.destination</c>.
+    /// No sample without a pause. Alert above 300. A restart starts it again.
+    /// Instrument name: <c>outbox.destinations_paused</c>.
+    /// </summary>
+    public static readonly ObservableGauge<double> DestinationsPaused =
+        Meter.CreateObservableGauge("outbox.destinations_paused", static () => OutboxIsolation.ReadPauses(), unit: "s",
+            description: "Time since a destination was paused because it gives no answer while the broker does.");
+
+    /// <summary>
+    /// Messages in the outbox that wait for a paused destination, whichever process put them off, counted up to 10,001 about
+    /// once a minute. They count neither in <see cref="OldestPendingAge"/> nor as retries. The count looks at the first 100,000 waiting
+    /// rows. No sample before the first count, after a failed one, or without <see cref="OutboxOptions.DestinationTimeout"/>.
+    /// Instrument name: <c>outbox.messages_paused</c>.
+    /// </summary>
+    public static readonly ObservableGauge<long> MessagesPaused =
+        Meter.CreateObservableGauge("outbox.messages_paused", static () => OutboxIsolation.ReadPausedMessages(), unit: MessagesUnit,
+            description: "Outbox messages that wait for a paused destination, counted up to 10,001.");
+
+    /// <summary>
+    /// Number of times a message was put off without spending a retry because its destination is paused, tagged
+    /// <c>outbox.destination</c>. A message counts again when its time comes and the pause still lasts. Not counted in
+    /// <see cref="MessagesDeferred"/>. Counted once the save that records it has succeeded.
+    /// Instrument name: <c>outbox.messages_put_off</c>.
+    /// </summary>
+    public static readonly Counter<long> MessagesPutOff =
+        Meter.CreateCounter<long>("outbox.messages_put_off", unit: MessagesUnit,
+            description: "Outbox messages put off without spending a retry because their destination is paused.");
+
+    /// <summary>
+    /// Claims of waiting messages before their time: the probes of a paused destination, the batches after its pause, and the
+    /// search each minute for messages that another process put off. Tagged <c>outbox.result</c>: <c>confirmed</c> (at least one message was
+    /// published), <c>failed</c> (none was, and an error was stored), <c>no_answer</c> (silence, nothing stored) or <c>empty</c>
+    /// (no message found). Instrument name: <c>outbox.early_claims</c>.
+    /// </summary>
+    public static readonly Counter<long> EarlyClaims =
+        Meter.CreateCounter<long>("outbox.early_claims", unit: "claims",
+            description: "Claims of messages that wait for a paused destination, by result.");
+
+    /// <summary>Adds one early claim to <see cref="EarlyClaims"/>. Never throws: what follows can end a pause.</summary>
+    internal static void CountEarlyClaim(int claimed, in OutboxDispatchResult result)
+    {
+        var name = claimed == 0 ? "empty" : result.Acknowledged > 0 ? "confirmed" : result.Retried > 0 ? "failed" : "no_answer";
+        try { EarlyClaims.Add(1, new KeyValuePair<string, object?>("outbox.result", name)); }
+        catch (Exception)
+        {
+            // As in RecordCommit.
+        }
+    }
+
     /// <summary>
     /// Number of outbox messages that were dead-lettered: their attempts are used up, or the publisher rejected them, on
     /// whichever attempt, tagged with <c>outbox.type_id</c>. Counted once the save that records it has succeeded.

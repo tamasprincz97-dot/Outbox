@@ -18,7 +18,7 @@ Public types:
   optional delegate for the thresholds, and returns the same builder.
   [OutboxHealthChecksBuilderExtensions.cs:AddOutboxChecks]
 - `OutboxHealthCheckOptions` holds the thresholds. `DegradedPendingAge` is 5 minutes by default, `UnhealthyOutage` is 2
-  minutes, and `StallAfter` is null, which means that the limit is computed from `OutboxOptions`.
+  minutes, `DegradedPause` is 5 minutes, and `StallAfter` is null, which means that the limit is computed from `OutboxOptions`.
   [OutboxHealthCheckOptions.cs:OutboxHealthCheckOptions]
 
 Registered checks, whose names and tags hosts use to map probes:
@@ -37,6 +37,8 @@ Internal types:
 - `outbox-broker` returns `Unhealthy` only when an outage of the fresh lane has lasted longer than `UnhealthyOutage`. A
   shorter outage is `Healthy`, and an outage that only the retry lane meets is not seen.
   [OutboxHealthChecks.cs:OutboxBrokerHealthCheck]
+- `outbox-broker` returns `Degraded`, never `Unhealthy`, when this process has paused a destination for longer than
+  `DegradedPause`, because a restart does not make a queue answer. [OutboxHealthChecks.cs:PausedDestinations]
 - `outbox-broker` must not get the tag `ready`. All instances share the broker, so a readiness probe would take all of them
   out of service at once. A host that wants this can map the check by name.
   [OutboxHealthChecksBuilderExtensions.cs:AddOutboxChecks]

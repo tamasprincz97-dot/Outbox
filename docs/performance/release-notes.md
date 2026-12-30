@@ -228,6 +228,11 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   `OutboxPublishStatus.NoAnswer` and `OutboxDispatchResult.PutOff`. Design:
   [isolation of a destination that hangs](../design/2026-12-29-step-6-isolation.md). Tests: `OutboxIsolationTests`,
   `OutboxDestinationPauseTests`.
+- Added, for the same setting: the gauges `outbox.destinations_paused` (alert above 300 seconds) and `outbox.messages_paused`, the
+  counters `outbox.messages_put_off` and `outbox.early_claims`, log lines at the start and the end of a pause and every 5 minutes
+  in between, and `OutboxDispatchState.PausedDestinations`. The health check `outbox-broker` is `Degraded`, with the names, when a
+  pause lasts longer than `OutboxHealthCheckOptions.DegradedPause` (5 minutes). Without the setting none of them reports anything.
+  [What an operator sees and does](../monitoring.md#a-destination-that-hangs).
 - Added: one setting for the schema of all library tables, so that several services can share a database. Without EF Core it is
   `AddOutboxSchema("orders")`; with EF Core it is `UseOutboxSchema("orders")` in the options of an `OutboxDbContext`, or the
   second argument of `AddOutboxEntities`. The store, the writers, the inbox, the cleanup, the partition maintenance and both

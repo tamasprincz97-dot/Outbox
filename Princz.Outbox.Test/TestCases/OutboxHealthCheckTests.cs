@@ -1,7 +1,9 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Princz.Outbox.Diagnostics.HealthChecks;
+using Princz.Outbox.Test.TestUtils;
 using Xunit;
 
 namespace Princz.Outbox.Test.TestCases;
@@ -56,6 +58,58 @@ public class OutboxHealthCheckTests
         Assert.Equal(HealthStatus.Unhealthy, result.Status);
         Assert.Contains("00:03:00", result.Description);
         Assert.Contains("00:02:00", result.Description);
+    }
+
+    // The limit of the check is the alert value of outbox.destinations_paused (docs/monitoring.md).
+    [Fact]
+    public async Task Broker_PausedDestination_IsDegradedAfterFiveMinutes_WithItsName_AndNeverUnhealthy()
+    {
+        var isolation = PausedAt(T0, "orders");
+        _clock.Now = T0.AddMinutes(5);
+        Assert.Equal(HealthStatus.Healthy, (await CheckAsync("outbox-broker")).Status);
+        // A second one that has only just stopped is not named.
+        Pause(isolation, 2);
+
+        _clock.Now = T0.AddHours(6);
+        var both = await CheckAsync("outbox-broker");
+        Assert.Equal(HealthStatus.Degraded, both.Status);
+        _clock.Now = T0.AddMinutes(5).AddSeconds(1);
+        var result = await CheckAsync("outbox-broker");
+        Assert.Equal(HealthStatus.Degraded, result.Status);
+        Assert.Contains("orders", result.Description);
+        Assert.DoesNotContain("payments", result.Description);
+        Assert.Contains("00:05:01", result.Description);
+        Assert.Equal(HealthStatus.Healthy, (await CheckAsync("outbox-broker", o => o.DegradedPause = TimeSpan.FromMinutes(6))).Status);
+
+        // An outage past its limit counts for more; a short one hides nothing.
+        _state.OutageStarted(T0.AddMinutes(4));
+        Assert.Equal(HealthStatus.Degraded, (await CheckAsync("outbox-broker")).Status);
+        _clock.Now = T0.AddMinutes(7);
+        Assert.Equal(HealthStatus.Unhealthy, (await CheckAsync("outbox-broker")).Status);
+        _state.OutageEnded();
+
+        isolation.Of(1).EndPause(answered: true);
+        isolation.Of(2).EndPause(answered: true);
+        Assert.Empty(_state.PausedDestinations);
+        Assert.Equal(HealthStatus.Healthy, (await CheckAsync("outbox-broker")).Status);
+    }
+
+    private OutboxIsolation PausedAt(DateTimeOffset time, string name)
+    {
+        _clock.Now = time;
+        var options = new OutboxOptions { DestinationTimeout = TimeSpan.FromSeconds(1), DestinationForType = type => type == 1 ? name : "payments" };
+        // ! Neither the store nor a loop takes part: only the pause itself.
+        var isolation = new OutboxIsolation(new ImitatedBroker(), null!, options, NullLogger.Instance, _clock);
+        _state.Isolation = isolation;
+        Pause(isolation, 1);
+        Assert.Equal(new OutboxPausedDestination(name, time), Assert.Single(_state.PausedDestinations));
+        return isolation;
+    }
+
+    private static void Pause(OutboxIsolation isolation, int typeId)
+    {
+        var destination = isolation.Of(typeId);
+        Assert.False(destination.OwnFailure(destination.StartSend()));
     }
 
     [Fact]

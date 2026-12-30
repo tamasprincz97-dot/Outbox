@@ -340,6 +340,7 @@ public sealed class OutboxDispatcherAllocationTests(ITestOutputHelper output)
     /// <remarks>A traced store gives each run of <paramref name="sharedBy"/> neighbours the same traceparent, in its own array.</remarks>
     private sealed class ReusableStore(int count, bool traced = false, int sharedBy = 1) : IOutboxStore, IOutboxReadBatch, IOutboxEarlyClaimStore
     {
+        public ValueTask<int> CountPausedAsync(int limit, CancellationToken ct = default) => throw new NotSupportedException();
         public ValueTask<OutboxEarlyClaim> ClaimEarlyAsync(int limit, string? mark, IReadOnlyCollection<string> exceptMarks, OutboxEarlyPosition? after,
             CancellationToken ct = default) => throw new NotSupportedException();
         // One trace id with a span id each, so a reuse that compared only the trace id would link the wrong span.

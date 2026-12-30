@@ -16,16 +16,28 @@ internal sealed class OutboxBacklogHealthCheck(OutboxDispatchState state, IOptio
     }
 }
 
-/// <summary><c>outbox-broker</c>: unhealthy while the fresh lane's broker outage has lasted longer than the threshold.</summary>
+/// <summary>
+/// <c>outbox-broker</c>: unhealthy while the fresh lane's broker outage has lasted longer than the threshold, otherwise degraded while
+/// a destination has been paused for longer than its own.
+/// </summary>
 internal sealed class OutboxBrokerHealthCheck(OutboxDispatchState state, IOptions<OutboxHealthCheckOptions> options, TimeProvider clock) : IHealthCheck
 {
     public Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)
     {
-        if (state.OutageSince is not { } since) return Task.FromResult(HealthCheckResult.Healthy("no broker outage"));
-        var lasted = clock.GetUtcNow() - since;
-        var limit = options.Value.UnhealthyOutage;
-        var description = $"fresh lane in outage for {lasted:c}, limit {limit:c}";
-        return Task.FromResult(lasted > limit ? HealthCheckResult.Unhealthy(description) : HealthCheckResult.Healthy(description));
+        var now = clock.GetUtcNow();
+        var description = "no broker outage";
+        if (state.OutageSince is { } since)
+        {
+            var lasted = now - since;
+            var limit = options.Value.UnhealthyOutage;
+            description = $"fresh lane in outage for {lasted:c}, limit {limit:c}";
+            if (lasted > limit) return Task.FromResult(HealthCheckResult.Unhealthy(description));
+        }
+        var pauseLimit = options.Value.DegradedPause;
+        var paused = string.Join(", ", state.PausedDestinations.Where(p => now - p.Since > pauseLimit).Select(p => $"{p.Name} for {now - p.Since:c}"));
+        return Task.FromResult(paused.Length > 0
+            ? HealthCheckResult.Degraded($"destinations without an answer: {paused}, limit {pauseLimit:c}; {description}")
+            : HealthCheckResult.Healthy(description));
     }
 }
 

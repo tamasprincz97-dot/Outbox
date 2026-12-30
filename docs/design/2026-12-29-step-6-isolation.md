@@ -3,7 +3,7 @@
 > **Newer version:** [the design, version 2](2026-12-29-design-v2.md) counts where the two differ.
 > This document stays for the full design of step 6.
 
-State on 2026-12-29: **decided. Of the parts in section 12 only 6.1 is built.** The owner took the recommended
+State on 2026-12-29: **decided. Of the parts in section 12, 6.1 and 6.2 are built.** The owner took the recommended
 answer to each of the questions O1 to O6 and wants all six parts of [section 12](#12-parts), after step 5.7.
 Corrected on 2026-12-30 after two reviews
 ([section 14](#14-changes-after-the-two-reviews)). Written against `main` at `48d560e`. It answers
@@ -260,8 +260,8 @@ broker whose normal confirmations take longer than the limit would be asked and 
 | Gauge | `outbox.destinations_paused` | For each paused destination and process, the seconds since the pause started. **Alert above 300** (decided, W13). A restart starts it again. |
 | Gauge | `outbox.messages_paused` | Marked rows, counted up to 10,001, read with the sweep. Today such rows count neither in `outbox.oldest_pending_age` nor in the backlog (read). |
 | Counter | `outbox.messages_put_off` | Rows put off, by destination |
-| Counter | `outbox.early_claims` | By result: confirmed, no answer, empty |
-| Counter | `outbox.paths_replaced` | Held channels or connections |
+| Counter | `outbox.early_claims` | By result: confirmed, failed, no answer, empty |
+| Counter | `outbox.paths_replaced` | Held channels or connections. Comes with 6.3, because only a publisher replaces a path; so does its log line. |
 | Log, warning | `Destination {Destination} does not answer, the broker does. Its messages wait.` | Once at the start of a pause, and every 5 minutes |
 | Log, information | `Destination {Destination} answers again after {Duration}.` | Once at the end |
 | Log, warning | `A channel gave no answer for {Duration} and was replaced.` | Each time |

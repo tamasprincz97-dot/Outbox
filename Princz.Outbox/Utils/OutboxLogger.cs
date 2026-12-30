@@ -33,6 +33,18 @@ internal static partial class OutboxLogger
     [LoggerMessage(Level = LogLevel.Information, Message = "Outbox dispatch resumed after {Count} broker-unavailable attempts")]
     internal static partial void LogPublisherRecovered(ILogger logger, int count);
 
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Destination {Destination} does not answer, the broker does. Its messages wait.")]
+    internal static partial void LogDestinationPaused(ILogger logger, string destination);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Destination {Destination} has not answered for {Duration}, the broker does. Its messages wait.")]
+    internal static partial void LogDestinationStillPaused(ILogger logger, string destination, TimeSpan duration);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Destination {Destination} answers again after {Duration}.")]
+    internal static partial void LogDestinationAnswers(ILogger logger, string destination, TimeSpan duration);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "No message waits for destination {Destination} any more, so its pause ended after {Duration} without an answer.")]
+    internal static partial void LogPauseWithoutMessages(ILogger logger, string destination, TimeSpan duration);
+
     // Once per reason: logged again only when the reason changes or after a batch that published.
     [LoggerMessage(Level = LogLevel.Warning, Message = "Outbox dispatch stopped at an outage: {Reason} (first released: message {MessageId} of type {TypeId})")]
     internal static partial void LogDispatchOutage(ILogger logger, string reason, Guid messageId, int typeId);

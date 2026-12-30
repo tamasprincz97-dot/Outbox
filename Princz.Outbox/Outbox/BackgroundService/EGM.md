@@ -49,7 +49,7 @@ Public types are `OutboxServiceCollectionExtensions`, `OutboxDispatcher`, `Outbo
   messages.
   [OutboxDispatchResult.cs:OutboxDispatchResult] [OutboxDispatcher.cs:Retried]
 - `OutboxDispatchState` tells health checks and dashboards when the worker started, when the last fresh batch started,
-  since when the broker is in an outage, and when the oldest pending message was written.
+  since when the broker is in an outage, when the oldest pending message was written, and which destinations are paused.
   [OutboxDispatchState.cs:OutboxDispatchState]
 - `OutboxNotifier` is the default `IOutboxNotifier` and works inside one process. [OutboxNotifier.cs:OutboxNotifier]
 - Internal: `OutboxPipeline.DrainAsync` runs one drain for the worker and returns an `OutboxDrainResult`.
@@ -239,6 +239,9 @@ Public types are `OutboxServiceCollectionExtensions`, `OutboxDispatcher`, `Outbo
   time (probe, release, sweep). No pause can begin before it runs. [OutboxIsolationService.cs:StartAsync]
 - A row of a paused destination is put off with the error `Paused: <destination>` and an unchanged retry count, and is counted in
   `OutboxDispatchResult.PutOff`, not as deferred. [OutboxDispatcher.cs:PutOff]
+- A pause logs a warning when it starts and every 5 minutes, and an Information line when it ends. With each sweep the loop
+  counts the marked rows for a gauge, for at most 5 seconds; a failed count is swallowed and takes the value away.
+  [OutboxIsolation.cs:CountPausedAsync]
 - Besides it, two hosted services run for the life of the host. The fresh worker also runs a poll loop, and a wake relay loop when
   `ConcurrentBatches` is above 1. [OutboxServiceCollectionExtensions.cs:AddHostedService]
   [OutboxBackgroundService.cs:ExecuteAsync]
