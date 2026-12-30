@@ -34,7 +34,7 @@ public sealed class UnitOfWorkAbortedTransactionTests(TestDbInDockerFixture fixt
         // One physical connection: the next unit meets what the failed one left on it.
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Maximum Pool Size=1");
         var provider = new NpgsqlOutboxUnitOfWorkProvider(source, TestDataFactory.JsonOutboxSerializer, TimeProvider.System,
-            writerMode: mode, commitWithInsert: commitWithInsert, layout: TestLayout.Current);
+            writerMode: mode, commitWithInsert: commitWithInsert, layout: TestLayout.Current, schema: TestSchema.Current);
         for (var round = 0; round < 2; round++)
         {
             var (failed, stored) = (Name(), Name());

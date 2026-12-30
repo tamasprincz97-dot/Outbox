@@ -207,7 +207,8 @@ public sealed class NpgsqlBusinessCommandCommitTests(TestDbInDockerFixture fixtu
         bool commitWithInsert = false) =>
         new(source, new OutboxSerializers(TestDataFactory.JsonOutboxSerializer,
                 s => s.For<OutboxWriterPerformanceContractTests.SelectorEvent>(MessagePackOutboxSerializer.CreateRabbitMqDefault(useLz4: false))),
-            TimeProvider.System, notifier, commitWithInsert: commitWithInsert, layout: TestLayout.Current);
+            TimeProvider.System, notifier, commitWithInsert: commitWithInsert, layout: TestLayout.Current,
+            schema: TestSchema.Current);
 
     // The optimistic update of the guide: adds the amount and moves the version on when the version still matches.
     private static NpgsqlBatchCommand Deposit(Guid account, int amount, int version) =>

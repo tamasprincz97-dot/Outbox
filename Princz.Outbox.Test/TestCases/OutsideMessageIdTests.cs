@@ -31,7 +31,7 @@ public sealed class OutsideMessageIdTests(LayoutDatabases databases) : IClassFix
     private string Cs(OutboxStorageLayout layout) => databases.Factory(layout).ConnectionString;
 
     private static IOutbox Outbox(OutboxStorageLayout layout) =>
-        new OutboxService(new NpgsqlOutboxWriter(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, null, layout));
+        new OutboxService(new NpgsqlOutboxWriter(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, null, layout, schema: TestSchema.Current));
 
     private async Task<string?> MetadataAsync(OutboxStorageLayout layout, Guid id)
     {
@@ -47,7 +47,7 @@ public sealed class OutsideMessageIdTests(LayoutDatabases databases) : IClassFix
     /// <summary>Each path of the library that writes a row, by the statement it uses.</summary>
     private async Task WriteAsync(string path, OutboxStorageLayout layout, Guid[] ids)
     {
-        var sql = OutboxLayoutSql.For(layout);
+        var sql = OutboxLayoutSql.For(layout, TestSchema.Current);
         ReadOnlyMemory<byte> content = "{}{}{}"u8.ToArray();
         // The middle row has no outside id. A format of its own on the last row makes the unnest take a format per row.
         var rows = ids.Select((id, i) => new OutboxContentMetadata(id, 9962, i * 2, 2, OutboxContentEncoding.None,
@@ -243,7 +243,7 @@ public sealed class OutsideMessageIdTests(LayoutDatabases databases) : IClassFix
             await db.SaveChangesAsync();
         }
         await using var source = NpgsqlDataSource.Create(Cs(layout));
-        using var store = new NpgsqlPooledOutboxStore(source) { Layout = layout };
+        using var store = new NpgsqlPooledOutboxStore(source) { Schema = TestSchema.Current, Layout = layout };
         var publisher = new Seen();
         var dispatcher = new OutboxDispatcher(store, publisher, Options.Create(new OutboxOptions { RetryIntervals = [TimeSpan.FromMinutes(1)] }),
             NullLogger<OutboxDispatcher>.Instance);
@@ -272,7 +272,7 @@ public sealed class OutsideMessageIdTests(LayoutDatabases databases) : IClassFix
         await WriteAsync("insert", layout, [id, OutboxMessageIds.New(), OutboxMessageIds.New()]);
         await ExecuteAsync(layout, $"UPDATE {tables.State} SET retry_count = 1, next_retry_at = now() - interval '1 second' WHERE id = $1", id);
         await using var source = NpgsqlDataSource.Create(Cs(layout));
-        using var store = new NpgsqlPooledOutboxStore(source) { Layout = layout };
+        using var store = new NpgsqlPooledOutboxStore(source) { Schema = TestSchema.Current, Layout = layout };
 
         await using var batch = await store.ReadBatchAsync(10, OutboxReadLane.Due);
 

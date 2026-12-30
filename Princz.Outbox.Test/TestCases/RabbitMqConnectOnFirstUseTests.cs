@@ -509,7 +509,7 @@ public sealed class RabbitMqConnectOnFirstUseHostTests(TestDbInDockerFixture fix
             await using (var db = TestDbContextFactory.CreateDbContext())
                 await db.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate);
             await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-            using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
+            using var store = new NpgsqlPooledOutboxStore(source) { Schema = TestSchema.Current, Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
             var services = new ServiceCollection();
             services.AddLogging();
             services.AddSingleton<IOutboxStore>(store);
@@ -529,7 +529,7 @@ public sealed class RabbitMqConnectOnFirstUseHostTests(TestDbInDockerFixture fix
                     throw;
                 }
             }, o => o.RoutingKey = queue);
-            services.AddNpgsqlOutboxServices(source);
+            services.AddTestSchema().AddNpgsqlOutboxServices(source);
             services.AddOutboxStorageLayout(TestLayout.Current);
             services.AddSystemTextJsonSerializer(TestDataFactory.OutboxJsonSerializerOptions);
             services.AddOutboxProcessorBackgroundService();

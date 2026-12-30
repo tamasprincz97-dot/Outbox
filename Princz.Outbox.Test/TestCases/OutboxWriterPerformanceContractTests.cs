@@ -35,18 +35,18 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         {
             var mode = writer[0] == 'a' ? OutboxWriterMode.Array : OutboxWriterMode.Batch;
             return await new NpgsqlOutboxUnitOfWorkProvider(dataSource, TestDataFactory.JsonOutboxSerializer,
-                TimeProvider.System, notifier, writerMode: mode, commitWithInsert: true, layout: Layout).CreateUnitOfWorkAsync();
+                TimeProvider.System, notifier, writerMode: mode, commitWithInsert: true, layout: Layout, schema: TestSchema.Current).CreateUnitOfWorkAsync();
         }
         if (writer == "copy")
         {
             var provider = new NpgsqlOutboxUnitOfWorkProvider(dataSource, TestDataFactory.JsonOutboxSerializer,
-                TimeProvider.System, notifier, OutboxWriterMode.Copy, layout: Layout);
+                TimeProvider.System, notifier, OutboxWriterMode.Copy, layout: Layout, schema: TestSchema.Current);
             return await provider.CreateUnitOfWorkAsync();
         }
         if (writer == "array")
         {
             var provider = new NpgsqlOutboxUnitOfWorkProvider(dataSource, TestDataFactory.JsonOutboxSerializer,
-                TimeProvider.System, notifier, OutboxWriterMode.Array, layout: Layout);
+                TimeProvider.System, notifier, OutboxWriterMode.Array, layout: Layout, schema: TestSchema.Current);
             return await provider.CreateUnitOfWorkAsync();
         }
         if (writer == "ef")
@@ -59,7 +59,7 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         var transaction = await connection.BeginTransactionAsync();
         var buffer = new PoolingArrayBufferWriter<byte>(ArrayPool<byte>.Shared);
         return new NpgsqlOutboxUnitOfWork(connection, transaction, TestDataFactory.JsonOutboxSerializer,
-            buffer, TimeProvider.System, notifier) { Sql = OutboxLayoutSql.For(Layout) };
+            buffer, TimeProvider.System, notifier) { Sql = OutboxLayoutSql.For(Layout, TestSchema.Current) };
     }
 
     [Theory]
@@ -159,7 +159,7 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
     }
 
     private NpgsqlOutboxUnitOfWorkProvider Provider(NpgsqlDataSource source, OutboxWriterMode mode, IOutboxNotifier? notifier = null) =>
-        new(source, TestDataFactory.JsonOutboxSerializer, TimeProvider.System, notifier, writerMode: mode, layout: Layout);
+        new(source, TestDataFactory.JsonOutboxSerializer, TimeProvider.System, notifier, writerMode: mode, layout: Layout, schema: TestSchema.Current);
 
     [Theory]
     [InlineData("batch")]
@@ -529,7 +529,7 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Maximum Pool Size=1");
         var serializers = new OutboxSerializers(TestDataFactory.JsonOutboxSerializer,
             s => s.For<SelectorEvent>(Serialization.MessagePack.MessagePackOutboxSerializer.CreateRabbitMqDefault(useLz4: false)));
-        var provider = new NpgsqlOutboxUnitOfWorkProvider(source, serializers, TimeProvider.System, writerMode: OutboxWriterMode.Array, layout: Layout);
+        var provider = new NpgsqlOutboxUnitOfWorkProvider(source, serializers, TimeProvider.System, writerMode: OutboxWriterMode.Array, layout: Layout, schema: TestSchema.Current);
         // Pairs of one row per format, so every commit, small or large, takes the per-row statement.
         const int Small = 1, Large = 65, Rounds = 6;
         var next = 0;
@@ -565,7 +565,7 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         Assert.True(perMessage < 100, $"Each message beyond the first pair allocated {perMessage:F0} bytes.");
 
         await using var formats = source.CreateCommand(
-            $"SELECT DISTINCT content_format FROM {(Layout == OutboxStorageLayout.Split ? "outbox.outbox_message_records" : "outbox.outbox_messages")} ORDER BY 1");
+            TestSchema.In($"SELECT DISTINCT content_format FROM {(Layout == OutboxStorageLayout.Split ? "outbox.outbox_message_records" : "outbox.outbox_messages")} ORDER BY 1"));
         await using var reader = await formats.ExecuteReaderAsync();
         var stored = new List<short>();
         while (await reader.ReadAsync()) stored.Add(reader.GetInt16(0));
@@ -724,7 +724,7 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         await ResetAsync();
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         var provider = new NpgsqlOutboxUnitOfWorkProvider(source, TestDataFactory.JsonOutboxSerializer,
-            TimeProvider.System, writerMode: OutboxWriterMode.Array, layout: Layout);
+            TimeProvider.System, writerMode: OutboxWriterMode.Array, layout: Layout, schema: TestSchema.Current);
         for (var batch = 1; batch <= 8; batch++)
         {
             await using var unit = await provider.CreateUnitOfWorkAsync();
@@ -956,7 +956,7 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         var id = OutboxMessageIds.New();
         NpgsqlOutboxUnitOfWorkProvider Provider() => new(source, TestDataFactory.JsonOutboxSerializer,
-            TimeProvider.System, null, writerMode: OutboxWriterMode.Array, commitWithInsert: true, layout: Layout);
+            TimeProvider.System, null, writerMode: OutboxWriterMode.Array, commitWithInsert: true, layout: Layout, schema: TestSchema.Current);
         await using (var saved = await Provider().CreateUnitOfWorkAsync())
         {
             saved.AddOutboxMessage(Message(1) with { OutboxMessageId = id });
@@ -977,7 +977,7 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
     {
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         Assert.Throws<InvalidOperationException>(() => new NpgsqlOutboxUnitOfWorkProvider(source, TestDataFactory.JsonOutboxSerializer,
-            TimeProvider.System, null, writerMode: OutboxWriterMode.Copy, commitWithInsert: true));
+            TimeProvider.System, null, writerMode: OutboxWriterMode.Copy, commitWithInsert: true, schema: TestSchema.Current));
     }
 
     [Fact]

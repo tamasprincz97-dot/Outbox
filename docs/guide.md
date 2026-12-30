@@ -90,6 +90,7 @@ The id is stored in the column `metadata` of the row, as text, for example
 `{"v":1,"messageId":"5f2f3c1e-8c0a-4f0e-9a53-0d6a3e1f7b11"}`; it is NULL for every other message. The names in it belong to
 the library. Every dispatcher must run a version that knows the column before a producer uses outside ids
 ([Upgrading the database](performance/release-notes.md#upgrading-the-database)).
+Services that share one database each need [a schema of their own](#several-services-in-one-database).
 
 ### Message headers
 
@@ -1638,8 +1639,9 @@ than one only repeats some queries. Give all of them the same retention settings
 limits and the shortest one wins. It needs an `IOutboxRetention`, which `AddNpgsqlOutboxServices` and
 `AddOutboxServices<TContext>` register. A service that only consumes registers one itself; without it the host does not
 start: `services.AddSingleton<IOutboxRetention>(new NpgsqlPooledOutboxStore(dataSource));`. Set
-`Layout = OutboxStorageLayout.Split` on that store if the database was created with `outbox-split.sql`. The cleanup also
-reads the outbox tables, so create the whole schema, not only `outbox.inbox_messages`.
+`Layout = OutboxStorageLayout.Split` on that store if the database was created with `outbox-split.sql`, and `Schema` if the
+service has [a schema of its own](#several-services-in-one-database). The cleanup also reads the outbox tables, so create the
+whole schema, not only `outbox.inbox_messages`.
 
 Override `ConsumeMessage(T message, IInboxProcessingSession session, CancellationToken ct)`
 for atomic business writes. EF handlers use `session.DbContext` (an extension property in the namespace
@@ -2599,6 +2601,99 @@ Limits:
   of 6,458, and the p99 at a steady 3,000 per second was 213 ms instead of 28 ms. These are medians of five rounds, and the
   ranges overlap ([Result 3](performance/e2e-matrix-results-2026-12-04.md#result-3-the-publishers-connection-and-the-queue-type)).
   The 44 ms for four batches above comes from other runs with the control's settings.
+
+## Several services in one database
+
+By default every table of the library is in the schema `outbox`. Two services that share one PostgreSQL database must not share
+these tables:
+
+- The dispatcher of one service would claim the events of the other.
+- The inbox would skip events. A marker is a message id and a consumer number. If both services use the number 3 for different
+  consumers, the first one that handles a published event stores the marker, and the second one takes the same event for a
+  duplicate and skips it, without an error. **Two services must never share an inbox table.**
+- Their type numbers would have to agree.
+
+So give each service a schema of its own. One setting moves all tables of the library together: outbox, message types and inbox.
+
+**Without EF Core,** call `AddOutboxSchema` in every process of the service. The order of the calls does not matter:
+
+```csharp
+services.AddNpgsqlOutboxServices(dataSource).AddNpgsqlInboxServices(dataSource);
+services.AddOutboxSchema("orders");
+```
+
+The writer, the store, the cleanup, the inbox and the wake-up read the name from there.
+
+**With EF Core the model holds the name,** and the registrations read it from the model. For `OutboxDbContext`,
+`OutboxSplitDbContext` and a context derived from one of them, name it in the options, after `UseNpgsql`:
+
+```csharp
+services.AddDbContextFactory<OutboxSplitDbContext>((sp, o) =>
+    o.UseNpgsql(connectionString).UseOutboxSchema("orders").UseOutbox(sp));
+services.AddOutboxServices<OutboxSplitDbContext>();
+```
+
+A context of your own passes the name to `modelBuilder.AddOutboxEntities(layout, "orders")`. Both kinds need
+`AddOutboxSchema("orders")` too in a host that writes events but registers neither `AddOutboxServices` nor
+`AddNpgsqlOutboxServices`, because nothing else there tells the wake-up the name. Without it the first save fails with a message
+that says so.
+
+**Creating the tables.** For a new database, or beside the tables of another service:
+
+- **`OutboxDbContext` and `OutboxSplitDbContext` themselves:** `Database.MigrateAsync()`. The migrations of the package run in the
+  schema of the options, and each schema has its own table `__EFMigrationsHistory` in itself.
+- **Your own context, derived or not:** add a migration after you set the name, as for every change of the model. For a new
+  service the generated migration creates the tables. Run `OutboxSchema.PostCreateSql(layout, "orders")` once after it. If two
+  services with contexts of their own share the database, also give each its own history table
+  (`npgsql.MigrationsHistoryTable("__EFMigrationsHistory", "orders")`). The library does not change it.
+- **No EF Core:** the scripts in the package are for `outbox`. For another schema take the text from
+  `OutboxSchema.CreateSql(layout, "orders")`. It is the same script, it can run again, and it does the upgrades too. Write it to a
+  file and give it to `psql -v ON_ERROR_STOP=1`, or run it from your deployment code:
+
+  ```csharp
+  await using var create = dataSource.CreateCommand(OutboxSchema.CreateSql(OutboxStorageLayout.Split, "orders"));
+  await create.ExecuteNonQueryAsync();
+  ```
+
+- **Partitions:** `OutboxPartitioning.EnableSql(layout, interval, ahead, "orders")`, and `FunctionsSqlFor("orders")` where the
+  [storage layouts](storage-layouts.md#sql-functions) name `FunctionsSql`.
+
+**The name.** At most 59 lowercase ASCII letters, digits and underscores, not starting with a digit or `pg_`. Reserved words such
+as `user` and `order`, a few more words that PostgreSQL treats specially, `public` and `information_schema` are refused. Every
+call that takes the name checks it before it builds any SQL.
+
+**What else changes with the name.** The NOTIFY channel is the schema name, the publication of the WAL watcher is
+`<schema>_wal`, and the partition maintenance of each schema has a lock of its own. So a commit wakes only the dispatchers of its
+own service, and one cleanup does not wait for another. With `outbox` all of them keep the names that they had. A channel or
+publication that you pass yourself is used as it is.
+
+**Parts that you build yourself** take the name as an argument: `NpgsqlPooledOutboxStore { Schema = "orders" }`,
+`NpgsqlOutboxWriter`, `NpgsqlOutboxUnitOfWorkProvider`, `NpgsqlWalOutboxNotifier`, `NpgsqlInbox.TryClaimAsync` and
+`AddNpgsqlInboxServices(dataSource, lockWaitTimeout, "orders")`. `NpgsqlOutboxNotifier` takes a channel. `db.TryClaimInboxAsync`
+reads the name from the model of the context. A context that does not map the inbox table claims in `outbox.inbox_messages`, so
+use `NpgsqlInbox.TryClaimAsync` with the name there.
+
+**A service that only consumes** needs the name as well: `AddOutboxSchema("orders")` or the argument of `AddNpgsqlInboxServices`,
+and with EF Core the options or the model.
+
+**What is checked.** The host does not start when two of its registrations use different schemas, and names both. At the start it
+logs the tables that it uses:
+
+```text
+Library tables of this service: orders.outbox_messages, orders.inbox_messages. Two services must never share an inbox table: ...
+```
+
+**What is not checked, or not done:**
+
+- **A process cannot see that another process of the same service has another name.** If the API writes to `orders` and the
+  dispatcher reads `outbox`, both start, and the events wait unseen in `orders`. Set the name in one place that all processes of
+  the service share, and compare the log entries after a deployment.
+- **The setting moves no tables and no rows.** A service that changes from `outbox` to `orders` starts with empty tables. Events
+  that were not sent stay in the old ones, where nobody sends them, and the inbox no longer knows what it has processed, so a
+  message that is delivered again is handled again. There is no built-in way to move a running service.
+- An interceptor or an `EFCoreOutboxUnitOfWorkProvider` that you create with `new` is not compared with the rest of the host in
+  every case.
+- Services in one database still share its connections, WAL, vacuum workers, backups and restores.
 
 ## Retention at a high rate
 

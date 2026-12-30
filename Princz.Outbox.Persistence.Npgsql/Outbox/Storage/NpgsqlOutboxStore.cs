@@ -110,7 +110,14 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
     /// The table layout this store reads, saves and purges; it must match the schema. Set once, when the store is built.
     /// Default <see cref="OutboxStorageLayout.SingleTable"/>.
     /// </summary>
-    public OutboxStorageLayout Layout { get => _layout; init => _layout = value; }
+    public OutboxStorageLayout Layout { get => _sql.Layout; init => _sql = OutboxLayoutSql.For(value, Schema); }
+
+    /// <summary>
+    /// The schema of every table this store reads, saves and purges, the inbox table included. Set once, when the store is built.
+    /// Default <c>outbox</c>. The registrations set it from <c>AddOutboxSchema</c> or the EF Core model.
+    /// </summary>
+    /// <exception cref="ArgumentException">The name cannot be the schema of the library's tables (<c>AddOutboxSchema</c> has the rules).</exception>
+    public string Schema { get => _sql.Schema; init => _sql = OutboxLayoutSql.For(Layout, value); }
 
     /// <summary>
     /// Partition maintenance for tables made partitioned by <see cref="OutboxPartitioning.EnableSql"/>; null (the default) for
@@ -140,7 +147,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
 #pragma warning restore S2292
 
     private OutboxCompletion _completion = OutboxCompletion.MarkProcessed;
-    private OutboxStorageLayout _layout;
+    private OutboxLayoutSql _sql = OutboxLayoutSql.Single;
     private OutboxPartitioning? _partitioning;
     private TimeProvider _timeProvider = TimeProvider.System;
     private ILogger? _logger;
@@ -152,14 +159,14 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
     internal bool StrictContentLeases { get; private set; }
 
     /// <summary>The registrations' one place that sets what the initializers set, before the store is first used.</summary>
-    internal NpgsqlOutboxStore Configure(OutboxCompletion completion, OutboxStorageLayout layout, OutboxPartitioning? partitioning,
+    internal NpgsqlOutboxStore Configure(OutboxCompletion completion, OutboxLayoutSql sql, OutboxPartitioning? partitioning,
         TimeProvider timeProvider, ILogger? logger, bool strictContentLeases, TimeSpan replayWindow, int maxAttempts)
     {
         _replayWindow = replayWindow;
         _maxAttempts = maxAttempts;
         StrictContentLeases = strictContentLeases;
         _completion = completion;
-        _layout = layout;
+        _sql = sql;
         _partitioning = partitioning;
         _timeProvider = timeProvider;
         _logger = logger;
@@ -170,8 +177,8 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
     private int _mode;
     private int _defaultsLogged;
 
-    // A static instance per layout, so this allocates nothing.
-    private protected OutboxLayoutSql Sql => OutboxLayoutSql.For(Layout);
+    /// <summary>The statements of this store's layout and schema.</summary>
+    internal OutboxLayoutSql Sql => _sql;
 
     // Set by GetBacklogAsync, cleared by ReplayAsync, read by every fresh claim of every lane.
     private readonly FreshClaimBound _freshBound = new();
@@ -442,7 +449,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
         var failed = await PurgeAsync(connection, sql.PurgeFailed, failedBefore, batchSize, bound,
             new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = Guid.Empty }, ct);
         // Kind Utc: with Npgsql.DisableDateTimeInfinityConversions set, Npgsql rejects an Unspecified DateTime.MinValue.
-        var inbox = await PurgeAsync(connection, OutboxLayoutSql.InboxPurgeSql, inboxBefore, batchSize, null,
+        var inbox = await PurgeAsync(connection, sql.InboxPurge, inboxBefore, batchSize, null,
             new NpgsqlParameter<DateTime> { NpgsqlDbType = NpgsqlDbType.TimestampTz, TypedValue = new DateTime(0, DateTimeKind.Utc) }, ct);
         return new OutboxPurged(processed, failed, inbox, created, dropped);
     }
@@ -506,7 +513,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
                 ThrowHelper.ThrowInvalidOperationException($"Only some of the outbox tables ({string.Join(", ", Sql.Tables)}) are partitioned.");
             if (found.HasDefault)
                 ThrowHelper.ThrowInvalidOperationException("An outbox table has a DEFAULT partition, which partition maintenance does not support; drop it.");
-            if (Layout == OutboxStorageLayout.Split) await CheckSplitSchemaAsync(connection, ct);
+            if (Layout == OutboxStorageLayout.Split) await CheckSplitSchemaAsync(connection, Sql, ct);
             if (!found.Partitioned)
             {
                 if (Partitioning is not null)
@@ -534,13 +541,13 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
     {
         var split = Layout == OutboxStorageLayout.Split;
         var otherLayout = split ? OutboxStorageLayout.SingleTable : OutboxStorageLayout.Split;
-        await using var command = new NpgsqlCommand("""
+        await using var command = new NpgsqlCommand(Sql.In("""
             SELECT (SELECT string_agg('outbox.' || t, ', ' ORDER BY n) FROM unnest($1::text[]) WITH ORDINALITY AS own(t, n)
                     WHERE to_regclass('outbox.' || t) IS NULL),
                    (SELECT bool_and(to_regclass('outbox.' || t) IS NOT NULL) FROM unnest($2::text[]) AS other(t)),
                    EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = to_regclass('outbox.' || ($1::text[])[1])
                        AND attname = 'metadata' AND NOT attisdropped)
-            """, connection)
+            """), connection)
         {
             Parameters =
             {
@@ -550,12 +557,15 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
         };
         await using var reader = await command.ExecuteReaderAsync(ct);
         await reader.ReadAsync(ct);
+        var script = Schema == OutboxSchemaName.Default
+            ? $"run {(split ? "outbox-split.sql" : "outbox.sql")} (in the folder sql of the package Princz.Outbox.Persistence.Npgsql)"
+            : $"run the script that {nameof(OutboxSchema)}.{nameof(OutboxSchema.CreateSql)} returns for the schema {Schema}";
         if (await reader.IsDBNullAsync(0, ct))
         {
             if (reader.GetBoolean(2)) return;
             ThrowHelper.ThrowInvalidOperationException(
-                $"The table outbox.{Sql.Tables[0]} has no metadata column, which this version reads. Update the schema before the host starts: " +
-                $"run {(split ? "outbox-split.sql" : "outbox.sql")} (in the folder sql of the package Princz.Outbox.Persistence.Npgsql) or the EF " +
+                $"The table {Sql.Prefix}{Sql.Tables[0]} has no metadata column, which this version reads. Update the schema before the host starts: " +
+                $"{script} or the EF " +
                 $"Core migrations. An application with its own DbContext runs {nameof(OutboxSchema)}.{nameof(OutboxSchema.MetadataColumnSql)} in a migration of its own.");
         }
         ThrowHelper.ThrowInvalidOperationException(
@@ -563,8 +573,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
             (reader.GetBoolean(1)
                 ? $"It has the tables of the {otherLayout} layout: if that is the one you use, register it with AddOutboxStorageLayout(OutboxStorageLayout.{otherLayout}). Otherwise create"
                 : "Create") +
-            $" the schema before the host starts: run {(split ? "outbox-split.sql" : "outbox.sql")} (in the folder sql of the package " +
-            "Princz.Outbox.Persistence.Npgsql) or the EF Core migrations.");
+            $" the schema before the host starts: {script} or the EF Core migrations.");
     }
 
     /// <summary>
@@ -572,14 +581,14 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
     /// history (no fresh index), and EF's linking foreign key stays. Both fail startup instead of degrading silently.
     /// The key is matched by its two tables as well: constraint names are unique per table only.
     /// </summary>
-    private static async ValueTask CheckSplitSchemaAsync(NpgsqlConnection connection, CancellationToken ct)
+    private static async ValueTask CheckSplitSchemaAsync(NpgsqlConnection connection, OutboxLayoutSql sql, CancellationToken ct)
     {
-        await using var command = new NpgsqlCommand("""
+        await using var command = new NpgsqlCommand(sql.In("""
             SELECT to_regclass('outbox."IX_outbox_message_state_fresh"') IS NULL,
                    EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'FK_outbox_message_state_outbox_message_records_id'
                        AND contype = 'f' AND conrelid = to_regclass('outbox.outbox_message_state')
                        AND confrelid = to_regclass('outbox.outbox_message_records'))
-            """, connection);
+            """), connection);
         await using var reader = await command.ExecuteReaderAsync(ct);
         await reader.ReadAsync(ct);
         bool missingIndex = reader.GetBoolean(0), foreignKey = reader.GetBoolean(1);
@@ -587,7 +596,8 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
         {
             ThrowHelper.ThrowInvalidOperationException(
                 $"The Split outbox schema is incomplete ({(missingIndex ? "IX_outbox_message_state_fresh is missing" : "")}{(missingIndex && foreignKey ? ", " : "")}" +
-                $"{(foreignKey ? "FK_outbox_message_state_outbox_message_records_id is present" : "")}). Run OutboxSchema.PostCreateSql(OutboxStorageLayout.Split) " +
+                $"{(foreignKey ? "FK_outbox_message_state_outbox_message_records_id is present" : "")}). Run OutboxSchema.PostCreateSql(OutboxStorageLayout.Split" +
+                $"{(sql.Schema == OutboxSchemaName.Default ? "" : $", schema: \"{sql.Schema}\"")}) " +
                 "after EnsureCreated or your own migrations; the shipped migrations run it.");
         }
     }

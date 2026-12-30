@@ -20,19 +20,20 @@ public sealed class NpgsqlOutboxUnitOfWorkProvider(
     bool commitWithInsert = false,
     OutboxStorageLayout layout = OutboxStorageLayout.SingleTable,
     TimeSpan? maxIdClockSkew = null,
-    TimeSpan? maxIdAge = null) : IOutboxUnitOfWorkProvider
+    TimeSpan? maxIdAge = null,
+    string schema = "outbox") : IOutboxUnitOfWorkProvider
 {
     // Where the units save, for the startup check.
     internal NpgsqlDataSource DataSource => dataSource;
-    internal OutboxStorageLayout Layout { get; } = layout;
+    internal OutboxLayoutSql Sql => _sql;
 
-    // A static instance per layout; an undefined layout throws here, when the provider is built.
-    private readonly OutboxLayoutSql _sql = OutboxLayoutSql.For(layout);
+    // One instance per layout and schema; an undefined layout or a refused schema throws here, when the provider is built.
+    private readonly OutboxLayoutSql _sql = OutboxLayoutSql.For(layout, schema);
     // Checked once here rather than on every unit of work.
     private readonly OutboxWriterMode _mode = SelectMode(writerMode, commitWithInsert);
     // Both built at once: a pool creates nothing until first rented, so the unused one costs only itself.
-    private readonly ObjectPool<NpgsqlArrayWriteBuffer> _arrayBuffers = ArrayBufferPool(OutboxLayoutSql.For(layout));
-    private readonly ObjectPool<NpgsqlBatchWriteBuffer> _batchBuffers = BatchBufferPool(OutboxLayoutSql.For(layout));
+    private readonly ObjectPool<NpgsqlArrayWriteBuffer> _arrayBuffers = ArrayBufferPool(OutboxLayoutSql.For(layout, schema));
+    private readonly ObjectPool<NpgsqlBatchWriteBuffer> _batchBuffers = BatchBufferPool(OutboxLayoutSql.For(layout, schema));
 
     // A write buffer keeps up to about 1 MB of commands and rows, so after a burst of large units only the core count's
     // worth stays; the small per-batch objects keep the larger default.

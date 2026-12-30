@@ -82,7 +82,7 @@ public class InboxCallerTransactionTests(TestDbInDockerFixture fixture) : TestDb
         await using var dataSource = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         await using var blocker = await dataSource.OpenConnectionAsync();
         await using var transaction = await blocker.BeginTransactionAsync();
-        Assert.True(await NpgsqlInbox.TryClaimAsync(blocker, transaction, messageId, ConsumerId));
+        Assert.True(await NpgsqlInbox.TryClaimAsync(blocker, transaction, messageId, ConsumerId, TestSchema.Current));
 
         var services = new ServiceCollection();
         var timeout = TimeSpan.FromMilliseconds(100);
@@ -93,7 +93,7 @@ public class InboxCallerTransactionTests(TestDbInDockerFixture fixture) : TestDb
         }
         else
         {
-            services.AddNpgsqlInboxServices(dataSource, timeout);
+            services.AddTestSchema().AddNpgsqlInboxServices(dataSource, timeout);
         }
 
         await using var provider = services.BuildServiceProvider();
@@ -193,7 +193,7 @@ public class InboxCallerTransactionTests(TestDbInDockerFixture fixture) : TestDb
         await using (var connection = await dataSource.OpenConnectionAsync())
         {
             await using var transaction = await connection.BeginTransactionAsync();
-            Assert.True(await NpgsqlInbox.TryClaimAsync(connection, transaction, committed, ConsumerId));
+            Assert.True(await NpgsqlInbox.TryClaimAsync(connection, transaction, committed, ConsumerId, TestSchema.Current));
             await InsertProductAsync(connection, transaction, name);
             await transaction.CommitAsync();
         }
@@ -201,8 +201,8 @@ public class InboxCallerTransactionTests(TestDbInDockerFixture fixture) : TestDb
         await using (var connection = await dataSource.OpenConnectionAsync())
         {
             await using var transaction = await connection.BeginTransactionAsync();
-            Assert.False(await NpgsqlInbox.TryClaimAsync(connection, transaction, committed, ConsumerId));
-            Assert.True(await NpgsqlInbox.TryClaimAsync(connection, transaction, rolledBack, ConsumerId));
+            Assert.False(await NpgsqlInbox.TryClaimAsync(connection, transaction, committed, ConsumerId, TestSchema.Current));
+            Assert.True(await NpgsqlInbox.TryClaimAsync(connection, transaction, rolledBack, ConsumerId, TestSchema.Current));
             await transaction.RollbackAsync();
         }
 
@@ -222,7 +222,7 @@ public class InboxCallerTransactionTests(TestDbInDockerFixture fixture) : TestDb
         await using (var connection = await dataSource.OpenConnectionAsync())
         {
             await using var transaction = await connection.BeginTransactionAsync();
-            Assert.True(await NpgsqlInbox.TryClaimAsync(connection, transaction, known, ConsumerId));
+            Assert.True(await NpgsqlInbox.TryClaimAsync(connection, transaction, known, ConsumerId, TestSchema.Current));
             await transaction.CommitAsync();
         }
 
@@ -230,11 +230,11 @@ public class InboxCallerTransactionTests(TestDbInDockerFixture fixture) : TestDb
         {
             await using var transaction = await connection.BeginTransactionAsync();
             // Out of id order, with a committed duplicate and an id repeated in the group.
-            var claimed = await NpgsqlInbox.TryClaimManyAsync(connection, transaction, [second, known, first, second], ConsumerId);
+            var claimed = await NpgsqlInbox.TryClaimManyAsync(connection, transaction, [second, known, first, second], ConsumerId, TestSchema.Current);
             Assert.True(claimed.SetEquals([first, second]));
-            Assert.Empty(await NpgsqlInbox.TryClaimManyAsync(connection, transaction, [], ConsumerId));
+            Assert.Empty(await NpgsqlInbox.TryClaimManyAsync(connection, transaction, [], ConsumerId, TestSchema.Current));
             var error = await Assert.ThrowsAsync<ArgumentException>(async () =>
-                await NpgsqlInbox.TryClaimManyAsync(connection, transaction, [rolledBack, Guid.Empty], ConsumerId));
+                await NpgsqlInbox.TryClaimManyAsync(connection, transaction, [rolledBack, Guid.Empty], ConsumerId, TestSchema.Current));
             Assert.Equal("messageIds", error.ParamName);
             await transaction.CommitAsync();
         }
@@ -242,7 +242,7 @@ public class InboxCallerTransactionTests(TestDbInDockerFixture fixture) : TestDb
         await using (var connection = await dataSource.OpenConnectionAsync())
         {
             await using var transaction = await connection.BeginTransactionAsync();
-            var claimed = await NpgsqlInbox.TryClaimManyAsync(connection, transaction, [first, second, rolledBack], ConsumerId);
+            var claimed = await NpgsqlInbox.TryClaimManyAsync(connection, transaction, [first, second, rolledBack], ConsumerId, TestSchema.Current);
             Assert.True(claimed.SetEquals([rolledBack]));
             await transaction.RollbackAsync();
         }
@@ -250,8 +250,8 @@ public class InboxCallerTransactionTests(TestDbInDockerFixture fixture) : TestDb
         await using (var connection = await dataSource.OpenConnectionAsync())
         {
             await using var transaction = await connection.BeginTransactionAsync();
-            Assert.True(await NpgsqlInbox.TryClaimAsync(connection, transaction, rolledBack, ConsumerId));
-            Assert.False(await NpgsqlInbox.TryClaimAsync(connection, transaction, first, ConsumerId));
+            Assert.True(await NpgsqlInbox.TryClaimAsync(connection, transaction, rolledBack, ConsumerId, TestSchema.Current));
+            Assert.False(await NpgsqlInbox.TryClaimAsync(connection, transaction, first, ConsumerId, TestSchema.Current));
         }
     }
 
@@ -265,12 +265,12 @@ public class InboxCallerTransactionTests(TestDbInDockerFixture fixture) : TestDb
         await using var transaction = await owner.BeginTransactionAsync();
 
         var error = await Assert.ThrowsAsync<ArgumentException>(async () =>
-            await NpgsqlInbox.TryClaimAsync(other, transaction, messageId, ConsumerId));
+            await NpgsqlInbox.TryClaimAsync(other, transaction, messageId, ConsumerId, TestSchema.Current));
         Assert.Equal("transaction", error.ParamName);
         await transaction.RollbackAsync();
 
         await using var retry = await other.BeginTransactionAsync();
-        Assert.True(await NpgsqlInbox.TryClaimAsync(other, retry, messageId, ConsumerId));
+        Assert.True(await NpgsqlInbox.TryClaimAsync(other, retry, messageId, ConsumerId, TestSchema.Current));
     }
 
     [Fact]

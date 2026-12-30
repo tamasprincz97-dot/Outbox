@@ -13,6 +13,8 @@ public static class EFCoreInbox
     /// Inserts the dedup marker in the context's current transaction; see <see cref="NpgsqlInbox.TryClaimAsync(NpgsqlConnection, NpgsqlTransaction, Guid, int, CancellationToken)"/>.
     /// True: new, so write the business changes through this context and commit. False: a marker already exists, so skip it.
     /// </summary>
+    /// <remarks>The marker goes to the inbox table that the model maps. A context that does not map it uses the schema <c>outbox</c>: in a
+    /// service with another schema, map the table or call <see cref="NpgsqlInbox.TryClaimAsync(NpgsqlConnection, NpgsqlTransaction, Guid, int, string, CancellationToken)"/>.</remarks>
     /// <exception cref="InvalidOperationException">The context has no current transaction: the marker would commit at once
     /// and a failed handler could not release it.</exception>
     /// <exception cref="NotSupportedException">The context does not use a PostgreSQL connection and transaction from Npgsql.</exception>
@@ -52,6 +54,7 @@ public static class EFCoreInbox
         if (context.Database.GetDbConnection() is not NpgsqlConnection connection || transaction.GetDbTransaction() is not NpgsqlTransaction npgsqlTransaction)
             throw new NotSupportedException("Inbox claims require a PostgreSQL connection and transaction from Npgsql.");
 
-        return NpgsqlInbox.TryClaimAsync(connection, npgsqlTransaction, messageId, consumerId, lockWaitMilliseconds, ct);
+        return NpgsqlInbox.TryClaimAsync(connection, npgsqlTransaction, messageId, consumerId, OutboxModelLayout.InboxSchemaOf(context.Model),
+            lockWaitMilliseconds, ct);
     }
 }

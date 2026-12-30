@@ -112,11 +112,11 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
         await using (var db = TestDbContextFactory.CreateDbContext())
             await db.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
+        using var store = new NpgsqlPooledOutboxStore(source) { Schema = TestSchema.Current, Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
         var observed = new ObservedStore(store);
         var services = new ServiceCollection();
         services.AddSingleton<IOutboxStore>(observed);
-        services.AddNpgsqlOutboxServices(source);
+        services.AddTestSchema().AddNpgsqlOutboxServices(source);
         services.AddMassTransitOutboxPublisher();
         services.AddOutboxStorageLayout(TestLayout.Current);
         services.AddSystemTextJsonSerializer(TestDataFactory.OutboxJsonSerializerOptions);
@@ -206,13 +206,13 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
             await db.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate);
         await AddMessagesAsync(2);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
+        using var store = new NpgsqlPooledOutboxStore(source) { Schema = TestSchema.Current, Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
         var publisher = new BlockingAfterFirstPublisher();
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddSingleton<IOutboxStore>(store);
         services.AddSingleton<IOutboxPublisher>(publisher);
-        services.AddNpgsqlOutboxServices(source);
+        services.AddTestSchema().AddNpgsqlOutboxServices(source);
         services.AddOutboxStorageLayout(TestLayout.Current);
         services.AddSystemTextJsonSerializer(TestDataFactory.OutboxJsonSerializerOptions);
         services.AddOutboxProcessorBackgroundService();
@@ -255,7 +255,7 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
         await using (var db = TestDbContextFactory.CreateDbContext())
             await db.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
+        using var store = new NpgsqlPooledOutboxStore(source) { Schema = TestSchema.Current, Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
         var observed = new ObservedStore(store, read => interruptOutageWithWorkerErrors && read is 3 or 4);
         var publisher = new OutagePublisher(failures: 2, independentOfMessage: retryLane);
         var clock = new WorkerClock();
@@ -264,7 +264,7 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
         services.AddSingleton<TimeProvider>(clock);
         services.AddSingleton<IOutboxStore>(observed);
         services.AddSingleton<IOutboxPublisher>(publisher);
-        services.AddNpgsqlOutboxServices(source);
+        services.AddTestSchema().AddNpgsqlOutboxServices(source);
         services.AddOutboxStorageLayout(TestLayout.Current);
         services.AddSystemTextJsonSerializer(TestDataFactory.OutboxJsonSerializerOptions);
         services.AddOutboxProcessorBackgroundService();

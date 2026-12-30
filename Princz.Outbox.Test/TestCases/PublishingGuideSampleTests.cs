@@ -1,3 +1,4 @@
+using Princz.Outbox.Test.TestUtils;
 using System.Data.Common;
 using System.Reflection;
 using System.Text;
@@ -109,7 +110,7 @@ public sealed class PublishingGuideSampleTests(PublishingGuideSampleTests.ShopDa
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
-            modelBuilder.AddOutboxEntities(Layout);
+            modelBuilder.AddOutboxEntities(Layout, TestSchema.Current);
             modelBuilder.Entity<Order>().Ignore(o => o.DomainEvents);
             modelBuilder.Entity<StockItem>().HasKey(s => s.ProductId);
             modelBuilder.Entity<JobRun>().HasKey(r => new { r.Job, r.Day }).HasName("pk_job_runs");
@@ -150,7 +151,7 @@ public sealed class PublishingGuideSampleTests(PublishingGuideSampleTests.ShopDa
                 _connectionStrings[layout] = new NpgsqlConnectionStringBuilder(server) { Database = name }.ConnectionString;
                 await using var db = Context(_connectionStrings[layout]);
                 await db.Database.EnsureCreatedAsync();
-                await db.Database.ExecuteSqlRawAsync(OutboxSchema.PostCreateSql(layout));
+                await db.Database.ExecuteSqlRawAsync(OutboxSchema.PostCreateSql(layout, schema: TestSchema.Current));
             }
         }
 
@@ -366,6 +367,7 @@ public sealed class PublishingGuideSampleTests(PublishingGuideSampleTests.ShopDa
             services.AddStandaloneOutbox<ShopDbContext>();    // EF Core; the table layout comes from the model
             return;
         }
+        services.AddTestSchema();
         services.AddStandaloneOutbox(dataSource);         // Npgsql; with Split tables call AddOutboxStorageLayout too
     }
 
@@ -405,6 +407,7 @@ public sealed class PublishingGuideSampleTests(PublishingGuideSampleTests.ShopDa
         var connectionString = databases[layout];
         var services = new ServiceCollection();
         services.AddOutboxWriter(o => o.Serializer = Serializer);
+        services.AddTestSchema();
         services.AddOutboxStorageLayout(layout);
         if (domainEvents)
         {
@@ -585,7 +588,7 @@ public sealed class PublishingGuideSampleTests(PublishingGuideSampleTests.ShopDa
         Assert.Equal(1, await EventsAsync<StockTaken>(layout, e => e.Product == product));
 
         // The same statement in a handler: a refusal throws, so neither the marker nor the event is stored.
-        var inbox = new NpgsqlInboxRepository(source);
+        var inbox = new NpgsqlInboxRepository(source, schema: TestSchema.Current);
         Task DeliverAsync(int pieces) => InboxProcessor.ProcessAsync(inbox, Guid.CreateVersion7(), ConsumerId,
             static (state, session, ct) => TakeStockInAHandlerAsync(session, state.outbox, state.product, state.pieces, ct),
             (outbox, product, pieces), NullLogger.Instance).AsTask();
@@ -616,6 +619,7 @@ public sealed class PublishingGuideSampleTests(PublishingGuideSampleTests.ShopDa
         var connectionString = databases[layout];
         var services = new ServiceCollection();
         services.AddOutboxWriter(o => o.Serializer = Serializer);
+        services.AddTestSchema();
         services.AddOutboxStorageLayout(layout);
         services.AddDbContext<ShopDbContext>((sp, o) => o.UseNpgsql(connectionString).UseOutbox(sp));
         RegisterStandalone(services, efCore ? null : source);
@@ -814,6 +818,7 @@ public sealed class PublishingGuideSampleTests(PublishingGuideSampleTests.ShopDa
     {
         var services = new ServiceCollection();
         services.AddOutboxWriter(o => o.Serializer = Serializer);
+        services.AddTestSchema();
         services.AddDbContext<ShopDbContext>((sp, o) => o.UseNpgsql("Host=no-server.invalid").UseOutbox(sp));
         await using var provider = services.BuildServiceProvider();
         await using var scope = provider.CreateAsyncScope();
@@ -834,6 +839,7 @@ public sealed class PublishingGuideSampleTests(PublishingGuideSampleTests.ShopDa
     [InlineData(OutboxStorageLayout.Split, "outbox.outbox_message_records")]
     public async Task ATestOfInsertedEvents_ReadsThemInItsTransaction_AndLeavesNothing(OutboxStorageLayout layout, string table)
     {
+        table = TestSchema.In(table);
         await using var provider = Host(layout);
         var outbox = provider.GetRequiredService<IOutbox>();
         await using var source = NpgsqlDataSource.Create(databases[layout]);
@@ -882,7 +888,7 @@ public sealed class PublishingGuideSampleTests(PublishingGuideSampleTests.ShopDa
         {
             Inbox.Shared => scope.ServiceProvider.GetRequiredService<IInboxRepository>(),
             Inbox.Own => own!,
-            _ => new NpgsqlInboxRepository(source),
+            _ => new NpgsqlInboxRepository(source, schema: TestSchema.Current),
         };
         await InboxProcessor.ProcessAsync(inbox, messageId, ConsumerId, async (_, session, ct) =>
         {
@@ -999,7 +1005,7 @@ public sealed class PublishingGuideSampleTests(PublishingGuideSampleTests.ShopDa
         await using var proxy = TestUtils.PausableTcpProxy.Start(cs.Host!, cs.Port);
         (cs.Host, cs.Port, cs.MaxPoolSize) = ("127.0.0.1", proxy.Port, 1);
         await using var source = NpgsqlDataSource.Create(cs.ConnectionString);
-        var inbox = new NpgsqlInboxRepository(source);
+        var inbox = new NpgsqlInboxRepository(source, schema: TestSchema.Current);
         var outbox = provider.GetRequiredService<IOutbox>();
         // The first delivery prepares the statements of the commit on the one connection.
         await InboxProcessor.ProcessAsync(inbox, Guid.CreateVersion7(), ConsumerId,
@@ -1238,6 +1244,7 @@ public sealed class PublishingGuideSampleTests(PublishingGuideSampleTests.ShopDa
     {
         var services = new ServiceCollection();
         Reservation.Register(services, databases[layout]);
+        services.AddTestSchema();
         await using var provider = services.BuildServiceProvider(validateScopes: true);
         var product = Guid.CreateVersion7();
         await using (var seed = Observer(layout))
@@ -1276,6 +1283,7 @@ public sealed class PublishingGuideSampleTests(PublishingGuideSampleTests.ShopDa
     [InlineData("### Testing code that publishes")]
     [InlineData("### Change data and publish an event in an EF Core handler")]
     [InlineData("### The inbox on the context of the scope")]
+    [InlineData("## Several services in one database")]
     public void EverySampleOfTheGuide_IsInTheTests(string heading) => AssertSamplesAreInTheTests("guide.md", heading);
 
     /// <summary>Checks the C# samples of one section of a document in docs/, or of the whole document without a heading.</summary>

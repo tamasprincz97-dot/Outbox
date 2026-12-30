@@ -1146,7 +1146,7 @@ public sealed class KafkaDekafDispatchTests(TestDbInDockerFixture fixture, Kafka
         await using (var db = TestDbContextFactory.CreateDbContext())
             await db.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate);
         await using var unit = await new NpgsqlOutboxUnitOfWorkProvider(source, TestDataFactory.JsonOutboxSerializer, TimeProvider.System,
-            layout: TestLayout.Current).CreateUnitOfWorkAsync();
+            layout: TestLayout.Current, schema: TestSchema.Current).CreateUnitOfWorkAsync();
         for (var i = 0; i < count; i++) unit.AddOutboxMessage(Event($"kafka-dekaf-{i}"));
         await unit.CommitAsync();
     }
@@ -1163,7 +1163,7 @@ public sealed class KafkaDekafDispatchTests(TestDbInDockerFixture fixture, Kafka
         var topic = await kafka.CreateTopicAsync();
         await using var publisher = kafka.Publisher(topic);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
+        using var store = new NpgsqlPooledOutboxStore(source) { Schema = TestSchema.Current, Layout = TestLayout.Current };
         await WriteAsync(source, 5);
         Dictionary<Guid, (int TypeId, byte[] Content)> rows;
         await using (var db = TestDbContextFactory.CreateDbContext())
@@ -1196,7 +1196,7 @@ public sealed class KafkaDekafDispatchTests(TestDbInDockerFixture fixture, Kafka
             await using var publisher = new KafkaDekafOutboxPublisher(KafkaDekafTestSupport.Configure(broker.GetBootstrapAddress(), seconds: 3),
                 new KafkaDekafOutboxPublisherOptions { Topic = topic });
             await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-            using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
+            using var store = new NpgsqlPooledOutboxStore(source) { Schema = TestSchema.Current, Layout = TestLayout.Current };
 
             await WriteAsync(source, 1);
             Assert.Equal(1, (await Dispatcher(store, publisher, batchPublish: false).DispatchAsync()).Acknowledged);

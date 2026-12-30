@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using CommunityToolkit.Diagnostics;
 
 namespace Princz.Outbox.Persistence.Npgsql;
@@ -53,7 +54,7 @@ public enum OutboxCompletion
 /// first). They walk the primary key by id range (below <see cref="OutboxSchema.IdUpperBoundSql"/> of the cutoff: a message
 /// is processed or dead-lettered after its id time) in id order, and return one row (the id) per message deleted; the caller
 /// passes the largest as the next $4, so a purge run walks the rows it keeps once, not once per batch.</item>
-/// <item>InboxPurgeSql (both layouts): $1 cutoff timestamptz (exclusive), $2 limit int, $3 resume-from time timestamptz
+/// <item>InboxPurge (both layouts): $1 cutoff timestamptz (exclusive), $2 limit int, $3 resume-from time timestamptz
 /// (inclusive, because times are not unique; the earliest time first). It walks processed_on_utc in order and returns one row
 /// (the time) per marker deleted; the caller passes the largest as the next $3, so a batch does not walk the index entries
 /// that earlier batches of the pass deleted. An unchanged largest time does not end the pass; a short batch does.</item>
@@ -65,6 +66,12 @@ public enum OutboxCompletion
 internal sealed class OutboxLayoutSql
 {
     internal required OutboxStorageLayout Layout { get; init; }
+    /// <summary>The schema of every table in the statements. This instance is so the one value for layout and schema.</summary>
+    internal string Schema { get; private init; } = OutboxSchemaName.Default;
+    /// <summary>What stands before a table name.</summary>
+    internal string Prefix => field ??= Schema + ".";
+    /// <summary>A text written for the default schema, in this instance's (<see cref="OutboxSchemaName.In"/>).</summary>
+    internal string In(string sql) => OutboxSchemaName.In(sql, Schema);
     internal required string FreshRead { get; init; }
     /// <summary>
     /// FreshRead that starts at the lower id bound $2, after the dead index entries that completed rows leave. The bound sits
@@ -110,7 +117,7 @@ internal sealed class OutboxLayoutSql
 
     /// <summary>What the one-line call compares with a message whose id is stored. $1 = id; type_id int, content_format smallint,
     /// content_encoding smallint, content bytea, metadata text NULL.</summary>
-    internal string StoredMessage => field ??= $"SELECT type_id, content_format, content_encoding, content, metadata FROM outbox.{Tables[0]} WHERE id = $1";
+    internal string StoredMessage => field ??= $"SELECT type_id, content_format, content_encoding, content, metadata FROM {Prefix}{Tables[0]} WHERE id = $1";
 
     private static string PerRowFormat(string sql, string scalar, string lastArray, string formats) =>
         Once(Once(Once(sql, scalar + ",", "u.format,"), lastArray + ")", $"{lastArray}, {formats})"),
@@ -133,11 +140,12 @@ internal sealed class OutboxLayoutSql
     // Each purge statement locks the rows it picks and skips locked ones, so cleanup on several instances takes different
     // rows instead of queuing on the same oldest ones. MATERIALIZED runs the pick once: inlined, the LIMIT could be evaluated
     // again and delete rows it never locked.
-    internal const string InboxPurgeSql =
+    private const string InboxPurgeSql =
         "WITH picked AS MATERIALIZED (SELECT ctid FROM outbox.inbox_messages " +
         "WHERE processed_on_utc < $1 AND processed_on_utc >= $3 " +
         "ORDER BY processed_on_utc LIMIT $2 FOR UPDATE SKIP LOCKED) " +
         "DELETE FROM outbox.inbox_messages i USING picked WHERE i.ctid = picked.ctid RETURNING i.processed_on_utc";
+    internal string InboxPurge => field ??= In(InboxPurgeSql);
 
     // One claim per lane, each over its own partial index (IX_outbox_messages_fresh, IX_outbox_messages_due). NO KEY UPDATE
     // is enough for the UPDATE outcomes, which never change the key. With DeleteMessage the save's DELETE upgrades the
@@ -484,6 +492,45 @@ internal sealed class OutboxLayoutSql
         OutboxStorageLayout.Split => Split,
         _ => ThrowHelper.ThrowArgumentOutOfRangeException<OutboxLayoutSql>(nameof(layout)),
     };
+
+    private static readonly ConcurrentDictionary<(OutboxStorageLayout Layout, string Schema), OutboxLayoutSql> OtherSchemas = new();
+
+    /// <summary>One instance per layout and schema, so its text identifies a prepared statement. Refuses a name that cannot be a schema.</summary>
+    internal static OutboxLayoutSql For(OutboxStorageLayout layout, string schema)
+    {
+        var standard = For(layout);
+        return schema == OutboxSchemaName.Default ? standard
+            : OtherSchemas.GetOrAdd((layout, OutboxSchemaName.Validate(schema)), static (key, standard) => standard.InSchema(key.Schema), standard);
+    }
+
+    private OutboxLayoutSql InSchema(string schema)
+    {
+        return new()
+        {
+            Layout = Layout,
+            Schema = schema,
+            FreshRead = To(FreshRead),
+            DueRead = To(DueRead),
+            Complete = To(Complete),
+            DeleteMessage = To(DeleteMessage),
+            Retry = To(Retry),
+            DeadLetters = To(DeadLetters),
+            Replay = To(Replay),
+            IsDeadLetter = To(IsDeadLetter),
+            CountDeadLetters = To(CountDeadLetters),
+            ReplayMany = To(ReplayMany),
+            OldestPending = To(OldestPending),
+            Insert = To(Insert),
+            InsertUnnest = To(InsertUnnest),
+            InsertUnnestPositional = To(InsertUnnestPositional),
+            PurgeProcessed = To(PurgeProcessed),
+            PurgeFailed = To(PurgeFailed),
+            Copy = Array.ConvertAll(Copy, target => target with { Sql = To(target.Sql) }),
+            Tables = Tables,
+        };
+
+        string To(string sql) => OutboxSchemaName.In(sql, schema);
+    }
 
     internal string ReadSql(OutboxReadLane lane) => lane == OutboxReadLane.Due ? DueRead : FreshRead;
 }

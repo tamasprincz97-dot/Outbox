@@ -18,7 +18,7 @@ internal static class InboxWarmDeliveryProbe
     internal static async Task<int> RunAsync(string connectionString)
     {
         await using var source = NpgsqlDataSource.Create(connectionString + ";Maximum Pool Size=1");
-        var repository = new NpgsqlInboxRepository(source);
+        var repository = new NpgsqlInboxRepository(source, schema: TestSchema.Current);
 
         // Each delivery has an id of its own: a repeated id is a dedup hit, which is another path.
         async Task<long> DeliverAsync()

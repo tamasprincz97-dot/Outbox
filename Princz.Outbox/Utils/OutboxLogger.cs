@@ -122,4 +122,10 @@ internal static partial class OutboxLogger
     internal static partial void LogSettings(ILogger logger, string version, bool worker, string wake, string pollInterval, string publisher,
         string completion, string layout, bool partitioned, bool cleanup, string cleanupInterval, string processedRetention,
         string failedRetention, string inboxRetention);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Library tables of this service: {Tables}. Two services must never share an inbox table: one would take an event that only the other has processed for a duplicate and skip it. Give each service on this database a schema of its own")]
+    internal static partial void LogTables(ILogger logger, string tables);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Could not read the schema of the inbox table from {Registration} at the start; its first delivery checks it")]
+    internal static partial void LogInboxSchemaCheckSkipped(ILogger logger, Exception exception, string registration);
 }

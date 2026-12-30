@@ -18,16 +18,19 @@ shorten the delay. The dispatcher keeps polling, so a lost signal delays a messa
   publisher, no hosted dispatch worker and no cleanup service; the application adds those itself.
   [NpgsqlOutboxServiceCollectionExtensions.cs:AddNpgsqlOutboxServices]
 - `AddOutboxListenNotify(services, listenDataSource, channel)` (public) replaces the registered `IOutboxNotifier` with
-  the LISTEN/NOTIFY notifier. The default channel is `outbox`.
+  the LISTEN/NOTIFY notifier. The default channel is the name of the schema, so `outbox` by default.
   [NpgsqlOutboxServiceCollectionExtensions.cs:AddOutboxListenNotify] [NpgsqlOutboxNotifier.cs:DefaultChannel]
 - `AddOutboxWalWatcher(services, connectionString, publication)` (public) replaces the registered `IOutboxNotifier` with
-  the write-ahead log watcher. The default publication is `outbox_wal`.
+  the write-ahead log watcher. The default publication is `<schema>_wal`, so `outbox_wal` by default.
   [NpgsqlOutboxServiceCollectionExtensions.cs:AddOutboxWalWatcher] [NpgsqlWalOutboxNotifier.cs:DefaultPublication]
 - `AddOutboxCompletion(services, completion)` (public) selects what happens to a published message. The default is
   `MarkProcessed`. [NpgsqlOutboxServiceCollectionExtensions.cs:AddOutboxCompletion]
 - `AddOutboxStorageLayout(services, layout)` (public) selects the table layout for the store, the writer and retention. The
   default is `SingleTable`. With the EF Core registration the layout comes from the model, and a different value here
   throws when the store is first resolved. [NpgsqlOutboxServiceCollectionExtensions.cs:AddOutboxStorageLayout]
+- `AddOutboxSchema(services, schema)` (public) selects the schema of all library tables for the store, the writer, retention,
+  the inbox and the notifiers. A second call with another name throws. With EF Core the model holds the schema, and a different
+  value here stops the start. [NpgsqlOutboxServiceCollectionExtensions.cs:AddOutboxSchema]
 - `AddOutboxPartitioning(services, interval, ahead, runCleanupService)` (public) turns on partition maintenance. The
   defaults are 1 day and 7 intervals. The code documents it as experimental.
   [NpgsqlOutboxServiceCollectionExtensions.cs:AddOutboxPartitioning]
@@ -40,7 +43,7 @@ shorten the delay. The dispatcher keeps polling, so a lost signal delays a messa
   [NpgsqlOutboxServiceCollectionExtensions.cs:RegisteredLayout]
 - `NpgsqlOutboxNotifier(dataSource, channel, logger, timeProvider)` (public) exposes `SignalNewMessages`, `WaitAsync` and
   `Channel`. `Wake()` wakes only the local waiter and sends no NOTIFY. [NpgsqlOutboxNotifier.cs:NpgsqlOutboxNotifier]
-- `NpgsqlWalOutboxNotifier(connectionString, layout, publication, logger, timeProvider)` (public) exposes the same signal
+- `NpgsqlWalOutboxNotifier(connectionString, layout, publication, logger, timeProvider, schema)` (public) exposes the same signal
   and wait methods, `Publication`, and `StatusInterval` (10 seconds by default).
   [NpgsqlWalOutboxNotifier.cs:NpgsqlWalOutboxNotifier]
 - On both notifiers `DisposeAsync` waits until the connections are released, while `Dispose` only requests the stop. A

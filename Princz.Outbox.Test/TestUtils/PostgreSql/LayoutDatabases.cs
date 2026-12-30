@@ -56,7 +56,7 @@ public class LayoutDatabases : IAsyncLifetime
             await using (var context = factory.CreateDbContext())
             {
                 await context.Database.EnsureCreatedAsync();
-                await context.Database.ExecuteSqlRawAsync(OutboxSchema.PostCreateSql(Princz.Outbox.Persistence.EFCore.OutboxModelLayout.Of(context.Model)));
+                await context.Database.ExecuteSqlRawAsync(OutboxSchema.PostCreateSql(Princz.Outbox.Persistence.EFCore.OutboxModelLayout.Of(context.Model), TestSchema.Current));
             }
             await TestDataFactory.SeedOutboxMessageTypesAsync(factory);
             _factories[layout] = factory;
@@ -82,5 +82,5 @@ public abstract class LayoutDbTestBase(LayoutDatabases databases, OutboxStorageL
 
     /// <summary>The layout's built-in store over <paramref name="source"/>.</summary>
     protected NpgsqlPooledOutboxStore PooledStore(NpgsqlDataSource source, OutboxCompletion completion = OutboxCompletion.MarkProcessed) =>
-        new(source) { Layout = Layout, Completion = completion };
+        new(source) { Schema = TestSchema.Current, Layout = Layout, Completion = completion };
 }

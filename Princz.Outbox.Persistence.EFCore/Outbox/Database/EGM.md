@@ -18,8 +18,10 @@ step with the [migrations](../../Migrations/EGM.md) and with the SQL of the Npgs
 - `StorageLayout` is a protected virtual property that selects the layout of a derived context.
   [OutboxDbContext.cs:StorageLayout]
 - `OutboxSplitDbContext` is a public, unsealed context for the split layout. [OutboxDbContext.cs:OutboxSplitDbContext]
-- `AddOutboxEntities(modelBuilder, layout)` is a public extension that applies the mappings of the outbox, type and
-  inbox tables. The default layout is `SingleTable`. [ModelBuilderExtensions.cs:AddOutboxEntities]
+- `AddOutboxEntities(modelBuilder, layout, schema)` is a public extension that applies the mappings of the outbox, type and
+  inbox tables. The defaults are `SingleTable` and `outbox`. [ModelBuilderExtensions.cs:AddOutboxEntities]
+- `UseOutboxSchema(options, schema)` is a public extension that puts the tables of an `OutboxDbContext` in a schema. For the
+  two contexts of the package it also moves their migrations and their history table. [OutboxSchemaOptions.cs:UseOutboxSchema]
 - `AddOutboxConventions(configurationBuilder)` is a public extension that changes nothing. Up to 0.2.0 it removed EF Core's
   automatic foreign-key indexes from the whole model. It stays so that calls to it still compile.
   [OutboxModelConventions.cs:AddOutboxConventions]
@@ -30,7 +32,7 @@ step with the [migrations](../../Migrations/EGM.md) and with the SQL of the Npgs
   [OutboxMessageEntity.cs:OutboxMessageConfiguration]
 - `OutboxMessageEntityType` and its configuration are public and sealed and map `outbox.outbox_message_types`.
   [OutboxMessageEntityType.cs:OutboxMessageEntityTypeConfiguration]
-- `OutboxModelLayout.Of(model)` is internal. It finds the layout of an EF model for
+- `OutboxModelLayout` is internal. It finds the layout and the schema of an EF model for
   [the store registration](../BackgroundService/EGM.md). [OutboxModelLayout.cs:OutboxModelLayout]
 
 ## Invariants
@@ -41,10 +43,11 @@ step with the [migrations](../../Migrations/EGM.md) and with the SQL of the Npgs
 - The library must not change conventions of the whole model: the application's own entities share it. The outbox and
   inbox tables have no foreign keys that need an index.
   [Princz.Outbox.Test/TestCases/BringYourOwnDbContextTests.cs:AddOutboxConventions_KeepsTheForeignKeyIndexesOfTheApplication]
-- The layout must be a constant per context type, because EF caches one model per context type.
+- The layout must be a constant per context type, because EF caches one model per context type. The schema of
+  `UseOutboxSchema` is part of the cache key. [OutboxSchemaOptions.cs:OutboxModelCacheKeyFactory]
   [OutboxDbContext.cs:StorageLayout]
-- `OutboxModelLayout.Of` accepts only the schema `outbox` with the table `outbox_messages` or
-  `outbox_message_records`. Any other mapping throws `InvalidOperationException`.
+- `OutboxModelLayout` accepts only the table `outbox_messages` or `outbox_message_records`, with the inbox table in the same
+  schema that `OutboxSchemaName` accepts. Any other mapping throws `InvalidOperationException`.
   [OutboxModelLayout.cs:ThrowInvalidOperationException]
 - EF leaves the five dispatch-state properties out of every insert, whatever the entity holds, so a new row starts
   with the column defaults. Updates of tracked rows still write them. [OutboxMessageEntity.cs:SetBeforeSaveBehavior]

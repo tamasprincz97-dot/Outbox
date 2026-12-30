@@ -38,14 +38,16 @@ public sealed class OutboxMessageEntity
 
 /// <summary>
 /// Maps <see cref="OutboxMessageEntity"/> in the given layout. Applied by
-/// <see cref="ModelBuilderExtensions.AddOutboxEntities(ModelBuilder, OutboxStorageLayout)"/>; the entity carries no
+/// <see cref="ModelBuilderExtensions.AddOutboxEntities(ModelBuilder, OutboxStorageLayout, string)"/>; the entity carries no
 /// <c>[EntityTypeConfiguration]</c>, so a split model never picks up the single-table mapping.
 /// </summary>
-public sealed class OutboxMessageConfiguration(OutboxStorageLayout layout = OutboxStorageLayout.SingleTable)
+public sealed class OutboxMessageConfiguration(OutboxStorageLayout layout = OutboxStorageLayout.SingleTable, string schema = "outbox")
     : IEntityTypeConfiguration<OutboxMessageEntity>
 {
     // A W3C traceparent is always 55 characters: 00-{32 hex trace id}-{16 hex span id}-{2 hex flags}.
     private const string TraceParentCheck = "traceparent IS NULL OR octet_length(traceparent) = 55";
+
+    private readonly string _schema = OutboxSchemaName.Validate(schema);
 
     private static readonly string[] DispatchState =
     [
@@ -63,12 +65,12 @@ public sealed class OutboxMessageConfiguration(OutboxStorageLayout layout = Outb
             // (split fragment) holds what dispatch updates, plus the lane indexes. EF's linking FK (state.id -> records.id)
             // and the fresh index, which EF would also put on records, are fixed by OutboxSchema.PostCreateSql: no foreign
             // keys exist in the outbox tables, and the writers insert both rows in one statement or transaction.
-            builder.ToTable("outbox_message_records", "outbox", t =>
+            builder.ToTable("outbox_message_records", _schema, t =>
             {
                 t.HasCheckConstraint("CK_outbox_message_records_id_not_empty", "id <> '00000000-0000-0000-0000-000000000000'");
                 t.HasCheckConstraint("CK_outbox_message_records_traceparent", TraceParentCheck);
             });
-            builder.SplitToTable("outbox_message_state", "outbox", t =>
+            builder.SplitToTable("outbox_message_state", _schema, t =>
             {
                 t.Property(e => e.Id);
                 t.Property(e => e.ProcessedOnUtc);
@@ -81,7 +83,7 @@ public sealed class OutboxMessageConfiguration(OutboxStorageLayout layout = Outb
         else if (layout == OutboxStorageLayout.SingleTable)
         {
             // Backstop for every writer, raw SQL included: an empty id would collide with every other empty id.
-            builder.ToTable("outbox_messages", "outbox", t =>
+            builder.ToTable("outbox_messages", _schema, t =>
             {
                 t.HasCheckConstraint("CK_outbox_messages_id_not_empty", "id <> '00000000-0000-0000-0000-000000000000'");
                 t.HasCheckConstraint("CK_outbox_messages_traceparent", TraceParentCheck);

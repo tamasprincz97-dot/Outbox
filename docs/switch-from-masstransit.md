@@ -46,7 +46,7 @@ MassTransit. Its table then grows with the window.
 
 | Case | What to do |
 |---|---|
-| Two services share a database | Wait. Both would share the schema `outbox`, its inbox table, its retention and its dispatcher. A setting for the schema is planned and is not in this version. Two services must never share an inbox table. |
+| Two services share a database | Give each service [a schema of its own](guide.md#several-services-in-one-database) before phase 1. Two services must never share an inbox table. The SQL in this guide is written for the default schema: put your schema in place of `outbox.` in every statement. |
 | A handler sends to an address that it calculates, answers with `RespondAsync`, or schedules a message | Leave the endpoint on MassTransit's outbox. The destination here is fixed for each type ([Check every message that leaves the handler](#check-every-message-that-leaves-the-handler)). |
 | A message type implements `IOutboxEvent` and its producer is still MassTransit | [Check the two ids first](#message-types-with-ioutboxevent). The endpoint may have to wait. |
 | The consumer gets many messages | [Calculate the size of the inbox table](#size-of-the-inbox-table) before phase 3. |
@@ -58,7 +58,8 @@ MassTransit. Its table then grows with the window.
 Nothing changes for your messages in this phase.
 
 1. Add this library's tables to the service's database, beside MassTransit's tables: the script `outbox.sql` or
-   `outbox-split.sql`, or a migration of your own context ([Durable processing](guide.md#durable-processing)).
+   `outbox-split.sql`, or a migration of your own context ([Durable processing](guide.md#durable-processing)). These two scripts are
+   for the schema `outbox`; [another schema](guide.md#several-services-in-one-database) has a script of its own.
 2. Let the context implement `IOutboxDbContext`, and call `AddOutboxEntities` in it. Keep `AddTransactionalOutboxEntities()`.
 3. Give every event type a number with `MessageTypeHelper.Add` ([Register message types](guide.md#register-message-types)).
 4. Register the writer, the dispatcher and the publisher:
@@ -489,7 +490,6 @@ A consumer whose effect is safe to repeat, for example because of a unique busin
 
 ## What this guide does not cover
 
-- **Several services in one database,** until the setting for the schema exists.
 - **Sagas and batch consumers behind MassTransit's outbox.** Their marks were not tested here. Leave these endpoints on MassTransit.
 - **Handlers whose messages have no fixed destination:** a calculated address, `RespondAsync`, scheduled messages.
 - **MassTransit's MongoDB outbox and other databases than PostgreSQL.**

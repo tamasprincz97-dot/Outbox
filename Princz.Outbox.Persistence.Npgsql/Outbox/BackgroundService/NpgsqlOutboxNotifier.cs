@@ -39,7 +39,8 @@ public sealed class NpgsqlOutboxNotifier : IOutboxNotifier, IAsyncDisposable, ID
     private readonly Lock _gate = new();
     // Signals not yet sent as NOTIFY: any number of them before the sender's next round make one NOTIFY.
     private readonly OutboxNotifier _unsent = new();
-    private readonly string _notifySql;
+    private readonly Func<string> _channel;
+    private string? _notifySql;
     // One delegate for every LISTEN connection, not one per reconnect.
     private readonly NotificationEventHandler _onNotification;
     private Task? _listening;
@@ -47,12 +48,13 @@ public sealed class NpgsqlOutboxNotifier : IOutboxNotifier, IAsyncDisposable, ID
     private int _connections;
 
     public NpgsqlOutboxNotifier(NpgsqlDataSource dataSource, string channel = DefaultChannel, ILogger? logger = null, TimeProvider? timeProvider = null)
+        : this(dataSource, () => channel, logger, timeProvider) => ValidateChannel(channel);
+
+    /// <summary>For the registration, which knows the channel only once the container is built.</summary>
+    internal NpgsqlOutboxNotifier(NpgsqlDataSource dataSource, Func<string> channel, ILogger? logger, TimeProvider? timeProvider)
     {
         ArgumentNullException.ThrowIfNull(dataSource);
-        Channel = ValidateChannel(channel);
-        // A lowercase identifier, so it needs no escaping. The NOTIFY carries nothing worth a WAL flush, so its commit does
-        // not wait for one.
-        _notifySql = $"SELECT set_config('synchronous_commit', 'off', true), pg_notify('{Channel}', '')";
+        _channel = channel;
         _dataSource = dataSource;
         _logger = logger ?? NullLogger.Instance;
         _timeProvider = timeProvider ?? TimeProvider.System;
@@ -60,7 +62,11 @@ public sealed class NpgsqlOutboxNotifier : IOutboxNotifier, IAsyncDisposable, ID
     }
 
     /// <summary>The LISTEN channel: a lowercase identifier of at most 63 characters.</summary>
-    public string Channel { get; }
+    public string Channel => field ??= ValidateChannel(_channel());
+
+    // A lowercase identifier, so it needs no escaping. The NOTIFY carries nothing worth a WAL flush, so its commit does not wait
+    // for one.
+    private string NotifySql => _notifySql ??= $"SELECT set_config('synchronous_commit', 'off', true), pg_notify('{Channel}', '')";
 
     /// <summary>How many times the LISTEN connection has been established (tests).</summary>
     internal int Connections => Volatile.Read(ref _connections);
@@ -110,6 +116,9 @@ public sealed class NpgsqlOutboxNotifier : IOutboxNotifier, IAsyncDisposable, ID
 
     private async Task ListenAsync(CancellationToken ct)
     {
+        // The host can stop before this loop has read the schema from its container.
+        try { _ = Channel; }
+        catch (ObjectDisposedException) { return; }
         var failures = 0;
         using var wake = new OutboxWakeConnection(OutboxWakeConnection.ListenNotify);
         while (!ct.IsCancellationRequested)
@@ -151,6 +160,9 @@ public sealed class NpgsqlOutboxNotifier : IOutboxNotifier, IAsyncDisposable, ID
 
     private async Task SendAsync(CancellationToken ct)
     {
+        // As in ListenAsync.
+        try { _ = Channel; }
+        catch (ObjectDisposedException) { return; }
         // One command for every round: a data source command opens its own connection object for each execution and closes
         // it with the reader, so the object is reused. A failed round may leave that object in any state, so the next round
         // starts with a new command.
@@ -162,7 +174,7 @@ public sealed class NpgsqlOutboxNotifier : IOutboxNotifier, IAsyncDisposable, ID
                 try
                 {
                     await _unsent.WaitAsync(ct);
-                    notify ??= _dataSource.CreateCommand(_notifySql);
+                    notify ??= _dataSource.CreateCommand(NotifySql);
                     // The reader, not ExecuteNonQuery, which wraps it in one more Task per round.
                     await using var reader = await notify.ExecuteReaderAsync(ct);
                     while (await reader.NextResultAsync(ct)) { }

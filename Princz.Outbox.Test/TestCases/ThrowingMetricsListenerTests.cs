@@ -68,7 +68,7 @@ public sealed class ThrowingMetricsListenerTests(LayoutDatabases databases) : IC
         var notifier = new CountingNotifier();
         await using var source = NpgsqlDataSource.Create(Cs(layout));
         var provider = new NpgsqlOutboxUnitOfWorkProvider(source, NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, notifier,
-            writerMode: mode, commitWithInsert: commitWithInsert, layout: layout);
+            writerMode: mode, commitWithInsert: commitWithInsert, layout: layout, schema: TestSchema.Current);
         var message = new WriterEvent(OutboxMessageIds.New(), null, "metrics");
         using var listener = new ThrowingListener();
 
@@ -88,7 +88,7 @@ public sealed class ThrowingMetricsListenerTests(LayoutDatabases databases) : IC
     public async Task TransactionOutbox_InsertAndCommit_Succeed(OutboxStorageLayout layout)
     {
         var notifier = new CountingNotifier();
-        var outbox = new OutboxService(new NpgsqlOutboxWriter(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, notifier, layout));
+        var outbox = new OutboxService(new NpgsqlOutboxWriter(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, notifier, layout, schema: TestSchema.Current));
         await using var source = NpgsqlDataSource.Create(Cs(layout));
         await using var connection = await source.OpenConnectionAsync();
         await using var transaction = await connection.BeginTransactionAsync();

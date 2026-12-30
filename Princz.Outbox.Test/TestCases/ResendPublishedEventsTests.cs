@@ -1,3 +1,4 @@
+using Princz.Outbox.Test.TestUtils;
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text.RegularExpressions;
@@ -34,8 +35,8 @@ public abstract partial class ResendPublishedEventsTests(LayoutDatabases databas
         var start = guide.IndexOf("\n### Sending published events again\n", StringComparison.Ordinal);
         Assert.True(start >= 0, "docs/guide.md has no section \"Sending published events again\".");
         var end = guide.IndexOf("\n#", start + 1, StringComparison.Ordinal);
-        var section = end < 0 ? guide[start..] : guide[start..end];
-        var table = Layout == OutboxStorageLayout.Split ? "outbox.outbox_message_state" : "outbox.outbox_messages";
+        var section = TestSchema.In(end < 0 ? guide[start..] : guide[start..end]);
+        var table = Layout == OutboxStorageLayout.Split ? TestSchema.In("outbox.outbox_message_state") : TestSchema.In("outbox.outbox_messages");
         var blocks = SqlBlock().Matches(section).Select(m => m.Groups[1].Value).ToArray();
         var block = Assert.Single(blocks, b => b.Contains("UPDATE " + table + " ", StringComparison.Ordinal));
         // psql sends a variable that is not set as the text :'name', so every name the statements use must be set by the setup block.
@@ -80,7 +81,7 @@ public abstract partial class ResendPublishedEventsTests(LayoutDatabases databas
     private static async Task<Guid[]> InsertAsync(NpgsqlDataSource source, OutboxStorageLayout layout, IReadOnlyList<(DateTimeOffset Time, int Type)> rows)
     {
         var ids = rows.Select(r => OutboxMessageIds.New(r.Time)).ToArray();
-        await using var command = source.CreateCommand(OutboxLayoutSql.For(layout).InsertUnnestPositional);
+        await using var command = source.CreateCommand(OutboxLayoutSql.For(layout, TestSchema.Current).InsertUnnestPositional);
         command.Parameters.Add(new NpgsqlParameter { Value = ids });
         command.Parameters.Add(new NpgsqlParameter { Value = rows.Select(r => r.Type).ToArray() });
         command.Parameters.Add(new NpgsqlParameter { Value = rows.Select(_ => (short)OutboxContentEncoding.None).ToArray() });
@@ -96,7 +97,7 @@ public abstract partial class ResendPublishedEventsTests(LayoutDatabases databas
     private async Task ResetAsync()
     {
         await using var db = TestDbContextFactory.CreateDbContext();
-        await db.Database.ExecuteSqlRawAsync(Tables.Truncate + "; TRUNCATE outbox.inbox_messages");
+        await db.Database.ExecuteSqlRawAsync(Tables.Truncate + TestSchema.In("; TRUNCATE outbox.inbox_messages"));
     }
 
     private static async Task<int> ExecuteAsync(NpgsqlDataSource source, string sql, params object[] parameters)
@@ -342,10 +343,10 @@ public abstract partial class ResendPublishedEventsTests(LayoutDatabases databas
         var (start, rows) = Spaced(20_000, i => 1 + i % 2);
         await InsertAsync(source, Layout, rows);
         await ExecuteAsync(source, $"UPDATE {Tables.State} SET processed_on_utc = clock_timestamp()");
-        foreach (var table in OutboxLayoutSql.For(Layout).Tables) await ExecuteAsync(source, $"ANALYZE outbox.{table}");
+        foreach (var table in OutboxLayoutSql.For(Layout, TestSchema.Current).Tables) await ExecuteAsync(source, TestSchema.In($"ANALYZE outbox.{table}"));
 
         var sql = GuideSql(start.AddSeconds(100), start.AddSeconds(101), await NowAsync(source), [1]);
-        var key = $"\"PK_{OutboxLayoutSql.For(Layout).Tables[^1]}\"";
+        var key = $"\"PK_{OutboxLayoutSql.For(Layout, TestSchema.Current).Tables[^1]}\"";
         foreach (var statement in new[] { sql.Count, sql.Resend })
         {
             var plan = await ExplainAsync(source, statement);
@@ -368,25 +369,25 @@ public abstract partial class ResendPublishedEventsTests(LayoutDatabases databas
             await using (var context = OutboxContentColumnsTests.CreateContext(Layout, connectionString))
             {
                 await context.Database.EnsureCreatedAsync();
-                await context.Database.ExecuteSqlRawAsync(OutboxSchema.PostCreateSql(Layout));
+                await context.Database.ExecuteSqlRawAsync(OutboxSchema.PostCreateSql(Layout, schema: TestSchema.Current));
             }
             await using var source = NpgsqlDataSource.Create(connectionString);
-            await ExecuteAsync(source, OutboxPartitioning.EnableSql(Layout, TimeSpan.FromHours(1), 3));
+            await ExecuteAsync(source, OutboxPartitioning.EnableSql(Layout, TimeSpan.FromHours(1), 3, schema: TestSchema.Current));
 
             var now = DateTimeOffset.UtcNow;
             var hour = new DateTimeOffset(now.Year, now.Month, now.Day, now.Hour, 0, 0, TimeSpan.Zero);
             var rows = Enumerable.Range(0, 10).Select(i => (hour.AddMinutes(-30).AddMilliseconds(10 * i), 1))
                 .Concat(Enumerable.Range(0, 10).Select(i => (hour.AddMinutes(1).AddMilliseconds(10 * i), 1))).ToList();
             var ids = await InsertAsync(source, Layout, rows);
-            var state = OutboxLayoutSql.For(Layout).Tables[^1];
-            await ExecuteAsync(source, $"UPDATE outbox.{state} SET processed_on_utc = clock_timestamp()");
+            var state = OutboxLayoutSql.For(Layout, TestSchema.Current).Tables[^1];
+            await ExecuteAsync(source, TestSchema.In($"UPDATE outbox.{state} SET processed_on_utc = clock_timestamp()"));
 
             var sql = GuideSql(hour, hour.AddHours(1), await NowAsync(source), [1]);
             foreach (var statement in new[] { sql.Count, sql.Resend })
             {
                 var plan = await ExplainAsync(source, statement);
                 Assert.Contains($"{state}_p{hour:yyyyMMddHHmmss}", plan, StringComparison.Ordinal);
-                foreach (var table in OutboxLayoutSql.For(Layout).Tables)
+                foreach (var table in OutboxLayoutSql.For(Layout, TestSchema.Current).Tables)
                     Assert.DoesNotContain($"{table}_p{hour.AddHours(-1):yyyyMMddHHmmss}", plan, StringComparison.Ordinal);
             }
 
@@ -394,10 +395,10 @@ public abstract partial class ResendPublishedEventsTests(LayoutDatabases databas
             Assert.Equal(10, await ExecuteAsync(source, sql.Resend));
             Assert.Equal(0, await ExecuteAsync(source, sql.Resend));
             Assert.Equal(10L, await ScalarAsync<long>(source,
-                $"SELECT count(*) FROM outbox.{state} WHERE id = ANY($1) AND processed_on_utc IS NULL AND next_retry_at IS NOT NULL", ids[10..]));
+                TestSchema.In($"SELECT count(*) FROM outbox.{state} WHERE id = ANY($1) AND processed_on_utc IS NULL AND next_retry_at IS NOT NULL"), ids[10..]));
 
             // ReplayManyAsync on the same tables, with dead letters in two partitions.
-            await ExecuteAsync(source, $"UPDATE outbox.{state} SET processed_on_utc = NULL, next_retry_at = NULL, failed_permanently_on_utc = now() - interval '1 minute'");
+            await ExecuteAsync(source, TestSchema.In($"UPDATE outbox.{state} SET processed_on_utc = NULL, next_retry_at = NULL, failed_permanently_on_utc = now() - interval '1 minute'"));
             using var store = PooledStore(source);
             var letters = new OutboxDeadLetterFilter { FailedBefore = DateTime.UtcNow, TypeId = 1 };
             Assert.Equal(20, (await store.CountDeadLettersAsync(letters)).Replayable);
@@ -428,7 +429,7 @@ public abstract partial class ResendPublishedEventsTests(LayoutDatabases databas
         Assert.Equal(ids.ToHashSet(), consumer.TakeHandled().ToHashSet());
 
         Guid[] lost = [ids[1], ids[4], ids[6], ids[9]];
-        Assert.Equal(4, await ExecuteAsync(source, "DELETE FROM outbox.inbox_messages WHERE message_id = ANY($1)", lost));
+        Assert.Equal(4, await ExecuteAsync(source, TestSchema.In("DELETE FROM outbox.inbox_messages WHERE message_id = ANY($1)"), lost));
 
         var sql = GuideSql(start, start.AddSeconds(1), await NowAsync(source), types: null);
         Assert.Equal(10, await ExecuteAsync(source, sql.Resend));
@@ -470,7 +471,7 @@ public abstract partial class ResendPublishedEventsTests(LayoutDatabases databas
             Interlocked.Increment(ref _deliveries);
             await using var connection = await source.OpenConnectionAsync(ct);
             await using var transaction = await connection.BeginTransactionAsync(ct);
-            if (await NpgsqlInbox.TryClaimAsync(connection, transaction, message.Id, ConsumerId, ct)) _handled.Enqueue(message.Id);
+            if (await NpgsqlInbox.TryClaimAsync(connection, transaction, message.Id, ConsumerId, TestSchema.Current, ct)) _handled.Enqueue(message.Id);
             await transaction.CommitAsync(ct);
             return OutboxPublishResult.Published;
         }

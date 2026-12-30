@@ -347,14 +347,14 @@ public sealed class NpgsqlOutboxWriterTests(TestDbInDockerFixture fixture) : Tes
     public void NotifyCommitted_SignalsTheNotifier_AndSwallowsItsException()
     {
         var notifier = new CountingNotifier();
-        new NpgsqlOutboxWriter(Serializer, TimeProvider.System, notifier).NotifyCommitted();
+        new NpgsqlOutboxWriter(Serializer, TimeProvider.System, notifier, schema: TestSchema.Current).NotifyCommitted();
         Assert.Equal(1, notifier.Calls);
 
         var throwing = new CountingNotifier { Throw = true };
-        new NpgsqlOutboxWriter(Serializer, TimeProvider.System, throwing).NotifyCommitted();
+        new NpgsqlOutboxWriter(Serializer, TimeProvider.System, throwing, schema: TestSchema.Current).NotifyCommitted();
         Assert.Equal(1, throwing.Calls);
 
-        new NpgsqlOutboxWriter(Serializer, TimeProvider.System).NotifyCommitted();
+        new NpgsqlOutboxWriter(Serializer, TimeProvider.System, schema: TestSchema.Current).NotifyCommitted();
     }
 
     [Theory]
@@ -368,7 +368,7 @@ public sealed class NpgsqlOutboxWriterTests(TestDbInDockerFixture fixture) : Tes
         await using (var connection = await source.OpenConnectionAsync())
         await using (var transaction = await connection.BeginTransactionAsync())
         {
-            Assert.True(await NpgsqlInbox.TryClaimAsync(connection, transaction, messageId, ConsumerId));
+            Assert.True(await NpgsqlInbox.TryClaimAsync(connection, transaction, messageId, ConsumerId, TestSchema.Current));
             await InsertOrderAsync(connection, transaction, order);
             await Writer().InsertAsync(connection, transaction, [message]);
             if (commit) await transaction.CommitAsync();
@@ -395,7 +395,7 @@ public sealed class NpgsqlOutboxWriterTests(TestDbInDockerFixture fixture) : Tes
         services.AddSingleton(Serializer);
         services.AddSingleton<IOutboxNotifier>(notifier);
         services.Configure<OutboxOptions>(o => o.MaxIdAge = TimeSpan.FromDays(1));
-        services.AddNpgsqlOutboxServices(source);
+        services.AddTestSchema().AddNpgsqlOutboxServices(source);
         services.AddOutboxStorageLayout(TestLayout.Current);
         await using var provider = services.BuildServiceProvider();
         var writer = provider.GetRequiredService<NpgsqlOutboxWriter>();
@@ -415,7 +415,7 @@ public sealed class NpgsqlOutboxWriterTests(TestDbInDockerFixture fixture) : Tes
         Assert.Equal(1L, await CountEventsAsync(message.OutboxMessageId));
     }
 
-    private static NpgsqlOutboxWriter Writer() => new(Serializer, TimeProvider.System, layout: TestLayout.Current);
+    private static NpgsqlOutboxWriter Writer() => new(Serializer, TimeProvider.System, layout: TestLayout.Current, schema: TestSchema.Current);
 
     private static WriterEvent Event() => new(OutboxMessageIds.New(), null, "event");
 

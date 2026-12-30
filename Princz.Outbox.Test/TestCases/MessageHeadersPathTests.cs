@@ -52,11 +52,11 @@ public sealed class MessageHeadersPathTests(LayoutDatabases databases) : IClassF
         databases.Factory(layout).CreateDbContext(o => o.AddInterceptors(new OutboxSaveChangesInterceptor(serializer, TimeProvider.System)));
 
     private static ServiceProvider Standalone(NpgsqlDataSource source, IOutboxSerializer serializer, OutboxStorageLayout layout) =>
-        new ServiceCollection().AddSingleton(serializer).AddOutboxStorageLayout(layout).AddStandaloneOutbox(source).BuildServiceProvider();
+        new ServiceCollection().AddSingleton(serializer).AddOutboxStorageLayout(layout).AddTestSchema().AddStandaloneOutbox(source).BuildServiceProvider();
 
     private async Task<List<Guid>> PublishAsync(OutboxStorageLayout layout, IOutboxSerializer serializer)
     {
-        IOutbox outbox = new OutboxService(new NpgsqlOutboxWriter(serializer, TimeProvider.System, null, layout));
+        IOutbox outbox = new OutboxService(new NpgsqlOutboxWriter(serializer, TimeProvider.System, null, layout, schema: TestSchema.Current));
         var ids = new List<Guid>();
         await using (var connection = new NpgsqlConnection(Cs(layout)))
         {
@@ -91,7 +91,7 @@ public sealed class MessageHeadersPathTests(LayoutDatabases databases) : IClassF
     [MemberData(nameof(Layouts))]
     public async Task AnEventWithItsOwnId_TakesHeadersAndACorrelationId(OutboxStorageLayout layout)
     {
-        IOutbox outbox = new OutboxService(new NpgsqlOutboxWriter(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, null, layout));
+        IOutbox outbox = new OutboxService(new NpgsqlOutboxWriter(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, null, layout, schema: TestSchema.Current));
         var own = new WriterEvent(OutboxMessageIds.New(), Guid.NewGuid(), "own");
         await using var connection = new NpgsqlConnection(Cs(layout));
         await connection.OpenAsync();
@@ -116,13 +116,13 @@ public sealed class MessageHeadersPathTests(LayoutDatabases databases) : IClassF
         var events = Enumerable.Range(0, 7).Select(static i => new WriterEvent(OutboxMessageIds.New(), null, $"{i}")).ToArray();
         await using var connection = new NpgsqlConnection(Cs(layout));
         await connection.OpenAsync();
-        var writer = new NpgsqlOutboxWriter(Native, TimeProvider.System, null, layout);
+        var writer = new NpgsqlOutboxWriter(Native, TimeProvider.System, null, layout, schema: TestSchema.Current);
         await using (var transaction = await connection.BeginTransactionAsync())
         {
             await writer.InsertAsync(connection, transaction, (IReadOnlyCollection<IOutboxEvent>)[events[0], events[1]]);
             await transaction.CommitAsync();
         }
-        var sql = OutboxLayoutSql.For(layout);
+        var sql = OutboxLayoutSql.For(layout, TestSchema.Current);
         await using (var unit = new NpgsqlArrayOutboxUnitOfWork(connection, await connection.BeginTransactionAsync(), Native, TimeProvider.System, null, null, sql))
         {
             unit.AddOutboxMessage(events[2]);
@@ -165,7 +165,7 @@ public sealed class MessageHeadersPathTests(LayoutDatabases databases) : IClassF
         await using var own = new NpgsqlConnection(Cs(layout));
         await own.OpenAsync();
         await using var unit = new NpgsqlOutboxUnitOfWork(own, await own.BeginTransactionAsync(), Native, new DotNext.Buffers.PoolingArrayBufferWriter<byte>(),
-            TimeProvider.System, null) { Sql = OutboxLayoutSql.For(layout), UseBinaryCopy = copy };
+            TimeProvider.System, null) { Sql = OutboxLayoutSql.For(layout, TestSchema.Current), UseBinaryCopy = copy };
 
         Assert.Throws<InvalidOperationException>(() => unit.AddOutboxMessage(refused));
         fails = false;
@@ -186,7 +186,7 @@ public sealed class MessageHeadersPathTests(LayoutDatabases databases) : IClassF
     {
         OutboxConsumedMessage.SetCurrent(new(new OutboxConsumedMessage.Content(Conversation, Initiator, [new("tenant", "north")])));
         await using var db = Context(layout, NpgsqlOutboxWriterTests.Serializer);
-        var id = new OutboxService(new NpgsqlOutboxWriter(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, null, layout)).For(db).Stage(new InvoiceIssued("1"));
+        var id = new OutboxService(new NpgsqlOutboxWriter(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, null, layout, schema: TestSchema.Current)).For(db).Stage(new InvoiceIssued("1"));
         await db.SaveChangesAsync();
         Assert.Equal((null, null), await RowAsync(layout, id));
     }
@@ -213,7 +213,7 @@ public sealed class MessageHeadersPathTests(LayoutDatabases databases) : IClassF
     public async Task ARefusedHeaderOrCorrelationId_IsAnErrorOfTheCall_AndTheTransactionStaysUsable()
     {
         const OutboxStorageLayout layout = OutboxStorageLayout.SingleTable;
-        IOutbox outbox = new OutboxService(new NpgsqlOutboxWriter(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, null, layout));
+        IOutbox outbox = new OutboxService(new NpgsqlOutboxWriter(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, null, layout, schema: TestSchema.Current));
         await using var connection = new NpgsqlConnection(Cs(layout));
         await connection.OpenAsync();
         await using var transaction = await connection.BeginTransactionAsync();
@@ -239,7 +239,7 @@ public sealed class MessageHeadersPathTests(LayoutDatabases databases) : IClassF
         const OutboxStorageLayout layout = OutboxStorageLayout.SingleTable;
         await using var db = Context(layout, NpgsqlOutboxWriterTests.Serializer);
         var headers = Given();
-        var id = new OutboxService(new NpgsqlOutboxWriter(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, null, layout)).For(db)
+        var id = new OutboxService(new NpgsqlOutboxWriter(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, null, layout, schema: TestSchema.Current)).For(db)
             .Stage(new InvoiceIssued("1"), options: new() { Headers = headers });
         headers["tenant"] = "changed";
         headers.Add("later", true);

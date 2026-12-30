@@ -18,7 +18,7 @@ namespace Princz.Outbox.Persistence.Npgsql;
 /// <remarks>
 /// A partition is dropped only when every row in it would already be deleted by retention. There is never a DEFAULT partition,
 /// and partitioned tables have no foreign keys. Inserts fail with 23514 once <see cref="Interval"/> * <see cref="Ahead"/> passes
-/// with no instance running cleanup. The application role must own the outbox tables and have CREATE on schema outbox.
+/// with no instance running cleanup. The application role must own the outbox tables and have CREATE on their schema.
 /// </remarks>
 public sealed record OutboxPartitioning
 {
@@ -56,7 +56,8 @@ public sealed record OutboxPartitioning
     /// </summary>
     internal static readonly TimeSpan MaxDetachTimeout = TimeSpan.FromSeconds((uint.MaxValue - 1) / 1000);
 
-    /// <summary>The transaction-scoped advisory lock ("OutboxPT") that serialises partition maintenance across instances.</summary>
+    /// <summary>The transaction-scoped advisory lock ("OutboxPT") that serialises partition maintenance across instances, for the
+    /// default schema. Another schema (<c>AddOutboxSchema</c>) has a number of its own, made from its name.</summary>
     public const long PartitionLockKey = 0x4F7574626F785054;
 
     /// <summary>
@@ -209,6 +210,9 @@ public sealed record OutboxPartitioning
         """.Replace("RECORDS_STORAGE", OutboxSchema.RecordsStorageSql, StringComparison.Ordinal)
            .Replace("CHURN_STORAGE", OutboxSchema.ChurnStorageSql, StringComparison.Ordinal);
 
+    /// <summary><see cref="FunctionsSql"/> for the tables of another schema (<c>AddOutboxSchema</c>).</summary>
+    public static string FunctionsSqlFor(string schema) => OutboxSchemaName.In(FunctionsSql, OutboxSchemaName.Validate(schema));
+
     /// <summary>
     /// <see cref="FunctionsSql"/> plus a DO block that turns the layout's (empty) outbox tables into partitioned tables and
     /// creates partitions from one Interval before now to Interval * <paramref name="ahead"/> after it. The primary keys
@@ -219,16 +223,18 @@ public sealed record OutboxPartitioning
     /// <param name="layout">The layout the database was created with.</param>
     /// <param name="interval">Partition width, whole seconds, at least 1 s. Default 1 day.</param>
     /// <param name="ahead">Intervals created beyond now, at least 2.</param>
-    public static string EnableSql(OutboxStorageLayout layout, TimeSpan? interval = null, int ahead = 7)
+    /// <param name="schema">The schema of the tables (<c>AddOutboxSchema</c>).</param>
+    public static string EnableSql(OutboxStorageLayout layout, TimeSpan? interval = null, int ahead = 7, string schema = "outbox")
     {
         var step = interval ?? TimeSpan.FromDays(1);
         ValidateShape(step, ahead);
+        OutboxSchemaName.Validate(schema);
         var tables = OutboxLayoutSql.For(layout).Tables; // insert order: records before state
         var q = new StringBuilder(FunctionsSql);
         q.Append("DO $enable$\nDECLARE\n    v_defs text[];\n    v_def text;\nBEGIN\n");
         q.Append("    IF (SELECT relkind FROM pg_catalog.pg_class WHERE oid = 'outbox.").Append(tables[0])
             .Append("'::regclass) = 'p' THEN RETURN; END IF;\n");
-        q.Append("    LOCK TABLE ").AppendJoin(", ", tables.Select(static t => SchemaPrefix + t)).Append(" IN ACCESS EXCLUSIVE MODE;\n");
+        q.Append("    LOCK TABLE ").AppendJoin(", ", tables.Select(static t => "outbox." + t)).Append(" IN ACCESS EXCLUSIVE MODE;\n");
         foreach (var t in tables)
         {
             q.Append("    IF EXISTS (SELECT 1 FROM outbox.").Append(t).Append(") THEN\n")
@@ -259,7 +265,7 @@ public sealed record OutboxPartitioning
         }
 
         q.Append("END\n$enable$;\n");
-        return q.ToString();
+        return OutboxSchemaName.In(q.ToString(), schema);
     }
 
     private static void ValidateShape(TimeSpan interval, int ahead)
@@ -332,13 +338,13 @@ public sealed record OutboxPartitioning
 
     internal static async ValueTask<Detection> DetectAsync(NpgsqlConnection connection, OutboxLayoutSql sql, CancellationToken ct)
     {
-        await using var command = new NpgsqlCommand("""
+        await using var command = new NpgsqlCommand(sql.In("""
             SELECT coalesce(bool_and(c.relkind = 'p'), false), coalesce(bool_or(c.relkind = 'p'), false),
                    EXISTS (SELECT 1 FROM pg_catalog.pg_partitioned_table p
                            WHERE p.partrelid = ANY(array_agg(c.oid)) AND p.partdefid <> 0)
             FROM pg_catalog.pg_class c
             WHERE c.oid IN (SELECT to_regclass('outbox.' || t) FROM unnest($1::text[]) t)
-            """, connection)
+            """), connection)
         {
             Parameters = { new NpgsqlParameter<string[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text, TypedValue = sql.Tables } },
         };
@@ -355,7 +361,6 @@ public sealed record OutboxPartitioning
     /// <summary>The Split records table, or null.</summary>
     internal static string? OtherTable(OutboxLayoutSql sql) => sql.Tables.Length > 1 ? sql.Tables[0] : null;
 
-    private const string SchemaPrefix = "outbox.";
     private const int MinAhead = 2;
     // Partition names end in yyyyMMddHHmmss, which is how outbox.partition_tables prints them.
     private const int SuffixLength = 14;
@@ -384,8 +389,8 @@ public sealed record OutboxPartitioning
         var pairs = await CatalogAsync(async () =>
         {
             var found = new SortedDictionary<string, Pair>(StringComparer.Ordinal);
-            await ListAsync(connection, guard, found, isGuard: true, ct);
-            if (other is not null) await ListAsync(connection, other, found, isGuard: false, ct);
+            await ListAsync(connection, sql, guard, found, isGuard: true, ct);
+            if (other is not null) await ListAsync(connection, sql, other, found, isGuard: false, ct);
             return found;
         });
 
@@ -409,7 +414,7 @@ public sealed record OutboxPartitioning
             // 1. A pending detach (a cancelled or timed-out DETACH CONCURRENTLY) is finalized first.
             if (pair.Guard == State.Pending)
             {
-                if (!await InPrologueAsync(connection, sql, $"ALTER TABLE outbox.{guard} DETACH PARTITION outbox.{guard}_p{suffix} FINALIZE",
+                if (!await InPrologueAsync(connection, sql, $"ALTER TABLE {sql.Prefix}{guard} DETACH PARTITION {sql.Prefix}{guard}_p{suffix} FINALIZE",
                         null, "finalize", $"{guard}_p{suffix}", logger, ct))
                 {
                     continue;
@@ -419,7 +424,7 @@ public sealed record OutboxPartitioning
             }
             if (pair.Other == State.Pending)
             {
-                if (!await InPrologueAsync(connection, sql, $"ALTER TABLE outbox.{other} DETACH PARTITION outbox.{other}_p{suffix} FINALIZE",
+                if (!await InPrologueAsync(connection, sql, $"ALTER TABLE {sql.Prefix}{other} DETACH PARTITION {sql.Prefix}{other}_p{suffix} FINALIZE",
                         null, "finalize", $"{other}_p{suffix}", logger, ct))
                 {
                     continue;
@@ -430,16 +435,16 @@ public sealed record OutboxPartitioning
             // 2. The guard table goes only once it is past retention and holds nothing retention would keep.
             if (pair.Guard == State.Attached)
             {
-                if (!Expired(pair.GuardHi, processedBefore) || !await GuardAsync(connection, $"{guard}_p{suffix}", p, processedBefore, failedBefore, logger, ct))
+                if (!Expired(pair.GuardHi, processedBefore) || !await GuardAsync(connection, sql, $"{guard}_p{suffix}", p, processedBefore, failedBefore, logger, ct))
 #pragma warning disable S907 // One forward jump to the shared last step; a flag through three branches would say less.
                     goto finish;
 #pragma warning restore S907
-                if (!await DetachAsync(connection, guard, suffix, p, logger, ct)) continue;
+                if (!await DetachAsync(connection, sql, guard, suffix, p, logger, ct)) continue;
                 pair.Guard = State.Standalone;
             }
             // 3. Split: the records twin follows once its state twin is standalone or gone.
             if (other is not null && pair.Other == State.Attached && pair.Guard is State.Standalone or State.Missing
-                && await DetachAsync(connection, other, suffix, p, logger, ct))
+                && await DetachAsync(connection, sql, other, suffix, p, logger, ct))
             {
                 pair.Other = State.Standalone;
             }
@@ -506,13 +511,13 @@ public sealed record OutboxPartitioning
     private static bool Expired(Guid hi, DateTime processedBefore) =>
         OutboxMessageIds.GetTimestamp(hi).UtcDateTime <= processedBefore;
 
-    private static async ValueTask ListAsync(NpgsqlConnection connection, string table, SortedDictionary<string, Pair> pairs,
-        bool isGuard, CancellationToken ct)
+    private static async ValueTask ListAsync(NpgsqlConnection connection, OutboxLayoutSql sql, string table,
+        SortedDictionary<string, Pair> pairs, bool isGuard, CancellationToken ct)
     {
         await using var command = new NpgsqlCommand(
-            "SELECT right(t.part::text, 14), t.lo, t.hi, t.attached, t.detach_pending FROM outbox.partition_tables($1::regclass) t", connection)
+            $"SELECT right(t.part::text, 14), t.lo, t.hi, t.attached, t.detach_pending FROM {sql.Prefix}partition_tables($1::regclass) t", connection)
         {
-            Parameters = { new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = SchemaPrefix + table } },
+            Parameters = { new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = sql.Prefix + table } },
         };
         await using var reader = await command.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct))
@@ -536,11 +541,11 @@ public sealed record OutboxPartitioning
         {
             foreach (var table in sql.Tables) // records, then state: identical bounds by construction
             {
-                await using var command = new NpgsqlCommand("SELECT outbox.create_partitions($1::regclass, $2, $3, $4)", c, tx)
+                await using var command = new NpgsqlCommand($"SELECT {sql.Prefix}create_partitions($1::regclass, $2, $3, $4)", c, tx)
                 {
                     Parameters =
                     {
-                        new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = SchemaPrefix + table },
+                        new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = sql.Prefix + table },
                         new NpgsqlParameter<TimeSpan> { NpgsqlDbType = NpgsqlDbType.Interval, TypedValue = p.Interval },
                         new NpgsqlParameter<DateTime> { NpgsqlDbType = NpgsqlDbType.TimestampTz, TypedValue = DateTime.SpecifyKind(now, DateTimeKind.Utc) },
                         new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = p.Ahead },
@@ -560,10 +565,10 @@ public sealed record OutboxPartitioning
     private static async ValueTask<DateTime?> ReadNewestBoundAsync(NpgsqlConnection connection, OutboxLayoutSql sql, CancellationToken ct)
     {
         await using var command = new NpgsqlCommand(
-            "SELECT t.hi FROM outbox.partition_tables($1::regclass) t WHERE t.attached AND NOT t.detach_pending ORDER BY t.hi DESC LIMIT 1",
+            $"SELECT t.hi FROM {sql.Prefix}partition_tables($1::regclass) t WHERE t.attached AND NOT t.detach_pending ORDER BY t.hi DESC LIMIT 1",
             connection)
         {
-            Parameters = { new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = SchemaPrefix + GuardTable(sql) } },
+            Parameters = { new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = sql.Prefix + GuardTable(sql) } },
         };
         return await command.ExecuteScalarAsync(ct) is Guid hi ? OutboxMessageIds.GetTimestamp(hi).UtcDateTime : null;
     }
@@ -582,15 +587,15 @@ public sealed record OutboxPartitioning
     /// another tolerated failure skips the drop of this partition only. It stays attached, so the row purge deletes its expired
     /// rows meanwhile.
     /// </summary>
-    private static async ValueTask<bool> GuardAsync(NpgsqlConnection connection, string partition, OutboxPartitioning p,
-        DateTime processedBefore, DateTime failedBefore, ILogger logger, CancellationToken ct)
+    private static async ValueTask<bool> GuardAsync(NpgsqlConnection connection, OutboxLayoutSql sql, string partition,
+        OutboxPartitioning p, DateTime processedBefore, DateTime failedBefore, ILogger logger, CancellationToken ct)
     {
-        await using var command = new NpgsqlCommand("SELECT outbox.partition_guard($1::regclass, $2, $3)", connection)
+        await using var command = new NpgsqlCommand($"SELECT {sql.Prefix}partition_guard($1::regclass, $2, $3)", connection)
         {
             CommandTimeout = p.DetachSeconds,
             Parameters =
             {
-                new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = SchemaPrefix + partition },
+                new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = sql.Prefix + partition },
                 new NpgsqlParameter<DateTime> { NpgsqlDbType = NpgsqlDbType.TimestampTz, TypedValue = processedBefore },
                 new NpgsqlParameter<DateTime> { NpgsqlDbType = NpgsqlDbType.TimestampTz, TypedValue = failedBefore },
             },
@@ -619,10 +624,11 @@ public sealed record OutboxPartitioning
     /// client-side timeout (no SET, which would leak through PgBouncer). It never blocks DML; a timeout or cancel leaves the
     /// partition pending, and the next cycle finalizes it.
     /// </summary>
-    private static async ValueTask<bool> DetachAsync(NpgsqlConnection connection, string table, string suffix, OutboxPartitioning p,
-        ILogger logger, CancellationToken ct)
+    private static async ValueTask<bool> DetachAsync(NpgsqlConnection connection, OutboxLayoutSql sql, string table, string suffix,
+        OutboxPartitioning p, ILogger logger, CancellationToken ct)
     {
-        await using var command = new NpgsqlCommand($"ALTER TABLE outbox.{table} DETACH PARTITION outbox.{table}_p{suffix} CONCURRENTLY", connection)
+        await using var command = new NpgsqlCommand($"ALTER TABLE {sql.Prefix}{table} DETACH PARTITION {sql.Prefix}{table}_p{suffix} CONCURRENTLY",
+            connection)
         {
             CommandTimeout = p.DetachSeconds,
         };
@@ -647,13 +653,13 @@ public sealed record OutboxPartitioning
         await InPrologueAsync(connection, sql, null, async (c, tx) =>
         {
             await using var command = new NpgsqlCommand(
-                "SELECT outbox.finish_partition($1::regclass, $2::regclass, $3, $4, $5)", c, tx)
+                $"SELECT {sql.Prefix}finish_partition($1::regclass, $2::regclass, $3, $4, $5)", c, tx)
             {
                 CommandTimeout = p.DetachSeconds, // it runs the guard's scan again
                 Parameters =
                 {
-                    new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = SchemaPrefix + GuardTable(sql) },
-                    new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = other is null ? DBNull.Value : SchemaPrefix + other },
+                    new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = sql.Prefix + GuardTable(sql) },
+                    new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = other is null ? DBNull.Value : sql.Prefix + other },
                     new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = suffix },
                     new NpgsqlParameter<DateTime> { NpgsqlDbType = NpgsqlDbType.TimestampTz, TypedValue = processedBefore },
                     new NpgsqlParameter<DateTime> { NpgsqlDbType = NpgsqlDbType.TimestampTz, TypedValue = failedBefore },
@@ -681,7 +687,7 @@ public sealed record OutboxPartitioning
         {
             await using (var prologue = new NpgsqlCommand("SET LOCAL lock_timeout = '2s'", connection, transaction))
                 await prologue.ExecuteNonQueryAsync(ct);
-            await using (var tryLock = new NpgsqlCommand($"SELECT pg_try_advisory_xact_lock({PartitionLockKey})", connection, transaction))
+            await using (var tryLock = new NpgsqlCommand($"SELECT pg_try_advisory_xact_lock({OutboxSchemaName.PartitionLockKey(sql.Schema)})", connection, transaction))
             {
                 // ! pg_try_advisory_xact_lock returns one boolean.
                 if (!(bool)(await tryLock.ExecuteScalarAsync(ct))!)
@@ -691,7 +697,7 @@ public sealed record OutboxPartitioning
                 }
             }
             await using (var lockTables = new NpgsqlCommand(
-                $"LOCK TABLE ONLY {string.Join(", ", sql.Tables.Select(static t => SchemaPrefix + t))} IN SHARE UPDATE EXCLUSIVE MODE",
+                $"LOCK TABLE ONLY {string.Join(", ", sql.Tables.Select(t => sql.Prefix + t))} IN SHARE UPDATE EXCLUSIVE MODE",
                 connection, transaction))
             {
                 await lockTables.ExecuteNonQueryAsync(ct);
@@ -734,8 +740,8 @@ public sealed record OutboxPartitioning
     }
 
     private const string ClientTimeout = "client timeout";
-    // With outbox on the search_path PostgreSQL prints the table without its schema.
-    private const string AttachedPartition = @"ATTACH PARTITION (?:outbox\.)?(\w+)";
+    // With the schema on the search_path PostgreSQL prints the table without it.
+    private const string AttachedPartition = @"ATTACH PARTITION (?:\w+\.)?(\w+)";
 
     /// <summary>
     /// The SqlStates (and the client timeout) a maintenance step skips on: 55P03 lock_not_available, 55000 already pending or

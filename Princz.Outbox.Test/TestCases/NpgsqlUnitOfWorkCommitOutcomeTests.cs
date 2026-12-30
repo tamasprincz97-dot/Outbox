@@ -37,7 +37,7 @@ public sealed class NpgsqlUnitOfWorkCommitOutcomeTests(LayoutDatabases databases
     private static NpgsqlOutboxUnitOfWorkProvider Provider(NpgsqlDataSource source, OutboxStorageLayout layout, OutboxWriterMode mode,
         bool commitWithInsert, IOutboxNotifier notifier) =>
         new(source, NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, notifier, writerMode: mode,
-            commitWithInsert: commitWithInsert, layout: layout);
+            commitWithInsert: commitWithInsert, layout: layout, schema: TestSchema.Current);
 
     private static WriterEvent Event() => new(OutboxMessageIds.New(), null, "unit");
 

@@ -22,7 +22,7 @@ public abstract class OutboxDispatchDataSourceTests(LayoutDatabases databases, O
     public async Task InitializeAsync()
     {
         await using var db = TestDbContextFactory.CreateDbContext();
-        await db.Database.ExecuteSqlRawAsync($$"""
+        await db.Database.ExecuteSqlRawAsync(TestSchema.In($$"""
             CREATE TABLE IF NOT EXISTS outbox.write_audit (seq bigserial PRIMARY KEY, write text NOT NULL);
             CREATE OR REPLACE FUNCTION outbox.audit_write() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
@@ -37,7 +37,7 @@ public abstract class OutboxDispatchDataSourceTests(LayoutDatabases databases, O
             CREATE TRIGGER audit_update AFTER UPDATE OR DELETE ON {{Tables.State}}
                 FOR EACH ROW EXECUTE FUNCTION outbox.audit_write();
             {{Tables.Truncate}}, outbox.write_audit;
-            """);
+            """));
     }
 
     public Task DisposeAsync() => Task.CompletedTask;
@@ -75,7 +75,7 @@ public abstract class OutboxDispatchDataSourceTests(LayoutDatabases databases, O
     {
         var services = new ServiceCollection();
         services.AddLogging();
-        services.AddNpgsqlOutboxServices(main, dispatchDataSource: dispatch);
+        services.AddTestSchema().AddNpgsqlOutboxServices(main, dispatchDataSource: dispatch);
         services.AddOutboxStorageLayout(Layout);
         // Pinned: the audit trigger's expected writes are the deletes, which shows the source of each save most plainly.
         services.AddOutboxCompletion(OutboxCompletion.DeleteMessage);
@@ -95,7 +95,7 @@ public abstract class OutboxDispatchDataSourceTests(LayoutDatabases databases, O
     private async Task<List<string>> WritesAsync()
     {
         await using var db = TestDbContextFactory.CreateDbContext();
-        return await db.Database.SqlQueryRaw<string>("""SELECT write AS "Value" FROM outbox.write_audit ORDER BY seq""").ToListAsync();
+        return await db.Database.SqlQueryRaw<string>(TestSchema.In("""SELECT write AS "Value" FROM outbox.write_audit ORDER BY seq""")).ToListAsync();
     }
 
     private static IEnumerable<string> Times(int count, string write) => Enumerable.Repeat(write, count);
@@ -187,9 +187,9 @@ public abstract class OutboxDispatchDataSourceTests(LayoutDatabases databases, O
         await using var main = Source(Main);
         await using var dispatch = Source(Dispatch, synchronousCommit: false);
         var services = new ServiceCollection();
-        services.AddNpgsqlOutboxServices(main);
+        services.AddTestSchema().AddNpgsqlOutboxServices(main);
 
-        var error = Assert.Throws<InvalidOperationException>(() => services.AddNpgsqlOutboxServices(main, dispatchDataSource: dispatch));
+        var error = Assert.Throws<InvalidOperationException>(() => services.AddTestSchema().AddNpgsqlOutboxServices(main, dispatchDataSource: dispatch));
 
         Assert.Contains(nameof(IOutboxStore), error.Message);
     }

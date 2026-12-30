@@ -2393,7 +2393,7 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
 
         await context.SaveChangesAsync();
 
-        var inserts = recorder.Commands.Where(sql => sql.Contains("INSERT INTO outbox.", StringComparison.Ordinal)).ToArray();
+        var inserts = recorder.Commands.Where(sql => sql.Contains(TestSchema.In("INSERT INTO outbox."), StringComparison.Ordinal)).ToArray();
         Assert.NotEmpty(inserts);
         Assert.All(inserts, sql => Assert.DoesNotContain("RETURNING", sql, StringComparison.Ordinal));
         foreach (var column in new[] { "processed_on_utc", "error", "retry_count", "next_retry_at", "failed_permanently_on_utc" })

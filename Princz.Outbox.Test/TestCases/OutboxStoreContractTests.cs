@@ -302,9 +302,9 @@ public abstract class OutboxStoreContractTests(LayoutDatabases databases, Outbox
         await using (var db = TestDbContextFactory.CreateDbContext())
         {
             await db.Database.ExecuteSqlRawAsync(
-                "CREATE FUNCTION outbox.test_skip_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;" +
+                TestSchema.In("CREATE FUNCTION outbox.test_skip_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;") +
                 $"CREATE TRIGGER test_skip_delete BEFORE DELETE ON {Tables.State} FOR EACH ROW " +
-                $"WHEN (OLD.id = '{ids[1]}') EXECUTE FUNCTION outbox.test_skip_delete()");
+                TestSchema.In($"WHEN (OLD.id = '{ids[1]}') EXECUTE FUNCTION outbox.test_skip_delete()"));
         }
 
         try
@@ -318,7 +318,7 @@ public abstract class OutboxStoreContractTests(LayoutDatabases databases, Outbox
         {
             await using var db = TestDbContextFactory.CreateDbContext();
             await db.Database.ExecuteSqlRawAsync(
-                $"DROP TRIGGER IF EXISTS test_skip_delete ON {Tables.State}; DROP FUNCTION IF EXISTS outbox.test_skip_delete()");
+                TestSchema.In($"DROP TRIGGER IF EXISTS test_skip_delete ON {Tables.State}; DROP FUNCTION IF EXISTS outbox.test_skip_delete()"));
         }
         await using (var verify = TestDbContextFactory.CreateDbContext())
             Assert.Equal(2, await verify.OutboxMessages.CountAsync());
@@ -416,9 +416,9 @@ public abstract class OutboxStoreContractTests(LayoutDatabases databases, Outbox
         await using (var db = TestDbContextFactory.CreateDbContext())
         {
             await db.Database.ExecuteSqlRawAsync(
-                "CREATE FUNCTION outbox.test_skip_inline_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;" +
+                TestSchema.In("CREATE FUNCTION outbox.test_skip_inline_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;") +
                 $"CREATE TRIGGER test_skip_inline_delete BEFORE DELETE ON {Tables.State} FOR EACH ROW " +
-                $"WHEN (OLD.id = '{ids[0]}') EXECUTE FUNCTION outbox.test_skip_inline_delete()");
+                TestSchema.In($"WHEN (OLD.id = '{ids[0]}') EXECUTE FUNCTION outbox.test_skip_inline_delete()"));
         }
 
         try
@@ -431,7 +431,7 @@ public abstract class OutboxStoreContractTests(LayoutDatabases databases, Outbox
         {
             await using var db = TestDbContextFactory.CreateDbContext();
             await db.Database.ExecuteSqlRawAsync(
-                $"DROP TRIGGER IF EXISTS test_skip_inline_delete ON {Tables.State}; DROP FUNCTION IF EXISTS outbox.test_skip_inline_delete()");
+                TestSchema.In($"DROP TRIGGER IF EXISTS test_skip_inline_delete ON {Tables.State}; DROP FUNCTION IF EXISTS outbox.test_skip_inline_delete()"));
         }
         Assert.Equal((2, 2, 0), await CountRowsAsync());
         await using (var again = await store.ReadBatchAsync(2)) Assert.Equal(2, (await again.SaveAsync(ids, default)).Completed);
@@ -570,14 +570,14 @@ public abstract class PooledOutboxStoreContractTests(LayoutDatabases databases, 
     : OutboxStoreContractTests(databases, layout)
 {
     private protected override NpgsqlOutboxStore CreateStore(NpgsqlDataSource source, OutboxCompletion completion = OutboxCompletion.MarkProcessed) =>
-        new NpgsqlPooledOutboxStore(source) { Completion = completion, Layout = Layout };
+        new NpgsqlPooledOutboxStore(source) { Schema = TestSchema.Current, Completion = completion, Layout = Layout };
 
     /// <summary>An empty read returns before its rollback; a rollback that fails must not hand a broken connection back.</summary>
     [Fact]
     public async Task FailedBackgroundRollback_OfAnEmptyRead_ClosesItsConnection_AndThrowsNothing()
     {
         await using var source = NpgsqlDataSource.Create(PoolSessions.Named(TestDbContextFactory.ConnectionString, out var pool, maxPoolSize: 4));
-        using var store = new NpgsqlPooledOutboxStore(source) { Layout = Layout };
+        using var store = new NpgsqlPooledOutboxStore(source) { Schema = TestSchema.Current, Layout = Layout };
         var connection = await source.OpenConnectionAsync();
         var transaction = await connection.BeginTransactionAsync();
         int backend;
@@ -678,7 +678,7 @@ public abstract class LaneFromDbContextOutboxStoreContractTests(LayoutDatabases 
     : OutboxStoreContractTests(databases, layout)
 {
     private protected override NpgsqlOutboxStore CreateStore(NpgsqlDataSource source, OutboxCompletion completion = OutboxCompletion.MarkProcessed) =>
-        new NpgsqlLaneOutboxStore(EFCoreOutboxStores.ConnectionTemplate(TestDbContextFactory.CreateDbContext), lanes: 2) { Completion = completion, Layout = Layout };
+        new NpgsqlLaneOutboxStore(EFCoreOutboxStores.ConnectionTemplate(TestDbContextFactory.CreateDbContext), lanes: 2) { Schema = TestSchema.Current, Completion = completion, Layout = Layout };
 }
 
 [Collection(Name)]
@@ -713,7 +713,7 @@ public abstract class LaneOutboxStoreContractTests(LayoutDatabases databases, Ou
     : OutboxStoreContractTests(databases, layout)
 {
     private protected override NpgsqlOutboxStore CreateStore(NpgsqlDataSource source, OutboxCompletion completion = OutboxCompletion.MarkProcessed) =>
-        new NpgsqlLaneOutboxStore(source, lanes: 2) { Completion = completion, Layout = Layout };
+        new NpgsqlLaneOutboxStore(source, lanes: 2) { Schema = TestSchema.Current, Completion = completion, Layout = Layout };
 
     private static NpgsqlConnection Connection(IOutboxReadBatch batch) => ((NpgsqlOutboxReadBatch)batch).Connection;
     private static int Pid(IOutboxReadBatch batch) => Connection(batch).ProcessID;

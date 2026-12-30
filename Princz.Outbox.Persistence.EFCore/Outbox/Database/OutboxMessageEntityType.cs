@@ -1,5 +1,6 @@
 ﻿using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata.Builders;
+using Princz.Outbox.Persistence.Npgsql;
 
 namespace Princz.Outbox.Persistence.EFCore;
 
@@ -12,11 +13,18 @@ public sealed class OutboxMessageEntityType
 
 public sealed class OutboxMessageEntityTypeConfiguration : IEntityTypeConfiguration<OutboxMessageEntityType>
 {
+    private readonly string _schema;
+
+    /// <summary>For the default schema, <c>outbox</c>.</summary>
+    public OutboxMessageEntityTypeConfiguration() : this(OutboxSchemaName.Default) { }
+
+    public OutboxMessageEntityTypeConfiguration(string schema) => _schema = OutboxSchemaName.Validate(schema);
+
     public void Configure(EntityTypeBuilder<OutboxMessageEntityType> builder)
     {
         builder.HasKey(static e => e.Id);
 
-        builder.ToTable("outbox_message_types", "outbox");
+        builder.ToTable("outbox_message_types", _schema);
 
         builder.Property(static e => e.Id)
             .HasColumnName("id")

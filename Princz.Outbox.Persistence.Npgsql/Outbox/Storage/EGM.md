@@ -63,16 +63,22 @@ Configuration:
 
 Schema and partitioning:
 
-- `OutboxSchema.PostCreateSql(layout)` (public) returns the statements that complete a schema created by EF Core.
+- `OutboxSchemaName` (internal) holds the rule for the name of the schema and what follows from it: the publication and the
+  partition lock key. `In(sql, schema)` moves SQL that is written for `outbox`. Every public method and property that takes a
+  schema calls `Validate` before it builds SQL. [OutboxSchemaName.cs:Validate]
+- `NpgsqlOutboxStore.Schema` (public, default `outbox`) selects the schema of the store. [NpgsqlOutboxStore.cs:Schema]
+- `OutboxSchema.CreateSql(layout, schema)` (public) returns the packed script for a schema. Its migration history is in that
+  schema; for `outbox` the text is the packed file. [OutboxSchema.cs:CreateSql]
+- `OutboxSchema.PostCreateSql(layout, schema)` (public) returns the statements that complete a schema created by EF Core.
   [OutboxSchema.cs:PostCreateSql]
-- `OutboxSchema.PayloadCompressionSql(layout)` (public) returns the idempotent statement that puts the payload column
+- `OutboxSchema.PayloadCompressionSql(layout, schema)` (public) returns the idempotent statement that puts the payload column
   (`content` of `outbox_messages`, or of `outbox_message_records` under Split) and its partitions on lz4. `PostCreateSql`
   includes it, and the EF migrations `OutboxPayloadCompression` and `OutboxSplitPayloadCompression` run it on older
   databases. [OutboxSchema.cs:PayloadCompressionSql]
 - `OutboxSchema.MetadataColumnSql(layout, schema)` (public) returns the idempotent statement that adds the `metadata`
   column to the table and its partitions, detached ones included. The library's migrations run it, and so do those of an
   application with its own context. [OutboxSchema.cs:MetadataColumnSql]
-- `OutboxSchema.ChurnFillFactorSql(layout, fillFactor)` (public) returns an optional statement that sets the heap fillfactor;
+- `OutboxSchema.ChurnFillFactorSql(layout, fillFactor, schema)` (public) returns an optional statement for the heap fillfactor;
   `PostCreateSql` does not include it. The extra space can help updates, including retries, but not rows deleted on
   completion. [OutboxSchema.cs:ChurnFillFactorSql]
 - `OutboxSchema.FreshFilter` and `OutboxSchema.ChurnStorageParameters` (public) are the partial-index predicate and the
@@ -88,12 +94,14 @@ Schema and partitioning:
   [OutboxPartitioning.cs:DetachTimeoutProblem]
   [Princz.Outbox.Test/TestCases/OutboxPartitioningTests.cs:DetachTimeout_OutsideWhatNpgsqlTakes_IsRefusedWhereItIsGiven]
   [Princz.Outbox.Test/TestCases/OutboxPartitioningTests.cs:LargestDetachTimeout_WorksForEveryMaintenanceCommand]
-- `OutboxPartitioning.EnableSql(layout, interval, ahead)` (public) returns the script that converts empty outbox tables into
+- `OutboxPartitioning.EnableSql(layout, interval, ahead, schema)` (public) returns the script that converts empty outbox tables into
   partitioned ones. [OutboxPartitioning.cs:EnableSql]
 - `OutboxPartitioning.FunctionsSql` (public) creates or replaces the SQL functions that maintenance calls. `EnableSql`
   includes it. A package upgrade does not change the functions already installed in a database; running this script does.
+  `FunctionsSqlFor(schema)` is the same for another schema.
   [OutboxPartitioning.cs:FunctionsSql]
-- `OutboxLayoutSql` (internal) holds the SQL text. `For(layout)` returns the shared instance. The stores, the writers and the
+- `OutboxLayoutSql` (internal) holds the SQL text. `For(layout, schema)` returns one shared instance for each pair. The
+  stores, the writers and the
   write-ahead log watcher use it. [OutboxStorageLayout.cs:OutboxLayoutSql]
   `InsertIfAbsent` and `StoredMessage` are the two statements of the one-line call. [OutboxStorageLayout.cs:InsertIfAbsent]
 - `OutboxSchemaCheck` (internal hosted service) compares the store's configuration with the database at startup.
@@ -242,6 +250,10 @@ SQL text and schema:
   only logs a warning. The check then runs every 5 s until the database answers, and logs Critical what would have failed the
   start; it does not stop the running host. [NpgsqlOutboxStore.cs:CheckSchemaAsync] [OutboxSchemaCheck.cs:ExecuteAsync]
   [Princz.Outbox.Test/TestCases/OutboxPartitioningTests.cs:SchemaCheck_OnAnUnreachableDatabase_RunsAgainWhenItAnswers]
+- `OutboxSchemaCheck` stops the start when a registration has another schema than the store.
+  [OutboxRegistration.cs:CheckSchemasAsync]
+  [Princz.Outbox.Test/TestCases/OutboxSchemaTests.cs:TwoSchemasInOneProcess_StopTheStart]
+- Once the host has started, it also logs the tables with their schema. [OutboxSchemaCheck.cs:LogTables]
 - Once the host has started, `OutboxSchemaCheck` logs one Information entry with the active settings. It builds no
   service and lets no exception out: the wake and the publisher are named from the registration, and the options are read only
   in a host that runs the worker or the cleanup. [OutboxSchemaCheck.cs:StartedAsync]
@@ -271,7 +283,7 @@ Partitioning:
 
 - `EnableSql` creates the first partitions, and after that only cleanup creates them. If no instance runs cleanup for
   `Interval` * `Ahead`, inserts fail with SQLSTATE 23514. [OutboxPartitioning.cs:Ahead]
-- There must be no DEFAULT partition. The application role must own the outbox tables and have `CREATE` on schema `outbox`.
+- There must be no DEFAULT partition. The application role must own the outbox tables and have `CREATE` on their schema.
   [OutboxPartitioning.cs:DEFAULT]
 - `EnableSql` works only on empty tables. It raises SQLSTATE 55000 when a row exists, and leaves tables that are already
   partitioned unchanged. [OutboxPartitioning.cs:EnableSql]
@@ -338,7 +350,7 @@ Partitioning:
   store's `TimeProvider`. [NpgsqlOutboxStore.cs:Observed] [NpgsqlOutboxStore.cs:Clear]
 - `PurgeAsync` deletes from the outbox tables and from `outbox.inbox_messages`, in batches and without a surrounding
   transaction. [NpgsqlOutboxStore.cs:InboxPurgeSql]
-- Partition maintenance creates, detaches and drops tables in schema `outbox`. Their names are the table name, `_p` and the
+- Partition maintenance creates, detaches and drops tables in the schema of the store. Their names are the table name, `_p` and the
   14 digits of the UTC start time (`yyyyMMddHHmmss`). It takes the transaction-scoped advisory lock `0x4F7574626F785054`.
   [OutboxPartitioning.cs:PartitionLockKey]
 - The pooled store rolls back an empty read in a background task and does not log its errors.

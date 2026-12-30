@@ -19,7 +19,7 @@ public abstract class RetentionTests(LayoutDatabases databases, OutboxStorageLay
     {
         var services = new ServiceCollection();
         services.AddLogging();
-        services.AddNpgsqlOutboxServices(source);
+        services.AddTestSchema().AddNpgsqlOutboxServices(source);
         if (completion is { } chosen) services.AddOutboxCompletion(chosen);
         services.AddOutboxStorageLayout(layout);
         return services.BuildServiceProvider();
@@ -156,17 +156,17 @@ public abstract class RetentionTests(LayoutDatabases databases, OutboxStorageLay
         var dbFactory = sp.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
 
         using var setupContext = dbFactory.CreateDbContext();
-        await setupContext.Database.ExecuteSqlRawAsync("TRUNCATE outbox.inbox_messages");
+        await setupContext.Database.ExecuteSqlRawAsync(TestSchema.In("TRUNCATE outbox.inbox_messages"));
 
         var pastCutoff = DateTime.UtcNow.AddDays(-8);
         var recent = DateTime.UtcNow.AddMinutes(-30);
 
         await setupContext.Database.ExecuteSqlRawAsync(
-            "INSERT INTO outbox.inbox_messages (message_id, consumer_id, processed_on_utc) VALUES ({0}, 1, {1})",
+            TestSchema.In("INSERT INTO outbox.inbox_messages (message_id, consumer_id, processed_on_utc) VALUES ({0}, 1, {1})"),
             Guid.NewGuid(), pastCutoff);
 
         await setupContext.Database.ExecuteSqlRawAsync(
-            "INSERT INTO outbox.inbox_messages (message_id, consumer_id, processed_on_utc) VALUES ({0}, 1, {1})",
+            TestSchema.In("INSERT INTO outbox.inbox_messages (message_id, consumer_id, processed_on_utc) VALUES ({0}, 1, {1})"),
             Guid.NewGuid(), recent);
 
         // Act
@@ -225,12 +225,12 @@ public abstract class RetentionTests(LayoutDatabases databases, OutboxStorageLay
         using var store = PooledStore(source);
         await SeedInboxAsync(source, ExpiredTimes);
         // 15 rows are left only after the first batch.
-        await CreateInboxDeleteTriggerAsync(source, """
+        await CreateInboxDeleteTriggerAsync(source, TestSchema.In("""
             IF (SELECT count(*) FROM outbox.inbox_messages) = 15 THEN
                 INSERT INTO outbox.inbox_messages (message_id, consumer_id, processed_on_utc)
                 VALUES (gen_random_uuid(), 1, '2025-12-01Z');
             END IF;
-            """);
+            """));
         try
         {
             Assert.Equal(25, await PurgeInboxAsync(store));
@@ -253,7 +253,7 @@ public abstract class RetentionTests(LayoutDatabases databases, OutboxStorageLay
         await using (var holder = await source.OpenConnectionAsync())
         await using (var transaction = await holder.BeginTransactionAsync())
         {
-            await using (var hold = new NpgsqlCommand("SELECT 1 FROM outbox.inbox_messages WHERE message_id = $1 FOR UPDATE", holder, transaction))
+            await using (var hold = new NpgsqlCommand(TestSchema.In("SELECT 1 FROM outbox.inbox_messages WHERE message_id = $1 FOR UPDATE"), holder, transaction))
             {
                 hold.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = ids[0] });
                 await hold.ExecuteNonQueryAsync();
@@ -291,11 +291,11 @@ public abstract class RetentionTests(LayoutDatabases databases, OutboxStorageLay
         using var store = PooledStore(source);
         var ids = await SeedInboxAsync(source, ExpiredTimes);
         // 5 rows are left inside the second batch, which then waits for the test's lock.
-        await CreateInboxDeleteTriggerAsync(source, $"""
+        await CreateInboxDeleteTriggerAsync(source, TestSchema.In($"""
             IF (SELECT count(*) FROM outbox.inbox_messages) = 5 THEN
                 PERFORM pg_advisory_xact_lock({key});
             END IF;
-            """);
+            """));
         try
         {
             await using (var holder = await source.OpenConnectionAsync())
@@ -334,9 +334,9 @@ public abstract class RetentionTests(LayoutDatabases databases, OutboxStorageLay
     {
         var processed = times.ToArray();
         var ids = Array.ConvertAll(processed, _ => Guid.NewGuid());
-        await ExecuteAsync(source, "TRUNCATE outbox.inbox_messages");
+        await ExecuteAsync(source, TestSchema.In("TRUNCATE outbox.inbox_messages"));
         await using var command = source.CreateCommand(
-            "INSERT INTO outbox.inbox_messages (message_id, consumer_id, processed_on_utc) SELECT id, 1, t FROM unnest($1, $2) AS u(id, t)");
+            TestSchema.In("INSERT INTO outbox.inbox_messages (message_id, consumer_id, processed_on_utc) SELECT id, 1, t FROM unnest($1, $2) AS u(id, t)"));
         command.Parameters.Add(new NpgsqlParameter<Guid[]> { TypedValue = ids });
         command.Parameters.Add(new NpgsqlParameter<DateTime[]> { TypedValue = processed });
         await command.ExecuteNonQueryAsync();
@@ -346,18 +346,18 @@ public abstract class RetentionTests(LayoutDatabases databases, OutboxStorageLay
     /// <summary>The message ids left in the inbox, oldest first.</summary>
     private static async Task<Guid[]> InboxIdsAsync(NpgsqlDataSource source)
     {
-        await using var command = source.CreateCommand("SELECT ARRAY(SELECT message_id FROM outbox.inbox_messages ORDER BY processed_on_utc)");
+        await using var command = source.CreateCommand(TestSchema.In("SELECT ARRAY(SELECT message_id FROM outbox.inbox_messages ORDER BY processed_on_utc)"));
         return (Guid[])(await command.ExecuteScalarAsync())!;
     }
 
-    private static Task CreateInboxDeleteTriggerAsync(NpgsqlDataSource source, string body) => ExecuteAsync(source, $"""
+    private static Task CreateInboxDeleteTriggerAsync(NpgsqlDataSource source, string body) => ExecuteAsync(source, TestSchema.In($"""
         CREATE FUNCTION outbox.test_inbox_deleted() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN {body} RETURN NULL; END $$;
         CREATE TRIGGER test_inbox_deleted AFTER DELETE ON outbox.inbox_messages
             FOR EACH STATEMENT EXECUTE FUNCTION outbox.test_inbox_deleted();
-        """);
+        """));
 
     private static Task DropInboxDeleteTriggerAsync(NpgsqlDataSource source) =>
-        ExecuteAsync(source, "DROP FUNCTION outbox.test_inbox_deleted() CASCADE");
+        ExecuteAsync(source, TestSchema.In("DROP FUNCTION outbox.test_inbox_deleted() CASCADE"));
 
     private static async Task ExecuteAsync(NpgsqlDataSource source, string sql)
     {

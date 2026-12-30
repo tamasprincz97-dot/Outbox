@@ -25,7 +25,7 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
         services.AddLogging();
         services.AddSingleton(Serializer);
         services.AddSingleton<IOutboxPublisher>(publisher);
-        services.AddNpgsqlOutboxServices(source, writerMode: mode);
+        services.AddTestSchema().AddNpgsqlOutboxServices(source, writerMode: mode);
         services.AddOutboxCompletion(OutboxCompletion.MarkProcessed); // these tests read each row's outcome back
         services.AddOutboxStorageLayout(TestLayout.Current);
         services.Configure<OutboxOptions>(o => { o.BatchSize = 2; o.PublishParallelism = 2; configure?.Invoke(o); });
@@ -112,7 +112,7 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
         await using var provider = Build(source, publisher);
         var id = await SaveAsync(provider);
         // The writer takes no ownership: another worker can read the row as soon as it commits, and its abandoned read costs nothing.
-        using (var other = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current })
+        using (var other = new NpgsqlPooledOutboxStore(source) { Schema = TestSchema.Current, Layout = TestLayout.Current })
         await using (var competing = await other.ReadBatchAsync(10))
             Assert.Equal(id, Assert.Single(competing.Messages).Id);
         await using var scope = provider.CreateAsyncScope();
@@ -138,7 +138,7 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
             await db.SaveChangesAsync();
         }
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
+        using var store = new NpgsqlPooledOutboxStore(source) { Schema = TestSchema.Current, Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
         await using var batch = await store.ReadBatchAsync(10);
         Assert.Equal(bytes, Assert.Single(batch.Messages).Content.ToArray());
     }
@@ -164,7 +164,7 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
             await db.SaveChangesAsync();
         }
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
+        using var store = new NpgsqlPooledOutboxStore(source) { Schema = TestSchema.Current, Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
 
         var first = await store.ReadBatchAsync(3);
         var stale = first.Messages;
@@ -210,19 +210,19 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         await using var provider = Build(source, new Publisher());
         await using var db = TestDbContextFactory.CreateDbContext();
-        await db.Database.ExecuteSqlRawAsync($"""
+        await db.Database.ExecuteSqlRawAsync(TestSchema.In($"""
             CREATE FUNCTION outbox.reject_insert() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN RAISE EXCEPTION 'injected insert failure'; END $$;
             CREATE TRIGGER reject_insert BEFORE INSERT ON {TestLayout.Tables.FirstInsert} FOR EACH ROW EXECUTE FUNCTION outbox.reject_insert();
-            """);
+            """));
         try { await Assert.ThrowsAsync<PostgresException>(() => SaveAsync(provider)); }
         finally
         {
-            await db.Database.ExecuteSqlRawAsync($"DROP TRIGGER reject_insert ON {TestLayout.Tables.FirstInsert}; DROP FUNCTION outbox.reject_insert()");
+            await db.Database.ExecuteSqlRawAsync(TestSchema.In($"DROP TRIGGER reject_insert ON {TestLayout.Tables.FirstInsert}; DROP FUNCTION outbox.reject_insert()"));
         }
         Assert.Equal(0, await db.OutboxMessages.CountAsync());
         var id = await SaveAsync(provider);
-        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
+        using var store = new NpgsqlPooledOutboxStore(source) { Schema = TestSchema.Current, Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
         await using var batch = await store.ReadBatchAsync(10);
         Assert.Equal(id, Assert.Single(batch.Messages).Id);
     }
@@ -238,7 +238,7 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
             for (var i = 0; i < 3; i++) unit.AddOutboxMessage(Message());
             await unit.CommitAsync();
         }
-        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
+        using var store = new NpgsqlPooledOutboxStore(source) { Schema = TestSchema.Current, Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
         await using var batch = await store.ReadBatchAsync(10);
         Assert.Equal(3, batch.Messages.Count);
     }

@@ -12,9 +12,9 @@ public sealed class OutboxTestTables
     {
         var tables = OutboxLayoutSql.For(layout).Tables;
         Layout = layout;
-        FirstInsert = "outbox." + tables[0];
-        State = "outbox." + tables[^1];
-        Truncate = "TRUNCATE " + string.Join(", ", tables.Select(t => "outbox." + t));
+        FirstInsert = TestSchema.Current + "." + tables[0];
+        State = TestSchema.Current + "." + tables[^1];
+        Truncate = "TRUNCATE " + string.Join(", ", tables.Select(t => TestSchema.Current + "." + t));
     }
 
     public static OutboxTestTables For(OutboxStorageLayout layout) =>

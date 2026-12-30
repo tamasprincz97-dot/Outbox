@@ -119,7 +119,7 @@ public sealed class EFCoreCommitWithInsertTests(TestDbInDockerFixture fixture) :
         await Assert.ThrowsAsync<DbUpdateException>(() => context.SaveChangesAsync());
         Assert.Equal(0, counter.Started);
         var sql = Assert.Single(log.Texts);
-        Assert.True(sql.IndexOf("INSERT INTO outbox.", StringComparison.Ordinal)
+        Assert.True(sql.IndexOf(TestSchema.In("INSERT INTO outbox."), StringComparison.Ordinal)
             < sql.IndexOf("INSERT INTO data.products", StringComparison.Ordinal), sql);
         await AssertStoredAsync([19], []);
 

@@ -32,11 +32,11 @@ public sealed class OutboxWalWatcherTests(WalDbInDockerFixture fixture) : IClass
 
     private NpgsqlWalOutboxNotifier Watcher(string? application = null, Microsoft.Extensions.Logging.ILogger? logger = null) => new(
         application is null ? ConnectionString : new NpgsqlConnectionStringBuilder(ConnectionString) { ApplicationName = application }.ConnectionString,
-        Layout, publication: "outbox_wal_" + Guid.NewGuid().ToString("N")[..12], logger: logger) { StatusInterval = TimeSpan.FromMilliseconds(300) };
+        Layout, publication: "outbox_wal_" + Guid.NewGuid().ToString("N")[..12], logger: logger, schema: TestSchema.Current) { StatusInterval = TimeSpan.FromMilliseconds(300) };
 
     // No notify channel and no notifier: nothing but the write-ahead log tells the watcher about a commit.
     private NpgsqlOutboxUnitOfWorkProvider Provider(NpgsqlDataSource source) =>
-        new(source, TestDataFactory.JsonOutboxSerializer, TimeProvider.System, writerMode: OutboxWriterMode.Array, layout: Layout);
+        new(source, TestDataFactory.JsonOutboxSerializer, TimeProvider.System, writerMode: OutboxWriterMode.Array, layout: Layout, schema: TestSchema.Current);
 
     private static async Task CommitOneAsync(NpgsqlOutboxUnitOfWorkProvider provider, int index)
     {

@@ -47,7 +47,7 @@ public sealed class NpgsqlOutboxWriterInboxTests(TestDbInDockerFixture fixture) 
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         var ids = new[] { Guid.CreateVersion7(), Guid.CreateVersion7() };
 
-        await ProcessAsync(new NpgsqlInboxRepository(source), group, ids, async (session, ct) =>
+        await ProcessAsync(new NpgsqlInboxRepository(source, schema: TestSchema.Current), group, ids, async (session, ct) =>
         {
             await InsertOrderAsync(session, order);
             await writer.InsertAsync(session, [first], ct);
@@ -77,7 +77,7 @@ public sealed class NpgsqlOutboxWriterInboxTests(TestDbInDockerFixture fixture) 
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         var ids = new[] { Guid.CreateVersion7() };
 
-        var process = () => ProcessAsync(new NpgsqlInboxRepository(source), group, ids, async (session, ct) =>
+        var process = () => ProcessAsync(new NpgsqlInboxRepository(source, schema: TestSchema.Current), group, ids, async (session, ct) =>
         {
             await writer.InsertAsync(session, [message], ct);
             if (failure == "handler throws") throw new InvalidOperationException("The handler failed.");
@@ -103,7 +103,7 @@ public sealed class NpgsqlOutboxWriterInboxTests(TestDbInDockerFixture fixture) 
         var notifier = new VisibilityNotifier(TestDbContextFactory.ConnectionString, message.OutboxMessageId);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
 
-        await using (var session = await new NpgsqlInboxRepository(source).BeginProcessingAsync(Guid.CreateVersion7(), ConsumerId))
+        await using (var session = await new NpgsqlInboxRepository(source, schema: TestSchema.Current).BeginProcessingAsync(Guid.CreateVersion7(), ConsumerId))
             await Writer(notifier).InsertAsync(session!, [message]);
 
         Assert.Equal(0, notifier.Calls);
@@ -119,7 +119,7 @@ public sealed class NpgsqlOutboxWriterInboxTests(TestDbInDockerFixture fixture) 
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         var ids = new[] { Guid.CreateVersion7() };
 
-        await ProcessAsync(new NpgsqlInboxRepository(source), false, ids, (session, ct) => writer.InsertAsync(session, [message], ct));
+        await ProcessAsync(new NpgsqlInboxRepository(source, schema: TestSchema.Current), false, ids, (session, ct) => writer.InsertAsync(session, [message], ct));
 
         Assert.Equal(1, notifier.Calls);
         Assert.Equal(1L, await CountEventsAsync(message.OutboxMessageId));
@@ -141,7 +141,7 @@ public sealed class NpgsqlOutboxWriterInboxTests(TestDbInDockerFixture fixture) 
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         var ids = new[] { Guid.CreateVersion7() };
 
-        await ProcessAsync(new NpgsqlInboxRepository(source), group, ids, async (session, ct) =>
+        await ProcessAsync(new NpgsqlInboxRepository(source, schema: TestSchema.Current), group, ids, async (session, ct) =>
         {
             if (call == "empty") await writer.InsertAsync(session, [], ct);
             if (call != "batch without events") return;
@@ -168,7 +168,7 @@ public sealed class NpgsqlOutboxWriterInboxTests(TestDbInDockerFixture fixture) 
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         var ids = new[] { Guid.CreateVersion7() };
 
-        await ProcessAsync(new NpgsqlInboxRepository(source), group, ids, async (session, ct) =>
+        await ProcessAsync(new NpgsqlInboxRepository(source, schema: TestSchema.Current), group, ids, async (session, ct) =>
         {
             var insert = InsertOrder(order);
             await using var batch = new NpgsqlBatch { BatchCommands = { insert } };
@@ -193,7 +193,7 @@ public sealed class NpgsqlOutboxWriterInboxTests(TestDbInDockerFixture fixture) 
         var orders = new[] { Guid.CreateVersion7(), Guid.CreateVersion7() };
         var writer = Writer();
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        var repository = new NpgsqlInboxRepository(source);
+        var repository = new NpgsqlInboxRepository(source, schema: TestSchema.Current);
         var insert = InsertOrder(orders[0]);
         await using var batch = new NpgsqlBatch { BatchCommands = { insert } };
 
@@ -223,7 +223,7 @@ public sealed class NpgsqlOutboxWriterInboxTests(TestDbInDockerFixture fixture) 
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         using var enqueued = new OutboxContentColumnsTests.MeasuredCounter("outbox.messages_enqueued");
 
-        await ProcessAsync(new NpgsqlInboxRepository(source), false, [Guid.CreateVersion7()], async (session, ct) =>
+        await ProcessAsync(new NpgsqlInboxRepository(source, schema: TestSchema.Current), false, [Guid.CreateVersion7()], async (session, ct) =>
         {
             List<IOutboxEvent> pending = [message];
             var insert = writer.InsertAsync(session, pending, ct);
@@ -246,7 +246,7 @@ public sealed class NpgsqlOutboxWriterInboxTests(TestDbInDockerFixture fixture) 
         await using var otherConnection = await source.OpenConnectionAsync();
         await using var otherTransaction = await otherConnection.BeginTransactionAsync();
 
-        await using (var session = await new NpgsqlInboxRepository(source).BeginProcessingAsync(Guid.CreateVersion7(), ConsumerId))
+        await using (var session = await new NpgsqlInboxRepository(source, schema: TestSchema.Current).BeginProcessingAsync(Guid.CreateVersion7(), ConsumerId))
         {
             var insert = InsertOrder(Guid.CreateVersion7());
             await using var batch = other == "connection"
@@ -295,7 +295,7 @@ public sealed class NpgsqlOutboxWriterInboxTests(TestDbInDockerFixture fixture) 
     public async Task HandlerWithOneBusinessStatementAndEvents_TakesTheClaimAndOneBatch()
     {
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Maximum Pool Size=1");
-        var repository = new NpgsqlInboxRepository(source);
+        var repository = new NpgsqlInboxRepository(source, schema: TestSchema.Current);
         var writer = Writer();
 
         Task Separate() => ProcessAsync(repository, false, [Guid.CreateVersion7()], async (session, ct) =>
@@ -327,7 +327,7 @@ public sealed class NpgsqlOutboxWriterInboxTests(TestDbInDockerFixture fixture) 
                 NullLogger.Instance)).AsTask();
 
     private static NpgsqlOutboxWriter Writer(IOutboxNotifier? notifier = null) =>
-        new(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, notifier, TestLayout.Current);
+        new(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, notifier, TestLayout.Current, schema: TestSchema.Current);
 
     private static WriterEvent Event() => new(OutboxMessageIds.New(), null, "inbox event");
 

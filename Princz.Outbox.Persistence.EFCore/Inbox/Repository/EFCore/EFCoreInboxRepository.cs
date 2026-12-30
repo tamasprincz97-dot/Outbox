@@ -10,9 +10,11 @@ using Princz.Outbox.Persistence.Npgsql;
 namespace Princz.Outbox.Persistence.EFCore;
 
 internal sealed class EFCoreInboxRepository<T>(T dbContext, bool ownsContext = true, int? lockWaitMilliseconds = null,
-    bool refuseUsedContext = false) : IInboxRepository, IDisposable, IAsyncDisposable
+    bool refuseUsedContext = false, string? schema = null) : IInboxRepository, IDisposable, IAsyncDisposable
     where T : DbContext, IOutboxDbContext
 {
+    private readonly NpgsqlInboxCommands _commands = NpgsqlInboxCommands.For(schema ?? OutboxModelLayout.InboxSchemaOf(dbContext.Model));
+
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<IInboxProcessingSession?> BeginProcessingAsync(Guid messageId, int consumerId, CancellationToken ct = default)
     {
@@ -22,7 +24,7 @@ internal sealed class EFCoreInboxRepository<T>(T dbContext, bool ownsContext = t
         {
             // A conflicting unfinished insert waits. Rollback lets this insert succeed;
             // commit makes it return zero, which is a completed duplicate.
-            if (await NpgsqlInboxInsert.TryInsertAsync((NpgsqlConnection)dbContext.Database.GetDbConnection(),
+            if (await NpgsqlInboxInsert.TryInsertAsync(_commands, (NpgsqlConnection)dbContext.Database.GetDbConnection(),
                     (NpgsqlTransaction)transaction.GetDbTransaction(), messageId, consumerId, lockWaitMilliseconds, ct))
             {
                 return new ProcessingSession(dbContext, transaction);
@@ -46,7 +48,7 @@ internal sealed class EFCoreInboxRepository<T>(T dbContext, bool ownsContext = t
         var transaction = await dbContext.Database.BeginTransactionAsync(ct);
         try
         {
-            var claimed = await NpgsqlInboxInsertMany.InsertAsync((NpgsqlConnection)dbContext.Database.GetDbConnection(),
+            var claimed = await NpgsqlInboxInsertMany.InsertAsync(_commands, (NpgsqlConnection)dbContext.Database.GetDbConnection(),
                 (NpgsqlTransaction)transaction.GetDbTransaction(), messageIds, consumerId, lockWaitMilliseconds, ct);
             if (claimed.Count > 0)
                 return new ProcessingSession(dbContext, transaction, claimed);

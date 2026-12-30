@@ -207,6 +207,9 @@ This page describes the `main` branch. Three calls on it are newer than the 0.2.
 
 The script creates only the tables of the outbox. The example in step 4 also needs a table of yours: `CREATE TABLE orders (id bigint PRIMARY KEY);`
 
+If several services share the database, give each its own schema with `AddOutboxSchema`
+([guide](docs/guide.md#several-services-in-one-database)).
+
 **2. Declare an event and register its type id.**
 
 ```csharp
@@ -935,7 +938,8 @@ dotnet build Princz.Outbox.sln -c Release
 dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release   # needs Docker
 ```
 
-The tests start PostgreSQL, RabbitMQ, Kafka and NATS with Testcontainers. Set `OUTBOX_TEST_LAYOUT=Split` to run them on the second table layout.
+The tests start PostgreSQL, RabbitMQ, Kafka and NATS with Testcontainers. Set `OUTBOX_TEST_LAYOUT=Split` to run them on
+the second table layout, and `OUTBOX_TEST_SCHEMA=orders` to run them with the tables in another schema.
 
 | Project | What |
 |---|---|

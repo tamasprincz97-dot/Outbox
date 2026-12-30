@@ -88,7 +88,7 @@ public sealed class WakeEnv : IOutboxNotifier
     // One instance, as UseOutbox registers it, and a second one for the case that needs another object.
     private OutboxSaveChangesInterceptor W => _w ??= new(TestDataFactory.JsonOutboxSerializer, TimeProvider.System, notifier: this);
     private OutboxSaveChangesInterceptor W2 => _w2 ??= new(TestDataFactory.JsonOutboxSerializer, TimeProvider.System, notifier: this);
-    private string Table => SplitLayout ? "outbox.outbox_message_records" : "outbox.outbox_messages";
+    private string Table => SplitLayout ? TestSchema.In("outbox.outbox_message_records") : TestSchema.In("outbox.outbox_messages");
 
     // The dispatcher: wakes and looks at the table.
     public void SignalNewMessages()
@@ -124,7 +124,7 @@ public sealed class WakeEnv : IOutboxNotifier
         k.ExecuteNonQuery();
     }
 
-    public void Reset() => Sql((SplitLayout ? "truncate outbox.outbox_message_records, outbox.outbox_message_state" : "truncate outbox.outbox_messages")
+    public void Reset() => Sql((SplitLayout ? TestSchema.In("truncate outbox.outbox_message_records, outbox.outbox_message_state") : TestSchema.In("truncate outbox.outbox_messages"))
         + ", data.products; create unique index if not exists products_dup on data.products (name) where name = 'dup'");
 
     public FirstMicroserviceDbContext Db(IInterceptor[]? before = null, IInterceptor[]? after = null, bool retry = false,

@@ -348,7 +348,7 @@ namespace Princz.Outbox.Test.TestCases
         private async Task<long[]> RowAsync(OutboxStorageLayout layout, string sql)
         {
             await using var source = NpgsqlDataSource.Create(databases[layout]);
-            await using var command = source.CreateCommand(sql);
+            await using var command = source.CreateCommand(TestSchema.In(sql));
             await using var reader = await command.ExecuteReaderAsync();
             Assert.True(await reader.ReadAsync());
             var row = Enumerable.Range(0, reader.FieldCount).Select(reader.GetInt64).ToArray();
@@ -362,7 +362,7 @@ namespace Princz.Outbox.Test.TestCases
         private async Task<int> ExecuteAsync(OutboxStorageLayout layout, string sql)
         {
             await using var source = NpgsqlDataSource.Create(databases[layout]);
-            await using var command = source.CreateCommand(sql);
+            await using var command = source.CreateCommand(TestSchema.In(sql));
             return await command.ExecuteNonQueryAsync();
         }
 

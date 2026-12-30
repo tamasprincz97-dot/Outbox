@@ -19,7 +19,7 @@ public class OutboxWriterRegistrationTests(TestDbInDockerFixture fixture) : Test
     public async Task ContextWithUseOutbox_WritesTheOutboxRowWithItsSave()
     {
         var services = new ServiceCollection();
-        services.AddOutboxWriter(o =>
+        services.AddTestSchema().AddOutboxWriter(o =>
         {
             o.Serializer = new SystemTextJsonOutboxSerializer(new JsonSerializerOptions(JsonSerializerDefaults.Web)); // the shared one knows only its source-generated types
             o.AddType<WriterEvent>(WriterEventTypeId);

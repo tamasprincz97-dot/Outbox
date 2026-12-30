@@ -45,7 +45,7 @@ public sealed class TransactionOutboxTests(LayoutDatabases databases) : IClassFi
     private string Cs(OutboxStorageLayout layout) => databases.Factory(layout).ConnectionString;
 
     private static IOutbox Outbox(OutboxStorageLayout layout, IOutboxNotifier? notifier) =>
-        new OutboxService(new NpgsqlOutboxWriter(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, notifier, layout));
+        new OutboxService(new NpgsqlOutboxWriter(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, notifier, layout, schema: TestSchema.Current));
 
     private async Task<long> CountAsync(OutboxStorageLayout layout, params Guid[] ids)
     {
@@ -473,7 +473,7 @@ public sealed class TransactionOutboxTests(LayoutDatabases databases) : IClassFi
             Assert.Equal(0, notifier.Calls);
             if (fail) throw new InvalidOperationException("The handler failed.");
         };
-        var repository = new NpgsqlInboxRepository(source);
+        var repository = new NpgsqlInboxRepository(source, schema: TestSchema.Current);
 
         var run = group
             ? InboxProcessor.ProcessBatchAsync(repository, deliveries, ConsumerId, static (h, s, ct) => h(s, ct), handler).AsTask()
@@ -492,7 +492,7 @@ public sealed class TransactionOutboxTests(LayoutDatabases databases) : IClassFi
     public async Task OnlyEFCoreRegistered_WritesTheRegisteredLayout_AndFailsOnSplitTablesWithoutIt(bool registerLayout)
     {
         var services = new ServiceCollection().AddSingleton(NpgsqlOutboxWriterTests.Serializer);
-        services.AddOutboxWriter();
+        services.AddTestSchema().AddOutboxWriter();
         if (registerLayout) services.AddOutboxStorageLayout(OutboxStorageLayout.Split);
         await using var provider = services.BuildServiceProvider();
         var outbox = provider.GetRequiredService<IOutbox>();

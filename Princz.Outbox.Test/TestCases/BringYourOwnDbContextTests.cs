@@ -14,7 +14,7 @@ namespace Princz.Outbox.Test.TestCases;
 /// <summary>
 /// Regression coverage for "bring your own DbContext": a context that does NOT derive from
 /// <see cref="OutboxDbContext"/> but implements <see cref="IOutboxDbContext"/> and maps the
-/// outbox/inbox tables via <c>modelBuilder.AddOutboxEntities()</c> must work end-to-end with
+/// outbox/inbox tables via <c>modelBuilder.AddOutboxEntities(schema: TestSchema.Current)</c> must work end-to-end with
 /// <c>AddOutboxServices&lt;T&gt;</c> and its scoped outbox store.
 /// </summary>
 public class BringYourOwnDbContextTests(TestDbInDockerFixture testDbInDockerFixture) : TestDbTestBase(testDbInDockerFixture)
@@ -35,7 +35,7 @@ public class BringYourOwnDbContextTests(TestDbInDockerFixture testDbInDockerFixt
         {
             base.OnModelCreating(modelBuilder);
             // Tier 2: the fixture database is built in TestLayout.Current, so this context maps the same layout.
-            modelBuilder.AddOutboxEntities(TestLayout.Current);
+            modelBuilder.AddOutboxEntities(TestLayout.Current, TestSchema.Current);
         }
 
         protected override void ConfigureConventions(ModelConfigurationBuilder configurationBuilder)
@@ -128,7 +128,7 @@ public class BringYourOwnDbContextTests(TestDbInDockerFixture testDbInDockerFixt
         {
             var entityType = model.FindEntityType(clrType);
             Assert.NotNull(entityType);
-            Assert.Equal("outbox", entityType!.GetSchema());
+            Assert.Equal(TestSchema.Current, entityType!.GetSchema());
         }
     }
 
@@ -164,7 +164,7 @@ public class BringYourOwnDbContextTests(TestDbInDockerFixture testDbInDockerFixt
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
             base.OnModelCreating(modelBuilder);
-            modelBuilder.AddOutboxEntities();
+            modelBuilder.AddOutboxEntities(schema: TestSchema.Current);
 
             modelBuilder.Entity<ConsumerParent>();
             modelBuilder.Entity<ConsumerChild>()

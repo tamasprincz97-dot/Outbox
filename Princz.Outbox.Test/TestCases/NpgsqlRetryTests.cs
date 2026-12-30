@@ -134,7 +134,7 @@ public abstract class NpgsqlRetryTests(LayoutDatabases databases, OutboxStorageL
         var messageId = OutboxMessageIds.New();
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         var provider = new NpgsqlOutboxUnitOfWorkProvider(source, TestDataFactory.JsonOutboxSerializer, TimeProvider.System,
-            commitWithInsert: true, layout: Layout);
+            commitWithInsert: true, layout: Layout, schema: TestSchema.Current);
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => TakeFromStockAsync(source, provider,
             $"product-{Guid.NewGuid()}", 1, messageId, CancellationToken.None));
@@ -318,7 +318,7 @@ public abstract class NpgsqlRetryTests(LayoutDatabases databases, OutboxStorageL
         await using var writers = NpgsqlDataSource.Create(throughProxy.ConnectionString);
         var provider = new NpgsqlOutboxUnitOfWorkProvider(writers, TestDataFactory.JsonOutboxSerializer, TimeProvider.System,
             writerMode: writer == "array" ? OutboxWriterMode.Array : OutboxWriterMode.Batch, commitWithInsert: true,
-            layout: Layout);
+            layout: Layout, schema: TestSchema.Current);
         // One connection, warmed first, so the insert is prepared and the blocked save sends insert and COMMIT together.
         await using (var warm = await provider.CreateUnitOfWorkAsync())
         {

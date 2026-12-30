@@ -18,6 +18,7 @@ public sealed class InboxLockWaitTests(TestDbInDockerFixture fixture) : IClassFi
 {
     private const int ConsumerId = 7_101;
     private const int LimitMilliseconds = 100;
+    private static NpgsqlInboxCommands Commands => NpgsqlInboxCommands.For(TestSchema.Current);
     private const string SavedSetting = "outbox.claim_previous_lock_timeout";
 
     private string ConnectionString => fixture.TestDbInDocker.TestDbContextFactory.ConnectionString;
@@ -34,8 +35,8 @@ public sealed class InboxLockWaitTests(TestDbInDockerFixture fixture) : IClassFi
     private static async Task<bool> ClaimAsync(bool group, NpgsqlConnection connection, NpgsqlTransaction transaction, Guid messageId,
         int? limit = LimitMilliseconds, CancellationToken ct = default) =>
         group
-            ? (await NpgsqlInboxInsertMany.InsertAsync(connection, transaction, [messageId], ConsumerId, limit, ct)).Contains(messageId)
-            : await NpgsqlInboxInsert.TryInsertAsync(connection, transaction, messageId, ConsumerId, limit, ct);
+            ? (await NpgsqlInboxInsertMany.InsertAsync(Commands, connection, transaction, [messageId], ConsumerId, limit, ct)).Contains(messageId)
+            : await NpgsqlInboxInsert.TryInsertAsync(Commands, connection, transaction, messageId, ConsumerId, limit, ct);
 
     private static async Task<T> ScalarAsync<T>(NpgsqlConnection connection, string sql)
     {
@@ -165,7 +166,7 @@ public sealed class InboxLockWaitTests(TestDbInDockerFixture fixture) : IClassFi
 
         await using var blocking = await blocker.BeginTransactionAsync();
         // What CREATE INDEX without CONCURRENTLY holds.
-        await ExecuteAsync(blocker, "LOCK TABLE outbox.inbox_messages IN SHARE MODE");
+        await ExecuteAsync(blocker, TestSchema.In("LOCK TABLE outbox.inbox_messages IN SHARE MODE"));
 
         await using var transaction = await connection.BeginTransactionAsync();
         var error = await Assert.ThrowsAsync<InboxClaimTimeoutException>(() => ClaimAsync(group, connection, transaction, Guid.CreateVersion7()));
@@ -246,11 +247,11 @@ public sealed class InboxLockWaitTests(TestDbInDockerFixture fixture) : IClassFi
         Guid known = Guid.CreateVersion7(), first = Guid.CreateVersion7(), second = Guid.CreateVersion7();
         Assert.True(await ClaimAsync(group: false, connection, transaction, known));
 
-        var claimed = await NpgsqlInboxInsertMany.InsertAsync(connection, transaction, [second, known, first, second], ConsumerId,
+        var claimed = await NpgsqlInboxInsertMany.InsertAsync(Commands, connection, transaction, [second, known, first, second], ConsumerId,
             LimitMilliseconds, CancellationToken.None);
 
         Assert.True(claimed.SetEquals([first, second]));
-        Assert.Empty(await NpgsqlInboxInsertMany.InsertAsync(connection, transaction, [known, first], ConsumerId, LimitMilliseconds,
+        Assert.Empty(await NpgsqlInboxInsertMany.InsertAsync(Commands, connection, transaction, [known, first], ConsumerId, LimitMilliseconds,
             CancellationToken.None));
     }
 
@@ -347,7 +348,7 @@ public sealed class InboxLockWaitTests(TestDbInDockerFixture fixture) : IClassFi
             {
                 await using var transaction = await connection.BeginTransactionAsync();
                 await TerminateAsync(healthy, connection);
-                await Assert.ThrowsAnyAsync<Exception>(async () => await NpgsqlInboxInsertMany.InsertAsync(connection, transaction, ids, ConsumerId,
+                await Assert.ThrowsAnyAsync<Exception>(async () => await NpgsqlInboxInsertMany.InsertAsync(Commands, connection, transaction, ids, ConsumerId,
                     LimitMilliseconds, CancellationToken.None));
             }
 
@@ -372,13 +373,13 @@ public sealed class InboxLockWaitTests(TestDbInDockerFixture fixture) : IClassFi
             ("127.0.0.1", proxy.Port, 20, 1));
         await using var healthy = Source();
         var ids = Enumerable.Range(0, 5_000).Select(static _ => Guid.CreateVersion7()).ToArray();
-        await WithEmptyPoolAsync(NpgsqlInboxInsertMany.LimitedPool, async () =>
+        await WithEmptyPoolAsync(Commands.LimitedMany, async () =>
         {
             await using (var connection = await failing.OpenConnectionAsync())
             {
                 await using var transaction = await connection.BeginTransactionAsync();
                 proxy.CutServerAfter(50_000);
-                await Assert.ThrowsAnyAsync<NpgsqlException>(async () => await NpgsqlInboxInsertMany.InsertAsync(connection, transaction, ids,
+                await Assert.ThrowsAnyAsync<NpgsqlException>(async () => await NpgsqlInboxInsertMany.InsertAsync(Commands, connection, transaction, ids,
                     ConsumerId, LimitMilliseconds, CancellationToken.None));
             }
 
@@ -442,8 +443,8 @@ public sealed class InboxLockWaitTests(TestDbInDockerFixture fixture) : IClassFi
     public async Task Claim_ReturnsItsBatchToThePool(bool group)
     {
         await using var source = Source();
-        if (group) await ReturnsItsBatchAsync(NpgsqlInboxInsertMany.LimitedPool);
-        else await ReturnsItsBatchAsync(NpgsqlInboxInsert.LimitedPool);
+        if (group) await ReturnsItsBatchAsync(Commands.LimitedMany);
+        else await ReturnsItsBatchAsync(Commands.LimitedOne);
 
         Task ReturnsItsBatchAsync<T>(ObjectPool<NpgsqlLockLimitedInsert<T>> pool) => WithEmptyPoolAsync(pool, async () =>
         {
@@ -513,7 +514,7 @@ public sealed class InboxLockWaitTests(TestDbInDockerFixture fixture) : IClassFi
         await using var connection = await source.OpenConnectionAsync();
         await using var transaction = await connection.BeginTransactionAsync();
         Guid[] ids = [Guid.CreateVersion7(), Guid.CreateVersion7()];
-        Assert.Equal(2, (await NpgsqlInboxInsertMany.InsertAsync(connection, transaction, ids, ConsumerId, LimitMilliseconds, CancellationToken.None)).Count);
+        Assert.Equal(2, (await NpgsqlInboxInsertMany.InsertAsync(Commands, connection, transaction, ids, ConsumerId, LimitMilliseconds, CancellationToken.None)).Count);
         return new WeakReference(ids);
     }
 

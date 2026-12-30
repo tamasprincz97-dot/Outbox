@@ -21,13 +21,15 @@ public static class NpgsqlOutboxServiceCollectionExtensions
     /// <param name="services">The service collection.</param>
     /// <param name="listenDataSource">Opens the one LISTEN connection the dispatcher holds, and sends the producers' NOTIFY
     /// on a pooled connection. The caller owns it.</param>
-    /// <param name="channel">The notify channel: a lowercase identifier.</param>
+    /// <param name="channel">The notify channel: a lowercase identifier. Null, the default, is the name of the schema of the
+    /// library's tables (<see cref="AddOutboxSchema"/>), so that services on one database do not wake each other.</param>
     public static IServiceCollection AddOutboxListenNotify(this IServiceCollection services, NpgsqlDataSource listenDataSource,
-        string channel = NpgsqlOutboxNotifier.DefaultChannel)
+        string? channel = null)
     {
         ArgumentNullException.ThrowIfNull(listenDataSource);
-        NpgsqlOutboxNotifier.ValidateChannel(channel);
-        services.Replace(ServiceDescriptor.Singleton<IOutboxNotifier, NpgsqlOutboxNotifier>(sp => new NpgsqlOutboxNotifier(listenDataSource, channel,
+        if (channel is not null) NpgsqlOutboxNotifier.ValidateChannel(channel);
+        // Asked for at the first use: the schema can come from the store, whose context can have an interceptor with this notifier.
+        services.Replace(ServiceDescriptor.Singleton<IOutboxNotifier, NpgsqlOutboxNotifier>(sp => new NpgsqlOutboxNotifier(listenDataSource, () => channel ?? Schema(sp),
             sp.GetService<ILoggerFactory>()?.CreateLogger<NpgsqlOutboxNotifier>(), Clock(sp))));
         return services;
     }
@@ -41,15 +43,17 @@ public static class NpgsqlOutboxServiceCollectionExtensions
     /// <param name="services">The service collection.</param>
     /// <param name="connectionString">Opens the one replication connection the dispatcher holds: a direct connection
     /// (not through a transaction pooler), as a role with <c>REPLICATION</c>, to a server with <c>wal_level = logical</c>.</param>
-    /// <param name="publication">The publication on the outbox table, created when missing: a lowercase identifier.</param>
+    /// <param name="publication">The publication on the outbox table, created when missing: a lowercase identifier. Null, the
+    /// default, is the name of the schema of the library's tables (<see cref="AddOutboxSchema"/>) and <c>_wal</c>.</param>
     public static IServiceCollection AddOutboxWalWatcher(this IServiceCollection services, string connectionString,
-        string publication = NpgsqlWalOutboxNotifier.DefaultPublication)
+        string? publication = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(connectionString);
-        NpgsqlWalOutboxNotifier.ValidatePublication(publication);
-        // The store knows the layout of an EF model; without one, the registered layout applies.
+        if (publication is not null) NpgsqlWalOutboxNotifier.ValidatePublication(publication);
+        // The store knows the layout and schema of an EF model; without one, the registered ones apply. Asked for at the first use,
+        // as for AddOutboxListenNotify.
         services.Replace(ServiceDescriptor.Singleton<IOutboxNotifier, NpgsqlWalOutboxNotifier>(sp => new NpgsqlWalOutboxNotifier(connectionString,
-            (sp.GetService<IOutboxStore>() as NpgsqlOutboxStore)?.Layout ?? Layout(sp), publication,
+            () => (sp.GetService<IOutboxStore>() as NpgsqlOutboxStore)?.Sql ?? OutboxLayoutSql.For(Layout(sp), Schema(sp)), publication,
             sp.GetService<ILoggerFactory>()?.CreateLogger<NpgsqlWalOutboxNotifier>(), Clock(sp))));
         return services;
     }
@@ -88,27 +92,28 @@ public static class NpgsqlOutboxServiceCollectionExtensions
         // nothing is compared; a writer the application built with a serializer of its own is then not checked either.
         OutboxRegistration.Add(services, new(nameof(IOutboxUnitOfWorkProvider), typeof(IOutboxUnitOfWorkProvider), static sp =>
             sp.GetService<IOutboxSerializer>() is not null && sp.GetService<IOutboxUnitOfWorkProvider>() is NpgsqlOutboxUnitOfWorkProvider writer
-                ? (writer.DataSource.CreateConnection(), writer.Layout)
+                ? (writer.DataSource.CreateConnection(), writer.Sql)
                 : null));
         services.TryAddSingleton(TimeProvider.System);
         services.TryAddSingleton<IOutbox>(static sp => new OutboxService(sp));
 #pragma warning disable CS0618 // Keep existing Lanes configurations working during deprecation.
         services.TryAddSingleton<IOutboxStore>(sp => Configure(connections == OutboxDispatchConnections.Lanes
             ? new NpgsqlLaneOutboxStore(dispatchDataSource ?? dataSource, Lanes(sp))
-            : new NpgsqlPooledOutboxStore(dispatchDataSource ?? dataSource), sp, Layout(sp)));
+            : new NpgsqlPooledOutboxStore(dispatchDataSource ?? dataSource), sp,
+                OutboxLayoutSql.For(Layout(sp), RegisteredSchema(sp) ?? OutboxSchemaName.Default)));
 #pragma warning restore CS0618
         services.TryAddSingleton<IOutboxUnitOfWorkProvider>(sp =>
         {
             var options = sp.GetRequiredService<IOptions<OutboxOptions>>().Value;
             return new NpgsqlOutboxUnitOfWorkProvider(dataSource, sp.GetRequiredService<IOutboxSerializer>(),
                 sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<IOutboxNotifier>(), writerMode,
-                options.CommitWithInsert, Layout(sp), options.MaxIdClockSkew, options.MaxIdAge);
+                options.CommitWithInsert, Layout(sp), options.MaxIdClockSkew, options.MaxIdAge, Schema(sp));
         });
         services.TryAddSingleton(sp =>
         {
             var options = sp.GetRequiredService<IOptions<OutboxOptions>>().Value;
             return new NpgsqlOutboxWriter(sp.GetRequiredService<IOutboxSerializer>(), sp.GetRequiredService<TimeProvider>(),
-                sp.GetRequiredService<IOutboxNotifier>(), Layout(sp), options.MaxIdClockSkew, options.MaxIdAge);
+                sp.GetRequiredService<IOutboxNotifier>(), Layout(sp), options.MaxIdClockSkew, options.MaxIdAge, Schema(sp));
         });
         AddRetention(services);
         return services.AddOutboxDispatcher();
@@ -117,7 +122,8 @@ public static class NpgsqlOutboxServiceCollectionExtensions
     /// <summary>
     /// Registers <see cref="IStandaloneOutbox"/>, the one-line call for a message without business data, on
     /// <paramref name="dataSource"/>. It works alone, also in a job process without a dispatcher; it needs a registered
-    /// <see cref="IOutboxSerializer"/> and message types. With <c>Split</c> tables call <see cref="AddOutboxStorageLayout"/> too.
+    /// <see cref="IOutboxSerializer"/> and message types. With <c>Split</c> tables call <see cref="AddOutboxStorageLayout"/> too,
+    /// and with a schema of its own <see cref="AddOutboxSchema"/>.
     /// An application with EF Core can use <c>AddStandaloneOutbox&lt;TContext&gt;()</c> instead.
     /// </summary>
     /// <remarks>The database role needs INSERT and SELECT on the outbox tables. A host that runs the worker logs an Error at start
@@ -130,13 +136,13 @@ public static class NpgsqlOutboxServiceCollectionExtensions
     {
         ArgumentNullException.ThrowIfNull(dataSource);
         return AddStandaloneOutbox(services, nameof(AddStandaloneOutbox),
-            sp => new NpgsqlStandaloneOutbox(dataSource, OutboxService.NewWriter(sp, Layout(sp))),
-            sp => (dataSource.CreateConnection(), Layout(sp)));
+            sp => new NpgsqlStandaloneOutbox(dataSource, OutboxService.NewWriter(sp, OutboxLayoutSql.For(Layout(sp), Schema(sp)))),
+            sp => (dataSource.CreateConnection(), OutboxLayoutSql.For(Layout(sp), Schema(sp))));
     }
 
     // Both registrations: refused twice, and compared at the start with the outbox that the host dispatches.
     internal static IServiceCollection AddStandaloneOutbox(IServiceCollection services, string name,
-        Func<IServiceProvider, IStandaloneOutbox> create, Func<IServiceProvider, (NpgsqlConnection, OutboxStorageLayout)?> target)
+        Func<IServiceProvider, IStandaloneOutbox> create, Func<IServiceProvider, (NpgsqlConnection, OutboxLayoutSql)?> target)
     {
         if (services.Any(static d => d.ServiceType == typeof(IStandaloneOutbox) && !d.IsKeyedService))
             ThrowHelper.ThrowInvalidOperationException($"An {nameof(IStandaloneOutbox)} is already registered. It publishes to one database, so "
@@ -193,6 +199,54 @@ public static class NpgsqlOutboxServiceCollectionExtensions
 
     /// <summary>The layout <see cref="AddOutboxStorageLayout"/> registered, or null when it was not called.</summary>
     internal static OutboxStorageLayout? RegisteredLayout(IServiceProvider sp) => sp.GetService<LayoutMarker>()?.Layout;
+
+    /// <summary>
+    /// Sets the schema of every library table of this service (outbox and inbox), for the store, the writers, the inbox, the
+    /// cleanup, the partition maintenance and the names of the notify channel and the WAL publication. The default is
+    /// <c>outbox</c>. Give each service on a shared database a schema of its own: two services must never share an inbox table,
+    /// because one would take an event that only the other has processed for a duplicate and skip it. Call it before or after the
+    /// other registrations.
+    /// </summary>
+    /// <remarks>
+    /// <para>The tables must exist in the schema already (<see cref="OutboxSchema.CreateSql"/>, or the EF Core migrations). The setting
+    /// moves no table and no row. All processes of the service need the same value: no process can see that another one has a
+    /// different value, whose events would then wait unseen.</para>
+    /// <para>On the EF path (<c>AddOutboxServices</c>) the model has the schema (<c>UseOutboxSchema</c> or
+    /// <c>AddOutboxEntities</c>), and this call is needed only in a host that has an EF writer but no <c>AddOutboxServices</c>. A
+    /// different value here throws. A store you build yourself takes <see cref="NpgsqlOutboxStore.Schema"/> instead.</para>
+    /// </remarks>
+    /// <param name="services">The service collection.</param>
+    /// <param name="schema">A lowercase identifier (<c>[a-z_][a-z0-9_]*</c>) of at most 59 characters that does not start with
+    /// <c>pg_</c> and is not a keyword that PostgreSQL would quote, <c>public</c> or <c>information_schema</c>.</param>
+    /// <exception cref="ArgumentException"><paramref name="schema"/> breaks these rules.</exception>
+    /// <exception cref="InvalidOperationException">An earlier call set another schema.</exception>
+    public static IServiceCollection AddOutboxSchema(this IServiceCollection services, string schema)
+    {
+        OutboxSchemaName.Validate(schema);
+        if (services.FirstOrDefault(static d => d.ServiceType == typeof(SchemaMarker))?.ImplementationInstance is SchemaMarker known && known.Schema != schema)
+        {
+            ThrowHelper.ThrowInvalidOperationException($"This service already uses the schema {known.Schema} for its library tables, so it "
+                + $"cannot use {schema} too. One service has one schema.");
+        }
+        services.TryAddSingleton(new SchemaMarker(schema));
+        return services;
+    }
+
+    private sealed record SchemaMarker(string Schema);
+
+    /// <summary>The schema <see cref="AddOutboxSchema"/> registered, or null when it was not called.</summary>
+    internal static string? RegisteredSchema(IServiceProvider sp) => sp.GetService<SchemaMarker>()?.Schema;
+
+    /// <summary>The registered schema, or else that of the store, which can come from an EF model; null when neither exists or the
+    /// store cannot be built, whose cause the start check of the store reports. Never called while the store is built.</summary>
+    internal static string? KnownSchema(IServiceProvider sp)
+    {
+        if (RegisteredSchema(sp) is { } registered) return registered;
+        try { return (sp.GetService<IOutboxStore>() as NpgsqlOutboxStore)?.Schema; }
+        catch (Exception) { return null; }
+    }
+
+    internal static string Schema(IServiceProvider sp) => KnownSchema(sp) ?? OutboxSchemaName.Default;
 
     // The built-in stores are their own retention. A custom IOutboxStore registered first must bring its own retention,
     // or cleanup fails at resolve. The schema check compares the store's partitioning with the catalog at startup.
@@ -256,10 +310,10 @@ public static class NpgsqlOutboxServiceCollectionExtensions
 
     private static TimeProvider Clock(IServiceProvider sp) => sp.GetService<TimeProvider>() ?? TimeProvider.System;
 
-    internal static NpgsqlOutboxStore Configure(NpgsqlOutboxStore store, IServiceProvider sp, OutboxStorageLayout layout)
+    internal static NpgsqlOutboxStore Configure(NpgsqlOutboxStore store, IServiceProvider sp, OutboxLayoutSql sql)
     {
         var options = sp.GetRequiredService<IOptions<OutboxOptions>>().Value;
-        return store.Configure(Completion(sp), layout, Partitioning(sp), Clock(sp), StoreLogger(sp), options.StrictContentLeases,
+        return store.Configure(Completion(sp), sql, Partitioning(sp), Clock(sp), StoreLogger(sp), options.StrictContentLeases,
             options.EffectiveReplayWindow, options.MaxAttempts);
     }
 

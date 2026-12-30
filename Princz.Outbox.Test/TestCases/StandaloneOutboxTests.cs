@@ -61,7 +61,7 @@ public sealed class StandaloneOutboxTests(LayoutDatabases databases) : IClassFix
         {
             var source = NpgsqlDataSource.Create(connectionString);
             // The registration takes the instance; the factory lets the container dispose it.
-            services.AddSingleton(_ => source).AddOutboxStorageLayout(layout).AddStandaloneOutbox(source);
+            services.AddSingleton(_ => source).AddOutboxStorageLayout(layout).AddTestSchema().AddStandaloneOutbox(source);
         }
         else if (layout == OutboxStorageLayout.Split)
             services.AddDbContext<SplitTestDbContext>(o => o.UseNpgsql(connectionString)).AddStandaloneOutbox<SplitTestDbContext>();
@@ -85,8 +85,8 @@ public sealed class StandaloneOutboxTests(LayoutDatabases databases) : IClassFix
 
     // One statement, as the dispatcher and the cleanup delete.
     private static string DeleteSql(OutboxStorageLayout layout) => layout == OutboxStorageLayout.Split
-        ? "WITH s AS (DELETE FROM outbox.outbox_message_state WHERE id = $1 RETURNING id) DELETE FROM outbox.outbox_message_records r USING s WHERE r.id = s.id"
-        : "DELETE FROM outbox.outbox_messages WHERE id = $1";
+        ? TestSchema.In("WITH s AS (DELETE FROM outbox.outbox_message_state WHERE id = $1 RETURNING id) DELETE FROM outbox.outbox_message_records r USING s WHERE r.id = s.id")
+        : TestSchema.In("DELETE FROM outbox.outbox_messages WHERE id = $1");
 
     private static async Task<int> DeleteAsync(NpgsqlDataSource source, OutboxStorageLayout layout, Guid id)
     {
@@ -303,7 +303,7 @@ public sealed class StandaloneOutboxTests(LayoutDatabases databases) : IClassFix
         const string away = "Host=127.0.0.1;Port=1;Timeout=2";
         var services = new ServiceCollection();
         await using var source = NpgsqlDataSource.Create(away);
-        if (via == Via.DataSource) services.AddStandaloneOutbox(source);
+        if (via == Via.DataSource) services.AddTestSchema().AddStandaloneOutbox(source);
         else services.AddDbContext<TestDbContext>(o => o.UseNpgsql(away, n => { if (retryingStrategy) n.EnableRetryOnFailure(); })).AddStandaloneOutbox<TestDbContext>();
         await using var host = Start(services);
 
@@ -554,7 +554,7 @@ public sealed class StandaloneOutboxTests(LayoutDatabases databases) : IClassFix
             cs = new NpgsqlConnectionStringBuilder(cs) { Options = @"-c default_transaction_isolation=repeatable\ read" }.ConnectionString;
         await using var host = Start(layout, Via.DataSource, cs);
         await using var source = NpgsqlDataSource.Create(Cs(layout));
-        var writer = new NpgsqlOutboxWriter(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, null, layout);
+        var writer = new NpgsqlOutboxWriter(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, null, layout, schema: TestSchema.Current);
         var message = new WriterEvent(OutboxMessageIds.New(), null, "twice");
         await using var connection = await source.OpenConnectionAsync();
         await using var transaction = await connection.BeginTransactionAsync();
@@ -654,7 +654,7 @@ public sealed class StandaloneOutboxTests(LayoutDatabases databases) : IClassFix
     {
         await using var source = NpgsqlDataSource.Create(Cs(layout));
         var notifier = new CountingNotifier { Throw = true };
-        var outbox = new ThrowingLease(source, new NpgsqlOutboxWriter(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, notifier, layout));
+        var outbox = new ThrowingLease(source, new NpgsqlOutboxWriter(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, notifier, layout, schema: TestSchema.Current));
 
         using var listener = new ThrowingMetricsListenerTests.ThrowingListener();
         var receipt = await outbox.PublishInNewTransactionAsync(new InvoiceIssued("1"));
@@ -766,7 +766,7 @@ public sealed class StandaloneOutboxTests(LayoutDatabases databases) : IClassFix
     public async Task ASecondRegistration_IsRefused_AndEachWorksAlone()
     {
         await using var source = NpgsqlDataSource.Create(Cs(OutboxStorageLayout.SingleTable));
-        Action<IServiceCollection> dataSource = s => s.AddStandaloneOutbox(source);
+        Action<IServiceCollection> dataSource = s => s.AddTestSchema().AddStandaloneOutbox(source);
         Action<IServiceCollection> context = s => s.AddStandaloneOutbox<TestDbContext>();
         foreach (var (first, second) in new[] { (dataSource, dataSource), (dataSource, context), (context, dataSource), (context, context) })
         {
@@ -775,7 +775,7 @@ public sealed class StandaloneOutboxTests(LayoutDatabases databases) : IClassFix
             Assert.Contains("already registered", Assert.Throws<InvalidOperationException>(() => second(services)).Message);
             Assert.Single(services, static d => d.ServiceType == typeof(IStandaloneOutbox));
         }
-        Assert.Throws<ArgumentNullException>(() => new ServiceCollection().AddStandaloneOutbox(null!));
+        Assert.Throws<ArgumentNullException>(() => new ServiceCollection().AddTestSchema().AddStandaloneOutbox(null!));
 
         // Only a serializer: no worker, no writer, no notifier.
         var alone = new ServiceCollection().AddSingleton(NpgsqlOutboxWriterTests.Serializer);
