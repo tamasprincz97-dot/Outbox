@@ -36,6 +36,8 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
     // The one-line call's insert, which commits by itself and leaves a stored id alone.
     private NpgsqlCommand? _insertIfAbsent;
     private NpgsqlCommand? _bound;
+    // The insert of a recorded batch, which is never prepared explicitly and so can be kept (NpgsqlRecordedBatch).
+    private NpgsqlBatchCommand? _recorded, _recordedFormats;
 
     internal int Count => _ids.Count;
 
@@ -124,10 +126,39 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
     internal NpgsqlBatchCommand BindBatchCommand(ReadOnlyMemory<byte> content)
     {
         var perRowFormat = Fill(content);
-        var command = new NpgsqlBatchCommand(perRowFormat ? sql.InsertUnnestFormatsPositional : sql.InsertUnnestPositional);
-        AddParameters(command.Parameters, named: false, perRowFormat);
+        var command = CreateBatchCommand(perRowFormat);
         if (!perRowFormat) SetFormat(command.Parameters);
         return command;
+    }
+
+    /// <summary>The positional insert of the rows that are left, for a recorded batch. It may be bound again after rows have left.</summary>
+    internal NpgsqlBatchCommand BindRecorded()
+    {
+        _contents.Clear();
+        if (Fill(Payload.WrittenMemory)) return _recordedFormats ??= CreateBatchCommand(perRowFormat: true);
+        _recorded ??= CreateBatchCommand(perRowFormat: false);
+        SetFormat(_recorded.Parameters);
+        return _recorded;
+    }
+
+    private NpgsqlBatchCommand CreateBatchCommand(bool perRowFormat)
+    {
+        var command = new NpgsqlBatchCommand(perRowFormat ? sql.InsertUnnestFormatsPositional : sql.InsertUnnestPositional);
+        AddParameters(command.Parameters, named: false, perRowFormat);
+        return command;
+    }
+
+    /// <summary>Takes rows out. Their payload bytes stay until the reset.</summary>
+    internal void RemoveRange(int index, int count)
+    {
+        _ids.RemoveRange(index, count);
+        _types.RemoveRange(index, count);
+        _encodings.RemoveRange(index, count);
+        _formats.RemoveRange(index, count);
+        _traceParents.RemoveRange(index, count);
+        _metadata.RemoveRange(index, count);
+        _correlations.RemoveRange(index, count);
+        _positions.RemoveRange(index, count);
     }
 
     /// <summary>Slices the payloads out of <paramref name="content"/>; true when the rows differ in format.</summary>

@@ -380,8 +380,8 @@ public sealed class ConsumerOutageTests(ConsumerOutageTests.Database database, R
 
     /// <summary>
     /// docs/guide.md, "RabbitMQ.Client in groups": the worker loop and the settlement rules are the guide's
-    /// <c>OrderPlacedGroups</c>, with the shared Npgsql repository in place of a scope, <see cref="DatabaseOutageRetry.Matches"/>
-    /// as <c>DatabaseAway</c> and counters in place of the log. The callback queues every delivery, because the test sends
+    /// <c>OrderPlacedGroups</c>, with the shared Npgsql repository in place of a scope
+    /// and counters in place of the log. The callback queues every delivery, because the test sends
     /// no poison body. The handler inserts the message ids, or times out when the group holds the poison message.
     /// </summary>
     private sealed class GroupHandler(IChannel channel, IInboxRepository inbox, Guid poison)
@@ -433,7 +433,7 @@ public sealed class ConsumerOutageTests(ConsumerOutageTests.Database database, R
             {
                 throw;
             }
-            catch (Exception exception) when (DatabaseOutageRetry.Matches(exception))
+            catch (Exception exception) when (NpgsqlOutage.IsDatabaseAway(exception))
             {
                 DatabaseFailure.TrySetResult();
                 await Task.Delay(TimeSpan.FromSeconds(1), ct);
@@ -524,7 +524,7 @@ public sealed class ConsumerOutageTests(ConsumerOutageTests.Database database, R
                 await channel.BasicNackAsync(delivery.DeliveryTag, multiple: false, requeue: true);
                 return;
             }
-            catch (Exception exception) when (DatabaseOutageRetry.Matches(exception))
+            catch (Exception exception) when (NpgsqlOutage.IsDatabaseAway(exception))
             {
                 DatabaseFailure.TrySetResult();
                 await Task.Delay(TimeSpan.FromSeconds(1));

@@ -2,7 +2,7 @@
 
 State on 2026-12-30: **decided by the owner: a full messaging library, as convenient as MassTransit, as fast and with as few
 allocations
-as possible.** The library itself is not built. Its hot path exists as a
+as possible.** Of the library itself only the groundwork, M1a, is built. Its hot path exists as a
 [prototype](../../benchmarks/Experiments/e27-messaging-prototype/README.md)
 with measurements. Written against `main` at `1bd2ade6`, which contains steps 5.7, 6 (RabbitMQ over AMQP 0.9.1) and 7 (tools).
 
@@ -201,7 +201,7 @@ service. Sending from memory after the commit stays retired
 | The answer of the commit was lost | As above. The next attempt finds the markers. | no |
 | Content or message id cannot be read | Dead letter | at once |
 | Unknown message name | Reject with requeue; the broker delays it and dead-letters it at the limit. Old instances see new messages during a deployment. | yes |
-| Clean stop | Cancel, finish what is buffered, close; nack the rest at the deadline | no |
+| Clean stop | Cancel, wait for the last callback, finish the running groups, nack the last received tag with `multiple: true, requeue: true`, close. Closing alone counts, and a nack of tag 0 does nothing (run). | no |
 | Lost connection or killed process | The broker delivers again. Tags of a channel that was replaced are never acknowledged on its successor. | yes |
 | A marker waits longer than its limit | Nack the group; it comes again | no |
 | An error that names no recorded statement: the marker or outbox insert, or an unknown server error | Send the messages one by one, each in a batch of its own (proposed; the prototype stops the worker) | Only a message that then fails alone |
@@ -297,9 +297,9 @@ complete the packages are previews.
 
 | Step | Content | Changes in the present code | Done when |
 |---|---|---|---|
-| **M0** | Repair the guide's clean stop: finish the buffer before closing | `docs/guide.md`, `ConsumerOutageTests.cs` | More clean stops than the delivery limit, and no dead letter |
-| **M1a** | The parts of the present packages | **Persistence.Npgsql:** the outbox insert as a batch command without a transaction, a marker insert without `ON CONFLICT`, one public "database away" check (four copies today). **Transport.RabbitMq:** message name and exchange from `[Message]`, through the present wire formats. **Inbox metrics** also count recorded groups. | Their own tests; `OutboxDispatcherAllocationTests` unchanged |
+| **M1a**, built | The parts of the present packages, internal until M1b uses them | **Persistence.Npgsql:** `NpgsqlRecordedBatch` sends markers without `ON CONFLICT`, recorded statements and events in one round trip, and takes a failed or processed message out; the public `NpgsqlOutage.IsDatabaseAway` replaces the copies in the guide, the README and the samples. **Core:** `OutboxWireFormats.Named` takes the message name, the exchange and the type id from `[Message]`. **Inbox metrics:** `InboxProcessor.CountRecordedGroup`. | Their own tests; `OutboxDispatcherAllocationTests` unchanged |
 | **M1b** | Handlers, conventions, recorded batch, `IHandleInTransaction<T>`, failure rules, clean stop, reconnect, `HandlerTest` | none beyond M1a | The tests and gates of section 8 for M1 (M1a and M1b). |
+| **M0**, later | Repair the guide's clean stop as in [section 5](#5-when-something-fails) | `docs/guide.md`, `ConsumerOutageTests.cs` | More clean stops than the delivery limit, and no dead letter |
 | **M2** | Send, `Faulted<T>`, filters, order by key, group handlers, harness in memory, MassTransit guide | `OutboxMetadata` version 3, `OutboxDispatcher`, the isolating publisher | Both directions of a move under load without a lost or doubled effect |
 | **M3** | Schedule, recurring messages | One table in `outbox.sql` and a migration | 100,000 messages due in one second do not break the latency limits of normal traffic |
 | **M4** | Sagas | One table for each saga type | No deadlock and no lost message with 1,000 sagas and with one hot one |
@@ -307,7 +307,8 @@ complete the packages are previews.
 | **M6** | Own receiver | none | The same tests as M1, broken frames, at most 50 B for each delivery, the allocation gate of section 8 |
 | **M7** | Kafka and NATS receivers, base types | none | The failure tests of M1 for each broker |
 
-**Order.** M0 first, because repairs never wait. M3 before M4, because sagas need timeouts. M6 follows M2. The measured session of the
+**Order.** M1a and M1b first. M0 comes after them (decided on 2026-12-30); until then a consumer that follows the guide's groups loses
+one delivery attempt of every unacknowledged message at each clean stop. M3 before M4, because sagas need timeouts. M6 follows M2. The measured session of the
 outbox, step 8 and release 0.3.0 do not wait for this work, and it does not wait for them.
 
 **What needs care in the present code:** the new packages use internals of the outbox packages. That is safe only because sibling
@@ -401,6 +402,7 @@ the rows of the own receiver and the 8 KiB rows are two rounds.
 | Explicit interfaces for handlers | One interface with a transaction that opens when needed | The start knows which path a queue takes, and a duplicate never has to interrupt a running handler |
 | Groups of 16 by default for `IHandle<T>` | 1, as in the guide | A bad message no longer makes its neighbours repeat one by one. Set 1 for a handler that calls other systems. |
 | `[Message("name")]` is required | The name of the class, as MassTransit does | Renaming a class would lose messages. A missing name fails at the start. |
+| The type id in the outbox row is a hash of the message name, unless the type has an id already | A number for each type, as the outbox asks for | Nothing to number by hand, and every process computes the same id. Two names with one hash fail at the start. |
 | Handlers are found by reflection at the start | A source generator | The cost for each message is the same. A generator can follow for native AOT. |
 | Saga classes with plain methods | A state machine language | Less to learn, nothing to interpret at run time |
 | `Princz.Messaging` | `Princz.Outbox.Inbox.RabbitMq` of the last draft | It is a messaging library now |

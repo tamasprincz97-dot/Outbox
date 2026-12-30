@@ -1,5 +1,6 @@
 using CommunityToolkit.Diagnostics;
 using System.Collections.Frozen;
+using System.Reflection;
 
 namespace Princz.Outbox;
 
@@ -37,6 +38,21 @@ public sealed class OutboxWireFormats
         var format = new WolverineWireFormat();
         configure?.Invoke(format);
         return Add(typeof(T), format.Build(typeof(T)));
+    }
+
+    /// <summary>
+    /// Sends <paramref name="type"/> under the name of its <see cref="MessageAttribute"/>: that name is the AMQP <c>type</c> and the
+    /// exchange, with an empty routing key. A type without an id gets one from the name, which every process computes alike; an id
+    /// that was registered before stays.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The type has no <see cref="MessageAttribute"/>, or another type has the same
+    /// name, or a name with the same id.</exception>
+    internal OutboxWireFormats Named(Type type)
+    {
+        var name = type.GetCustomAttribute<MessageAttribute>(inherit: false)?.Name
+            ?? ThrowHelper.ThrowInvalidOperationException<string>($"{type} has no name on the wire. Add [Message(\"orders.placed.v1\")] with a name that never changes.");
+        if (!MessageTypeHelper.IsRegistered(type)) MessageTypeHelper.Add(InboxConsumerId.Of(name), type);
+        return Add(type, new OutboxWireRegistration("[Message]", null, null, name, [], [], [], null, null, new(Exchange: name), null));
     }
 
     private OutboxWireFormats Add(Type type, OutboxWireRegistration registration)

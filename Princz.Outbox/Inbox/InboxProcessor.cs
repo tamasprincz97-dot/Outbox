@@ -298,6 +298,30 @@ public static class InboxProcessor
         }
     }
 
+    /// <summary>
+    /// Counts a group whose handlers recorded their work before its markers were written, so its duplicates are known only at the
+    /// end. The same instruments as for the other groups: call it once for each group, when its outcome is known.
+    /// </summary>
+    /// <param name="newIds">The messages without a marker before, also those whose handler or statement failed.</param>
+    /// <param name="duplicates">The other deliveries of the group.</param>
+    /// <param name="started"><see cref="Stopwatch.GetTimestamp"/> before the first handler ran.</param>
+    internal static void CountRecordedGroup(ReadOnlySpan<Guid> newIds, int duplicates, long started)
+    {
+        if (duplicates > 0)
+            OutboxInstrumentation.InboxDuplicatesDetected.Add(duplicates);
+        if (newIds.IsEmpty)
+            return;
+        var elapsed = Stopwatch.GetElapsedTime(started);
+        OutboxInstrumentation.InboxMessagesProcessed.Add(newIds.Length);
+        OutboxInstrumentation.InboxHandlerDuration.Record(elapsed.TotalMilliseconds);
+        if (!AgeEnabled)
+            return;
+        // The age at the start of the handlers, as for the other groups.
+        var startedAt = NowUnixMilliseconds() - (long)elapsed.TotalMilliseconds;
+        foreach (var id in newIds)
+            RecordAgeAtHandler(startedAt, id);
+    }
+
     private static readonly long MinIdUnixMilliseconds = OutboxMessageIds.MinTimestamp.ToUnixTimeMilliseconds();
     private const long MaxIdLeadMilliseconds = 60_000;
 

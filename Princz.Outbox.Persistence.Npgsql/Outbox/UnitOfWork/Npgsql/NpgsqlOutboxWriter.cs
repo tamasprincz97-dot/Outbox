@@ -448,22 +448,10 @@ public sealed partial class NpgsqlOutboxWriter(
     // A pooled buffer that holds the one message, or none when a check throws.
     private NpgsqlArrayWriteBuffer SerializeOne<T>(T message, Guid? eventId, OutboxPublishOptions? options, string callForMany, out Guid id) where T : notnull
     {
-        var type = message.GetType();
-        EnsureRegistered(type, message, callForMany);
-        id = EventId(message, eventId);
-        var typeSerializer = serializer.For(type);
-        var metadata = OutboxEventId.MetadataOf(message, typeSerializer, options);
-        var correlationId = OutboxEventId.CorrelationOf(message, typeSerializer, options);
-        OutboxMessageIds.EnsureTimeOrdered(id, timeProvider.GetUtcNow(), _maxIdClockSkew, maxIdAge);
         var buffer = _buffers.Get();
         try
         {
-            var writer = buffer.Payload;
-            var offset = writer.WrittenCount;
-            // Serialize<T> only for the exact type: a message held as an interface keeps all its fields. No box for a struct.
-            var encoding = typeof(T) == type ? typeSerializer.Serialize(message, writer) : typeSerializer.Serialize(message, type, writer);
-            buffer.Add(id, MessageTypeHelper.GetIdFromType(type), offset, writer.WrittenCount - offset, encoding, typeSerializer.Format,
-                OutboxEventId.CurrentTraceParent(), correlationId, metadata);
+            id = Append(buffer, message, eventId, options, callForMany);
             return buffer;
         }
         catch
@@ -472,6 +460,30 @@ public sealed partial class NpgsqlOutboxWriter(
             throw;
         }
     }
+
+    /// <summary>Checks and serializes one message into <paramref name="buffer"/> and returns its id. When it throws, the buffer has no row more.</summary>
+    internal Guid Append<T>(NpgsqlArrayWriteBuffer buffer, T message, Guid? eventId, OutboxPublishOptions? options, string callForMany) where T : notnull
+    {
+        var type = message.GetType();
+        EnsureRegistered(type, message, callForMany);
+        var id = EventId(message, eventId);
+        var typeSerializer = serializer.For(type);
+        var metadata = OutboxEventId.MetadataOf(message, typeSerializer, options);
+        var correlationId = OutboxEventId.CorrelationOf(message, typeSerializer, options);
+        OutboxMessageIds.EnsureTimeOrdered(id, timeProvider.GetUtcNow(), _maxIdClockSkew, maxIdAge);
+        var writer = buffer.Payload;
+        var offset = writer.WrittenCount;
+        // Serialize<T> only for the exact type: a message held as an interface keeps all its fields. No box for a struct.
+        var encoding = typeof(T) == type ? typeSerializer.Serialize(message, writer) : typeSerializer.Serialize(message, type, writer);
+        buffer.Add(id, MessageTypeHelper.GetIdFromType(type), offset, writer.WrittenCount - offset, encoding, typeSerializer.Format,
+            OutboxEventId.CurrentTraceParent(), correlationId, metadata);
+        return id;
+    }
+
+    /// <summary>An empty buffer outside the pool, for a <see cref="NpgsqlRecordedBatch"/>, which keeps it.</summary>
+    internal NpgsqlArrayWriteBuffer CreateBuffer() => new(_sql);
+
+    internal string Schema => schema;
 
     // A pooled buffer that holds the messages of a collection that is not empty, or none when a check throws.
     private NpgsqlArrayWriteBuffer SerializeMany(IReadOnlyCollection<object> messages, out Guid[] ids)
