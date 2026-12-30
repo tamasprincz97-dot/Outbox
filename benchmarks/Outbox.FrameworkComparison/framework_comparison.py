@@ -855,10 +855,11 @@ def outage(servers, folder, arm, kind, seconds, options):
             done.setdefault(*line.split())
         frequency = json.loads((folder / f'{producer.name}.active.json').read_text())['stopwatchFrequency']
     found = rules.recovery(events, effects, {k: int(v) for k, v in done.items()}, frequency, returned * frequency / 1e9, good)
+    dropped = sum(e['state'] in ('dropped', 'unknown') for e in events.values())
     result = dict(arm=arm, kind=kind, rate=rate, seconds=seconds, committedMeanwhile=during, effectsAtTheReturn=handled, deadLetters=dead,
-                  dropped=sum(e['state'] == 'dropped' for e in events.values()), goodSeconds=good, heartbeatSeconds=10, **found,
+                  dropped=dropped, goodSeconds=good, heartbeatSeconds=10, **found,
                   problems=rules.describe(problems),
-                  status='void' if not during else 'failed' if problems or None in found.values() else 'passed')
+                  status=rules.outage_status(during, problems, found, dropped))
     write(folder / 'outage.json', result)
     print(f"{datetime.now():%H:%M:%S} {folder.name}: {result['status']}, " + ', '.join(f'{k} {v}' for k, v in result.items() if k != 'status'), flush=True)
     return result['status'] == 'passed'

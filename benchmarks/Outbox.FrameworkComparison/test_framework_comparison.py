@@ -206,6 +206,14 @@ class Recovery(unittest.TestCase):
         """Events of the outage are handled at 230 s, those that follow wait behind them until 250 s."""
         return 230_000 - second * 1000 if 100 <= second < 200 else 40_000 if 200 <= second < 210 else 5
 
+    def test_an_outage_run_with_a_dropped_event_fails(self):
+        found = dict(backlogSeconds=1.0, normalSeconds=2.0)
+        self.assertEqual('passed', rules.outage_status(10, [], found, 0))
+        self.assertEqual('failed', rules.outage_status(10, [], found, 1))
+        self.assertEqual('failed', rules.outage_status(10, ['lost 1'], found, 0))
+        self.assertEqual('failed', rules.outage_status(10, [], found | dict(normalSeconds=None), 0))
+        self.assertEqual('void', rules.outage_status(0, [], found, 1))
+
     def test_both_times_count_from_the_return_of_the_broker(self):
         found = self.recovery(self.outage)
         self.assertEqual(200, found['backlog'])

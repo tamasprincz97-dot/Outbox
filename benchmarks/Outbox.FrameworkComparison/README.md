@@ -176,8 +176,8 @@ on until the backlog is gone and twice the good minutes have passed.
 
 `outage.json` has both times of Q27, from the return of the brokers: `backlogSeconds`, to the last business commit of what was
 committed before the return, and `normalSeconds`, to the end of the first five minutes in a row in which every 10 seconds held both
-limits of 100 ms at p99. A run passes when no event is lost or doubled and both times exist. Dead letters and events that found the
-producer blocked are counted apart. The connections have a heartbeat of 10 s.
+limits of 100 ms at p99. A run passes when no event is lost, doubled or dropped by the producer and both times exist. Dead letters
+are counted apart. The connections have a heartbeat of 10 s.
 
 - An event that is still a dead letter at the end counts as lost here, because nothing replays it.
 - The backlog needs disk on each of the three nodes, about 15 GB for the hour (calculated, Q27), and room in PostgreSQL.

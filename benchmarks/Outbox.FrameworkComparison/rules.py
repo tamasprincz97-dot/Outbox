@@ -160,6 +160,11 @@ def recovery(events, effects, done, frequency, returned, good_seconds, bucket_se
                 normalSeconds=normal)
 
 
+def outage_status(during, problems, found, dropped):
+    """An outage run needs events during the outage, both times of `recovery`, no wrong effect and, as `judge_run`, no dropped event."""
+    return 'void' if not during else 'failed' if problems or dropped or None in found.values() else 'passed'
+
+
 def outside_cpu_window(events, effects, done, warmup, before, after):
     """(warm-up events that ended after the first reading of the CPU time, measured events that did not end before the second).
     The first add their rest to the figure. The second are missing in it, so with one of them the figure decides nothing."""
