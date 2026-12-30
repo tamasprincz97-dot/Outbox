@@ -1,0 +1,258 @@
+# Topic Index — Performance Improvements in .NET 11
+
+Term → chapter file in `chapters/`.
+
+- **AcceptEx/ConnectEx** → ch15
+- **Activity** → ch17
+- **AES key wrap** → ch18
+- **AIA** → ch18
+- **AllowUnsafeBlocks** → ch19
+- **APX** → ch06
+- **Arm64** → ch11
+- **Arm64 shrn movemask** → ch12
+- **Array.Copy** → ch13
+- **array covariance check** → ch07
+- **ArrayPool** → ch14
+- **Ascii.Equals** → ch12
+- **ASN.1** → ch18
+- **AsnDecoder** → ch18
+- **AsnReader** → ch18
+- **AsnWriter** → ch18
+- **assertion propagation** → ch05
+- **AsyncCall thunk** → ch03
+- **AsyncEnumerable.Append O(N²)** → ch13
+- **AsyncHelpers.Await** → ch03
+- **AsyncLocal** → ch20
+- **async MethodImpl bit** → ch03
+- **async over sync** → ch14
+- **async profiling** → ch03
+- **AsyncTaskMethodBuilder** → ch20
+- **async void** → ch20
+- **async void/iterators unsupported** → ch03
+- **auto-atomicity** → ch12
+- **AutomaticDecompression Accept-Encoding** → ch15
+- **AVX-512 float to long** → ch05
+- **AVX-VNNI** → ch06
+- **awaiter pattern** → ch20
+- **backreference** → ch12
+- **baggage** → ch17
+- **Base64.DecodeFromUtf8InPlace** → ch11
+- **Base64FormattingOptions.InsertLineBreaks** → ch11
+- **Baseline** → ch01
+- **BenchmarkDotNet** → ch01
+- **BigInteger** → ch09
+- **binary size** → ch03
+- **bitwise OR index** → ch04
+- **BlendVariable** → ch06
+- **BMPString** → ch18
+- **bounds check** → ch04
+- **Burnikel-Ziegler** → ch09
+- **byte vector multiply** → ch06
+- **C# 15 memory safety** → ch04
+- **checked arithmetic** → ch04
+- **client certificate CertificateRequest** → ch15
+- **CodePagesEncodingProvider** → ch11
+- **CommonPrefixLength** → ch11
+- **Complex UTF-8** → ch09
+- **ConditionalSelect** → ch06
+- **ConditionalWeakTable** → ch07
+- **ConfigureAwait(false)** → ch20
+- **constrained. callvirt** → ch02
+- **ConvertTimeToUtc** → ch10
+- **Convert.ToBase64String** → ch11
+- **CORINFO_HELP_RNGCHKFAIL** → ch04
+- **covariant array store** → ch05
+- **CRL** → ch18
+- **DateTimeFormatInfo** → ch10
+- **DateTime.Now** → ch10
+- **DateTimeOffset** → ch10
+- **DateTime.ToString("G")** → ch10
+- **DeflateEncoder/ZLibEncoder/GZipEncoder** → ch14
+- **delegate size** → ch02
+- **.deps.json** → ch08
+- **DER** → ch18
+- **devirtualization** → ch02
+- **Dictionary.Remove default comparer** → ch13
+- **DisassemblyDiagnoser** → ch01
+- **DistributedContextPropagator** → ch17
+- **DnsEndPoint** → ch15
+- **double.Parse long input** → ch09
+- **dynamic PGO** → ch02
+- **Dynamic PGO inlinee instrumentation** → ch07
+- **Encoding.UTF8.GetByteCount** → ch11
+- **Enumerable.FullJoin** → ch13
+- **enumerator allocation** → ch02
+- **epoch-based reclamation** → ch08
+- **epoll/kqueue emulation** → ch15
+- **equality chains** → ch05
+- **escape analysis** → ch02
+- **escaping** → ch16
+- **EventSourceLogger** → ch17
+- **exception rethrow cost** → ch03
+- **ExecutionContext** → ch20
+- **explicit layout** → ch19
+- **extern** → ch19
+- **ExtractMostSignificantBits** → ch06
+- **F16C Half conversion** → ch06
+- **false sharing** → ch17
+- **Features property** → ch03
+- **FileInfo.MoveTo** → ch14
+- **FileOptions.Asynchronous** → ch14
+- **--filter** → ch01
+- **GC write barrier** → ch07
+- **GeneratedRegex** → ch12
+- **generic virtual method lookup** → ch07
+- **GetCharCount** → ch11
+- **GetPublicKeyToken** → ch18
+- **Guid.NewGuid getrandom** → ch09
+- **GVM** → ch02
+- **Half.CompareTo** → ch09
+- **HashSet unsigned bounds check** → ch13
+- **HideColumns** → ch01
+- **HTTP/2 HTTP/3 idle eviction** → ch15
+- **HTTP/3 trailers** → ch15
+- **IA5String** → ch18
+- **IAsyncResult** → ch20
+- **ICU** → ch10
+- **if-conversion cset/csel** → ch05
+- **ImmutableArray.Create** → ch13
+- **ImmutableHashSet.SetEquals** → ch13
+- **ImmutableSortedSet.SetEquals** → ch13
+- **indented JSON** → ch16
+- **IndexOfAnyExcept** → ch16
+- **IndexOfAnyExceptWhiteSpace** → ch12
+- **InlineArray struct copy** → ch07
+- **inlining** → ch02
+- **Int128 store** → ch07
+- **intermediate Task elimination** → ch03
+- **invariant globalization mode** → ch10
+- **IOCP** → ch14
+- **IPv4/IPv6 dual-stack** → ch15
+- **is-check folding** → ch05
+- **IterationSetup** → ch11
+- **iterators as coroutines** → ch20
+- **JavaScriptEncoder.Default** → ch16
+- **jump threading** → ch05
+- **Kestrel HTTPS** → ch15
+- **k-register** → ch06
+- **LangVersion preview** → ch19
+- **??= lazy init** → ch05
+- **LeadingZeroCount lookup** → ch04
+- **LibraryImport** → ch19
+- **list patterns** → ch04
+- **loop cloning** → ch04
+- **LSRA** → ch07
+- **Math.BigMul** → ch09
+- **Matrix4x4.GetDeterminant** → ch09
+- **MemoryCache** → ch17
+- **MemoryDiagnoser** → ch01
+- **MemoryMarshal** → ch19
+- **MemorySafetyRulesAttribute** → ch19
+- **MeterListener** → ch17
+- **micro-benchmark caveats** → ch01
+- **ModPow Montgomery** → ch09
+- **Monitor.Wait/Pulse** → ch08
+- **MultipartContent** → ch15
+- **multi-targeting** → ch01
+- **NativeAOT AllocHeap** → ch08
+- **NativeAOT fat pointer** → ch02
+- **Native AOT size** → ch17
+- **NonBacktracking** → ch12
+- **non-blocking flip** → ch15
+- **Nullable<T> boxing** → ch02
+- **null-check elimination** → ch05
+- **ObservableGauge** → ch17
+- **OpenSSL BIO** → ch15
+- **OrderedDictionary single lookup** → ch13
+- **OSR** → ch07
+- **overlapped I/O** → ch14
+- **packaged PGO profiles** → ch08
+- **partial R2R** → ch08
+- **peephole 255-x** → ch05
+- **PoolingAsyncValueTaskMethodBuilder** → ch20
+- **posix_spawn** → ch17
+- **prefix/find optimization** → ch12
+- **PrintableString** → ch18
+- **ProcessName** → ch17
+- **Process.StandardOutput.ReadToEndAsync** → ch14
+- **Process.Start** → ch17
+- **RandomAccess.Read** → ch14
+- **Random.Shuffle/Next** → ch09
+- **range analysis** → ch04
+- **range syntax** → ch11
+- **ReadyToRun** → ch02, ch08
+- **RegexOptions.Compiled** → ch12
+- **register spill** → ch07
+- **requires-unsafe** → ch19
+- **RequiresUnsafeAttribute** → ch19
+- **RFC 8305 Happy Eyeballs** → ch15
+- **round-trip "O" format** → ch10
+- **RuntimeAsyncMethodGeneration** → ch03
+- **runtime-async=on** → ch03
+- **--runtimes** → ch01
+- **sealed** → ch02
+- **SearchValues** → ch16
+- **SearchValues<char>** → ch12
+- **SequenceEqual Guid/Int128** → ch12
+- **ServerGarbageCollection** → ch01
+- **Skip+LastOrDefault** → ch13
+- **SkipLocalsInit** → ch19
+- **Socket.ConnectAsync** → ch15
+- **SortedSet.GetViewBetween** → ch13
+- **Span.Slice** → ch04
+- **Span<T>.Sort TComparer** → ch12
+- **spill fields** → ch20
+- **SslStream** → ch15
+- **stackalloc** → ch19
+- **stack allocation** → ch02
+- **stack dive** → ch20
+- **Start/MoveNext** → ch20
+- **state machine fields** → ch20
+- **string.Concat IEnumerable** → ch11
+- **string.Equals folding** → ch05
+- **string.Split packing** → ch12
+- **surrogate pairs** → ch11
+- **SVE scalable Vector<T>** → ch06
+- **SynchronizationContext** → ch20
+- **sync over async** → ch14
+- **SystemPackageVersion** → ch01
+- **System.Text.Json** → ch16
+- **tail merging** → ch07
+- **TarWriter GNU long name** → ch14
+- **Task.WaitAsync** → ch08
+- **TensorPrimitives.Asin/BitIncrement/Round** → ch09
+- **TextWriter.NewLine** → ch14
+- **thread-pool dispatch** → ch08
+- **ThrowIfNull boxing** → ch02
+- **tiered compilation** → ch02
+- **TimeZoneInfo.ConvertTimeFromUtc** → ch10
+- **ToFrozenDictionary presize** → ch13
+- **ToLowerInvariant** → ch10
+- **Toom-Cook** → ch09
+- **ToUpperInvariant** → ch10
+- **TPA list** → ch08
+- **traceparent** → ch17
+- **trimming** → ch17
+- **(uint)i < (uint)span.Length** → ch04
+- **Unsafe.Add** → ch19
+- **Unsafe.Add removal** → ch04
+- **Unsafe.BitCast** → ch06
+- **unsafe context** → ch19
+- **updated-memory-safety-rules** → ch19
+- **Uri normalization** → ch15
+- **UseMonoRuntime** → ch08
+- **Utf8JsonReader** → ch16
+- **Utf8JsonWriter** → ch16
+- **ValueAsnReader** → ch18
+- **value numbering** → ch05
+- **ValueTask choice** → ch03
+- **Vector128/256/512** → ch06
+- **Vector128.Create(span)** → ch04
+- **Vector128.Dot** → ch06
+- **vector constant propagation** → ch05
+- **VisibleString** → ch18
+- **volatile and Arm fences** → ch08
+- **vxsort mark list** → ch07
+- **whitespace skipping** → ch16
+- **X509Chain** → ch18
+- **ZipArchive** → ch14
