@@ -1,0 +1,349 @@
+using System.Diagnostics;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Princz.Outbox.Test.TestUtils;
+using Xunit;
+
+namespace Princz.Outbox.Test.TestCases;
+
+/// <summary>The isolation of a destination that hangs, without a database: the setting, the limit, and what one batch stores.</summary>
+public sealed class OutboxIsolationTests
+{
+    private const int Hung = 9988, Healthy = 9989;
+
+    // Section 6 of the design: every line of the table, for the combinations that exist.
+    [Theory]
+    [InlineData(null, false, false, null)]
+    [InlineData(null, true, true, null)]
+    [InlineData(0, false, false, null)]
+    [InlineData(0, true, true, null)]
+    [InlineData(1000, true, false, null)]
+    [InlineData(1000, false, false, "does not implement IOutboxIsolatingPublisher")]
+    [InlineData(1000, true, true, "BatchPublish has one time limit")]
+    public async Task Setting_IsOffByItselfAndNeverIgnored(int? milliseconds, bool isolating, bool batchPublish, string? problem)
+    {
+        await using var provider = Host(milliseconds, isolating ? new ImitatedBroker() : new PlainPublisher(), new EarlyStore(), o => o.BatchPublish = batchPublish);
+        var service = Service(provider);
+
+        var error = await Record.ExceptionAsync(() => service.StartAsync(default));
+        await service.StopAsync(default);
+
+        if (problem is null) Assert.Null(error);
+        else Assert.Contains(problem, Assert.IsType<InvalidOperationException>(error).Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task StoreWithoutTheEarlyClaim_FailsTheStart()
+    {
+        await using var provider = Host(1000, new ImitatedBroker(), new MemoryOutboxStore(0));
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => Service(provider).StartAsync(default));
+        Assert.Contains("does not implement IOutboxEarlyClaimStore", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task DispatcherWithoutTheWorkers_FailsTheStart_AndAProducerDoesNot()
+    {
+        await using var dispatcherOnly = Host(1000, new ImitatedBroker(), new EarlyStore(), workers: false);
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => Service(dispatcherOnly).StartAsync(default));
+        Assert.Contains("AddOutboxProcessorBackgroundService", error.Message, StringComparison.Ordinal);
+
+        await using var producer = Host(1000, null, new EarlyStore(), workers: false);
+        await Service(producer).StartAsync(default);
+    }
+
+    [Theory]
+    [InlineData(-1, false)]
+    [InlineData(0, true)]
+    [InlineData(99, false)]
+    [InlineData(100, true)]
+    [InlineData(5000, true)]
+    [InlineData(5001, false)]
+    public void Validator_AllowsZeroOrAHundredMillisecondsToHalfABatch(int milliseconds, bool valid)
+    {
+        var options = new OutboxOptions { PublishBatchTimeout = TimeSpan.FromSeconds(10), DestinationTimeout = TimeSpan.FromMilliseconds(milliseconds) };
+        Assert.Equal(valid, new OutboxOptionsValidator().Validate(null, options).Succeeded);
+    }
+
+    [Fact]
+    public async Task WithoutARunningEarlyClaim_NothingIsPaused()
+    {
+        var broker = new ImitatedBroker();
+        var store = new EarlyStore(Row(Healthy));
+        var dispatcher = Dispatcher(store, broker, start: false);
+        await dispatcher.DispatchAsync();
+        // The plain call has no limit.
+        Assert.Equal(Timeout.InfiniteTimeSpan, Assert.Single(broker.Sends).Limit);
+    }
+
+    [Fact]
+    public async Task HangingDestination_IsPaused_ItsRowsArePutOffWithoutAnAttempt_AndTheOthersAreSent()
+    {
+        var broker = new ImitatedBroker();
+        broker.Set(Hung, Way.Hangs);
+        var old = OutboxMessageIds.New(DateTimeOffset.UtcNow - TimeSpan.FromMinutes(16));
+        OutboxStoredMessage[] rows = [Row(Hung, retryCount: 2), Row(Hung, old), .. Rows(Hung, 20), .. Rows(Healthy, 20)];
+        var store = new EarlyStore(rows);
+        var dispatcher = Dispatcher(store, broker);
+
+        var result = await dispatcher.DispatchAsync();
+
+        Assert.Equal((42, 20, 22, 22, 0, false), (result.Acquired, result.Acknowledged, result.Retried, result.PutOff, result.Released, result.PublisherUnavailable));
+        Assert.Equal(4, broker.SentTo(Hung, probes: false));
+        var saved = store.Batches[0].Failures!.ToDictionary(f => f.Id);
+        Assert.All(rows.Take(22), row =>
+        {
+            var failure = saved[row.Id];
+            Assert.Equal($"Paused: type {Hung}", failure.Error);
+            // The store writes the count plus one, so the stored count does not change.
+            Assert.Equal(row.RetryCount - 1, failure.RetryCount);
+            Assert.Equal(row.Id == old ? TimeSpan.FromHours(1) : TimeSpan.FromMinutes(15), failure.RetryAfter);
+        });
+
+        // Paused: nothing is sent any more, nothing waits, and a batch of only such rows does not look like an outage.
+        store.Rows = Rows(Hung, 100);
+        var started = Stopwatch.GetTimestamp();
+        result = await dispatcher.DispatchAsync();
+        Assert.True(Stopwatch.GetElapsedTime(started) < Limit, "A batch of a paused destination waited.");
+        Assert.Equal((100, 100, false), (result.Acquired, result.PutOff, result.PublisherUnavailable));
+        Assert.Equal(4, broker.SentTo(Hung, probes: false));
+    }
+
+    [Fact]
+    public async Task SilentBroker_PausesNothing()
+    {
+        var broker = new ImitatedBroker { Everything = Way.BrokerSilent };
+        var store = new EarlyStore(Rows(Hung, 10));
+        var dispatcher = Dispatcher(store, broker);
+
+        var result = await dispatcher.DispatchAsync();
+
+        Assert.True(result.PublisherUnavailable);
+        Assert.Equal((0, 10), (result.Retried, result.Released));
+        Assert.False(dispatcher.Isolation!.Of(Hung).IsPaused);
+    }
+
+    [Fact]
+    public async Task OneBadMessage_IsChargedInTheFreshLane_AndGetsTheWholeBatchInTheRetryLane()
+    {
+        var broker = new ImitatedBroker();
+        var rows = Rows(Healthy, 10);
+        broker.Messages[rows[0].Id] = Way.Hangs;
+        var store = new EarlyStore(rows);
+        var dispatcher = Dispatcher(store, broker, o => o.PublishBatchTimeout = TimeSpan.FromSeconds(2));
+
+        var started = Stopwatch.GetTimestamp();
+        var result = await dispatcher.DispatchAsync();
+        Assert.True(Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(1.5), "The fresh lane waited for one bad message.");
+        Assert.Equal((9, 1, 0), (result.Acknowledged, result.Retried, result.PutOff));
+        Assert.Equal((rows[0].Id, 0), (store.Batches[0].Failures![0].Id, store.Batches[0].Failures![0].RetryCount));
+
+        started = Stopwatch.GetTimestamp();
+        result = await dispatcher.DispatchAsync(OutboxReadLane.Due);
+        Assert.True(Stopwatch.GetElapsedTime(started) > TimeSpan.FromSeconds(1.9), "The retry lane gave the message up at the limit.");
+        // Charged although its count is still 0: with an answer to a later message, the silence is its own.
+        Assert.Equal((9, 1, 0), (result.Acknowledged, result.Retried, result.PutOff));
+        Assert.Equal(0, store.Batches[1].Failures![0].RetryCount);
+        Assert.False(dispatcher.Isolation!.Of(Healthy).IsPaused);
+    }
+
+    [Fact]
+    public async Task RowWhoseLimitNoLongerFits_WaitsForTheNextBatch()
+    {
+        var broker = new ImitatedBroker();
+        broker.Set(Healthy, Way.Answers, TimeSpan.FromMilliseconds(150));
+        // 4 at a time: the first ones go whatever the time, the next start at 150 ms and 300 ms, and then 0.2 s + 0.5 s no longer fit into 1 s.
+        var store = new EarlyStore(Rows(Healthy, 40));
+        var dispatcher = Dispatcher(store, broker, o =>
+        {
+            o.PublishBatchTimeout = TimeSpan.FromSeconds(1);
+            o.IsolationTimes = Times with { Questions = TimeSpan.FromMilliseconds(500) };
+        });
+
+        var result = await dispatcher.DispatchAsync();
+
+        Assert.InRange(result.Acknowledged, 4, 12);
+        Assert.Equal(40 - result.Acknowledged, result.Released);
+        Assert.Equal((0, false), (result.Retried, result.PublisherUnavailable));
+    }
+
+    [Fact]
+    public async Task FirstSends_FitWithTheLongestLimit()
+    {
+        var broker = new ImitatedBroker();
+        var store = new EarlyStore(Rows(Healthy, 4));
+        var dispatcher = Dispatcher(store, broker, o =>
+        {
+            o.PublishBatchTimeout = TimeSpan.FromSeconds(2);
+            o.DestinationTimeout = TimeSpan.FromSeconds(1);
+            o.IsolationTimes = Times with { Questions = TimeSpan.FromSeconds(2) };
+        });
+        Assert.Equal(4, (await dispatcher.DispatchAsync()).Acknowledged);
+    }
+
+    [Fact]
+    public async Task LateAnswer_StoresNothing_KeepsThePause_AndRaisesTheLimitAndTheProbe()
+    {
+        var broker = new ImitatedBroker();
+        broker.Set(Hung, Way.Answers, TimeSpan.FromMilliseconds(600));
+        var row = Row(Hung);
+        var store = new EarlyStore(row);
+        var dispatcher = Dispatcher(store, broker);
+        var isolation = dispatcher.Isolation!;
+        var destination = isolation.Of(Hung);
+
+        await dispatcher.DispatchAsync();
+        Assert.True(destination.IsPaused);
+        await isolation.WaitAsync(TimeSpan.FromSeconds(10), default); // The start of the pause.
+        Assert.Equal(Limit, isolation.LimitOf(destination, probe: false));
+
+        var started = Stopwatch.GetTimestamp();
+        await isolation.WaitAsync(TimeSpan.FromSeconds(10), default); // The late answer.
+        Assert.True(Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(5), "The late answer did not wake the probe.");
+        Assert.Equal(row.Id, Assert.Single(broker.Taken));
+        Assert.Empty(store.Batches[0].Confirmed!);
+        Assert.Single(store.Batches);
+        Assert.True(destination.IsPaused);
+        Assert.Equal(TimeSpan.FromMilliseconds(1800), isolation.LimitOf(destination, probe: false));
+
+        // The probe that starts at once has the longer limit, so it is confirmed and ends the pause.
+        store.Early.Enqueue([row]);
+        await isolation.TurnAsync(dispatcher, default);
+        Assert.False(destination.IsPaused);
+        Assert.Equal(row.Id, Assert.Single(store.Batches[1].Confirmed!));
+    }
+
+    [Fact]
+    public async Task SendThatTheClientNeverTook_IsReleased_AndReadsNothingAfterItsBatch()
+    {
+        // The client takes one message; the others wait for it and are taken back at the limit.
+        var publisher = new BlockedClient();
+        var store = new EarlyStore(Rows(Healthy, 4));
+        var dispatcher = Dispatcher(store, publisher);
+
+        var result = await dispatcher.DispatchAsync();
+
+        Assert.Equal((1, 0, 3, false), (result.Acknowledged, result.Retried, result.Released, result.PublisherUnavailable));
+        Assert.False(dispatcher.Isolation!.Of(Healthy).IsPaused);
+        Assert.Equal(0, publisher.Waiting);
+        Assert.True(store.Batches[0].Disposed);
+    }
+
+    [Fact]
+    public async Task NameOfADestination_ComesFromTheOption_IsAskedOnce_AndIsStoredAsTheMarkIsCompared()
+    {
+        var asked = 0;
+        var name = "orders\0" + new string('x', 3000);
+        var broker = new ImitatedBroker();
+        broker.Set(Hung, Way.Hangs);
+        var store = new EarlyStore([Row(Hung), Row(Hung), Row(Healthy)]);
+        var dispatcher = Dispatcher(store, broker, o => o.DestinationForType = type =>
+        {
+            asked++;
+            return type == Hung ? name : null;
+        });
+        await dispatcher.DispatchAsync();
+        await dispatcher.DispatchAsync();
+
+        Assert.Equal(2, asked);
+        var isolation = dispatcher.Isolation!;
+        Assert.Equal(OutboxErrorText.ForStorage("Paused: " + name), isolation.Of(Hung).Mark);
+        Assert.Equal(isolation.Of(Hung).Mark, OutboxErrorText.ForStorage(isolation.Of(Hung).Mark));
+        Assert.All(store.Batches[0].Failures!, f => Assert.Equal(isolation.Of(Hung).Mark, f.Error));
+        Assert.Equal($"Paused: type {Healthy}", isolation.Of(Healthy).Mark);
+    }
+
+    [Fact]
+    public async Task NameThatThrows_EndsTheBatchAndChargesNobody()
+    {
+        var store = new EarlyStore(Rows(Healthy, 3));
+        var dispatcher = Dispatcher(store, new ImitatedBroker(), static o => o.DestinationForType = static _ => throw new FormatException("bad map"));
+        await Assert.ThrowsAsync<FormatException>(() => dispatcher.DispatchAsync().AsTask());
+        Assert.All(store.Batches, static b => Assert.True(b.Failures is null or { Length: 0 }));
+    }
+
+    private static readonly TimeSpan Limit = TimeSpan.FromMilliseconds(200);
+    private static readonly OutboxIsolationTimes Times = new() { ProbeLimit = Limit, Questions = TimeSpan.FromMilliseconds(300) };
+
+    private static OutboxStoredMessage Row(int typeId, Guid? id = null, int retryCount = 0) =>
+        new(id ?? OutboxMessageIds.New(), typeId, new byte[] { 1 }, retryCount, OutboxContentFormat.Raw, OutboxContentEncoding.None);
+
+    private static OutboxStoredMessage[] Rows(int typeId, int count) => Enumerable.Range(0, count).Select(_ => Row(typeId)).ToArray();
+
+    private static OutboxDispatcher Dispatcher(IOutboxStore store, IOutboxPublisher publisher, Action<OutboxOptions>? configure = null, bool start = true)
+    {
+        var options = new OutboxOptions
+        {
+            BatchSize = 100, PublishParallelism = 4, PublishBatchTimeout = TimeSpan.FromSeconds(10), DestinationTimeout = Limit, IsolationTimes = Times,
+        };
+        configure?.Invoke(options);
+        var dispatcher = new OutboxDispatcher(store, publisher, Options.Create(options), NullLogger<OutboxDispatcher>.Instance);
+        if (start) dispatcher.Isolation!.Start();
+        return dispatcher;
+    }
+
+    private static ServiceProvider Host(int? milliseconds, IOutboxPublisher? publisher, IOutboxStore store, Action<OutboxOptions>? configure = null, bool workers = true)
+    {
+        var services = new ServiceCollection().AddLogging();
+        services.AddSingleton(store);
+        if (publisher is not null) services.AddSingleton(publisher);
+        services.AddOutboxDispatcher();
+        if (workers) services.AddOutboxProcessorBackgroundService();
+        services.Configure<OutboxOptions>(o =>
+        {
+            o.DestinationTimeout = milliseconds is { } value ? TimeSpan.FromMilliseconds(value) : null;
+            configure?.Invoke(o);
+        });
+        return services.BuildServiceProvider();
+    }
+
+    private static IHostedService Service(IServiceProvider provider) => provider.GetServices<IHostedService>().OfType<OutboxIsolationService>().Single();
+
+    private sealed class PlainPublisher : IOutboxPublisher
+    {
+        public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) => new(OutboxPublishResult.Published);
+    }
+
+    /// <summary>A client whose buffer holds one message and never empties.</summary>
+    private sealed class BlockedClient : IOutboxIsolatingPublisher
+    {
+        private readonly SemaphoreSlim _room = new(1);
+        private int _waiting;
+        internal int Waiting => Volatile.Read(ref _waiting);
+
+        public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) => throw new NotSupportedException();
+
+        public async ValueTask<OutboxPublishResult> PublishWithinAsync(OutboxStoredMessage message, OutboxSendLimit limit, CancellationToken ct = default)
+        {
+            Interlocked.Increment(ref _waiting);
+            var taken = await _room.WaitAsync(limit.Timeout, ct);
+            Interlocked.Decrement(ref _waiting);
+            return taken ? OutboxPublishResult.Published : OutboxPublishResult.NotSent;
+        }
+    }
+
+    /// <summary>Hands out its rows on every read, and to the early claim the batches of <see cref="Early"/>.</summary>
+    private sealed class EarlyStore(params OutboxStoredMessage[] rows) : IOutboxStore, IOutboxEarlyClaimStore
+    {
+        internal OutboxStoredMessage[] Rows { get; set; } = rows;
+        internal Queue<OutboxStoredMessage[]> Early { get; } = new();
+        internal List<FakeOutboxReadBatch> Batches { get; } = [];
+
+        private FakeOutboxReadBatch Batch(OutboxStoredMessage[] messages)
+        {
+            var batch = new FakeOutboxReadBatch(messages);
+            if (messages.Length > 0) Batches.Add(batch);
+            return batch;
+        }
+
+        public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default) => new(Batch(Rows));
+
+        public ValueTask<OutboxEarlyClaim> ClaimEarlyAsync(int limit, string? mark, IReadOnlyCollection<string> exceptMarks, OutboxEarlyPosition? after,
+            CancellationToken ct = default) => new(new OutboxEarlyClaim(Batch(Early.TryDequeue(out var next) ? next : []), null, false));
+
+        public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) => throw new NotSupportedException();
+        public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => throw new NotSupportedException();
+        public ValueTask<OutboxBacklog> GetBacklogAsync(CancellationToken ct = default) => throw new NotSupportedException();
+    }
+}

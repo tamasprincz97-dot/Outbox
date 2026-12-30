@@ -105,7 +105,7 @@ public sealed class OutboxDispatcherAllocationTests(ITestOutputHelper output)
 
     /// <summary>
     /// With an allocation-free store and publisher, a warm sequential dispatch allocates nothing: outcome arrays, state
-    /// machines and the time-limit source are reused, with or without a host token to stop on.
+    /// machines and the time-limit source are reused, with or without a host token to stop on, and also when destinations are isolated.
     /// Everything runs synchronously on this thread.
     /// </summary>
     // The absolute bound holds for optimized code only; Debug builds allocate more in the async state machines.
@@ -114,14 +114,19 @@ public sealed class OutboxDispatcherAllocationTests(ITestOutputHelper output)
 #else
     [Theory]
 #endif
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task WarmSequentialDispatch_AllocatesNothing(bool withHostToken)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task WarmSequentialDispatch_AllocatesNothing(bool withHostToken, bool isolated)
     {
         using var host = new CancellationTokenSource();
         var ct = withHostToken ? host.Token : CancellationToken.None;
         var store = new ReusableStore(100);
-        var dispatcher = Dispatcher(store, new CompletedPublisher(), parallelism: 1);
+        var dispatcher = !isolated ? Dispatcher(store, new CompletedPublisher(), parallelism: 1)
+            : new OutboxDispatcher(store, new CompletedPublisher(),
+                Options.Create(new OutboxOptions { PublishParallelism = 1, DestinationTimeout = TimeSpan.FromSeconds(1) }), NullLogger<OutboxDispatcher>.Instance);
+        dispatcher.Isolation?.Start();
         for (var i = 0; i < 50; i++) await dispatcher.DispatchAsync(ct);
 
         // Asserting inside the window would measure xUnit's comparers, so only sums are taken there.
@@ -325,15 +330,18 @@ public sealed class OutboxDispatcherAllocationTests(ITestOutputHelper output)
         public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) => publish(message, ct);
     }
 
-    private sealed class CompletedPublisher : IOutboxPublisher
+    private sealed class CompletedPublisher : IOutboxIsolatingPublisher
     {
+        public ValueTask<OutboxPublishResult> PublishWithinAsync(OutboxStoredMessage message, OutboxSendLimit limit, CancellationToken ct = default) => new(OutboxPublishResult.Published);
         public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) => new(OutboxPublishResult.Published);
     }
 
     /// <summary>Hands out the same batch on every read, so the store itself allocates nothing.</summary>
     /// <remarks>A traced store gives each run of <paramref name="sharedBy"/> neighbours the same traceparent, in its own array.</remarks>
-    private sealed class ReusableStore(int count, bool traced = false, int sharedBy = 1) : IOutboxStore, IOutboxReadBatch
+    private sealed class ReusableStore(int count, bool traced = false, int sharedBy = 1) : IOutboxStore, IOutboxReadBatch, IOutboxEarlyClaimStore
     {
+        public ValueTask<OutboxEarlyClaim> ClaimEarlyAsync(int limit, string? mark, IReadOnlyCollection<string> exceptMarks, OutboxEarlyPosition? after,
+            CancellationToken ct = default) => throw new NotSupportedException();
         // One trace id with a span id each, so a reuse that compared only the trace id would link the wrong span.
         private static readonly System.Diagnostics.ActivityTraceId TraceId = System.Diagnostics.ActivityTraceId.CreateRandom();
         private static readonly string[] TraceParents = Enumerable.Range(0, 100)

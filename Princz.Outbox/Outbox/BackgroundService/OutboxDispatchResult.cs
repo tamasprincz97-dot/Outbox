@@ -8,4 +8,9 @@ namespace Princz.Outbox;
 /// id (the <c>outbox.unknown_type</c> counter shows those), since another read would only bring them straight back.
 /// </remarks>
 public readonly record struct OutboxDispatchResult(
-    int Acquired, int Acknowledged, int Retried, int Released = 0, bool PublisherUnavailable = false);
+    int Acquired, int Acknowledged, int Retried, int Released = 0, bool PublisherUnavailable = false)
+{
+    /// <summary>The part of <see cref="Retried"/> that was put off because its destination is paused
+    /// (<see cref="OutboxOptions.DestinationTimeout"/>). These rows say nothing about the broker and are not counted as deferred.</summary>
+    public int PutOff { get; init; }
+}

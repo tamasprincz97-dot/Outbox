@@ -59,6 +59,9 @@ unless they say that the code enforces them.
 - `OutboxDeadLetter` is one dead-lettered row as an administrator sees it. [IOutboxStore.cs:OutboxDeadLetter]
 - `IOutboxContentLease.Retain()` keeps the payload memory of a batch valid after the batch has ended, and returns the
   owner to dispose. [IOutboxContentLease.cs:Retain]
+- `IOutboxEarlyClaimStore.ClaimEarlyAsync(limit, mark, exceptMarks, after, ct)` claims rows of the retry lane before their time by
+  the mark in their error text, and says where it stopped. Optional; only `DestinationTimeout` needs it.
+  [IOutboxEarlyClaimStore.cs:ClaimEarlyAsync]
 - `IOutboxRetention.PurgeAsync(processedBefore, failedBefore, inboxBefore, batchSize, ct)` deletes old outbox and inbox
   rows and returns the counts as `OutboxPurged`. [IOutboxRetention.cs:PurgeAsync]
 - With partitioned tables the built-in store also maintains the partitions. `PartitionsCreated` counts tables, so a new

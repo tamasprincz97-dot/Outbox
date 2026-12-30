@@ -8,8 +8,8 @@ internal static class DefaultSchemaTexts
 {
     private const BindingFlags Any = BindingFlags.Static | BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
 
-    // The members added with the schema setting are no texts of their own.
-    private static readonly HashSet<string> Added = ["Schema", "Prefix", "InboxPurge"];
+    // The members added with the schema setting are no texts of their own, and those of the early claim are newer than it.
+    private static readonly HashSet<string> Added = ["Schema", "Prefix", "InboxPurge", "EarlyWalk", "EarlyRead"];
 
     internal static IEnumerable<string> All()
     {

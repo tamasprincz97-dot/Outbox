@@ -165,6 +165,34 @@ public class OutboxDispatchStateTests
     }
 
     [Fact]
+    public async Task DrainsOfOnlyAPausedDestination_EndTheOutageLikeEmptyOnes()
+    {
+        // Read 1 meets the outage; after it the broker answers, but the only destination hangs, so nothing is acknowledged.
+        var clock = new SettableClock(T0);
+        var state = new OutboxDispatchState();
+        var store = new ScriptedStore(state);
+        var broker = new ImitatedBroker { Everything = Way.BrokerSilent };
+        var advanced = false;
+        await RunWorkerUntilAsync(store, broker, state, () =>
+        {
+            if (state.OutageSince is not null) broker.Everything = Way.Hangs;
+            if (!advanced && store.Reads >= 4)
+            {
+                Assert.Equal(T0, state.OutageSince);
+                clock.Now = T0.AddSeconds(61);
+                advanced = true;
+            }
+            return advanced && state.OutageSince is null;
+        }, services => services.AddSingleton(sp =>
+        {
+            var dispatcher = new OutboxDispatcher(store, broker, sp.GetRequiredService<IOptions<OutboxOptions>>(), NullLogger<OutboxDispatcher>.Instance);
+            dispatcher.Isolation!.Start();
+            return dispatcher;
+        }).Configure<OutboxOptions>(static o => o.DestinationTimeout = OutboxOptions.ShortestDestinationTimeout), clock);
+        Assert.InRange(broker.Sends.Count, 2, 4);
+    }
+
+    [Fact]
     public async Task Worker_SetsWorkerStartedAt_AndThePipelineAloneDoesNot()
     {
         await using (var services = Services(new MemoryOutboxStore(1), new ScriptedPublisher(), new SettableClock(T0)))
@@ -265,8 +293,11 @@ public class OutboxDispatchStateTests
     /// One message per read (none after the first with <paramref name="rowsOnlyOnFirstRead"/>); records
     /// <see cref="OutboxDispatchState.OutageSince"/> as each read begins.
     /// </summary>
-    private sealed class ScriptedStore(OutboxDispatchState state, int throwOnRead = 0, bool rowsOnlyOnFirstRead = false) : IOutboxStore
+    private sealed class ScriptedStore(OutboxDispatchState state, int throwOnRead = 0, bool rowsOnlyOnFirstRead = false) : IOutboxStore, IOutboxEarlyClaimStore
     {
+        public ValueTask<OutboxEarlyClaim> ClaimEarlyAsync(int limit, string? mark, IReadOnlyCollection<string> exceptMarks, OutboxEarlyPosition? after,
+            CancellationToken ct = default) => throw new NotSupportedException();
+
         private readonly MemoryOutboxStore _rows = new(1);
         private readonly MemoryOutboxStore _none = new(0);
         private int _reads;

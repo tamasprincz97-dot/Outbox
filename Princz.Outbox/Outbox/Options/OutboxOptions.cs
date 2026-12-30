@@ -143,6 +143,45 @@ public sealed class OutboxOptions
     public TimeSpan? ChargeUnavailableAfter { get; set; }
 
     /// <summary>
+    /// How long a send may stay without an answer before the publisher asks whether the broker still answers. If it does, the
+    /// message's destination (a queue, a topic, a stream) is paused: its messages wait without spending a retry, and the other
+    /// destinations go on. 1 second is the recommended value.
+    /// <list type="bullet">
+    /// <item>Null, the default: the library decides. Today that means off with every publisher.</item>
+    /// <item><see cref="TimeSpan.Zero"/>: off, always.</item>
+    /// <item>100 ms up to half of <see cref="PublishBatchTimeout"/>: on. The start of the host fails when the publisher does not
+    /// implement <see cref="IOutboxIsolatingPublisher"/> (none of the library's publishers does yet), when the store does not
+    /// implement <see cref="IOutboxEarlyClaimStore"/>, when <see cref="BatchPublish"/> is on, or without the background workers.</item>
+    /// </list>
+    /// </summary>
+    /// <remarks>
+    /// <para>For a destination whose last answer took longer than a third of this, the limit is three times that answer time, at most
+    /// half of <see cref="PublishBatchTimeout"/>. A broker whose normal confirmations take longer than that needs this off.</para>
+    /// <para>A message of a paused destination goes to the retry lane for 15 minutes, or for 1 hour when its event is older than that,
+    /// with the error text <c>Paused:</c> and the name. The process tries one of them after 5, 10, 20, 40 and then every 60
+    /// seconds, and sends the others as soon as the destination answers. Such messages never become dead letters while the
+    /// destination is silent. New messages overtake the ones that waited.</para>
+    /// <para>Switch it on only when every dispatcher runs a version that has it: an older one sends the waiting messages when they are
+    /// due and can spend their retries. It takes one more database connection per process.</para>
+    /// </remarks>
+    public TimeSpan? DestinationTimeout { get; set; }
+
+    /// <summary>
+    /// The name of the destination of a type id, for <see cref="DestinationTimeout"/>. Null, the default, or a null result: the
+    /// publisher's own name. Give types whose routes end in the same queue one name, so that they are paused together. Asked
+    /// once per type and kept.
+    /// </summary>
+    public Func<int, string?>? DestinationForType { get; set; }
+
+    internal bool IsolatesDestinations => DestinationTimeout > TimeSpan.Zero;
+
+    /// <summary>The fixed times of a pause. Internal: tests shorten them.</summary>
+    internal OutboxIsolationTimes IsolationTimes { get; set; } = OutboxIsolationTimes.Default;
+
+    /// <summary>The shortest <see cref="DestinationTimeout"/> that is on.</summary>
+    internal static readonly TimeSpan ShortestDestinationTimeout = TimeSpan.FromMilliseconds(100);
+
+    /// <summary>
     /// How often the retry lane looks for retries whose time has come. Default: 1 second. Each poll dispatches due retries one
     /// batch at a time until a batch comes back short, on its own connection, beside the fresh drain. A retry is therefore
     /// sent up to this long after its <see cref="RetryIntervals"/> delay; a zero delay retries on the next poll.
@@ -255,6 +294,12 @@ internal sealed class OutboxOptionsValidator : IValidateOptions<OutboxOptions>
         // Zero would charge a retry to every unavailable fresh batch after the first.
         if (options.ChargeUnavailableAfter <= TimeSpan.Zero)
             return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.ChargeUnavailableAfter)} must be positive when set.");
+
+        if (options.DestinationTimeout is { } limit && limit != TimeSpan.Zero
+            && (limit < OutboxOptions.ShortestDestinationTimeout || limit > options.PublishBatchTimeout / 2))
+        {
+            return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.DestinationTimeout)} must be zero (off) or between 100 milliseconds and half of {nameof(OutboxOptions.PublishBatchTimeout)}.");
+        }
 
         if (options.RetryPollInterval < ShortestTimer)
             return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.RetryPollInterval)} must be at least 1 millisecond.");

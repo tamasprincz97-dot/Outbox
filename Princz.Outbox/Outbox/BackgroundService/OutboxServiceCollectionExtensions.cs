@@ -21,6 +21,8 @@ public static class OutboxServiceCollectionExtensions
         services.TryAddSingleton<IOutboxNotifier, OutboxNotifier>();
         services.TryAddSingleton<OutboxDispatchState>();
         services.TryAddSingleton<OutboxPipeline>();
+        // First: the others must not dispatch before it has switched isolation on.
+        services.AddHostedService<OutboxIsolationService>();
         services.AddHostedService<OutboxBackgroundService>();
         services.AddHostedService<OutboxRetryService>();
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<OutboxOptions>, OutboxOptionsValidator>());
@@ -44,6 +46,8 @@ public static class OutboxServiceCollectionExtensions
         services.TryAddSingleton<OutboxDispatcher>();
         services.TryAddSingleton<OutboxDispatchState>();
         services.TryAddSingleton<OutboxPipeline>();
+        // Here too, for its check at the start: a host that dispatches without the workers cannot use DestinationTimeout.
+        services.AddHostedService<OutboxIsolationService>();
         return services;
     }
 
