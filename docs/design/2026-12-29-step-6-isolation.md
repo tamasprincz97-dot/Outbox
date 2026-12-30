@@ -160,10 +160,10 @@ holds for a type whose only message is a bad one. The alert of section 7 tells t
 
 | Publisher | Destination | Path question | Broker question | What cannot be seen, or is different |
 |---|---|---|---|---|
-| **RabbitMQ 0.9.1** | exchange and routing key; a user's function maps several keys to one name | `BasicQos` on the message's own channel. It answered in 2 ms beside a queue that hung, and not at all on a held channel (run, T1). | First `BasicQos` on a channel without messages. If only that one is silent too, a check message on a new connection: to the default exchange, with a queue name that does not exist. Any answer counts, also a refusal (proposed, not run). | Several keys on one queue, unless they are mapped. An exchange bound to several queues: the confirmation should wait for all of them, so the whole type is paused, and the healthy queues get the copies too (not run). A memory alarm comes as `ConnectionBlocked` and stays an `Outage` (read). `BasicQos` on a new connection may answer during an alarm, a message does not (assumed), so the last question is a message. |
-| **RabbitMQ AMQP 1.0** | the target address | A message to an address without a queue, on a link that was opened at the start. It comes back as `Released` when all is well, and not at all while a new link holds the connection (run, T1). `GetQueueInfoAsync` is **not** a path question: it answered in 20 ms while the connection was held (run, T1). | The same check message on a new connection (proposed, not run) | As above. A held link holds the whole connection, so destinations go over the side connection one after the other, and a held side connection is replaced. Suspects go before probes. The publisher has no handling of a memory alarm today (read). |
-| **NATS JetStream** | the subject; the user maps subjects to the stream | `PingAsync` on the connection (proposed, not run) | the same | One connection, no channels, so no held path is known. The server's ping says nothing about JetStream as a whole: when all streams have lost their leader, each destination is paused, and no row is charged. The trial of part 6.5 decides whether a request to JetStream is the better question. |
-| **Kafka** (both clients) | the topic | none known | a request for metadata (proposed, not run). It may answer while too few replicas are in step to store anything (assumed). Then each topic is paused, and no row is charged. | **One partition without a leader.** The others of the topic answer, so its messages count as their own failure and are charged, as today. A send cannot be taken back: the client delivers it later, up to 20 s with the defaults (read), so it can arrive after a newer message. |
+| **RabbitMQ 0.9.1** | exchange and routing key; a user's function maps several keys to one name | `BasicQos` on the message's own channel. It answered in 2 ms beside a queue that hung, and not at all on a held channel (run, T1). | First `BasicQos` on a channel without messages. If only that one is silent too, a check message on a new connection: to the default exchange, with a queue name that does not exist. Any answer counts, also a refusal. It is returned **and** confirmed when all is well, also beside a hanging queue, and gets no answer during a memory alarm (run, B1). | Several keys on one queue, unless they are mapped. An exchange bound to several queues: the confirmation should wait for all of them, so the whole type is paused, and the healthy queues get the copies too (not run). A memory alarm comes as `ConnectionBlocked`, but only after the first publish on that connection (run, B1), and stays an `Outage`. `BasicQos` on a new connection answers during an alarm, a message does not (run, B1), so the last question is a message. |
+| **RabbitMQ AMQP 1.0** | the target address | A message to an address without a queue, on a link that was opened at the start. It comes back as `Released` when all is well, and not at all while a new link holds the connection (run, T1). `GetQueueInfoAsync` is **not** a path question: it answered in 20 ms while the connection was held (run, T1). | The same check message on a new connection. `Released` beside a hanging queue, no answer during a memory alarm (run, B2). | As above. A held link holds the whole connection, so destinations go over the side connection one after the other, and a held side connection is replaced. Suspects go before probes. The publisher has no handling of a memory alarm today (read), and the client shows nothing of it (run, B2). |
+| **NATS JetStream** | the subject; the user maps subjects to the stream | `PingAsync` on the connection (run, B3) | **Open, the owner decides** ([section 15](#15-trials-with-the-bare-clients)). Only a message to a check stream told the cases apart. | One connection, no channels, and no held path was seen. The ping answers in every case, and account info said "ok" while nothing could be stored (run, B3). A stream without a leader is silent for 11 to 21 s and then gives an error in milliseconds, so it seldom reaches the limit. |
+| **Kafka** (both clients) | the topic | none known | **Open, the owner decides** ([section 15](#15-trials-with-the-bare-clients)). A request for metadata is not enough: it answers in milliseconds while nothing can be stored (run, B4). | **One partition without a leader.** The others of the topic answer, so its messages count as their own failure and are charged, as today. A send cannot be taken back: the client delivers it later, up to 20 s with the defaults (read), so it can arrive after a newer message. |
 | **MassTransit bus, Wolverine bus** | not known to this library | none | none | The bus hides channel, connection and destination, and repeats a send itself. **Not supported:** the start fails with a clear text when isolation is on. Alternative A applies. |
 | **A publisher of your own** | the type, unless it says otherwise | what it offers | what it offers | Without the new interface the start fails in the same way. |
 
@@ -327,7 +327,7 @@ In T6 to T12 no row was stored as published without a confirmation.
 
 - **Speed**, with and without a fault. The timer for each send, the way back after a long pause and the size of the retry lane
   need the harness of step 4.
-- **AMQP 1.0, NATS, Kafka below the dispatcher.** Only the two questions of AMQP 1.0 were run, with the bare client.
+- **AMQP 1.0, NATS, Kafka below the dispatcher.** Only their questions were run, with the bare clients (section 15).
 - **A hang longer than 40 s.** So the refusal after 65 s, the replaced side channel before the 32nd message and the second round
   after 15 minutes were not seen with these rules.
 - **The times.** The trials used a tenth of the 15 minutes, of the 60 s between probes and of the sweep.
@@ -339,7 +339,7 @@ In T6 to T12 no row was stored as published without a confirmation.
 - **The limit of 31 at the start of the send**, and the mapping of several keys to one queue.
 - **The corrections after the reviews** (section 14). T5 comes close to the new rule 6: its first messages went to new shared
   channels, and the held paths were replaced. Test 9 must show it again with the new rule.
-- **The check message**, and what each protocol answers during a memory alarm. Parts 6.3 and 6.4 start with a short trial of it.
+- **The check message below the dispatcher.** With the bare clients it works, also during a memory alarm (section 15).
 
 ## 10. Statements of the guide that are out of date
 
@@ -389,9 +389,9 @@ Each part is a change of its own and leaves a library that works. Sizes are prop
 |---|---|---|---|
 | 6.1 | Dispatcher: limit, pause, put off, early claim, sweep. Store: the early claim in both layouts. The three cases of the setting and the check at the start. Tests 1 to 8, 13 to 15 and 17 with an imitated publisher, and the present allocation test with isolation on. | nothing | L |
 | 6.2 | Metrics, logs, health, texts for the operator, the alert. One test for the health check and the alert value. | 6.1 | S |
-| 6.3 | RabbitMQ 0.9.1: first the trial of the check message during a memory alarm. Then path question, side connection, replaced channels, at most 31. Tests 9 to 11 on three nodes, and test 18. | 6.1 | L |
-| 6.4 | RabbitMQ AMQP 1.0: the same trial first. Then check link, side connection. Test 12. | 6.3 | M |
-| 6.5 | NATS and both Kafka clients. First a short trial with the bare clients: what answers when nothing can be stored? If no question tells that apart from one hanging destination, the owner decides about that transport before it is built. Then test 12. | 6.1 | M |
+| 6.3 | RabbitMQ 0.9.1: the trial of the check message is done (section 15). Path question, side connection, replaced channels, at most 31. Tests 9 to 11 on three nodes, and test 18. | 6.1 | L |
+| 6.4 | RabbitMQ AMQP 1.0: the trial is done too. Check link, side connection. Test 12. | 6.3 | M |
+| 6.5 | NATS and both Kafka clients. The trial is done (section 15). The owner decides about the broker question of each before it is built. Then test 12. | 6.1 | M |
 | 6.6 | Ten-minute hang in the harness of step 4: the 100 ms limit counts for the whole ten minutes, and the oldest healthy message of the first 10 s is reported too. A hang of more than 15 minutes under load, until the consumer has the last row. Test 16. | 6.3 and step 4 | M |
 
 6.1 to 6.3 give the value for the reference broker (W5). 6.4 and 6.5 can follow in any order. All of them belong to the one
@@ -553,3 +553,38 @@ watch after a release and the gauge `outbox.oldest_paused_age`. The sweep and ru
 | A longer limit for some seconds after a release | A second pause costs 5 s and no attempt. Part 6.6 measures the way back. |
 | A stored start time of the pause, so that a restart does not reset the alert | It needs a schema change. `outbox.messages_paused` stays above zero across restarts. |
 | Leaving Kafka out | The owner wants all six parts (W27). The trial at the start of part 6.5 comes first. |
+
+## 15. Trials with the bare clients
+
+Run on 2026-12-30 for parts 6.3 to 6.5, without the library, each case 3 or 4 times unless it says otherwise. RabbitMQ 4.4.1 on
+three nodes with RabbitMQ.Client 7.3.1 and RabbitMQ.AMQP.Client 1.6.0, NATS 2.15.3 on three servers with NATS.Client.JetStream
+3.3.2, Kafka 4.4.0 with one controller and three brokers, Confluent.Kafka 2.16.0 and Dekaf 1.29.0. The machine ran other tests too,
+so the times are rough and there are no speed figures. "No answer" means none within the wait, 3 s for RabbitMQ.
+
+| | Trial | Result |
+|---|---|---|
+| B1 | RabbitMQ 0.9.1: a queue without a majority, a held channel, a connection that stands still, a memory alarm | The two questions of section 5 tell the cases apart. During an alarm `BasicQos` still answers on a connection that has not published, so it must not be the last question. 40 unanswered messages on one channel did not stop the connection; after 450 more to a healthy queue on that channel it stood still. |
+| B2 | RabbitMQ AMQP 1.0: the same | The check message tells the cases apart. `GetQueueInfoAsync` answers while the connection is held. A new link to a hanging queue held the connection only when that connection had never sent to the queue. |
+| B3 | NATS: one server gone, two gone, one disk full, all disks full | `PingAsync` answered always. Account info said "ok" for about 15 s after the majority was lost, and also with all disks full. Stream info named a leader for a stream that stored nothing. A message to a healthy stream was stored in the first and third case and not in the other two. |
+| B4 | Kafka: one broker gone (one topic below its minimum), two gone (all topics below it) | Metadata answered in milliseconds in both cases. A message to a healthy topic was stored in the first and refused or timed out in the second. In the first 7 to 9 s nothing was confirmed in either case, because the dead broker still counted as in step. |
+
+**What follows for the parts:**
+
+- **6.3 and 6.4** can be built as section 5 says. On 0.9.1 the check message is returned *and* confirmed: a publisher that reads
+  only confirmations sees an ordinary success.
+- **6.5, NATS.** The error `NatsNoRespondersException` must count as *not stored*. By rule 7 it is an answer today, and would end a
+  pause of a stream that has no leader.
+- **6.5, Kafka.** `DescribeTopicsAsync` of the Confluent client must not be used: for a topic without a leader it gave no answer in
+  30 s and the client was unusable afterwards. `GetMetadata` gives the same facts. With Dekaf, `DescribeClusterAsync` on a used
+  client answered from memory. Some sends of Dekaf ended after 33 s and not after 20 s.
+
+**Two questions for the owner, before part 6.5:**
+
+| | Question | Ways |
+|---|---|---|
+| O7 | NATS: how does the publisher learn that JetStream as a whole cannot store? | (a) A message to a **check stream** with three replicas that the user creates. The only question that worked. (b) Only `PingAsync`: when nothing can be stored, silent destinations are paused instead of an outage being reported. No attempt is spent for them. (c) No isolation for NATS: a missing leader gives an error by itself after 11 to 21 s, and only a full disk was silent for longer. |
+| O8 | Kafka: the same | (a) A message to a **check topic** that the user creates, from a second producer that gives up early. (b) Compare the replicas in step with `min.insync.replicas`: nothing to create, but wrong in the first 7 to 9 s. (c) No isolation for Kafka. |
+
+**Not run:** a disk alarm of RabbitMQ, a server that freezes instead of ending, a cut network, limits of an account or a stream on
+NATS, a full disk or a lost controller on Kafka, a check stream or check topic on the broken server, and the cost of a second
+producer.
