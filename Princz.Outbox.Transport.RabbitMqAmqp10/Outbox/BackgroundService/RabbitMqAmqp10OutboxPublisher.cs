@@ -501,7 +501,7 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
                 var abandonedBeside = alone && AbandonedOn(sender.Connection);
                 Task<PublishResult> pending;
                 try { pending = Send(sender.Publisher, message, wire, deliverAt, length); }
-                catch (Exception ex) { return Amqp10Outcomes.Classify(ex, IsOpen(link, sender)); }
+                catch (Exception ex) { return Thrown(ex, link, sender, alone); }
                 PublishResult result;
                 try { result = await pending.WaitAsync(ct); }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -519,7 +519,7 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
                     }, sender, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
                     throw;
                 }
-                catch (Exception ex) { return Amqp10Outcomes.Classify(ex, IsOpen(link, sender)); }
+                catch (Exception ex) { return Thrown(ex, link, sender, alone); }
                 // A message alone that the client refused on a sender it still reports open, which the broker detached or
                 // whose session a message on another link ended: it was not sent, and goes once more on a new link.
                 if (alone && !opened && Amqp10Outcomes.Refused(result.Outcome))
@@ -724,6 +724,18 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
     /// </summary>
     private bool IsOpen(Link link, Sender sender) => !sender.ConnectionLost && ConnectionOpen(sender)
         && (sender.Publisher.State == State.Open || Volatile.Read(ref link.Current) != sender);
+
+    /// <summary>
+    /// The result of a send that threw. A sender that another message's link error made this publisher drop is closed, so the
+    /// client can throw for each message that had read it before: that error is not theirs, and the broker is not down.
+    /// </summary>
+    private OutboxPublishResult Thrown(Exception error, Link link, Sender sender, bool alone)
+    {
+        var open = IsOpen(link, sender);
+        return open && !alone && Volatile.Read(ref link.Current) != sender
+            ? OutboxPublishResult.Interrupted(OutboxErrorText.Describe(error))
+            : Amqp10Outcomes.Classify(error, open);
+    }
 
     /// <summary>Whether the sender's connection reports open and is not being replaced.</summary>
     private bool ConnectionOpen(Sender sender) => sender.Connection.State == State.Open && !Retired(sender.Connection);

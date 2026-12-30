@@ -432,6 +432,10 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   `EFCoreRetryTests.Interceptor_EnlistedTransactionDisposedBeforeTheSaveEnds_SignalsAndTheSaveSucceeds`,
   `OutboxWriterPerformanceContractTests.CommitDuration_AfterANestedSaveThatEndsWithoutWriting_IsTheOuterSaves`.
 
+- Fixed (AMQP 1.0): a message whose link another message closed just before its send could be charged an attempt, and with its
+  last attempt become a dead letter, or be reported as an outage, which ends the round. The client throws for such a send. It is
+  `Interrupted` now, so the message is sent alone and not charged for the other one's error. Test:
+  `RabbitMqAmqp10OutboxPublisherTests.ASend_ThatFindsItsLinkClosedByAnotherMessage_IsInterrupted`.
 - Fixed: AMQP 1.0 with `RoutingKeyForType` or wire formats: a queue that does not answer, such as a quorum queue without a
   majority, no longer stops the other destinations. After 128 unanswered sends its link reports `Unavailable` instead of an
   outage, so the dispatcher goes on with the other types. With one target it stays an outage. Messages in flight when the
