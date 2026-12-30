@@ -124,10 +124,12 @@ so does a rate that passes once and fails when it is confirmed.
 
 | Framework | Control and faults | Highest rates | Pairs | Together |
 |---|---|---|---|---|
-| `masstransit` | 2.0 h | 3.4 h | 4.3 h | 9.7 h |
-| `wolverine6` | 1.3 h | 3.0 h | 4.3 h | 8.7 h |
-| `wolverine7` | 1.3 h | 2.3 h | 2.9 h | 6.5 h |
-| `cap` | 2.1 h | 3.0 h | 4.3 h | 9.5 h |
+| `masstransit` | 2.0 h | 1.1 h | 4.3 h | 7.5 h |
+| `wolverine6` | 1.3 h | 1.1 h | 4.3 h | 6.8 h |
+| `wolverine7` | 1.3 h | 0.8 h | 2.9 h | 4.9 h |
+| `cap` | 2.1 h | 1.1 h | 4.3 h | 7.6 h |
+
+`../full-benchmark.sh` leaves out `wolverine6` unless it is named (decided on 2026-12-30).
 
 ## Fault tests
 
@@ -226,6 +228,8 @@ the harness finds exactly the planted fault. A session stops when the control fa
 - **Highest rate.** The grid is fixed: 100 per second and then steps of 10%. A step passes when three runs pass. The arms take
   turns, one run each. The search halves the grid, so it takes a higher rate to be harder than a lower one. One pass is
   enough to try a higher rate; the rate that becomes the result needs all three.
+- **Which rows.** The search covers the arms of the main result: `native-tuned` and the library arms. `--every-row` adds `direct`,
+  `native-default` and the modes below.
 - **Main result.** At least 1.5 times the highest rate of `native-tuned`. A side that passes the last rate of the grid may hold
   more: it is then undecided, unless this library already has 1.5 times.
 - **Pairs.** At a sparse and at a steady rate, ten rounds in alternating order. "Faster" needs nine of ten pairs and a median gain

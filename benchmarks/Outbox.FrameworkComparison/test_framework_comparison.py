@@ -336,14 +336,17 @@ class Frameworks(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 runner.main(['session', '--plan', '--framework', name])
             plans.append(out.getvalue())
-        self.assertIn('9 rows', plans[0])
-        self.assertIn('6 rows', plans[1])
+        self.assertIn('3 rows', plans[0])
+        self.assertIn('2 rows', plans[1])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            runner.main(['session', '--plan', '--every-row'])
+        self.assertIn('9 rows', out.getvalue())
 
 
 class Session(unittest.TestCase):
     LIMITS = {'direct': 1000, 'native-default': 0, 'native-tuned': 500, 'library-native': 900, 'library-library': 900}
 
-    def summary(self, faults=None, control=True, void=(), limits=None, cpu_late=()):
+    def summary(self, faults=None, control=True, void=(), limits=None, cpu_late=(), every_row=False):
         """The summary of a session whose runs are made up: an arm holds every rate up to its limit."""
         statuses = {a: {f: dict(status='passed', reason='') for f in runner.FAULTS} for a in runner.ARMS}
         statuses['direct']['stop-after-commit']['status'] = 'failed'
@@ -358,7 +361,7 @@ class Session(unittest.TestCase):
                         cpuWindow=dict(carriedIn=0, endedAfter=int(arm in cpu_late)),
                         cpuMsPerEvent=dict(producer=1, dispatcher=0.2 if arm.startswith('library') else 1, consumer=1, postgresql=1, broker=1))
 
-        options = mock.Mock(seconds=120, sparse_seconds=300, steady_rate=500)
+        options = mock.Mock(seconds=120, sparse_seconds=300, steady_rate=500, every_row=every_row)
         with (tempfile.TemporaryDirectory() as folder, mock.patch.multiple(
                 runner, Servers=lambda nodes: contextlib.nullcontext(), run_control=lambda *_: control,
                 run_faults=lambda *_: statuses, measure=measure), contextlib.redirect_stdout(io.StringIO())):
@@ -369,7 +372,9 @@ class Session(unittest.TestCase):
         text = self.summary()
         self.assertIn('library-native, 1.5 times the tuned native path: reached', text)
         self.assertIn("**library-library, schedule to the consumer's commit:** library faster", text)
-        self.assertIn('| native-default | none | 100 |', text)
+        self.assertNotIn('| native-default | none | 100 |', text)
+        self.assertEqual({'native-tuned', 'library-native', 'library-library'}, set(self.runs))
+        self.assertIn('| native-default | none | 100 |', self.summary(every_row=True))
         self.assertIn('Version 9 was not run', text)
 
     def test_a_session_of_wolverine(self):
@@ -380,7 +385,7 @@ class Session(unittest.TestCase):
         self.assertNotIn('MassTransit', text)
         self.assertIn('**library-library, one message at a time (C21):** reached', text)
         # Wolverine sends in the producer anyway, so that is what this library's dispatcher in the producer is compared with.
-        self.assertIn('library-library, dispatch in the producer, 1.5 times the tuned native path: reached', text)
+        self.assertIn('library-library, dispatch in the producer, 1.5 times the tuned native path: reached', self.summary(every_row=True))
         self.assertIn('one message at a time (C21): undecided', self.summary({('native-tuned', 'no-route'): 'failed'}))
 
     def test_the_single_message_is_judged_against_wolverine_only(self):
@@ -401,7 +406,7 @@ class Session(unittest.TestCase):
         self.assertIn('**library-native, CPU time:** missed: 27% less', text)  # the other arm still gets its result
 
     def test_the_summary_says_why_a_rate_failed(self):
-        self.assertIn('- native-default, 100 per second: made up', self.summary())
+        self.assertIn('- native-default, 100 per second: made up', self.summary(every_row=True))
 
     def test_an_arm_that_failed_a_fault_gets_no_run(self):
         text = self.summary({('library-native', 'no-route'): 'failed'})

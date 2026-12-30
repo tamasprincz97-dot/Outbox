@@ -876,10 +876,15 @@ def plan(options):
     that passes once and then fails adds runs."""
     faults = FRAMEWORK['fault_seconds'] + len(ARMS) * options.outage_seconds  # an allowance and no result
     steps = math.ceil(math.log2(len(rules.GRID) + 1))
-    search = len(SEARCHED) * (steps + rules.RUNS_PER_STEP - 1) * (WARMUP_SECONDS + options.seconds + AROUND_RUN_SECONDS)
+    search = len(rows(options)) * (steps + rules.RUNS_PER_STEP - 1) * (WARMUP_SECONDS + options.seconds + AROUND_RUN_SECONDS)
     pairs = sum(rules.PAIRS * (1 + len(COMPARED)) * (WARMUP_SECONDS + s + AROUND_RUN_SECONDS) for _, _, s in cells(options))
-    parts = {'control and faults': 240 + faults, f'highest rate, {len(SEARCHED)} rows, at most': search, 'pairs': pairs}
+    parts = {'control and faults': 240 + faults, f'highest rate, {len(rows(options))} rows, at most': search, 'pairs': pairs}
     return '\n'.join([f'{name}: {s / 3600:.1f} h' for name, s in parts.items()] + [f'together at most {sum(parts.values()) / 3600:.1f} h, without repeated void runs and failed confirmations'])
+
+
+def rows(options):
+    """The rows of the search: the arms of the main result, or every arm and mode."""
+    return SEARCHED if options.every_row else {arm: {} for arm in ('native-tuned', *COMPARED)}
 
 
 def cells(options):
@@ -935,7 +940,7 @@ def session(folder, options):
 
 def measured(servers, folder, options, allowed, say, mark):
     # One run of each row in turn, so a slow hour of the machine meets all of them.
-    searching = {row: {} for row in SEARCHED if allowed[row.split(',')[0]]}
+    searching = {row: {} for row in rows(options) if allowed[row.split(',')[0]]}
     highest, count, voids, failures = {}, 0, {}, []
     while len(highest) < len(searching):
         for row, runs in searching.items():
@@ -966,7 +971,7 @@ def measured(servers, folder, options, allowed, say, mark):
     for row, (passed, _) in highest.items():
         if row.startswith('library'):
             same = row.replace(row.split(',')[0], 'native-tuned')
-            native = highest.get(same if 'producer' in row and same in SEARCHED else 'native-tuned', (None,))[0]
+            native = highest.get(same if 'producer' in row and same in searching else 'native-tuned', (None,))[0]
             verdict, text = rules.rate_claim(*(None if n is None else rules.GRID[n] for n in (passed, native)))
             say(f'- {row}, 1.5 times the tuned native path: {verdict}. {text}')
 
@@ -1039,6 +1044,7 @@ def main(argv):
     parser.add_argument('--sparse-seconds', type=int, default=300)
     parser.add_argument('--steady-rate', type=float, default=500)
     parser.add_argument('--results', type=Path, default=Path.home() / 'outbox-framework-comparison')
+    parser.add_argument('--every-row', action='store_true', help='session: also the highest rate of the other arms and modes')
     parser.add_argument('--plan', action='store_true', help='print the calculated duration and stop')
     options = parser.parse_args(argv)
     options.outage_seconds = options.outage_seconds or (3600 if options.command == 'outage' else 60)
