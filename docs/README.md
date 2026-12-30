@@ -23,3 +23,4 @@ Princz.Outbox writes messages to PostgreSQL in the same transaction as your busi
 - [Options and measurements](performance/options.md) lists the performance options and the measurements behind them.
 - [Release notes](performance/release-notes.md) track changes that affect existing applications.
 - [Design, version 2](design/2026-12-29-design-v2.md) lists every design decision, what is built and what is open.
+- [The messaging library](design/2026-12-30-messaging-library.md) is the design of the next product: handlers, sagas and schedules on top of the outbox.
