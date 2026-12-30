@@ -23,7 +23,9 @@ public static class RabbitMqOutboxServiceCollectionExtensions
     /// later publishes are answered as an outage until it ends. Its token is canceled only by disposal, not by a publish
     /// deadline; pass it on, because disposal waits for the attempt. A failed attempt is not repeated within a second. After
     /// the first success it is never called again: the client's automatic recovery handles later drops, so with recovery
-    /// turned off a closed connection stays closed.
+    /// turned off a closed connection stays closed. The exception is <c>OutboxOptions.DestinationTimeout</c>: when it is set, the
+    /// publisher needs a second connection and replaces one that stands still, so this function is called again and must return a
+    /// new connection each time.
     /// </param>
     /// <param name="configure">Sets the options, which are checked here, before the host is built.</param>
     public static IServiceCollection AddRabbitMqOutboxPublisher(this IServiceCollection services,
@@ -46,7 +48,7 @@ public static class RabbitMqOutboxServiceCollectionExtensions
 /// A <see cref="RabbitMqOutboxPublisher"/> made on the first publish, over a connection it owns. Once it exists, each call is
 /// passed on after one null check.
 /// </summary>
-internal sealed class RabbitMqConnectingPublisher : IOutboxBatchPublisher, IAsyncDisposable, IOutboxWireFormatsPublisher
+internal sealed class RabbitMqConnectingPublisher : IOutboxBatchPublisher, IOutboxIsolatingPublisher, IAsyncDisposable, IOutboxWireFormatsPublisher
 {
     // The time a failed attempt answers for, so the messages of one batch do not each try again.
     private const long FailureHoldMs = 1000;
@@ -67,6 +69,12 @@ internal sealed class RabbitMqConnectingPublisher : IOutboxBatchPublisher, IAsyn
     private readonly Lock _gate = new();
     private volatile RabbitMqOutboxPublisher? _publisher;
     private IConnection? _connection;
+    // Takes the publisher and its connection over at the first send with a limit, which only a dispatcher that isolates makes.
+    private volatile RabbitMqIsolatingOutboxPublisher? _isolating;
+    private Task<RabbitMqIsolatingOutboxPublisher>? _adopting;
+    /// <summary>For tests: what isolates, once a send with a limit was made.</summary>
+    internal RabbitMqIsolatingOutboxPublisher? Isolating => _isolating;
+    private readonly OutboxWireCache<RabbitMqWireFormat>? _wire;
     private Task<OutboxPublishResult>? _attempt;
     // The running attempt once it has outlived a caller's deadline: later callers do not wait for it, so a batch does not
     // hold its rows and its database connection for a whole deadline once more.
@@ -83,7 +91,7 @@ internal sealed class RabbitMqConnectingPublisher : IOutboxBatchPublisher, IAsyn
         RabbitMqOutboxPublisherOptions options, ILogger logger)
     {
         // A registry this transport cannot send throws here, when the publisher is resolved, not at the first publish.
-        RabbitMqOutboxPublisher.WireCache(options);
+        _wire = RabbitMqOutboxPublisher.WireCache(options);
         _services = services;
         _connect = connect;
         _options = options;
@@ -96,7 +104,37 @@ internal sealed class RabbitMqConnectingPublisher : IOutboxBatchPublisher, IAsyn
         _publisher is { } publisher ? publisher.PublishAsync(message, ct) : PublishConnectingAsync(message, alone: false, ct);
 
     public ValueTask<OutboxPublishResult> PublishAloneAsync(OutboxStoredMessage message, CancellationToken ct = default) =>
-        _publisher is { } publisher ? publisher.PublishAloneAsync(message, ct) : PublishConnectingAsync(message, alone: true, ct);
+        _isolating is { } isolating ? isolating.PublishAloneAsync(message, ct)
+            : _publisher is { } publisher ? publisher.PublishAloneAsync(message, ct) : PublishConnectingAsync(message, alone: true, ct);
+
+    public string GetDestination(int typeId) => RabbitMqIsolatingOutboxPublisher.NameOf(_options, _wire, typeId);
+
+    public ValueTask<OutboxPublishResult> PublishWithinAsync(OutboxStoredMessage message, OutboxSendLimit limit, CancellationToken ct = default) =>
+        _isolating is { } isolating ? isolating.PublishWithinAsync(message, limit, ct) : PublishIsolatingAsync(message, limit, ct);
+
+    private async ValueTask<OutboxPublishResult> PublishIsolatingAsync(OutboxStoredMessage message, OutboxSendLimit limit, CancellationToken ct)
+    {
+        var connected = await ConnectAsync(ct);
+        if (connected.Status != OutboxPublishStatus.Published || _publisher is not { } publisher) return connected;
+        Task<RabbitMqIsolatingOutboxPublisher> adopting;
+        lock (_gate)
+        {
+            if (_disposed) return Disposed;
+            if (_adopting is null or { IsFaulted: true } or { IsCanceled: true })
+            {
+                using (ExecutionContext.SuppressFlow()) _adopting = Task.Run(() => AdoptAsync(publisher));
+            }
+            adopting = _adopting;
+        }
+        RabbitMqIsolatingOutboxPublisher isolating;
+        try { isolating = await adopting.WaitAsync(ct); }
+        catch (Exception ex) when (!ct.IsCancellationRequested) { return OutboxPublishResult.Outage(OutboxErrorText.Describe(ex)); }
+        return await isolating.PublishWithinAsync(message, limit, ct);
+    }
+
+    private async Task<RabbitMqIsolatingOutboxPublisher> AdoptAsync(RabbitMqOutboxPublisher publisher) =>
+        _isolating = await RabbitMqIsolatingOutboxPublisher.AdoptAsync(token => _connect(_services, token), _options, _logger,
+            RabbitMqIsolationTimes.Default, publisher, _disposing.Token);
 
     public ValueTask PublishBatchAsync(IReadOnlyList<OutboxStoredMessage> messages, Memory<OutboxPublishResult> results, int maxInFlight,
         CancellationToken ct = default) =>
@@ -234,14 +272,26 @@ internal sealed class RabbitMqConnectingPublisher : IOutboxBatchPublisher, IAsyn
     /// <summary>Cancels and waits for a running attempt, then disposes the publisher and after it the connection.</summary>
     private async Task DisposeCoreAsync()
     {
-        Task? attempt;
+        Task? attempt, adopting;
         lock (_gate)
         {
             _disposed = true;
-            attempt = _attempt;
+            (attempt, adopting) = (_attempt, _adopting);
         }
         await _disposing.CancelAsync();
         if (attempt is not null) await attempt;
+        if (adopting is not null)
+        {
+            try { await adopting; }
+            catch (Exception) { /* The publisher is still this one's to dispose. */ }
+        }
+        if (_isolating is { } isolating)
+        {
+            // It owns the publisher and the connection now.
+            await isolating.DisposeAsync();
+            _disposing.Dispose();
+            return;
+        }
         // The attempt has ended, so these no longer change. A channel whose close timed out throws from the publisher's
         // disposal; the connection is still disposed.
         try

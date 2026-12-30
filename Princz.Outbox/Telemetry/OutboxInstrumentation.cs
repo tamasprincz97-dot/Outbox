@@ -247,6 +247,15 @@ public static class OutboxInstrumentation
             description: "Dispatch attempts that found the broker unavailable and spent no retries.");
 
     /// <summary>
+    /// Channels and connections that gave no answer although the broker did, so that the publisher replaced them; only with
+    /// <see cref="OutboxOptions.DestinationTimeout"/>. Tagged <c>outbox.path</c>: <c>channel</c> or <c>connection</c>. Instrument name:
+    /// <c>outbox.paths_replaced</c>.
+    /// </summary>
+    public static readonly Counter<long> PathsReplaced =
+        Meter.CreateCounter<long>("outbox.paths_replaced", unit: "paths",
+            description: "Channels and connections replaced because they gave no answer although the broker did.");
+
+    /// <summary>
     /// Messages that RabbitMQ (AMQP 0.9.1) returned as unroutable and that fit no message in flight. Expected 0. A message whose
     /// publish number such a return carries is sent again, not published. Instrument name: <c>outbox.unmatched_returns</c>.
     /// </summary>

@@ -81,7 +81,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
     private const int MaxChannelCount = 64;
 
 #pragma warning disable CA1001 // The semaphore is never waited through a handle, so it holds nothing to release.
-    private sealed class ChannelSlot(RabbitMqConfirmedChannel channel)
+    internal sealed class ChannelSlot(RabbitMqConfirmedChannel? channel)
 #pragma warning restore CA1001
     {
         internal volatile RabbitMqConfirmedChannel? Current = channel;
@@ -177,13 +177,13 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
     /// <summary><see cref="CreateAsync(IConnection, RabbitMqOutboxPublisherOptions, CancellationToken)"/> with the log of the host.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     internal static async ValueTask<RabbitMqOutboxPublisher> CreateAsync(IConnection connection,
-        RabbitMqOutboxPublisherOptions options, ILogger? logger, CancellationToken ct)
+        RabbitMqOutboxPublisherOptions options, ILogger? logger, CancellationToken ct, int? channelCount = null)
     {
         ArgumentNullException.ThrowIfNull(connection);
         Validate(options);
         // Before any channel is opened: this throws for a registry the publisher cannot send.
         var wire = WireCache(options);
-        var channels = new RabbitMqConfirmedChannel[options.ChannelCount];
+        var channels = new RabbitMqConfirmedChannel[channelCount ?? options.ChannelCount];
         var created = 0;
         try
         {
@@ -672,6 +672,52 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
         finally { Leave(); }
     }
 
+    // For RabbitMqIsolatingOutboxPublisher, which owns the connections and asks the broker about silent sends.
+    internal IConnection Connection => _connection;
+    internal ChannelSlot[] Slots => _slots;
+    /// <summary>The outage text while the broker blocks the connection, null otherwise.</summary>
+    internal string? BlockedText => _blocked;
+
+    /// <summary>The slot's channel; a closed or a missing one is opened first. Null when that fails.</summary>
+    internal ValueTask<RabbitMqConfirmedChannel?> ChannelOfAsync(ChannelSlot slot, CancellationToken ct) =>
+        slot.Current is { IsOpen: true } channel ? new(channel) : ReplaceClosedChannelAsync(slot, ct);
+
+    /// <summary>
+    /// Publishes over <paramref name="slot"/> with a limit that its owner watches. Null, with nothing sent, when the channel has no
+    /// room or when <paramref name="handOver"/> fires before the client has taken the message.
+    /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    internal async ValueTask<OutboxPublishResult?> PublishWatchedAsync(ChannelSlot slot, OutboxStoredMessage message, RabbitMqWatch watch,
+        RabbitMqHandOver handOver, bool alone, CancellationToken ct)
+    {
+        if (!TryWire(message, out var wire, out var outcome)) return outcome;
+        if (IsBlocked(out var blocked)) return blocked;
+        // Nothing is republished alone on this publisher, so it is closed only by disposal.
+        if (!TryEnter(out _)) return Disposed;
+        try
+        {
+            var handing = HandOverAsync(slot, message, watch, wire, handOver.Token);
+            // Almost always done by now; only a send that has to wait needs the timer and the link to the batch's token.
+            if (!handing.IsCompleted) handOver.StartLimit(watch.Limit.Timeout, ct);
+            RabbitMqConfirmedChannel.ConfirmWaiter? waiter;
+            try { waiter = await handing; }
+            catch (OperationCanceledException) when (_blocked is null && !ct.IsCancellationRequested) { return null; }
+            if (waiter is null) return slot.OpenFailure is { } failure && slot.Current is null ? OutboxPublishResult.Outage(failure) : null;
+            await waiter.WaitAsync(ct);
+            Found(wire);
+            return OutboxPublishResult.Published;
+        }
+        catch (Exception ex) when (TryClassify(ex, wire, alone, out var failure)) { return failure; }
+        finally { Leave(); }
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<RabbitMqConfirmedChannel.ConfirmWaiter?> HandOverAsync(ChannelSlot slot, OutboxStoredMessage message, RabbitMqWatch watch,
+        RabbitMqWireFormat? wire, CancellationToken ct) =>
+        await ChannelOfAsync(slot, ct) is not { } channel ? null
+            : await channel.HandOverAsync(ExchangeOf(wire), RoutingKeyOf(wire, message.TypeId), ContentTypeOf(message, wire),
+                OutboxContentTypes.ContentEncoding(message.Encoding), TypeOf(wire, message.TypeId), wire, message, watch, ct);
+
     /// <summary>
     /// The message's wire format (null: the publisher's own), or false with the outcome when it must not be sent: its type id
     /// is not registered, the row cannot take the format, or the format's exchange is marked missing.
@@ -743,6 +789,11 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
             // A blocked connection confirms nothing, so a send in flight when the block began is the same outage.
             if (_blocked is not { } blocked) return false;
             result = OutboxPublishResult.Outage(blocked);
+            return true;
+        }
+        if (ex is RabbitMqVerdictException verdict)
+        {
+            result = verdict.Result;
             return true;
         }
         // No message can be sent, whatever succeeded earlier, so this must not charge one.
@@ -845,12 +896,22 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
         lock (_gate) return new ValueTask(_disposeTask ??= DisposeCoreAsync());
     }
 
+    /// <summary>Refuses new sends and waits for those in flight.</summary>
+    internal Task DrainAsync()
+    {
+        lock (_gate)
+        {
+            _disposed = true;
+            Interlocked.Exchange(ref _gated, 1);
+            if (Volatile.Read(ref _active) == 0) _drained.TrySetResult();
+        }
+        return _drained.Task;
+    }
+
     private async Task DisposeCoreAsync()
     {
-        _disposed = true;
-        Interlocked.Exchange(ref _gated, 1);
-        if (Volatile.Read(ref _active) == 0) _drained.TrySetResult();
-        await _drained.Task;
+        // Called under the gate, which the drain may take again.
+        await DrainAsync();
         try
         {
             _connection.ConnectionBlockedAsync -= _onBlocked;

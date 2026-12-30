@@ -20,6 +20,9 @@ Everything here is optional. The library never calls an extension, and the queri
   once a minute, up to 10,001, so read that value as 10,001 or more. The count looks at the first 100,000 waiting rows of the
   retry lane, so behind a longer backlog of other retries it is too low. No sample without `DestinationTimeout`, before the first
   count or after a failed one. `outbox.oldest_pending_age` does not contain these messages until their time comes.
+- `outbox.paths_replaced` (counter, tagged `outbox.path`: `channel` or `connection`): RabbitMQ channels and connections that gave no
+  answer although the broker did, and were replaced so that healthy messages go on. A few when a destination begins to hang are
+  normal. While it keeps rising, several destinations hang, or connections to the broker stand still.
 - `outbox.messages_put_off` (counter, tagged `outbox.destination`): how often a message was put off for a pause, without spending
   a retry. In a long pause the same message counts again each time it is due. Counted after the save, and not in
   `outbox.messages_deferred` or `outbox.messages_retried`.
@@ -242,6 +245,8 @@ answer while the broker does is paused, and only its messages wait. What an oper
 
 - **The log.** One warning at the start (`Destination orders does not answer, the broker does. Its messages wait.`), one more every
   5 minutes, and one Information line when it answers again. A pause also ends when no message waits for the destination.
+  With RabbitMQ also `A RabbitMQ channel gave no answer for 00:00:01, although the broker did, and was replaced.`, or the same for a
+  connection.
 - **The metric to alert on:** `outbox.destinations_paused` above 300 seconds.
 - **The health check:** `outbox-broker` is `Degraded` after 5 minutes, with the names. It never becomes `Unhealthy` for a pause,
   because a restart of the application does not make a queue answer.

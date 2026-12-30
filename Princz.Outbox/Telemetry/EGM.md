@@ -40,6 +40,8 @@ cached gauge values are internal, and so is `TraceParentUtf8`.
   after the save, and `outbox.early_claims` (tag `outbox.result`) the probes, releases and sweeps. The gauges report only while the
   loop that ends the pauses runs. [OutboxInstrumentation.cs:DestinationsPaused] [OutboxInstrumentation.cs:CountEarlyClaim]
   [Princz.Outbox/Outbox/BackgroundService/OutboxIsolation.cs:ReadPauses]
+- `outbox.paths_replaced`, with the tag `outbox.path` (`channel` or `connection`), counts the RabbitMQ paths that an isolating
+  publisher replaced because they gave no answer although the broker did. [OutboxInstrumentation.cs:PathsReplaced]
 - `outbox.unmatched_returns` counts messages that RabbitMQ returned and that fit no message in flight. Expected 0.
   [OutboxInstrumentation.cs:UnmatchedReturns]
 - `outbox.copied_headers_dropped` counts headers of a consumed message that a message published meanwhile could not take over.

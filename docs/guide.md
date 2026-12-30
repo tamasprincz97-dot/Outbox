@@ -2783,8 +2783,15 @@ A queue can stop confirming while the broker is otherwise healthy, for example a
 its messages then hold every batch until `PublishBatchTimeout`, and healthy messages wait behind them.
 `OutboxOptions.DestinationTimeout` pauses such a destination and lets the others go on.
 
-**No publisher of this library supports it yet.** It is off by default, and a positive value makes the start of the host fail unless
-your own publisher implements `IOutboxIsolatingPublisher`.
+It is off by default. With a publisher that does not support it, a positive value makes the start of the host fail.
+
+| Publisher | Supported |
+|---|---|
+| RabbitMQ (AMQP 0.9.1) from `AddRabbitMqOutboxPublisher`, or `RabbitMqIsolatingOutboxPublisher` | yes |
+| `RabbitMqOutboxPublisher` that you made over your own connection | no: it cannot open the second connection that it would need |
+| RabbitMQ (AMQP 1.0), NATS, Kafka | not yet |
+| The bus publishers of MassTransit and Wolverine | no |
+| Your own | when it implements `IOutboxIsolatingPublisher` |
 
 ```csharp
 services.Configure<OutboxOptions>(o =>
@@ -2801,6 +2808,12 @@ services.Configure<OutboxOptions>(o =>
   `UseOutboxDispatchSettings(concurrentBatches: 1, OutboxDispatchConnections.Pooled, isolatesDestinations: true)`.
 - **It does not go together with `BatchPublish`**, which has one time limit for a whole batch. The start of the host fails.
 - **Leave it off when normal confirmations take longer than half of `PublishBatchTimeout`.**
+- **RabbitMQ: `connect` is called more than once.** The publisher opens a second connection when a destination hangs for the first
+  time, and replaces a connection that stands still. Return a new connection each time. A destination is an exchange with its
+  routing key, so give the keys of one queue one name with `DestinationForType`.
+- **RabbitMQ: at most 31 messages without an answer on one channel.** More of them for one queue can stop the whole connection. The
+  4 channels of the default carry 124 messages at a time; raise `ChannelCount` when `PublishParallelism` times the concurrent
+  batches is higher.
 - **Order:** after a pause new messages go out at once, beside the ones that waited.
 - **Consumers need the inbox, as always.** Messages that were in flight when the destination stopped, and each probe, can arrive
   twice.

@@ -44,6 +44,9 @@ internal sealed class OutboxWireCache<TWire> where TWire : class
         };
     }
 
+    /// <summary>The wire format of a type without a message; null without one, and for a type id this process has not registered.</summary>
+    public TWire? Of(int typeId) => _byTypeId.TryGetValue(typeId, out var entry) ? entry.Wire : _resolve(typeId).Item2.Wire;
+
     /// <summary>
     /// The message's wire format (null: the publisher's own), or false with the outcome when the row must not be sent:
     /// <see cref="OutboxPublishResult.UnknownType"/> for a type id this process has not registered, or a rejection for a row

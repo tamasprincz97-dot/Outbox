@@ -3,7 +3,7 @@
 > **Newer version:** [the design, version 2](2026-12-29-design-v2.md) counts where the two differ.
 > This document stays for the full design of step 6.
 
-State on 2026-12-29: **decided. Of the parts in section 12, 6.1 and 6.2 are built.** The owner took the recommended
+State on 2026-12-29: **decided. Of the parts in section 12, 6.1 to 6.3 are built.** The owner took the recommended
 answer to each of the questions O1 to O6 and wants all six parts of [section 12](#12-parts), after step 5.7.
 Corrected on 2026-12-30 after two reviews
 ([section 14](#14-changes-after-the-two-reviews)). Written against `main` at `48d560e`. It answers
@@ -514,6 +514,16 @@ calculated, not measured.
 repeats of all rows add up ([section 8](#8-second-copies-load-and-order)). A row that nobody looks for can then be late by an hour.
 One review proposed 15, 30 and then 60 minutes; this is the simpler form of it. The other kept 15 minutes and asked for
 measurements.
+
+### Changes while part 6.3 was built
+
+| Design | Built | Reason |
+|---|---|---|
+| A new overload of `CreateAsync` on the RabbitMQ publisher | An own type, `RabbitMqIsolatingOutboxPublisher` | A publisher over the user's connection then does not implement the interface, so the start fails with a clear text |
+| Late answers count only on the present channels | Those of replaced channels report their real time too | They are measured the same way, and the next answer corrects the limit |
+| The check message is one of three questions in a row | It goes on in the background when it takes longer than 0.5 s | Batches do not wait for a slow connection; the next message finds the new one |
+
+Test 10 ran for 40 seconds with a probe every second, not for ten minutes with the real times. Part 6.6 has the ten minutes.
 
 ## 14. Changes after the two reviews
 
