@@ -2777,6 +2777,50 @@ store would win. `Options` is a startup parameter that a
 connection pooler may reject or drop. Behind one, use a separate database role for dispatch
 and run `ALTER ROLE <dispatch role> SET synchronous_commit = off`.
 
+## When one destination hangs
+
+A queue can stop confirming while the broker is otherwise healthy, for example a quorum queue without a majority. Without isolation
+its messages then hold every batch until `PublishBatchTimeout`, and healthy messages wait behind them.
+`OutboxOptions.DestinationTimeout` pauses such a destination and lets the others go on.
+
+It is off by default. With a publisher that does not support it, a positive value makes the start of the host fail.
+
+| Publisher | Supported |
+|---|---|
+| RabbitMQ (AMQP 0.9.1) from `AddRabbitMqOutboxPublisher`, or `RabbitMqIsolatingOutboxPublisher` | yes |
+| `RabbitMqOutboxPublisher` that you made over your own connection | no: it cannot open the second connection that it would need |
+| RabbitMQ (AMQP 1.0), NATS, Kafka | not yet |
+| The bus publishers of MassTransit and Wolverine | no |
+| Your own | when it implements `IOutboxIsolatingPublisher` |
+
+```csharp
+services.Configure<OutboxOptions>(o =>
+{
+    o.DestinationTimeout = TimeSpan.FromSeconds(1);
+    // Types whose routes end in the same queue get one name, so that they are paused together.
+    o.DestinationForType = typeId => typeId is 1 or 2 ? "orders" : null; // null: the publisher's own name
+});
+```
+
+- **Switch it on only when every dispatcher has a version that knows it.** An older one sends the waiting messages when they are due
+  and can spend their retries.
+- **It needs one more database connection in each dispatcher.** With a data source of its own, say so:
+  `UseOutboxDispatchSettings(concurrentBatches: 1, OutboxDispatchConnections.Pooled, isolatesDestinations: true)`.
+- **It does not go together with `BatchPublish`**, which has one time limit for a whole batch. The start of the host fails.
+- **Leave it off when normal confirmations take longer than half of `PublishBatchTimeout`.**
+- **RabbitMQ: `connect` is called more than once.** The publisher opens a second connection when a destination hangs for the first
+  time, and replaces a connection that stands still. Return a new connection each time. A destination is an exchange with its
+  routing key, so give the keys of one queue one name with `DestinationForType`.
+- **RabbitMQ: at most 31 messages without an answer on one channel.** More of them for one queue can stop the whole connection. The
+  4 channels of the default carry 124 messages at a time; raise `ChannelCount` when `PublishParallelism` times the concurrent
+  batches is higher.
+- **Order:** after a pause new messages go out at once, beside the ones that waited.
+- **Consumers need the inbox, as always.** Messages that were in flight when the destination stopped, and each probe, can arrive
+  twice.
+
+What an operator sees and does is in [Monitoring](monitoring.md#a-destination-that-hangs). Set an alert before you switch it on,
+because the messages of a paused destination wait without a limit.
+
 ## Health checks
 
 `Princz.Outbox.Diagnostics.HealthChecks` adds three checks that read `OutboxDispatchState`, the dispatcher's state in this
@@ -2793,7 +2837,7 @@ app.MapHealthChecks("/health/ready", new() { Predicate = r => r.Name == "outbox-
 | Check | Tags | Reports |
 |---|---|---|
 | `outbox-backlog` | `outbox` | `Degraded` when the oldest dispatchable message is older than `DegradedPendingAge` (5 min). Never `Unhealthy` |
-| `outbox-broker` | `outbox` | `Unhealthy` when the fresh lane's broker outage has lasted longer than `UnhealthyOutage` (2 min) |
+| `outbox-broker` | `outbox` | `Unhealthy` when the fresh lane's broker outage has lasted longer than `UnhealthyOutage` (2 min). `Degraded`, with the names, when a [destination that hangs](#when-one-destination-hangs) has been paused for longer than `DegradedPause` (5 min) |
 | `outbox-worker` | `outbox`, `live` | `Unhealthy` when no fresh batch has started for longer than `StallAfter` (155 s at the default options); `Healthy` when this process runs no worker |
 
 - A backlog never fails a probe, on purpose: every instance shares it, and taking instances out of service would slow

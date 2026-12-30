@@ -35,6 +35,13 @@ cached gauge values are internal, and so is `TraceParentUtf8`.
 - `outbox.unknown_type`, with the tag `outbox.type_id`, counts rows that were released or deferred because this process
   does not know their type, their payload encoding or the version of their metadata. It can rise for a short time in a rolling deploy; alert when it keeps rising.
   [OutboxInstrumentation.cs:UnknownTypes]
+- With `OutboxOptions.DestinationTimeout` on, the gauge `outbox.destinations_paused` (tag `outbox.destination`) gives the seconds of
+  each pause, and `outbox.messages_paused` the waiting rows up to 10,001. `outbox.messages_put_off` (same tag) counts rows put off
+  after the save, and `outbox.early_claims` (tag `outbox.result`) the probes, releases and sweeps. The gauges report only while the
+  loop that ends the pauses runs. [OutboxInstrumentation.cs:DestinationsPaused] [OutboxInstrumentation.cs:CountEarlyClaim]
+  [Princz.Outbox/Outbox/BackgroundService/OutboxIsolation.cs:ReadPauses]
+- `outbox.paths_replaced`, with the tag `outbox.path` (`channel` or `connection`), counts the RabbitMQ paths that an isolating
+  publisher replaced because they gave no answer although the broker did. [OutboxInstrumentation.cs:PathsReplaced]
 - `outbox.unmatched_returns` counts messages that RabbitMQ returned and that fit no message in flight. Expected 0.
   [OutboxInstrumentation.cs:UnmatchedReturns]
 - `outbox.copied_headers_dropped` counts headers of a consumed message that a message published meanwhile could not take over.

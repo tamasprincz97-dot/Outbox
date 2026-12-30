@@ -34,7 +34,7 @@ public sealed class OutboxDispatcher(
     // Null unless OutboxOptions.BatchPublish is on and the publisher has a batch path of its own.
     private readonly IOutboxBatchPublisher? _batchPublisher = options.Value.BatchPublish ? publisher as IOutboxBatchPublisher : null;
     // Null unless OutboxOptions.DestinationTimeout is on.
-    private readonly OutboxIsolation? _isolation = OutboxIsolation.Create(publisher, store, options.Value);
+    private readonly OutboxIsolation? _isolation = OutboxIsolation.Create(publisher, store, options.Value, logger, timeProvider ?? TimeProvider.System);
     // One window per batch in flight, reused, so a batch allocates none.
     private readonly ConcurrentQueue<PublishWindow> _windows = new();
     // The time limit of the phase a batch is in, reused like the windows. Nothing disposes the idle ones: a source that
@@ -1244,13 +1244,13 @@ public sealed class OutboxDispatcher(
 
     /// <summary>
     /// Counts each saved failure under its row's <c>outbox.type_id</c>: dead-lettered (no delay), deferred (saved with the row's
-    /// count minus one, see <see cref="OutboxRetry"/>) or, when <paramref name="countRetried"/>, retried.
+    /// count minus one, see <see cref="OutboxRetry"/>) or, when <paramref name="countRetried"/>, retried. A row put off for a paused destination counts under the destination.
     /// </summary>
-    private static void CountFailures(IReadOnlyList<OutboxStoredMessage> batch, ReadOnlySpan<PublishResult> outcomes,
+    private void CountFailures(IReadOnlyList<OutboxStoredMessage> batch, ReadOnlySpan<PublishResult> outcomes,
         ReadOnlySpan<OutboxRetry> failures, bool countRetried)
     {
         if (!OutboxInstrumentation.MessagesRetried.Enabled && !OutboxInstrumentation.MessagesFailedPermanently.Enabled
-            && !OutboxInstrumentation.MessagesDeferred.Enabled)
+            && !OutboxInstrumentation.MessagesDeferred.Enabled && !OutboxInstrumentation.MessagesPutOff.Enabled)
         {
             return;
         }
@@ -1262,7 +1262,12 @@ public sealed class OutboxDispatcher(
             ref readonly var failure = ref failures[j];
             if (row.Id != failure.Id) continue;
             j++;
-            if (outcomes[i].State == PublishState.PutOff) continue;
+            if (outcomes[i].State == PublishState.PutOff)
+            {
+                // ! Only isolation puts a row off.
+                OutboxInstrumentation.MessagesPutOff.Add(1, new KeyValuePair<string, object?>(OutboxInstrumentation.DestinationTag, _isolation!.Of(row.TypeId).Name));
+                continue;
+            }
             var tag = new KeyValuePair<string, object?>("outbox.type_id", TypeTag(row.TypeId));
             if (failure.RetryAfter is null) OutboxInstrumentation.MessagesFailedPermanently.Add(1, tag);
             else if (failure.RetryCount < row.RetryCount) OutboxInstrumentation.MessagesDeferred.Add(1, tag);

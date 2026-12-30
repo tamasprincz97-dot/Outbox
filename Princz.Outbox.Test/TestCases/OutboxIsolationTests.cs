@@ -339,6 +339,7 @@ public sealed class OutboxIsolationTests
 
         public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default) => new(Batch(Rows));
 
+        public ValueTask<int> CountPausedAsync(int limit, CancellationToken ct = default) => throw new NotSupportedException();
         public ValueTask<OutboxEarlyClaim> ClaimEarlyAsync(int limit, string? mark, IReadOnlyCollection<string> exceptMarks, OutboxEarlyPosition? after,
             CancellationToken ct = default) => new(new OutboxEarlyClaim(Batch(Early.TryDequeue(out var next) ? next : []), null, false));
 

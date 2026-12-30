@@ -479,6 +479,42 @@ public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqPublisherFixture 
         new(null!, new Amqp10.PublishOutcome(Amqp10.OutcomeState.Rejected, new Amqp10.Error(code, "simulated"),
             new Amqp10.AmqpMessageRejectedException("simulated", null, null)));
 
+    /// <summary>
+    /// A send that has read the link just before another message's error drops it: the client throws, with one exception when
+    /// its publisher is closed already and another when it closes during the send. The message has no part in the error, so it
+    /// is neither charged nor an outage, but published alone.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ASend_ThatFindsItsLinkClosedByAnotherMessage_IsInterrupted(bool closesDuringTheSend)
+    {
+        var (broker, queue, options) = await OpenWithQueueAsync();
+        await using var _1 = broker;
+        var first = new TaskCompletionSource<Amqp10.PublishResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        // The first send waits for the test. The second has read the link, and goes to the client only once the link is closed.
+        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(broker.ConnectAsync, options, async (link, message) =>
+        {
+            var call = Interlocked.Increment(ref calls);
+            if (call == 1) return await first.Task;
+            if (call == 2) await WaitUntil(() => link.State == Amqp10.State.Closed, "the link is closed");
+            if (call == 2 && closesDuringTheSend) throw new Amqp10.PublisherException("Failed to publish message");
+            return await link.PublishAsync(message);
+        });
+        var failing = publisher.PublishAsync(Message()).AsTask();
+        var healthy = Message(content: [5]);
+        var late = publisher.PublishAsync(healthy).AsTask();
+        await WaitUntil(() => Volatile.Read(ref calls) == 2, "both messages have read the link");
+
+        first.SetResult(RejectedWith("amqp:link:detach-forced"));
+
+        AssertStatus(OutboxPublishStatus.Interrupted, await failing);
+        AssertStatus(OutboxPublishStatus.Interrupted, await late);
+        AssertStatus(OutboxPublishStatus.Published, await publisher.PublishAloneAsync(healthy));
+        Assert.Equal(healthy.Id.ToString("D"), (await broker.GetAsync(queue)).BasicProperties.MessageId);
+    }
+
     [Fact]
     public async Task ALinkError_InterruptsEveryMessageInFlight_AndTheNextSendOpensANewLink()
     {

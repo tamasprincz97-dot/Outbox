@@ -497,6 +497,29 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxEarlyClaimStore, 
         },
     };
 
+    /// <inheritdoc/>
+    public async ValueTask<int> CountPausedAsync(int limit, CancellationToken ct = default)
+    {
+        ThrowIfDisposed();
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit);
+        await using var connection = await OpenAsync(ct);
+        // Only for SET LOCAL.
+        await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+        await using var batch = new NpgsqlBatch(connection, transaction)
+        {
+            BatchCommands =
+            {
+                new NpgsqlBatchCommand(NoSortSql),
+                new NpgsqlBatchCommand(Sql.CountPaused)
+                {
+                    Parameters = { new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = limit } },
+                },
+            },
+        };
+        // ! count(*) always gives a row.
+        return (int)(await batch.ExecuteScalarAsync(ct))!;
+    }
+
     /// <summary>
     /// The oldest dispatchable message and the dead-letter count, in one query over the lane and dead-letter indexes. The
     /// oldest fresh row it sees also sets the fresh claim's lower id bound (<see cref="FreshClaimBound"/>), while the

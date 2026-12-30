@@ -1,6 +1,9 @@
+using System.Collections.Concurrent;
+using System.Diagnostics.Metrics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Npgsql;
 using Princz.Outbox.Persistence.EFCore;
 using Princz.Outbox.Persistence.Npgsql;
@@ -309,6 +312,62 @@ public abstract class OutboxDestinationPauseTests(LayoutDatabases databases, Out
     }
 
     [Fact]
+    public async Task CountPaused_CountsTheMarkedRows_UpToItsLimit()
+    {
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        await ExecuteAsync(Tables.Truncate);
+        Assert.Equal(0, await store.CountPausedAsync(10));
+        await SeedWaitingAsync(Hung, 3, Mark, "now() + interval '10 minutes'");
+        await SeedWaitingAsync(Other, 2, "Paused: other", "now() - interval '1 minute'");
+        await SeedWaitingAsync(Healthy, 3, "a normal retry", "now() + interval '5 minutes'");
+        await SeedWaitingAsync(Healthy, 1, null, "now() + interval '5 minutes'");
+        Assert.Equal(5, await store.CountPausedAsync(10));
+        Assert.Equal(4, await store.CountPausedAsync(4));
+    }
+
+    [Fact]
+    public async Task Pause_ShowsInTheMetricsTheStateAndTheLog_AndIsGoneAfterwards()
+    {
+        // A name of its own: the instruments belong to the process, and other tests pause destinations too.
+        var name = $"shown-{Layout}";
+        await SeedAsync((Hung, 40), (Healthy, 40));
+        var broker = new ImitatedBroker();
+        broker.Set(Hung, Way.Hangs);
+        using var metrics = new PauseMetrics(name);
+        var log = new CapturedLog();
+        await using (var host = await StartAsync(broker, o =>
+        {
+            o.DestinationForType = type => type == Hung ? name : null;
+            o.IsolationTimes = Times with { Reminder = TimeSpan.FromMilliseconds(300) };
+        }, log))
+        {
+            await Polling.WaitUntil(() => log.Count("has not answered for") >= 2, "the log repeats the pause");
+            await Polling.WaitUntil(() => metrics.PausedMessages() == 40, "the sweep counts the waiting rows");
+            Assert.True(metrics.PausedSeconds() > 0.3);
+            Assert.Equal(name, Assert.Single(host.State.PausedDestinations).Name);
+            Assert.Equal(40, metrics.PutOff);
+            Assert.True(metrics.Claims("no_answer") > 0);
+            Assert.Equal(1, log.Count($"Destination {name} does not answer, the broker does. Its messages wait."));
+
+            broker.Set(Hung, Way.Answers);
+            await UntilAsync("processed_on_utc IS NULL", 0, "everything is sent");
+            await Polling.WaitUntil(() => host.State.PausedDestinations.Count == 0, "the state shows no pause");
+            Assert.Null(metrics.PausedSeconds());
+            Assert.Equal(1, log.Count($"Destination {name} answers again after"));
+            await Polling.WaitUntil(() => metrics.PausedMessages() == 0, "the sweep counts no rows");
+            Assert.True(metrics.Claims("confirmed") > 0);
+            Assert.True(metrics.Claims("empty") > 0);
+
+            broker.Set(Hung, Way.Hangs);
+            await SeedMoreAsync((Hung, 1));
+            await Polling.WaitUntil(() => metrics.PausedSeconds() is not null, "a second pause");
+        }
+        // The loop that would end this pause has stopped, so the process no longer reports it.
+        Assert.Null(metrics.PausedSeconds());
+    }
+
+    [Fact]
     public async Task T15_OlderVersionBesideThePause_LeavesTheRowsAlone_UntilTheirTime()
     {
         await SeedAsync((Hung, 50), (Healthy, 50));
@@ -397,11 +456,14 @@ public abstract class OutboxDestinationPauseTests(LayoutDatabases databases, Out
 
     private int _hosts;
 
-    private async Task<Worker> StartAsync(ImitatedBroker broker, Action<OutboxOptions>? configure = null)
+    private async Task<Worker> StartAsync(ImitatedBroker broker, Action<OutboxOptions>? configure = null, ILoggerProvider? log = null)
     {
         var name = $"pause-{++_hosts}";
         var source = NpgsqlDataSource.Create($"{TestDbContextFactory.ConnectionString};Application Name={name}");
-        var services = new ServiceCollection().AddLogging();
+        var services = new ServiceCollection().AddLogging(logging =>
+        {
+            if (log is not null) logging.AddProvider(log);
+        });
         services.AddSingleton<IOutboxPublisher>(broker);
         services.AddOutboxStorageLayout(Layout).AddTestSchema().AddNpgsqlOutboxServices(source).AddOutboxProcessorBackgroundService();
         services.Configure<OutboxOptions>(o =>
@@ -433,6 +495,74 @@ public abstract class OutboxDestinationPauseTests(LayoutDatabases databases, Out
             await provider.DisposeAsync();
             await source.DisposeAsync();
         }
+    }
+
+    private sealed class CapturedLog : ILoggerProvider, ILogger
+    {
+        private readonly ConcurrentQueue<string> _lines = new();
+        internal int Count(string text) => _lines.Count(line => line.Contains(text, StringComparison.Ordinal));
+        public ILogger CreateLogger(string categoryName) => this;
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
+            _lines.Enqueue(formatter(state, exception));
+        public void Dispose() { }
+    }
+
+    /// <summary>What an operator sees of one destination. The two gauges are read on demand.</summary>
+    private sealed class PauseMetrics : IDisposable
+    {
+        private readonly MeterListener _listener = new();
+        private readonly ConcurrentDictionary<string, long> _claims = new();
+        private double? _paused;
+        private long? _messages;
+        private long _putOff;
+
+        internal PauseMetrics(string name)
+        {
+            _listener.InstrumentPublished = static (instrument, listener) =>
+            {
+                if (instrument.Meter.Name == OutboxInstrumentation.MeterName) listener.EnableMeasurementEvents(instrument);
+            };
+            _listener.SetMeasurementEventCallback<double>((instrument, value, tags, _) =>
+            {
+                if (instrument.Name == "outbox.destinations_paused" && Tag(tags, "outbox.destination") == name) _paused = value;
+            });
+            _listener.SetMeasurementEventCallback<long>((instrument, value, tags, _) =>
+            {
+                if (instrument.Name == "outbox.messages_paused") _messages = value;
+                if (instrument.Name == "outbox.messages_put_off" && Tag(tags, "outbox.destination") == name) Interlocked.Add(ref _putOff, value);
+                if (instrument.Name == "outbox.early_claims" && Tag(tags, "outbox.result") is { } result) _claims.AddOrUpdate(result, value, (_, sum) => sum + value);
+            });
+            _listener.Start();
+        }
+
+        internal long PutOff => Interlocked.Read(ref _putOff);
+
+        internal long Claims(string result) => _claims.GetValueOrDefault(result);
+
+        internal double? PausedSeconds()
+        {
+            _paused = null;
+            _listener.RecordObservableInstruments();
+            return _paused;
+        }
+
+        internal long? PausedMessages()
+        {
+            _messages = null;
+            _listener.RecordObservableInstruments();
+            return _messages;
+        }
+
+        private static string? Tag(ReadOnlySpan<KeyValuePair<string, object?>> tags, string key)
+        {
+            foreach (var tag in tags)
+                if (tag.Key == key) return tag.Value as string;
+            return null;
+        }
+
+        public void Dispose() => _listener.Dispose();
     }
 
     private string OfType(int typeId) => $"id IN (SELECT id FROM {Tables.FirstInsert} WHERE type_id = {typeId})";

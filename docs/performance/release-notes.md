@@ -219,15 +219,21 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
 ## Changes since 0.2.0
 
 - Added: `OutboxOptions.DestinationTimeout` pauses a destination (a queue, a topic, a stream) that hangs while the broker still
-  answers. Its messages wait without spending a retry, the other destinations go on, and the waiting messages are sent as soon
-  as the destination answers again. `OutboxOptions.DestinationForType` gives types that share a queue one name. **No publisher of
-  the library supports it yet**: the default, null, is off everywhere, and a positive value makes the start of the host fail. A
-  publisher of your own can implement `IOutboxIsolatingPublisher`, and a store of your own `IOutboxEarlyClaimStore`; the Npgsql
-  and EF Core stores already do. With it on, a dispatcher needs one more database connection: pass `isolatesDestinations: true` to
-  `UseOutboxDispatchSettings`. With it off, the SQL texts are as before. There is no schema change. New: the status
-  `OutboxPublishStatus.NoAnswer` and `OutboxDispatchResult.PutOff`. Design:
+  answers. Its messages wait without spending a retry, the other destinations go on, and the waiting messages are sent as soon as
+  the destination answers again. `OutboxOptions.DestinationForType` gives types that share a queue one name. **So far RabbitMQ
+  over AMQP 0.9.1 supports it**, with `AddRabbitMqOutboxPublisher` or the new `RabbitMqIsolatingOutboxPublisher`, which opens a
+  second connection for the destinations that hang. The default, null, is off everywhere, and with any other publisher of the
+  library a positive value makes the start of the host fail. A publisher of your own can implement `IOutboxIsolatingPublisher`,
+  and a store of your own `IOutboxEarlyClaimStore`; the Npgsql and EF Core stores already do. With it on, a dispatcher needs one
+  more database connection: pass `isolatesDestinations: true` to `UseOutboxDispatchSettings`. With it off, the SQL texts are as
+  before. There is no schema change. New: the status `OutboxPublishStatus.NoAnswer` and `OutboxDispatchResult.PutOff`. Design:
   [isolation of a destination that hangs](../design/2026-12-29-step-6-isolation.md). Tests: `OutboxIsolationTests`,
-  `OutboxDestinationPauseTests`.
+  `OutboxDestinationPauseTests`, `RabbitMqIsolatingPublisherTests`, and `RabbitMqIsolationClusterTests` on three RabbitMQ nodes.
+- Added, for the same setting: the gauges `outbox.destinations_paused` (alert above 300 seconds) and `outbox.messages_paused`, the
+  counters `outbox.messages_put_off` and `outbox.early_claims`, log lines at the start and the end of a pause and every 5 minutes
+  in between, and `OutboxDispatchState.PausedDestinations`. The health check `outbox-broker` is `Degraded`, with the names, when a
+  pause lasts longer than `OutboxHealthCheckOptions.DegradedPause` (5 minutes). Without the setting none of them reports anything.
+  [What an operator sees and does](../monitoring.md#a-destination-that-hangs).
 - Added: one setting for the schema of all library tables, so that several services can share a database. Without EF Core it is
   `AddOutboxSchema("orders")`; with EF Core it is `UseOutboxSchema("orders")` in the options of an `OutboxDbContext`, or the
   second argument of `AddOutboxEntities`. The store, the writers, the inbox, the cleanup, the partition maintenance and both
@@ -432,6 +438,10 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   `EFCoreRetryTests.Interceptor_EnlistedTransactionDisposedBeforeTheSaveEnds_SignalsAndTheSaveSucceeds`,
   `OutboxWriterPerformanceContractTests.CommitDuration_AfterANestedSaveThatEndsWithoutWriting_IsTheOuterSaves`.
 
+- Fixed (AMQP 1.0): a message whose link another message closed just before its send could be charged an attempt, and with its
+  last attempt become a dead letter, or be reported as an outage, which ends the round. The client throws for such a send. It is
+  `Interrupted` now, so the message is sent alone and not charged for the other one's error. Test:
+  `RabbitMqAmqp10OutboxPublisherTests.ASend_ThatFindsItsLinkClosedByAnotherMessage_IsInterrupted`.
 - Fixed: AMQP 1.0 with `RoutingKeyForType` or wire formats: a queue that does not answer, such as a quorum queue without a
   majority, no longer stops the other destinations. After 128 unanswered sends its link reports `Unavailable` instead of an
   outage, so the dispatcher goes on with the other types. With one target it stays an outage. Messages in flight when the

@@ -14,6 +14,13 @@ public sealed class OutboxHealthCheckOptions
     public TimeSpan UnhealthyOutage { get; set; } = TimeSpan.FromMinutes(2);
 
     /// <summary>
+    /// <c>outbox-broker</c> reports <c>Degraded</c>, with the names, when this process has paused a destination for longer
+    /// (<see cref="OutboxOptions.DestinationTimeout"/>). Never <c>Unhealthy</c>: a restart does not make a queue answer. Default 5
+    /// minutes, the alert value of <c>outbox.destinations_paused</c>.
+    /// </summary>
+    public TimeSpan DegradedPause { get; set; } = TimeSpan.FromMinutes(5);
+
+    /// <summary>
     /// <c>outbox-worker</c> reports <c>Unhealthy</c> when no fresh batch has started for longer than this. Null (the default)
     /// means the longest gap a working worker leaves between two fresh batch starts, plus slack. The terms:
     /// <list type="bullet">

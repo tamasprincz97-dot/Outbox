@@ -12,7 +12,8 @@ public static class OutboxHealthChecksBuilderExtensions
     /// Adds three checks over this process's <see cref="OutboxDispatchState"/>. None of them queries the database or the broker.
     /// <list type="bullet">
     /// <item><c>outbox-backlog</c> (tag <c>outbox</c>): <c>Degraded</c> past <see cref="OutboxHealthCheckOptions.DegradedPendingAge"/>, never <c>Unhealthy</c>.</item>
-    /// <item><c>outbox-broker</c> (tag <c>outbox</c>): <c>Unhealthy</c> past <see cref="OutboxHealthCheckOptions.UnhealthyOutage"/>.
+    /// <item><c>outbox-broker</c> (tag <c>outbox</c>): <c>Unhealthy</c> past <see cref="OutboxHealthCheckOptions.UnhealthyOutage"/>,
+    /// <c>Degraded</c> past <see cref="OutboxHealthCheckOptions.DegradedPause"/>.
     /// Not tagged <c>ready</c>: every instance shares the broker, so readiness would take every instance out of service at
     /// once while the outbox keeps the producers working. Map it to readiness by name if that is what you want.</item>
     /// <item><c>outbox-worker</c> (tags <c>outbox</c>, <c>live</c>): <c>Unhealthy</c> past <see cref="OutboxHealthCheckOptions.StallAfter"/>;

@@ -295,6 +295,7 @@ public class OutboxDispatchStateTests
     /// </summary>
     private sealed class ScriptedStore(OutboxDispatchState state, int throwOnRead = 0, bool rowsOnlyOnFirstRead = false) : IOutboxStore, IOutboxEarlyClaimStore
     {
+        public ValueTask<int> CountPausedAsync(int limit, CancellationToken ct = default) => throw new NotSupportedException();
         public ValueTask<OutboxEarlyClaim> ClaimEarlyAsync(int limit, string? mark, IReadOnlyCollection<string> exceptMarks, OutboxEarlyPosition? after,
             CancellationToken ct = default) => throw new NotSupportedException();
 

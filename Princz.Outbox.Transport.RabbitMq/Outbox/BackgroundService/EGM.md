@@ -6,13 +6,15 @@ hands them to `RabbitMqOutboxPublisher`, which sends the stored bytes unchanged,
 wire format asks for one. It reports one `OutboxPublishResult` per message, based on the broker's confirm. The namespace is
 `Princz.Outbox.Transport.RabbitMq`.
 
-The work is split over four files. `RabbitMqOutboxPublisher.cs` spreads sends over a fixed set of channels, replaces closed
+The work is split over these files. `RabbitMqOutboxPublisher.cs` spreads sends over a fixed set of channels, replaces closed
 channels and classifies failures. `RabbitMqConfirmedChannel.cs` wraps one channel and tracks confirms itself, with reusable
-waiters in place of the client's per-message tracking. `RabbitMqWireFormat.cs` holds the resolved MassTransit or Wolverine
-format of one message type. `RabbitMqOutboxServiceCollectionExtensions.cs` registers a publisher that makes its own
-connection on the first publish, through `RabbitMqConnectingPublisher`. `RabbitMqMassTransitTopology.cs` is the optional
-step that declares MassTransit 8's publish topology for given message types. A message that closes a channel also interrupts the others in flight on it, so the dispatcher
-republishes each interrupted message alone to find out which one is at fault.
+waiters in place of the client's per-message tracking. `RabbitMqWireFormat.cs` holds the resolved MassTransit or Wolverine format
+of one message type. `RabbitMqOutboxServiceCollectionExtensions.cs` registers a publisher that makes its own connection on the
+first publish, through `RabbitMqConnectingPublisher`. `RabbitMqIsolatingOutboxPublisher.cs` holds the publisher that tells a
+destination that hangs from a broker that is down, for `OutboxOptions.DestinationTimeout`. `RabbitMqMassTransitTopology.cs` is the
+optional step that declares MassTransit 8's publish topology for given message types. A message that closes a channel also
+interrupts the others in flight on it, so the dispatcher republishes each interrupted message alone to find out which one is at
+fault.
 
 ## Interface
 Public types:
@@ -52,7 +54,7 @@ Internal types, visible only to this assembly and its friend assemblies:
 - `RabbitMqWireFormat` holds the exchange, routing key, type name, content type, envelope, headers and retry delay of one
   formatted type. It does not change after construction. [RabbitMqWireFormat.cs:RabbitMqWireFormat]
 - `RabbitMqConnectingPublisher` is the publisher that registration creates. It implements the same three interfaces as
-  `RabbitMqOutboxPublisher` and passes every call on to the publisher it made, once that exists.
+  `RabbitMqOutboxPublisher`, and `IOutboxIsolatingPublisher`, and passes every call on to the publisher it made, once that exists.
   [RabbitMqOutboxServiceCollectionExtensions.cs:RabbitMqConnectingPublisher]
 - `RabbitMqFormatDestinationException` reports a channel closed by a 404 while a message for a format's exchange was in
   flight. `OwnMessage` is true when that was the only message in flight.
@@ -83,6 +85,25 @@ Creation and ownership:
   [RabbitMqOutboxPublisher.cs:RoutingKeyForType]
 - A routing key over 255 UTF-8 bytes fails every publish of its type. The options do not check the length.
   [RabbitMqOutboxPublisher.cs:RoutingKeyForType]
+
+Isolation of destinations (`RabbitMqIsolatingOutboxPublisher`, only with `OutboxOptions.DestinationTimeout`):
+- It owns a main connection and, once needed, a side connection with one channel for each destination. Probes, messages sent alone
+  and suspects go over the side. A suspect is a destination that had messages on a replaced path; it returns to the main
+  connection after one answer. [RabbitMqIsolatingOutboxPublisher.cs:SendOnSideAsync]
+- One watch looks for sends past their limit every 50 ms and sleeps when nothing is in flight, so a send costs no timer.
+  [RabbitMqIsolatingOutboxPublisher.cs:WatchAsync]
+- The questions for an overdue send: `BasicQos` on its channel, `BasicQos` on a channel without messages, a message to a queue that
+  does not exist on a new connection. The first answer decides: no answer from the destination; a held channel; a connection that
+  stands still. Without any answer, and while the broker blocks the connection, it is an outage.
+  [RabbitMqIsolatingOutboxPublisher.cs:JudgeAsync]
+- No channel takes a message while 31 have no answer: RabbitMQ stops reading a connection past 32 for one queue on one channel.
+  [RabbitMqConfirmedChannel.cs:MaxUnanswered]
+- A replaced channel stays open until its messages are answered, because the broker does not answer its close either. At the fifth
+  one the connection is replaced, at most once in 5 seconds. [RabbitMqIsolatingOutboxPublisher.cs:TryHold]
+- `RabbitMqConnectingPublisher` hands its publisher and connection over at the first send with a limit. From then on `connect` is
+  called again and must return a new connection. [RabbitMqOutboxServiceCollectionExtensions.cs:PublishIsolatingAsync]
+- Logged as a Warning: a replaced path (event id 3) and a connection that could not be opened (event id 4).
+  [RabbitMqIsolatingOutboxPublisher.cs:Report]
 
 Connecting on the first publish (`RabbitMqConnectingPublisher`):
 - One attempt at a time: every publish that finds no publisher waits for the same attempt, each until its own token ends.
@@ -285,6 +306,8 @@ The library has one test project, and it needs Docker (Testcontainers). Run from
   `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~RabbitMqOutboxPublisherTests|FullyQualifiedName~RabbitMqBatchPublishTests|FullyQualifiedName~RabbitMqPublisherFastPathTests|FullyQualifiedName~SharedChannelDispatchTests|FullyQualifiedName~BrokerOutageTests|FullyQualifiedName~RabbitMqStalledDestination|FullyQualifiedName~RabbitMqConfirmRingTests"`
 - Connecting on the first publish only:
   `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~RabbitMqConnectOnFirstUse"`
+- Isolation of destinations only (a scripted broker, then three nodes with a quorum queue without a majority):
+  `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --filter "FullyQualifiedName~RabbitMqIsolati"`
 - MassTransit topology step only (names against MassTransit's formatter; on a broker with its management interface:
   the same topology as the native publisher, an interface consumer, an exchange with other settings, a user without
   the configure right):

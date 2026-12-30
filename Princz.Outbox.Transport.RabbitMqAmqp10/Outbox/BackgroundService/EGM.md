@@ -182,6 +182,8 @@ Outcomes:
   client, and a link error or an ended session reaches both. A message alone sent while such a send was on any link of the
   same connection, of any routing key or wire format, reports a link error as `Outage`: it must never be dead-lettered or
   charged for another send's error. [RabbitMqAmqp10OutboxPublisher.cs:AbandonedOn]
+- A send that throws because another message's link error closed its sender is `Interrupted` too, unless it was sent alone:
+  the error is not its own, and the broker is not down. [RabbitMqAmqp10OutboxPublisher.cs:Thrown]
 - A send that the client itself refused was never sent, so it is `Interrupted`, or `Unavailable` when sent alone. The code
   recognises it by an error without an exception. [Amqp10Outcomes.cs:Refused]
 - The client refuses a send on a link whose session a message on another link ended, and goes on reporting that link

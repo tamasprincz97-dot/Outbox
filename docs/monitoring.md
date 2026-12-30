@@ -12,6 +12,24 @@ Everything here is optional. The library never calls an extension, and the queri
 - `outbox.messages_retried` (counter, tagged `outbox.type_id`): messages scheduled for another attempt after a failed publish. A failure that dead-letters its message is not counted here, only in `outbox.messages_failed_permanently` (counter, tagged `outbox.type_id`), and a deferred row only in `outbox.messages_deferred`. A steady rate means some messages keep failing; they end in `outbox.dead_letters` when their attempts run out. The tag is the row's type id, as on `outbox.unknown_type`, so each type id is its own series: sum over the tag for the total. A series appears with the first failure of its type id in a process and starts at that count; there is no series at zero before it, so a missing series means no such failure in this process yet. A custom store whose save reports another number of failures than the dispatcher gave it counts its retries in `outbox.messages_retried` without the tag.
 - `outbox.commit_duration` (histogram, seconds): how long a producer's commit took, one value per successful commit that saved at least one message. Failed and canceled commits record nothing. See [The producer's commit time](#the-producers-commit-time) for what each writer measures and what the value leaves out.
 - `outbox.publisher_outages` (counter): dispatch attempts that found the broker unavailable and spent no retry. While it rises the broker is unreachable, or fresh rows find their destination missing (see [Rows that cannot be sent](#rows-that-cannot-be-sent)), and dispatch waits up to 5 seconds between attempts.
+- `outbox.destinations_paused` (gauge, seconds, tagged `outbox.destination`): for each destination that this process has paused
+  because it hangs while the broker answers, the time since the pause began. No sample without a pause. **Alert above 300**: its
+  messages wait and never become dead letters, so nothing else reports them. A restart starts the time again. See
+  [A destination that hangs](#a-destination-that-hangs).
+- `outbox.messages_paused` (gauge): messages that wait for a paused destination, whichever process put them off. Counted about
+  once a minute, up to 10,001, so read that value as 10,001 or more. The count looks at the first 100,000 waiting rows of the
+  retry lane, so behind a longer backlog of other retries it is too low. No sample without `DestinationTimeout`, before the first
+  count or after a failed one. `outbox.oldest_pending_age` does not contain these messages until their time comes.
+- `outbox.paths_replaced` (counter, tagged `outbox.path`: `channel` or `connection`): RabbitMQ channels and connections that gave no
+  answer although the broker did, and were replaced so that healthy messages go on. A few when a destination begins to hang are
+  normal. While it keeps rising, several destinations hang, or connections to the broker stand still.
+- `outbox.messages_put_off` (counter, tagged `outbox.destination`): how often a message was put off for a pause, without spending
+  a retry. In a long pause the same message counts again each time it is due. Counted after the save, and not in
+  `outbox.messages_deferred` or `outbox.messages_retried`.
+- `outbox.early_claims` (counter, tagged `outbox.result`): claims of waiting messages before their time, which are the probes of
+  a paused destination, the batches after a pause and a search each minute for messages that another process put off.
+  `confirmed`: at least one message was published. `failed`: none was, and an error was stored. `no_answer`: silence, and nothing
+  was stored. `empty`: no message was found, which is normal for the search.
 - `outbox.unmatched_returns` (counter, AMQP 0.9.1 publisher): messages that RabbitMQ returned as unroutable and that fit no message in flight, for example the late return of a try whose row was sent long ago. Expected 0. When such a return carries the publish number of a waiting message with an outside id, that message is not counted as published but sent again. With `AddRabbitMqOutboxPublisher` each one is also logged as a warning; a publisher made with `CreateAsync` only counts.
 - `outbox.copied_headers_dropped` (counter): headers of a consumed MassTransit message that could not be copied to a message published while it was handled, because of their type, their name or their size. The message is sent without them. Only with `SystemTextJsonOutboxSerializer.CreateMassTransit()`. Expected 0.
 - `outbox.wake_connected` (gauge, tagged `kind` = `listen_notify` or `wal`): 1 while the connection that hears commits is up, 0 while it is not and the worker finds messages only at its polls. With several such connections in one process it is 1 only when all of them are up. No sample means the process has none, as with the in-process notifier. Alert when it stays 0 for longer than a minute. The log has one Warning for each failure and one Information line for each reconnect.
@@ -48,6 +66,7 @@ Which metric shows which limit:
 | Small inbox groups (each costs a commit) | `inbox.messages_processed` / count of `inbox.handler_duration` | Mean group size; near 1 means a commit per message |
 | Inbox handler and commit | `inbox.handler_duration` | Time per attempt, also for failed ones |
 | Producer to consumer | `inbox.message_age_at_handler` | Upper bound of the end-to-end time, apart from the clock offset; rising while `outbox.message_age_at_publish` stays flat means the consumers fall behind |
+| One destination hangs | `outbox.destinations_paused`, `outbox.messages_paused` | For how long, and how many messages wait |
 | Messages that keep failing, by event | `outbox.messages_retried`, `outbox.messages_failed_permanently`, `outbox.messages_deferred` by `outbox.type_id` | Which type ids fail |
 
 ### The producer's commit time
@@ -218,6 +237,39 @@ FROM outbox.outbox_messages
 WHERE failed_permanently_on_utc IS NOT NULL
 ORDER BY failed_permanently_on_utc, id LIMIT 50;
 ```
+
+### A destination that hangs
+
+With `OutboxOptions.DestinationTimeout` on ([guide](guide.md#when-one-destination-hangs)), a queue, topic or stream that gives no
+answer while the broker does is paused, and only its messages wait. What an operator sees:
+
+- **The log.** One warning at the start (`Destination orders does not answer, the broker does. Its messages wait.`), one more every
+  5 minutes, and one Information line when it answers again. A pause also ends when no message waits for the destination.
+  With RabbitMQ also `A RabbitMQ channel gave no answer for 00:00:01, although the broker did, and was replaced.`, or the same for a
+  connection.
+- **The metric to alert on:** `outbox.destinations_paused` above 300 seconds.
+- **The health check:** `outbox-broker` is `Degraded` after 5 minutes, with the names. It never becomes `Unhealthy` for a pause,
+  because a restart of the application does not make a queue answer.
+- **The rows.** They are in the retry lane with `error = 'Paused: <destination>'`, a `next_retry_at` 15 minutes ahead (1 hour once
+  the event is older than 15 minutes), and an unchanged `retry_count`. This counts them by destination:
+
+  ```sql
+  SELECT error, count(*), min(next_retry_at) FROM outbox.outbox_messages -- Split: outbox.outbox_message_state
+  WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND starts_with(error, 'Paused: ')
+  GROUP BY error;
+  ```
+
+What to do: repair the destination at the broker, for example a quorum queue that has lost its majority. There is nothing to do in
+the outbox. The process tries one message after 5, 10, 20, 40 and then every 60 seconds, and sends the others as soon as it gets an
+answer.
+
+- **The messages wait for as long as the destination is silent.** They never become dead letters. That also holds for a type whose
+  only message is a bad one that the destination never answers.
+- **A dead letter that you replay during a pause is put off again** and then no longer counts as due. Look at
+  `outbox.messages_paused` before you replay more.
+- **A pause can last longer than the inbox keeps its rows** (`InboxRetentionDuration`). A message that was sent before the pause and
+  never confirmed can then have its effect twice.
+- **Waiting rows keep their partition from being dropped**, like every pending row.
 
 ### Rows that cannot be sent
 

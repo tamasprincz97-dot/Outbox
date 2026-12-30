@@ -23,6 +23,12 @@ public interface IOutboxEarlyClaimStore
     /// <param name="ct">Valid for this call only.</param>
     ValueTask<OutboxEarlyClaim> ClaimEarlyAsync(int limit, string? mark, IReadOnlyCollection<string> exceptMarks, OutboxEarlyPosition? after,
         CancellationToken ct = default);
+
+    /// <summary>
+    /// How many waiting rows carry a mark, also those whose time has come; at most <paramref name="limit"/>. For a gauge: it may look
+    /// at as few rows as one early claim does, and then misses marked rows behind a longer backlog of other retries.
+    /// </summary>
+    ValueTask<int> CountPausedAsync(int limit, CancellationToken ct = default);
 }
 
 /// <summary>A place among the waiting rows. Both values count, because many rows can have the same time.</summary>
