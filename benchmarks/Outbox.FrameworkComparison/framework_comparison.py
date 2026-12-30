@@ -872,13 +872,14 @@ AROUND_RUN_SECONDS = 35       # databases, old rows, start of the processes, dra
 
 
 def plan(options):
-    """The calculated duration, as text. The search halves 42 rates, so a row needs at most 6 steps of 3 runs."""
+    """The calculated duration, as text. The search halves 42 rates, so a row needs at most 6 runs and 2 more for the result. A rate
+    that passes once and then fails adds runs."""
     faults = FRAMEWORK['fault_seconds'] + len(ARMS) * options.outage_seconds  # an allowance and no result
     steps = math.ceil(math.log2(len(rules.GRID) + 1))
-    search = len(SEARCHED) * steps * rules.RUNS_PER_STEP * (WARMUP_SECONDS + options.seconds + AROUND_RUN_SECONDS)
+    search = len(SEARCHED) * (steps + rules.RUNS_PER_STEP - 1) * (WARMUP_SECONDS + options.seconds + AROUND_RUN_SECONDS)
     pairs = sum(rules.PAIRS * (1 + len(COMPARED)) * (WARMUP_SECONDS + s + AROUND_RUN_SECONDS) for _, _, s in cells(options))
     parts = {'control and faults': 240 + faults, f'highest rate, {len(SEARCHED)} rows, at most': search, 'pairs': pairs}
-    return '\n'.join([f'{name}: {s / 3600:.1f} h' for name, s in parts.items()] + [f'together at most {sum(parts.values()) / 3600:.1f} h, without repeated void runs'])
+    return '\n'.join([f'{name}: {s / 3600:.1f} h' for name, s in parts.items()] + [f'together at most {sum(parts.values()) / 3600:.1f} h, without repeated void runs and failed confirmations'])
 
 
 def cells(options):
@@ -919,18 +920,20 @@ def session(folder, options):
     say('')
     for arm in ARMS:
         for fault, found in faults[arm].items():
-            if found['status'] in ('failed', 'void'):
+            if found['status'] in ('failed', 'void', rules.QUEUES_FIRST):
                 say(f"- {arm}, {fault}: {found['status']}. {found['reason']}")
-    allowed = {}
+    allowed, mark = {}, ''
     for arm in ARMS:
         allowed[arm], reason = rules.speed_allowed(arm, {f: r['status'] for f, r in faults[arm].items()}, FAULTS)
         if not allowed[arm]:
             say(f'- **{arm} gets no speed result:** {reason}')
+        elif reason == rules.QUEUES_FIRST:
+            mark = '\n**Only where every queue exists before the first event.** Else native-tuned loses events (no-route).'
     with Servers(3) as servers:  # quorum queues on three nodes, like the series of step 4
-        measured(servers, folder, options, allowed, say)
+        measured(servers, folder, options, allowed, say, mark)
 
 
-def measured(servers, folder, options, allowed, say):
+def measured(servers, folder, options, allowed, say, mark):
     # One run of each row in turn, so a slow hour of the machine meets all of them.
     searching = {row: {} for row in SEARCHED if allowed[row.split(',')[0]]}
     highest, count, voids, failures = {}, 0, {}, []
@@ -950,6 +953,8 @@ def measured(servers, folder, options, allowed, say):
             if result['status'] == 'void':
                 highest[row] = (None, None)
                 voids[row] = f'{MAX_VOID + 1} void runs in a row: ' + '; '.join(result['reasons'])
+    if mark:
+        say(mark)
     say('\n| Row | Highest rate that passed three times | Next rate, which failed |')
     say('|---|---:|---:|')
     for row, (passed, failed) in highest.items():
@@ -973,10 +978,17 @@ def measured(servers, folder, options, allowed, say):
             if single_message_counts():
                 say('So the case of one message at a time (C21): undecided.')
             break
+        going = compared
         for number in range(rules.PAIRS):
-            for arm in compared if number % 2 == 0 else reversed(compared):
+            for arm in going if number % 2 == 0 else reversed(going):
                 found[arm].append(attempt(servers, folder, f'pair-{cell}-{number + 1:02}-{arm}', arm, rate, seconds, {}))
+            # All ten pairs must count, so after one that does not every verdict of the arm is undecided, whatever follows.
+            going = [a for a in going if found[a][-1]['status'] == 'passed']
+            if 'native-tuned' not in going or len(going) == 1:
+                break
         say(f'\n## Pairs, {cell}: {rate:g} events per second\n')
+        if mark:
+            say(mark.strip() + '\n')
         for arm in compared[1:]:
             both = [(n, o) for n, o in zip(found['native-tuned'], found[arm]) if n['status'] == o['status'] == 'passed']
             for number, (n, o) in enumerate(zip(found['native-tuned'], found[arm]), 1):

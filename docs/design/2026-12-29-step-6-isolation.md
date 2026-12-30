@@ -5,6 +5,7 @@
 
 State on 2026-12-29: **decided. Of the parts in section 12, 6.1 to 6.3 are built.** The owner took the recommended
 answer to each of the questions O1 to O6 and wants all six parts of [section 12](#12-parts), after step 5.7.
+On 2026-12-30 the owner limited 0.3.0 to RabbitMQ over AMQP 0.9.1 (6.1 to 6.3 and 6.6), off by default, without test 16.
 Corrected on 2026-12-30 after two reviews
 ([section 14](#14-changes-after-the-two-reviews)). Written against `main` at `48d560e`. It answers
 [section 5 of the guide](2026-12-28-steps-3-to-8-guide.md#5-step-6-isolation), which step 6 starts with (W24 in the
@@ -228,8 +229,9 @@ database connection more in each process, for the early claim (so the pool and t
 one), and one more connection to the broker, for the side connection. `ChargeUnavailableAfter` keeps its meaning for a silent
 broker.
 
-**Off by default** (decided, question O1): the cost without a fault is not measured, two publishers cannot support it, and a
-broker whose normal confirmations take longer than the limit would be asked and paused without need.
+**Off by default** (decided, question O1, for good on 2026-12-30): the cost without a fault is not
+measured, two publishers cannot support it, and a broker whose normal confirmations take longer than the limit would be asked and
+paused without need.
 
 ## 7. What changes in the library
 
@@ -377,7 +379,7 @@ All on both layouts, unless a line says otherwise.
 | 13 | A paused destination with 300,000 waiting rows of another one, pages counted for the probe, the release and an empty sweep; many rows with the same time | An early claim that reads all waiting rows each time, or skips some |
 | 14 | Each line of the table in section 6, with a bus publisher and with `BatchPublish` | A setting that is silently ignored; a start that fails although nothing was set |
 | 15 | An older version beside the new one, during a pause and past the time of the rows (one layout) | Rows that the older version sends early or never. For the attempts it documents the limit of section 7. |
-| 16 | No fault, isolation on and off, in the harness of step 4, judged by the rule under O1 | A speed loss above the noise |
+| 16 | **Not run** (decided on 2026-12-30). No fault, isolation on and off, in the harness of step 4, judged by the rule under O1 | A speed loss above the noise |
 | 17 | Rule 7: the first probe gets silence, a missing binding, a full queue, a message that is too large, no row at all | A missing binding that stays paused for ever, a silent destination that spends attempts, or an alert for a destination without waiting rows |
 | 18 | More held paths than the limit, one after the other; then late confirmations of the old channels | Channels or messages in flight that grow without a limit; a row completed by the confirmation of another one |
 
@@ -393,10 +395,10 @@ Each part is a change of its own and leaves a library that works. Sizes are prop
 | 6.3 | RabbitMQ 0.9.1: the trial of the check message is done (section 15). Path question, side connection, replaced channels, at most 31. Tests 9 to 11 on three nodes, and test 18. | 6.1 | L |
 | 6.4 | RabbitMQ AMQP 1.0: the trial is done too. Check link, side connection. Test 12. | 6.3 | M |
 | 6.5 | NATS and both Kafka clients. The trial is done (section 15). The owner decides about the broker question of each before it is built. Then test 12. | 6.1 | M |
-| 6.6 | Ten-minute hang in the harness of step 4: the 100 ms limit counts for the whole ten minutes, and the oldest healthy message of the first 10 s is reported too. A hang of more than 15 minutes under load, until the consumer has the last row. Test 16. | 6.3 and step 4 | M |
+| 6.6 | Ten-minute hang in the harness of step 4: the 100 ms limit counts for the whole ten minutes, and the oldest healthy message of the first 10 s is reported too. A hang of more than 15 minutes under load, until the consumer has the last row. Without test 16. | 6.3 and step 4 | M |
 
-6.1 to 6.3 give the value for the reference broker (W5). 6.4 and 6.5 can follow in any order. All of them belong to the one
-release (W22).
+6.1 to 6.3 give the value for the reference broker (W5). 6.4 and 6.5 can follow in any order. **Changed on
+2026-12-30:** 0.3.0 has 6.1 to 6.3 and 6.6. 6.4 and 6.5 come after it, without a breaking change.
 
 ## 13. Questions for the owner
 
@@ -426,6 +428,10 @@ a limit is a loss when the mean is above it too. Otherwise the test is undecided
 to a series that has ended, because that makes a pass by chance more likely. A new try is a new series.
 
 **Recommended:** off until test 16 has run. With no loss, on for RabbitMQ before the release. With a loss, off with the warning.
+
+**Changed by the owner on 2026-12-30:** off, and test 16 is not run. Also with no loss, "on" would give every application one more
+database connection and could change the order of its events, and only some setups gain from it. The rule for test 16 above stays as
+the record of what would have been measured.
 
 ### O2. After how long does a send without an answer lead to the questions?
 
@@ -563,7 +569,7 @@ watch after a release and the gauge `outbox.oldest_paused_age`. The sweep and ru
 | A reserved, versioned and encoded mark | The mark is only a filter. Before a send the real destination decides. A wrong match costs one early try. |
 | A longer limit for some seconds after a release | A second pause costs 5 s and no attempt. Part 6.6 measures the way back. |
 | A stored start time of the pause, so that a restart does not reset the alert | It needs a schema change. `outbox.messages_paused` stays above zero across restarts. |
-| Leaving Kafka out | The owner wants all six parts (W27). The trial at the start of part 6.5 comes first. |
+| Leaving Kafka out | The owner wanted all six parts (W27); since 2026-12-30 it comes after 0.3.0. The trial at the start of part 6.5 comes first. |
 
 ## 15. Trials with the bare clients
 

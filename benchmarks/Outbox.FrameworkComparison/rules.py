@@ -12,6 +12,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from quiet_run import LIMIT_MS, percentile  # noqa: E402
 
 REFERENCE = 'direct'          # no outbox: judged by the faults, but never excluded for them
+TUNED = 'native-tuned'        # the arm that every claim compares with
+# The owner's rule of 2026-12-30, before any measured run. Status of that arm when its only fault is events lost in no-route.
+QUEUES_FIRST = 'failed, counts only where every queue exists first'
 RUNS_PER_STEP = 3
 STEP = 1.10                   # neighbouring rates of the grid
 GRID = [round(100 * STEP ** n, 1) for n in range(42)]  # 100 to about 5,000 events per second, fixed before the first run
@@ -94,16 +97,19 @@ def judge_fault(arm, fault, proved, proof, problems):
         # This one must lose: else the test finds nothing in the other arms either.
         lost = [p for p in problems if p[0] == 'lost']
         return ('failed', f'as it must, {describe(problems)}. {proof}') if lost else ('void', f'the direct arm lost nothing. {proof}')
+    if arm == TUNED and fault == 'no-route' and problems and all(kind == 'lost' for kind, *_ in problems):
+        return QUEUES_FIRST, f'{describe(problems)}. {proof}'
     return ('failed', f'{describe(problems)}. {proof}') if problems else ('passed', proof)
 
 
 def speed_allowed(arm, statuses, faults):
-    """(allowed, reason) from fault -> status of this arm. Every fault must have run and passed."""
+    """(allowed, reason) from fault -> status of this arm. Every fault must have run and passed; with QUEUES_FIRST the arm is allowed
+    and the reason is the mark that its results carry."""
     if arm == REFERENCE:
         lost = statuses.get('stop-after-commit') == 'failed'
         return lost, 'reference only' if lost else 'the kill between commit and send did not show a lost event'
-    open_ones = [f"{f}: {statuses.get(f, 'not run')}" for f in faults if statuses.get(f) not in ('passed', 'not applicable')]
-    return not open_ones, '; '.join(open_ones)
+    open_ones = [f"{f}: {statuses.get(f, 'not run')}" for f in faults if statuses.get(f) not in ('passed', 'not applicable', QUEUES_FIRST)]
+    return not open_ones, '; '.join(open_ones) or (QUEUES_FIRST if QUEUES_FIRST in statuses.values() else '')
 
 
 def control_result(planted, problems):
@@ -215,14 +221,15 @@ def next_step(runs):
 
     A step passes when three runs pass and fails with the first that fails; void runs do not count. The two ends of the result
     are neighbours of the grid, so at most 10% apart. It halves the open part of the grid, which takes a higher rate to
-    be harder than a lower one."""
-    passed = [n for n, s in runs.items() if s.count('passed') >= RUNS_PER_STEP and 'failed' not in s]
+    be harder than a lower one. One pass is enough to look higher: only the rate that becomes the result needs all three."""
+    passed = [n for n, s in runs.items() if 'passed' in s and 'failed' not in s]
     failed = [n for n, s in runs.items() if 'failed' in s]
     low, high = max(passed, default=-1), min(failed, default=len(GRID))
-    if high - low <= 1:
-        return 'result', low if low >= 0 else None, high if high < len(GRID) else None
-    started = [n for n, s in runs.items() if low < n < high and 'failed' not in s and 'passed' in s]
-    return 'run', started[0] if started else (low + high) // 2
+    if high - low > 1:
+        return 'run', (low + high) // 2
+    if low >= 0 and runs[low].count('passed') < RUNS_PER_STEP:
+        return 'run', low
+    return 'result', low if low >= 0 else None, high if high < len(GRID) else None
 
 
 def rate_claim(library, native):
