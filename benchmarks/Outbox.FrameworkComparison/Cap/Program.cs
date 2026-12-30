@@ -191,7 +191,8 @@ namespace Outbox.FrameworkComparison
             var handled = Stopwatch.GetTimestamp();
             var id = headers[Headers.MessageId]!;
             await using var transaction = await db.Database.BeginTransactionAsync();
-            if (settings.System == "library" && !await db.TryClaimInboxAsync(Guid.Parse(id), LibrarySide.ConsumerId)) return;
+            // CAP's own ids are decimal numbers. With zeros in front one is a Guid, the same for each copy; this library's ids are one already.
+            if (settings.System == "library" && !await db.TryClaimInboxAsync(Guid.Parse(id.PadLeft(32, '0')), LibrarySide.ConsumerId)) return;
             if (settings is { System: "native", Tuned: true } && await db.Database.ExecuteSqlAsync(
                 $"insert into handled_messages (id, handled_at) values ({id}, now()) on conflict do nothing") == 0) return;
             db.Effects.Add(new Effect
