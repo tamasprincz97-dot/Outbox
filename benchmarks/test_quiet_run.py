@@ -1063,7 +1063,7 @@ class Shell(unittest.TestCase):
         self.assertEqual(code, 0)
         minutes = int(re.search(r'Calculated duration: about (\d+) minutes', text)[1])
         self.assertGreater(minutes, 252, 'the pairs alone take 4.2 hours (Q22)')
-        for part in ('eight pairs', 'planted', 'ten pairs', 'classic', 'allocation', 'soak'):
+        for part in ('eight pairs', 'planted', 'ten pairs', 'classic', 'poll of 1 s', 'EF Core inbox', 'allocation', 'soak'):
             self.assertIn(part, text)
         self.assertEqual(self.finish(self.start(mode='--step4', extra=['--nonsense']))[0], 2)
 
@@ -1080,6 +1080,11 @@ class Shell(unittest.TestCase):
         self.assertEqual(sum('--plant-delay-ms 35' in line for line in ran), 1)
         self.assertEqual(sum('--plant-stall-ms 1500' in line for line in ran), 1)
         self.assertEqual(sum('--seed-rows' in line and '--cleanup 1' in line for line in ran), 1)
+        # The edge runs (A14, C14): the poll of 1 s, and pairs whose full arm has the EF Core inbox.
+        self.assertTrue(all(('--poll-ms 1000' in line) == ('sparse-poll1' in line) for line in ran), ran)
+        self.assertTrue(any('--poll-ms 1000' in line for line in ran), ran)
+        self.assertTrue(all(('--inbox ef ' in line) == ('/ef-' in line and '-full' in line) for line in ran), ran)
+        self.assertTrue(any('--inbox ef ' in line for line in ran), ran)
         self.assertIn('Verdict of series-sparse', (self.root / 'home/results/summary.md').read_text())
 
     def full_step4(self, **env):

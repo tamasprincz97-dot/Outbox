@@ -64,8 +64,9 @@ jobs:
       - name: Script syntax and plan
         run: |
           bash -n benchmarks/quiet-run.sh
+          bash -n benchmarks/full-benchmark.sh
           bash benchmarks/quiet-run.sh --plan
-          bash benchmarks/quiet-run.sh --step4 --plan
+          bash benchmarks/full-benchmark.sh --plan
       - name: End-to-end harness checks
         run: |
           dotnet build -c Release benchmarks/Outbox.EndToEnd
@@ -75,9 +76,6 @@ jobs:
       - name: Framework comparison, judgements and build
         run: |
           (cd benchmarks/Outbox.FrameworkComparison && python3 -m unittest -v test_framework_comparison)
-          for framework in masstransit wolverine6 wolverine7 cap; do
-            python3 benchmarks/Outbox.FrameworkComparison/framework_comparison.py session --plan --framework $framework
-          done
           for project in MassTransit Wolverine6 Wolverine7 Cap; do
             dotnet build -c Release benchmarks/Outbox.FrameworkComparison/$project
           done

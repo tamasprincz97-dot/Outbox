@@ -168,7 +168,8 @@ class Servers:
     @staticmethod
     def sql(database, text):
         """The rows as lists of text."""
-        out = sh('docker', 'exec', '-i', PG, 'psql', '-U', 'postgres', '-d', database, '-AtX', '-F', '\t', '-v', 'ON_ERROR_STOP=1', stdin=text)
+        out = sh('docker', 'exec', '-i', PG, 'psql', '-U', 'postgres', '-d', database, '-AtX', '-F', '\t', '-v', 'ON_ERROR_STOP=1', stdin=text,
+                 timeout=1800)  # the effects of an outage run are millions of rows
         return [line.split('\t') for line in out.splitlines()]
 
     def started_at(self, container):
@@ -808,6 +809,61 @@ def write(file, value):
     file.write_text(json.dumps(value, indent=1, default=str))
 
 
+# ---------------------------------------------------------------------- outages
+
+# How the brokers go away and come back. A killed broker closes the connections. A paused one keeps them open and answers nothing.
+OUTAGES = {'down': (('kill', '-s', 'KILL'), ('start',)), 'silent': (('pause',), ('unpause',))}
+RECOVERY_LIMIT_SECONDS = 7200
+
+
+def outage_plan(options):
+    away, around = options.outage_seconds + options.silent_seconds, 2 * (2 * options.good_seconds + 120)
+    return (f'outages: {(away + around) / 3600:.1f} h and the time that both backlogs need, '
+            f'together at most {(away + around + 2 * RECOVERY_LIMIT_SECONDS) / 3600:.1f} h')
+
+
+def outage(servers, folder, arm, kind, seconds, options):
+    """All brokers are away while the load goes on, and it goes on until the good minutes of Q27 are over. The processes reach the
+    brokers directly: the proxy of the fault tests would limit the recovery."""
+    # ponytail: the ledger and the effects are read into memory, about 1.8 million of each for an hour at 500 per second.
+    away, back = OUTAGES[kind]
+    rate, good = options.steady_rate, options.good_seconds
+    with Run(servers, arm, folder) as run:
+        consumer, _ = run.start('consumer'), run.dispatch()
+        producer = run.produce(rate, math.ceil(rate * (seconds + RECOVERY_LIMIT_SECONDS + 3 * good)), math.ceil(rate * WARMUP_SECONDS), flush=False)
+        producer.wait_for('measuring', WARMUP_SECONDS + 60)
+        time.sleep(10)
+        orders = run.orders()
+        sh('docker', *away, *servers.nodes)
+        time.sleep(seconds)
+        during, handled = run.orders() - orders, run.effects()
+        returned = time.monotonic_ns()  # the clock of Stopwatch on Linux. Before the command, so the start of the brokers counts too
+        sh('docker', *back, *servers.nodes)
+        servers.wait_broker()
+        try:
+            until(lambda: run.orders() - run.effects() < rate, RECOVERY_LIMIT_SECONDS, 'the end of the backlog', step=5)
+            time.sleep(2 * good + 10)  # five good minutes need not start at once
+        except TimeoutError as error:
+            print(error, flush=True)
+        producer.stop()
+        problems = run.settle(quiet=1200)  # a failed message may wait 15 minutes for its next attempt
+        dead = run.number(run.orders_db, 'select count(*) from outbox.outbox_messages where failed_permanently_on_utc is not null')
+        consumer.stop()
+        events, effects = run.events(), run.effect_rows()
+        done = {}
+        for line in (folder / f'{consumer.name}.out').read_text().splitlines():
+            done.setdefault(*line.split())
+        frequency = json.loads((folder / f'{producer.name}.active.json').read_text())['stopwatchFrequency']
+    found = rules.recovery(events, effects, {k: int(v) for k, v in done.items()}, frequency, returned * frequency / 1e9, good)
+    result = dict(arm=arm, kind=kind, rate=rate, seconds=seconds, committedMeanwhile=during, effectsAtTheReturn=handled, deadLetters=dead,
+                  dropped=sum(e['state'] == 'dropped' for e in events.values()), goodSeconds=good, heartbeatSeconds=10, **found,
+                  problems=rules.describe(problems),
+                  status='void' if not during else 'failed' if problems or None in found.values() else 'passed')
+    write(folder / 'outage.json', result)
+    print(f"{datetime.now():%H:%M:%S} {folder.name}: {result['status']}, " + ', '.join(f'{k} {v}' for k, v in result.items() if k != 'status'), flush=True)
+    return result['status'] == 'passed'
+
+
 # ---------------------------------------------------------------------- the session
 
 MAX_VOID = 3
@@ -959,20 +1015,23 @@ def cpu_parts(result):
 
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('command', choices=('control', 'faults', 'smoke', 'session'))
+    parser.add_argument('command', choices=('control', 'faults', 'smoke', 'session', 'outage'))
     parser.add_argument('--framework', choices=FRAMEWORKS, default='masstransit')
     parser.add_argument('--arms', help='separated by commas; all without it')
     parser.add_argument('--faults', default=','.join(FAULTS))
-    parser.add_argument('--outage-seconds', type=int, default=60)
+    parser.add_argument('--outage-seconds', type=int, help='default 60, and 3600 for the command outage')
+    parser.add_argument('--silent-seconds', type=int, default=600, help='outage: how long the brokers then answer nothing')
+    parser.add_argument('--good-seconds', type=int, default=300, help='outage: how long both limits must hold until the recovery is complete')
     parser.add_argument('--seconds', type=int, default=120, help='the measured time of a run')
     parser.add_argument('--sparse-seconds', type=int, default=300)
     parser.add_argument('--steady-rate', type=float, default=500)
     parser.add_argument('--results', type=Path, default=Path.home() / 'outbox-framework-comparison')
     parser.add_argument('--plan', action='store_true', help='print the calculated duration and stop')
     options = parser.parse_args(argv)
+    options.outage_seconds = options.outage_seconds or (3600 if options.command == 'outage' else 60)
     select(options.framework)
     if options.plan:
-        print(plan(options))
+        print(outage_plan(options) if options.command == 'outage' else plan(options))
         return 0
     arms, faults = options.arms.split(',') if options.arms else list(ARMS), options.faults.split(',')
     if unknown := [x for x in arms if x not in ARMS] + [x for x in faults if x not in FAULTS]:
@@ -984,7 +1043,11 @@ def main(argv):
     if options.command == 'session':
         session(folder, options)
         return 0
-    with Servers(3 if options.command == 'smoke' else 1) as servers:
+    with Servers(3 if options.command in ('smoke', 'outage') else 1) as servers:
+        if options.command == 'outage':
+            lengths = dict(down=options.outage_seconds, silent=options.silent_seconds)
+            return 0 if all([outage(servers, folder / f'{kind}--{arm}', arm, kind, seconds, options)
+                             for arm in (arms if options.arms else ['library-library']) for kind, seconds in lengths.items()]) else 1
         if options.command == 'control':
             return 0 if run_control(servers, folder) else 1
         if options.command == 'faults':

@@ -2,6 +2,7 @@
 turns red. The rules were fixed before the first run: docs/design/2026-12-28-steps-3-to-8-guide.md, section 6, and Q18, Q22
 and Q24 of docs/design/2026-12-26-adoption-questions-q5-q30.md.
 """
+import math
 import statistics
 import sys
 from collections import defaultdict
@@ -131,6 +132,34 @@ def latencies(events, effects, done, frequency, warmup):
     return found
 
 
+def recovery(events, effects, done, frequency, returned, good_seconds, bucket_seconds=10):
+    """Both times of Q27, in seconds from the return of the broker (`returned`, a time of Stopwatch): to the last business commit of
+    the backlog, which is every event committed before the return, and to the end of the first `good_seconds` in a row in which every
+    interval of `bucket_seconds` held both limits. None when it did not happen: an event without an effect is never normal."""
+    first = {}
+    for effect in effects:
+        first.setdefault(effect['order_id'], effect)
+    backlog, buckets = [], defaultdict(list)
+    for event in events.values():
+        if event['state'] != 'committed':
+            continue
+        effect = first.get(event['id'])
+        if event['committed'] < returned:
+            backlog.append(done.get(effect['message_id']) if effect else None)
+        if event['due'] >= returned:
+            buckets[int((event['due'] - returned) / frequency // bucket_seconds)].append(
+                (event['committed'] - event['due'], effect['handled'] - event['committed'] if effect else math.inf))
+    good, normal, scale = 0, None, 1000 / frequency
+    for number in range(max(buckets, default=-1) + 1):
+        good = good + 1 if number in buckets and not any(over(what, percentile(leg, .99) * scale) for what, leg in zip(
+            ('schedule to commit', 'commit to handler'), zip(*buckets[number]))) else 0
+        if good * bucket_seconds >= good_seconds:
+            normal = (number + 1) * bucket_seconds
+            break
+    return dict(backlog=len(backlog), backlogSeconds=(max(backlog) - returned) / frequency if backlog and None not in backlog else None,
+                normalSeconds=normal)
+
+
 def outside_cpu_window(events, effects, done, warmup, before, after):
     """(warm-up events that ended after the first reading of the CPU time, measured events that did not end before the second).
     The first add their rest to the figure. The second are missing in it, so with one of them the figure decides nothing."""
@@ -140,6 +169,11 @@ def outside_cpu_window(events, effects, done, warmup, before, after):
     ends = {s: done.get(message.get(e['id'])) for s, e in events.items() if e['state'] == 'committed'}
     return (sum(s < warmup and (end is None or end > before) for s, end in ends.items()),
             sum(s >= warmup and (end is None or end > after) for s, end in ends.items()))
+
+
+def over(what, p99):
+    """The limits of the pass rule (Q22): at most 100 ms before the commit, below 100 ms from the commit to the handler."""
+    return p99 >= LIMIT_MS if what.endswith('commit to handler') else p99 > LIMIT_MS
 
 
 def judge_run(rate, expected, rows, dropped, problems, void, late=0):
@@ -152,7 +186,7 @@ def judge_run(rate, expected, rows, dropped, problems, void, late=0):
     p99 = {f'{name}, {what}': percentile([r[column] for r in part], 0.99)
            for name, part in parts.items() for column, what in ((0, 'schedule to commit'), (1, 'commit to handler'))}
     ends = [r[2] for r in rows if r[2] is not None]
-    reasons = [f'p99 {name}: {value:.1f} ms' for name, value in p99.items() if value is not None and value > LIMIT_MS]
+    reasons = [f'p99 {name}: {value:.1f} ms' for name, value in p99.items() if value is not None and over(name, value)]
     if dropped:
         reasons.append(f'{dropped} events dropped by the producer or ended with an error')
     if late:

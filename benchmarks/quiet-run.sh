@@ -29,7 +29,8 @@
 #
 # With --step4 (Q22, Q23): 1 and 2 as above, then 3 the checkpoint pilot and a direct run of the same length, 4 the controls
 # (the same build against itself, a planted delay of 35 ms, a producer that stands still for 1.5 s), 5 the series of pairs in
-# the sparse and the steady cell and a short one on classic queues, 6 the allocation pairs, 7 capacity, 8 the soak with
+# the sparse and the steady cell, a short one on classic queues and the edge runs (a poll of 1 s, and pairs with the EF Core
+# inbox, both without a verdict), 6 the allocation pairs, 7 capacity, 8 the soak with
 # cleanup. A pair is void only for foreign database activity, CPU steal of 1% or more, or a harness error. A void pair is run
 # again at the end of its group, at most three times in a group. A full session ends before the pairs when the pilot does not
 # hold, and before the series when a control does not pass, because the series would then prove nothing. With --smoke the
@@ -88,7 +89,7 @@ if [ "$mode" = smoke ]; then
   classic_sparse_seconds=10; classic_steady_seconds=10; control_rate=10; control_seconds=15
   capacity_runs=1; capacity_seconds=5
   fw_rounds=2; fw_samples=1; fw_producer_iterations=2; fw_broker_iterations=2; fw_payloads=512; fw_batches=1
-  same_pairs=2; series_pairs=2; classic_pairs=1; memory_pairs=1; memory_seconds=5; planted_seconds=10; stall_seconds=6
+  same_pairs=2; series_pairs=2; classic_pairs=1; edge_poll1_runs=1; ef_pairs=1; memory_pairs=1; memory_seconds=5; planted_seconds=10; stall_seconds=6
   soak_seconds=30; soak_rows=3000; soak_cleanup_ms=5000
 else
   checkpoint_timeout=5min; warmup=10000; fsync_seconds=5; quiet_seconds=60
@@ -103,7 +104,7 @@ else
   fw_rounds=6; fw_samples=5; fw_producer_iterations=200; fw_broker_iterations=30; fw_payloads=512,8192; fw_batches=1,100
   # Step 4 (Q22): eight pairs of the same build and ten of the series, in both cells; two on classic queues; the allocation
   # pairs are steady runs of 60 s. The soak's cleanup runs every 5 min, the library's default.
-  same_pairs=8; series_pairs=10; classic_pairs=2; memory_pairs=10; memory_seconds=60; planted_seconds=300; stall_seconds=30
+  same_pairs=8; series_pairs=10; classic_pairs=2; edge_poll1_runs=10; ef_pairs=2; memory_pairs=10; memory_seconds=60; planted_seconds=300; stall_seconds=30
   soak_seconds=1800; soak_rows=900000; soak_cleanup_ms=300000
 fi
 capacity_rate=3000
@@ -137,10 +138,10 @@ fw_seconds=$((fw_rounds * ${#builds[@]} * fw_round_seconds))
 setup_seconds=$([ "$mode" = smoke ] && echo 240 || echo 600)
 if [ "$step4" = 1 ]; then
   fw_seconds=0
-  e2e_runs=$((2 + 4 * same_pairs + 2 + 1 + 4 * series_pairs + 4 * classic_pairs + 2 * memory_pairs + capacity_runs + 1))
+  e2e_runs=$((2 + 4 * same_pairs + 2 + 1 + 4 * series_pairs + 4 * (classic_pairs + ef_pairs) + edge_poll1_runs + 2 * memory_pairs + capacity_runs + 1))
   # The soak stores its old rows first, at 1,500 rows a second and 60 s more (--seed-lead-seconds of the harness).
   e2e_seconds=$((2 * pilot_seconds + 2 * (same_pairs + series_pairs) * (sparse_seconds + steady_seconds) + 2 * planted_seconds
-    + stall_seconds + 2 * classic_pairs * (classic_sparse_seconds + classic_steady_seconds) + 2 * memory_pairs * memory_seconds
+    + stall_seconds + 2 * (classic_pairs + ef_pairs) * (classic_sparse_seconds + classic_steady_seconds) + edge_poll1_runs * sparse_seconds + 2 * memory_pairs * memory_seconds
     + capacity_runs * capacity_seconds + soak_seconds + 60 + soak_rows / 1500 + 60 * e2e_runs))
 fi
 total=$((setup_seconds + e2e_seconds + fw_seconds))
@@ -159,14 +160,15 @@ Services: PostgreSQL 17.11 (postgresql.conf, checkpoint_timeout $checkpoint_time
   delay of 35 ms, ${planted_seconds} s; one run at 500/s whose producer stands still for 1.5 s, ${stall_seconds} s. A full session
   ends here (exit 8) unless all of them pass
 5 series: $([ "$series_pairs" = 10 ] && echo ten || echo "$series_pairs") pairs, direct and full, in the sparse (10/s, ${sparse_seconds} s) and in the steady cell (${steady_rate}/s, ${steady_seconds} s),
-  the order alternating; then $classic_pairs pair(s) in each cell on classic queues, without a verdict
+  the order alternating; then $classic_pairs pair(s) in each cell on classic queues, $edge_poll1_runs sparse run(s) with a poll of 1 s, and
+  $ef_pairs pair(s) in each cell whose full arm has the EF Core inbox, all without a verdict
 6 allocation pairs: $memory_pairs, steady, ${memory_seconds} s, with a fixed number of GC heaps
 7 capacity: ${capacity_rate}/s, 5 events per commit, ${capacity_seconds} s x $capacity_runs
 8 soak: ${steady_rate}/s for ${soak_seconds} s with cleanup every $((soak_cleanup_ms / 1000)) s and $soak_rows old messages and inbox markers whose age runs out in it
 End-to-end runs: $e2e_runs, with the CHECKPOINT, the steal readings and --separate-connection 1 of every run of this script. A void
   pair is run again, at most three times in a group; the duration below does not contain that.
 Calculated duration: about $((total / 60)) minutes (setup $((setup_seconds / 60)), end to end $((e2e_seconds / 60))). It assumes 60 s beside each window.
-Not in it: the broker outages, the edge runs and the second soak with other vacuum settings (guide of steps 3 to 8).
+Not in it: the broker outages (Outbox.FrameworkComparison, command outage), the other edge runs and the second soak with other vacuum settings (guide of steps 3 to 8).
 EOF
 }
 
@@ -350,8 +352,8 @@ counters() {
   stop_if_interrupted
 }
 
-# One end-to-end run: a CHECKPOINT, then the harness. A failure is recorded and the session goes on. $poll_ms is 5000
-# unless the caller sets it, and $run_limit the window plus 600 s.
+# One end-to-end run: a CHECKPOINT, then the harness. A failure is recorded and the session goes on. $poll_ms is 5000 and
+# $inbox npgsql unless the caller sets it, and $run_limit the window plus 600 s.
 e2e() { # phase name rate seconds events_per_commit queue extra...
   local phase=$1 name=$2 rate=$3 seconds=$4 batch=$5 queue=$6; shift 6
   planned "$name" && return 0
@@ -367,7 +369,7 @@ e2e() { # phase name rate seconds events_per_commit queue extra...
   say "$phase: $name, ${rate}/s for ${seconds} s, $batch per commit, $queue queue, poll ${poll_ms:-5000} ms"
   before=$(head -1 /proc/stat); start=$(date -u +%FT%TZ)
   OUTBOX_COMPARISON_CONNECTION=$e2e_connection run_child dotnet "$e2e_dll" --broker rabbitmq --rabbit-queue "$queue" \
-    --separate-connection 1 --codec json --bytes 8192 --inbox npgsql --poll-ms "${poll_ms:-5000}" --offered-rate "$rate" \
+    --separate-connection 1 --codec json --bytes 8192 --inbox "${inbox:-npgsql}" --poll-ms "${poll_ms:-5000}" --offered-rate "$rate" \
     --messages $((rate * seconds)) --warmup "$warmup" --producer-batch "$batch" "${shape[@]}" --producer-queue 256 \
     --p99-budget-ms 100 --durable-p99-budget-ms 100 --run-timeout-seconds "${run_limit:-$((seconds + 600))}" --drain-timeout-seconds 120 \
     "$@" --output "$stem.json" > "$stem.log" 2>&1
@@ -440,7 +442,8 @@ pair() { # group number "arm arm" phase rate seconds events_per_commit queue [ex
     options=()
     [ "$arm" = direct ] && options=(--path direct)
     [ "$arm" = b ] && options=("${planted[@]+"${planted[@]}"}")
-    e2e "$phase" "$(printf '%s-p%02d-%s' "$group" "$number" "$arm")" "${load[@]}" "${options[@]+"${options[@]}"}"
+    # The direct path has no inbox, and the harness wants the default there.
+    inbox=$([ "$arm" = direct ] || echo "${inbox:-}") e2e "$phase" "$(printf '%s-p%02d-%s' "$group" "$number" "$arm")" "${load[@]}" "${options[@]+"${options[@]}"}"
   done
 }
 # Both cells in turns, then the void pairs again. quiet_run.py says which, and stops at three in a group.
@@ -495,11 +498,14 @@ run_step4_phases() {
   phase "phase 5: series"
   both_cells series "$series_pairs" "direct full" quorum "$sparse_seconds" "$steady_seconds"
   both_cells classic "$classic_pairs" "direct full" classic "$classic_sparse_seconds" "$classic_steady_seconds"
+  local i
+  for i in $(seq 1 "$edge_poll1_runs"); do poll_ms=1000 e2e sparse "sparse-poll1-$i" 10 "$sparse_seconds" 1 quorum; done
+  inbox=ef both_cells ef "$ef_pairs" "direct full" quorum "$classic_sparse_seconds" "$classic_steady_seconds"
 
   phase "phase 6: allocation pairs"
   # .NET 10 can count allocated bytes wrongly when the garbage collector changes its number of heaps, so these runs fix it.
   export DOTNET_GCDynamicAdaptationMode=0
-  local i memory=(memory "$steady_rate" "$memory_seconds" 1 quorum)
+  local memory=(memory "$steady_rate" "$memory_seconds" 1 quorum)
   for i in $(seq 1 "$memory_pairs"); do pair memory-steady "$i" "direct full" "${memory[@]}"; done
   again memory-steady "$memory_pairs" "direct full" "${memory[@]}"
   unset DOTNET_GCDynamicAdaptationMode

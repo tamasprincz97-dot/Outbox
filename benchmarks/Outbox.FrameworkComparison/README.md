@@ -111,6 +111,7 @@ python3 framework_comparison.py faults --framework wolverine6 --arms native-tune
 python3 framework_comparison.py smoke              # 20 seconds at 20 events per second on each arm and mode; no result
 python3 framework_comparison.py session --plan     # the calculated duration
 python3 framework_comparison.py session            # everything; only on a quiet machine
+python3 framework_comparison.py outage             # brokers down for an hour, then silent for 10 minutes; only on a quiet machine
 ```
 
 Each command takes `--framework`. Results go to `~/outbox-framework-comparison/<time>-<command>[-<framework>]/` (`--results` changes
@@ -166,6 +167,23 @@ framework that sends itself is cut off from the broker during `producer-switched
 Not covered: the loss of one node of a cluster (the fault tests use one broker), a lost disk, and a network that drops packets
 without closing the connection.
 
+## Outage runs
+
+`outage` runs MassTransit 8 and EF Core with this library on both sides (`library-library`; `--arms` changes that) on three RabbitMQ
+nodes and quorum queues, at 500 events per second during and after the outage. First all three nodes are killed for an hour, then,
+in a run of its own, they are paused for 10 minutes: the connections stay open and nothing answers. There is no proxy. The load goes
+on until the backlog is gone and twice the good minutes have passed.
+
+`outage.json` has both times of Q27, from the return of the brokers: `backlogSeconds`, to the last business commit of what was
+committed before the return, and `normalSeconds`, to the end of the first five minutes in a row in which every 10 seconds held both
+limits of 100 ms at p99. A run passes when no event is lost or doubled and both times exist. Dead letters and events that found the
+producer blocked are counted apart. The connections have a heartbeat of 10 s.
+
+- An event that is still a dead letter at the end counts as lost here, because nothing replays it.
+- The backlog needs disk on each of the three nodes, about 15 GB for the hour (calculated, Q27), and room in PostgreSQL.
+- The script keeps all events in memory while it judges them.
+- The loss of one of three nodes is not in it.
+
 ## Control of the harness
 
 `control` runs the arm `native-tuned` once unchanged and once with each planted fault in the producer: an event that is never
@@ -176,8 +194,8 @@ the harness finds exactly the planted fault. A session stops when the control fa
 
 - **Arms that count.** An arm needs every fault test passed, else it gets no speed result and the summary says why. `direct` is
   the exception: it is a reference.
-- **Limits.** p99 from the schedule to the commit and from the commit to the handler, each at most 100 ms, in the run and in each
-  half of it, no dropped event, no wrong effect and no backlog that outlives the run by two minutes. Below 100 events per second
+- **Limits.** p99 from the schedule to the commit at most 100 ms and from the commit to the handler below 100 ms, in the run and in
+  each half of it, no dropped event, no wrong effect and no backlog that outlives the run by two minutes. Below 100 events per second
   the halves are not judged.
 - **Highest rate.** The grid is fixed: 100 per second and then steps of 10%. A step passes when three runs pass. The arms take
   turns, one run each. The search halves the grid, so it takes a higher rate to be harder than a lower one.
