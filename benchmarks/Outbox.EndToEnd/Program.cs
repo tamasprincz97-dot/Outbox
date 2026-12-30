@@ -219,6 +219,12 @@ internal static partial class Program
         var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings { DisableDefaults = true });
         builder.Logging.SetMinimumLevel(LogLevel.Warning);
         builder.Logging.AddSimpleConsole();
+        PauseLogCapture? pauseLogCapture = null;
+        if (settings.DestinationTimeoutMilliseconds > 0)
+        {
+            pauseLogCapture = new PauseLogCapture();
+            builder.Logging.AddProvider(pauseLogCapture);
+        }
         builder.Services.AddSingleton(workload.Serializer);
         // The library's startup entry with the settings of this run.
         builder.Logging.AddFilter("Princz.Outbox.Persistence.Npgsql.OutboxSchemaCheck", LogLevel.Information);
@@ -279,6 +285,7 @@ internal static partial class Program
                 var isolatingPublisher = (IOutboxIsolatingPublisher)host.Services.GetRequiredService<IOutboxPublisher>();
                 isolationMetrics = new IsolationMetrics(state, isolatingPublisher.GetDestination(HealthyTypeId),
                     hangQueue is null ? null : isolatingPublisher.GetDestination(HangingTypeId));
+                pauseLogCapture?.Attach(isolationMetrics.NotifyDestinationPaused);
             }
             var receiver = receive(host.Services, stop.Token);
             long startedAt;
@@ -425,6 +432,14 @@ internal static partial class Program
             try { await measured; }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
             await hangTask;
+        }
+        if (first == measured && !hangTask.IsCompleted)
+        {
+            await stop.CancelAsync();
+            try { await hangTask; }
+            catch (Exception) { /* Restart cleanup already ran in HangController; propagate measured outcome. */ }
+            await measured;
+            throw new InvalidOperationException("Measured workload ended before the planned hang finished.");
         }
         await Task.WhenAll(measured, hangTask);
     }

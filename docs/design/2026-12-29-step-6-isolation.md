@@ -613,15 +613,17 @@ producer.
 
 - `benchmarks/Outbox.EndToEnd` gained isolation and hang flags (`--destination-timeout-ms`, `--hang-share-percent`,
   `--hang-after-seconds`, `--hang-duration-seconds`, `--hang-node`, and `OUTBOX_COMPARISON_HANG_AMQP`) using the factory-based
-  `AddRabbitMqOutboxPublisher` overload over AMQP 0.9.1.
+  `AddRabbitMqOutboxPublisher` overload over AMQP 0.9.1. Pause starts are captured synchronously from `LogDestinationPaused`
+  alongside metrics and state polling.
 - The healthy 3-member quorum queue is led on `qr-r1` (`x-queue-leader-locator=client-local`). The hanging 2-member quorum
   queue is declared through `qr-r3` (port `26674`, `QR_AMQP_R3_PORT`), so stopping `qr-r3` removes its majority while healthy
-  queues keep theirs. Before healing `qr-r3`, the harness snapshots `Paused` and second-round rows through the partial indexes.
+  queues keep theirs. Before healing `qr-r3`, the harness captures committed hanging put-offs and snapshots first-round and
+  second-round paused rows through the partial indexes, proving same-row repeated put-offs before heal.
 - `benchmarks/quiet-run.sh --hang` (with `--smoke` and `--plan`) runs both 10-minute (600 s) and 16-minute (960 s) hangs on
   `SingleTable` and `Split` layouts (default `500/s`, `10,000` warm-up, 10% hanging, `--destination-timeout-ms 1000`, 10 s
-  before hang, 30 s of load after heal, draining until the last hanging event commits and settles). `benchmarks/quiet_run.py`
-  evaluates correctness on any host and leaves the 100 ms verdict undecided when `QR_SHARED_HOST=1` or host steal exceeds 1%.
-  `benchmarks/full-benchmark.sh` adds `hang` as a runnable part.
+  before hang, 30 s of load after heal, draining until the last hanging event commits and settles). `QR_SHARED_HOST=1` is
+  accepted only with `--hang`. `benchmarks/quiet_run.py` requires all four cases, the `500/s` / `8192 B` / full-duration
+  profile, and `preflight.txt` on WSL2 for a quiet-host 100 ms pass. `benchmarks/full-benchmark.sh` adds `hang`.
 
 ### Race condition repaired during 6.6 smoke testing
 
@@ -629,9 +631,11 @@ In the first Docker smoke run (`hang-10m-split`), a late confirmation (`Answered
 `PutOff` rows. `OutboxIsolation.ProbeAsync` found zero marked rows and ended the pause without starting a release, stranding 35
 rows for 50.4 s until the 60 s sweep.
 
-Repaired in `OutboxIsolation.cs` and `OutboxDispatcher.cs` by tracking in-flight `PutOff` saves per destination so a probe
-waits until the save completes and a pause that ended during a save still triggers an immediate release. Two regression tests
-in `Princz.Outbox.Test/TestCases/OutboxIsolationTests.cs` guard both paths.
+Repaired in `OutboxIsolation.cs` and `OutboxDispatcher.cs`: each probe walk captures the destination's put-off version at page
+one, checks pending or newer put-off saves atomically with ending the pause under one lock (`TryEndPauseIfEmpty`), triggers an
+immediate release if a save commits after a pause ends, rolls back pending save counts if pause-start callbacks throw, and
+marks `saved = true` immediately after the store commit before recording duration metrics. Seven regression tests in
+`Princz.Outbox.Test/TestCases/OutboxIsolationTests.cs` guard these paths.
 
 ### Shared-host runs (2026-12-30, run)
 
@@ -655,16 +659,17 @@ What these runs show:
 
 - **Counts across all four runs (results):** `connectionsOpened = 2`, `0` lost events, `0` retries (`retriedRowsAtEnd = 0`,
   `messagesRetried = 0`), `0` dead letters (`deadLettersAtEnd = 0`, `messagesFailedPermanently = 0`). After `qr-r3` restarted,
-  the pause ended in `8.5` to `12.0 s` and every hanging event committed and settled by `28.2` to `29.5 s` after heal (at the
-  end of the 30 s post-heal load window).
-- **Second round (result):** in both 16-minute runs, `58` rows reached the second round (`next_retry_at > now() + 30 min`)
-  before heal and `1,039` hanging put-offs exceeded the `960` hanging messages admitted during the hang, confirming the
-  15-minute then 1-hour backoff under real time.
-- **Healthy pauses on `SingleTable`:** in `hang-10m-single` and `hang-16m-single`, shared-disk stalls delayed PostgreSQL
-  commits (`scheduledToProducerCommitMs` max `1615.0 ms` in 10 m; `8826.6 ms` in 16 m) and RabbitMQ quorum WAL syncs past the
-  1 s `DestinationTimeout` while `BasicQos` still answered from memory. That caused one brief healthy pause (`0.68 s`, 21
-  healthy put-offs) in 10 m and two (max `7.70 s`, 100 healthy put-offs) in 16 m, failing the `healthyDestinationEverPaused`
-  gate on those two runs. Both `Split` runs had zero healthy pauses and passed correctness.
+  the pause ended in `8.5` to `12.0 s` and every hanging event (including the 30 s post-heal load window) committed and settled
+  by `28.2` to `29.5 s` after heal.
+- **Second round (result):** in both 16-minute runs, `58` rows had `next_retry_at > now() + 30 min` before heal and `1,039`
+  total hanging put-offs exceeded the `960` hanging messages admitted during the hang (updated harness snapshots also record
+  pre-heal first-round rows and pre-heal put-offs directly).
+- **Healthy pauses on `SingleTable`:** `hang-10m-single` saw one brief healthy pause (`0.68 s`, 21 healthy put-offs) and
+  `hang-16m-single` saw two (max `7.70 s`, 100 healthy put-offs), failing the `healthyDestinationEverPaused` gate on those two
+  runs. Both runs also hit heavy shared-disk stalls (`scheduledToProducerCommitMs` max `1615.0 ms` in 10 m and `8826.6 ms` in
+  16 m); shared-disk contention delaying RabbitMQ quorum confirms past the 1 s `DestinationTimeout` while `BasicQos` still
+  answered from memory is the likely cause, though RabbitMQ WAL sync times were not measured directly. Both `Split` runs had
+  zero healthy pauses and passed correctness.
 - **Latency (leads only):** all four runs saw `0.58%` to `1.04%` overall CPU steal (`1.49%` to `2.59%` in 10 s windows). The
   `< 100 ms` healthy p99 verdict and the full `500/s` run on both layouts remain for a quiet Linux host via
   `bash benchmarks/quiet-run.sh --hang`.

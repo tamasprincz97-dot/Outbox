@@ -428,9 +428,11 @@ Nothing else voids a pair, and a checkpoint never does. Containers of others and
   queue is declared through `qr-r3` (`OUTBOX_COMPARISON_HANG_AMQP`, port `26674`, `QR_AMQP_R3_PORT`) so stopping `qr-r3`
   removes its majority without disturbing healthy queues.
 - Defaults are `QR_HANG_RATE=500` events/s and `QR_WARMUP=10000` (200 in `--smoke`). On a shared host, set `QR_SHARED_HOST=1`
-  to judge correctness counts while leaving the 100 ms healthy p99 limit undecided for a quiet Linux machine.
-- In a full `--hang` session, `quiet_run.py summary` exits 4 (mapped to shell exit 8) if any correctness check fails or, on a
-  quiet host, if the 10-minute healthy commit-to-handler p99 verdict is not `pass`.
+  (accepted only with `--hang`) to judge correctness counts while leaving the 100 ms healthy p99 limit undecided for a quiet
+  Linux machine.
+- In a full `--hang` session, `quiet_run.py summary` requires all four cases, the `500/s` / `8192 B` / full-duration profile,
+  and `preflight.txt` on WSL2; it exits 4 (mapped to shell exit 8) if any case is missing, any correctness check fails, or (on
+  a quiet host) the 10-minute healthy commit-to-handler p99 verdict is not `pass`.
 
 Wolverine 7.4.3 compiles without a source change but brings Npgsql 11.0.0 (through Weasel 10), while this library is built against Npgsql 10.0.3. This library's rows, `PrinczArray` in the producer lane and `PrinczDispatcher-p16` in the broker lane, run in both builds and are the controls. The broker row runs in a process of its own, so a failure there does not take the other broker rows with it; it counts like every other failure, and MassTransit then stands in as the control. The rows run on Npgsql 11 in the Wolverine 7 build, so every w7 / w6 ratio, the control's too, measures Wolverine 7 together with Npgsql 11. The summary prints both loaded versions and leaves out a process whose loaded Wolverine is not the one it was built for. Other differences at run time, found on 2026-12-28:
 

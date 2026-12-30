@@ -92,6 +92,22 @@ internal static partial class Program
             || splitWorkload.DuplicateDeliveriesObservedThroughLastAck != 3)
             throw new InvalidOperationException($"Per-destination duplicates wrong: healthy={splitWorkload.HealthyDuplicatesThroughLastAck}, hanging={splitWorkload.HangingDuplicatesThroughLastAck}, total={splitWorkload.DuplicateDeliveriesObservedThroughLastAck}.");
 
+        // Direct pause-start log capture must pick up destination names synchronously without relying on polling or saved put-offs.
+        var pausedNames = new List<string>();
+        using (var capture = new PauseLogCapture())
+        {
+            capture.Attach(pausedNames.Add);
+            var log = capture.CreateLogger("Princz.Outbox.Outbox.BackgroundService.OutboxIsolationService");
+            log.Log(Microsoft.Extensions.Logging.LogLevel.Warning, new Microsoft.Extensions.Logging.EventId(0, "LogDestinationPaused"),
+                new KeyValuePair<string, object?>[] { new("Destination", "queue healthy-q"), new("{OriginalFormat}", "Destination {Destination} does not answer, the broker does. Its messages wait.") },
+                null, static (_, _) => string.Empty);
+            log.Log(Microsoft.Extensions.Logging.LogLevel.Warning, new Microsoft.Extensions.Logging.EventId(0, "OtherWarning"),
+                new KeyValuePair<string, object?>[] { new("Destination", "queue ignored-q"), new("{OriginalFormat}", "Unrelated warning") },
+                null, static (_, _) => string.Empty);
+        }
+        if (pausedNames.Count != 1 || pausedNames[0] != "queue healthy-q")
+            throw new InvalidOperationException($"PauseLogCapture recorded unexpected destinations: [{string.Join(", ", pausedNames)}].");
+
         Console.WriteLine("The counters of the payload check are consistent.");
         return 0;
 

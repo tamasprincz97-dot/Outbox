@@ -83,6 +83,10 @@ export QR_PG_PORT=$pg_port QR_AMQP_PORT=$amqp_port QR_AMQP_R3_PORT=$amqp_r3_port
 artifacts=${QR_ARTIFACTS:-$HOME/.cache/outbox-quiet-run}
 max_busy=${QR_MAX_BUSY_PERCENT:-5}
 shared_host=${QR_SHARED_HOST:-0}
+if [ "$shared_host" != 0 ] && [ "$hang" != 1 ]; then
+  echo "QR_SHARED_HOST is only supported with --hang." >&2
+  exit 2
+fi
 token_label=outbox-quiet-run.token
 lock_image=postgres:17.11-alpine # the session pulls it anyway
 
