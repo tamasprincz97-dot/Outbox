@@ -1,0 +1,30 @@
+# MassTransit glossary
+
+- **Batch consumer** — Processes a collected batch of messages of the configured type (Ch 2).
+- **Bus Outbox** — Stores outgoing messages produced through scoped interfaces alongside application writes, then delivers them asynchronously (Ch 4).
+- **Circuit Breaker** — Gates calls after a configured level of failure and allows recovery probes (Ch 3).
+- **Compensation** — A routing slip activity's operation to undo or offset a completed effect (Ch 6).
+- **ConsumeContext** — Message consumption context with metadata, cancellation and scoped messaging operations (Ch 1).
+- **Consumer Outbox** — Coordinates received-message deduplication and outgoing message storage at a consumer endpoint (Ch 4).
+- **CorrelationId** — Identifier that relates a message to an operation or workflow (Ch 1, 5).
+- **Dead-letter pipe** — The MassTransit pipeline for messages with no matching consumer, typically ending in a skipped queue (Ch 3).
+- **DuplicateDetectionWindow** — Period for retaining inbox state used to recognize duplicate deliveries (Ch 4).
+- **Endpoint** — A configured receive address and its processing pipeline (Ch 2).
+- **`Fault<T>`** — Fault contract describing a failed message and its exception information (Ch 3).
+- **Filter** — Middleware that operates on a typed pipeline context (Ch 3).
+- **InboxState** — EF outbox entity tracking received message IDs for an endpoint (Ch 4).
+- **In-Memory Outbox** — Process-local buffer that holds outgoing messages until successful consumption (Ch 4).
+- **Job consumer** — Consumer for coordinated long-running jobs with separate execution controls (Ch 6).
+- **Kill Switch** — Middleware that stops an endpoint when failures cross its configured threshold (Ch 3).
+- **Mediator** — In-process messaging pipeline (Ch 2).
+- **MessageData** — Claim-check support for carrying references to stored large payloads (Ch 1).
+- **Message URN** — Wire identifier used for a message contract type (Ch 1).
+- **MultiBus** — Configuration for multiple bus instances in the same application (Ch 2).
+- **Partitioner** — Filter that serializes matching keys within a bus instance (Ch 3).
+- **Prefetch** — Deliveries the transport may keep in flight ahead of processing (Ch 2).
+- **Redelivery** — A later delivery of the same message after returning or scheduling it (Ch 3, 7).
+- **Rider** — Integration that connects a bus application to a streaming service (Ch 8).
+- **Routing Slip** — Execution itinerary of activities, arguments and associated state (Ch 6).
+- **Saga** — Persisted, correlated state for a workflow spanning messages (Ch 5).
+- **Test Harness** — Configurable message pipeline with asynchronous test observations (Ch 9).
+- **Topology** — Broker entities, bindings and routing configuration supporting message flow (Ch 2, 8).

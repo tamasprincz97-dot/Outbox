@@ -1,0 +1,184 @@
+# Topic Index — Performance Improvements in .NET 10
+
+Term → chapter file in `chapters/`.
+
+- **a[^1]** → ch03
+- **acquire/release** → ch07
+- **ActivatorUtilities.CreateFactory** → ch08
+- **ActivitySource** → ch13
+- **APX** → ch06
+- **Arm64 cbz** → ch06
+- **Arm SVE** → ch06
+- **array covariance StelemRef** → ch06
+- **AsnWriter** → ch13
+- **atomic groups** → ch12
+- **AVX10.2** → ch06
+- **AVX-512** → ch06
+- **basic block layout** → ch06
+- **BenchmarkDotNet 0.15.2** → ch01
+- **BigInteger.TryWriteBytes** → ch08
+- **binary size** → ch07
+- **BitArray** → ch10
+- **BitConverter.GetBytes** → ch02
+- **bt bit tests** → ch06
+- **CA1873** → ch13
+- **CA1874 IsMatch** → ch12
+- **CA1875 Count** → ch12
+- **CA2024 EndOfStream** → ch11
+- **card table** → ch06
+- **catastrophic backtracking** → ch12
+- **Channel<T> cancellation** → ch07
+- **cloning size heuristic** → ch04
+- **closures** → ch02
+- **code size** → ch03
+- **code size tradeoff** → ch04
+- **collection expressions** → ch02
+- **ConcurrentDictionary.Clear capacity** → ch10
+- **constant folding** → ch05
+- **ContainsAnyExcept** → ch12
+- **CORINFO_HELP_NEWSFAST** → ch01
+- **CORINFO_HELP_RNGCHKFAIL** → ch01, ch03
+- **CountAny/ReplaceAny** → ch12
+- **CountDigits** → ch03
+- **CSE/SSA** → ch06
+- **DATAS** → ch14
+- **De Bruijn Log2** → ch03
+- **DefaultInterpolatedStringHandler.Text** → ch14
+- **DeflateStream/GZipStream/ZLibStream** → ch11
+- **delegates** → ch02
+- **Dictionary<string> constant keys** → ch10
+- **DisassemblyDiagnoser** → ch01
+- **disjoint sets** → ch12
+- **display class** → ch02
+- **dynamic PGO** → ch02, ch04
+- **Enumerable.Contains with comparer** → ch12
+- **Enumerable.Sequence** → ch09
+- **Enumerable.Shuffle** → ch09
+- **enumerator stack allocation** → ch04
+- **Environment.ProcessorCount** → ch05
+- **EqualityComparer.Default** → ch02
+- **escape analysis** → ch02, ch09
+- **EventSource** → ch13
+- **FileProvider change tokens** → ch14
+- **FileSystemWatcher pinning** → ch11
+- **Fill unrolling** → ch06
+- **--filter** → ch01
+- **FindByThumbprint/SslStream** → ch13
+- **foreach hidden try/finally** → ch04
+- **FrozenDictionary** → ch10
+- **FrozenSet** → ch10
+- **funclets** → ch07
+- **GCHandle<T>/PinnedGCHandle<T>/WeakGCHandle<T>** → ch14
+- **GC write barriers** → ch06
+- **GDV clone** → ch04
+- **[GeneratedRegex] XML comments** → ch12
+- **generic virtual methods** → ch05
+- **GetAlternateLookup** → ch10
+- **GetStringAsync/ReadAsByteArrayAsync** → ch11
+- **GFNI** → ch06
+- **guarded devirtualization** → ch09
+- **Guid.Parse UTF-8** → ch08
+- **GVM** → ch10
+- **Half vectorization** → ch08
+- **HammingBitDistance** → ch10
+- **helper method frames** → ch14
+- **HideColumns** → ch01
+- **HTTP/2 HPACK** → ch11
+- **HTTP/3 trimming feature switch** → ch11
+- **HttpResponseHeaders custom headers** → ch11
+- **I-cache pressure** → ch05
+- **IEnumerable<T> foreach** → ch09
+- **IEnumerable<T> over T[]** → ch04
+- **IList indexer** → ch02
+- **ImmutableCollectionsMarshal.AsMemory** → ch10
+- **InlineArray** → ch10
+- **inlining** → ch05
+- **inlining boosts** → ch05
+- **inlining budget** → ch05
+- **IPAddress/IPNetwork UTF-8** → ch11
+- **irreducible loop** → ch09
+- **JsonDocument ArrayPool leak** → ch13
+- **JsonMarshal.GetRawUtf8PropertyName** → ch13
+- **leaf methods** → ch03
+- **LeftJoin** → ch09
+- **LINQ Contains** → ch09
+- **LINQ Skip/Take** → ch02
+- **List.InsertRange** → ch10
+- **lookarounds** → ch12
+- **loop cloning** → ch04
+- **manual loop unrolling** → ch03
+- **MemoryDiagnoser** → ch01
+- **MemoryMappedFile memfd_create** → ch11
+- **ML-DSA/ML-KEM/SLH-DSA PQC** → ch13
+- **Mono interpreter Wasm vectorization** → ch14
+- **multi-targeting net10.0;net9.0** → ch01
+- **mulx division** → ch06
+- **Native AOT** → ch07
+- **Native AOT LINQ** → ch09
+- **NonBacktracking** → ch12
+- **null-check folding** → ch05
+- **NullLogger sealed** → ch13
+- **observable behaviour** → ch04
+- **OrderedDictionary SetAt** → ch10
+- **OSR** → ch09
+- **PackedSimd** → ch14
+- **params arrays** → ch02
+- **PemEncoding UTF-8** → ch13
+- **PGO profile repair** → ch06
+- **ProtectedData spans** → ch13
+- **Random.GetItems** → ch08
+- **RandomNumberGenerator.GetItems** → ch08
+- **ReadOnlyCollection** → ch02
+- **ref struct** → ch06
+- **return buffers** → ch06
+- **return-condition normalization** → ch06
+- **RuntimeHelpers.CreateSpan** → ch07
+- **--runtimes** → ch01
+- **SearchValues<byte>/<char>/<string>** → ch12
+- **SearchValues in Uri ctor** → ch11
+- **ServerGarbageCollection** → ch01
+- **SHA256.HashData on Linux** → ch13
+- **SIMD comparison folding** → ch05
+- **Skip/Take ToList** → ch09
+- **Span.Slice** → ch03
+- **Span<T> loops** → ch04
+- **stack allocation** → ch02
+- **Stack<T>/Queue<T>/ConcurrentDictionary enumerators** → ch09
+- **static constructor preinitialization** → ch07
+- **static readonly arrays** → ch03
+- **static readonly as constant** → ch05
+- **static readonly IEnumerable** → ch04
+- **store coalescing** → ch04
+- **strength reduction** → ch06
+- **string interpolation null checks** → ch14
+- **string.Length comparison** → ch03
+- **struct enumerator** → ch09
+- **stub templates** → ch07
+- **switch on span.Length** → ch03
+- **sync-over-async starvation** → ch07
+- **Task.WhenAll** → ch07
+- **TensorPrimitives** → ch08
+- **Tensor<T>** → ch08
+- **ThreadPool local/global queues** → ch07
+- **ThrowIfNull polyfill C# 14 static extensions** → ch14
+- **try/catch elimination** → ch05
+- **try/finally** → ch05
+- **TryFindNextPossibleStartingPosition** → ch12
+- **TypeConverter/EnumConverter span Split** → ch14
+- **TypeName.Parse** → ch08
+- **UInt128 DivRem** → ch08
+- **unboxing helpers** → ch07
+- **unbuffered channel** → ch07
+- **UnsafeAccessor** → ch08
+- **UnsafeAccessorType** → ch08
+- **Unsafe/MemoryMarshal removal** → ch03
+- **upgrade validation** → ch01
+- **Uri data URIs** → ch11
+- **UTF-8 Convert hex** → ch14
+- **Utf8JsonWriter cache** → ch13
+- **ValueStopwatch** → ch13
+- **Version UTF-8 parse** → ch08
+- **Volatile barriers** → ch07
+- **VPCLMULQDQ** → ch06
+- **word boundary \b** → ch12
+- **ZipArchive async APIs** → ch11
