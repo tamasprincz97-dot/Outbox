@@ -6,6 +6,8 @@
 #   bash benchmarks/quiet-run.sh --plan     prints the phases, the counts and the calculated duration, and measures nothing
 #   bash benchmarks/quiet-run.sh --step4 [--smoke | --plan]
 #                                           the pairs with and without the outbox and their controls instead of phases 3 to 6
+#   bash benchmarks/quiet-run.sh --hang [--smoke | --plan]
+#                                           the ten-minute and >15-minute single-queue hangs on both table layouts (step 6.6)
 #
 # Results go to $RESULTS, by default $HOME/results/quiet-<UTC time>. Every raw report is kept, a failed run is recorded and
 # the rest goes on, and an interruption keeps what is finished. summary.md is written at the end, also after an error or
@@ -45,8 +47,8 @@
 #   6    the session ran to its end, but a run (also one that hit its time limit, exit 124 or 137), a reset, pg_test_fsync, the
 #        settings query, the counter check, the summary or the removal of the services failed
 #   7    --step4: the checkpoint pilot did not hold, so the pairs were not started (Q22)
-#   8    --step4 without --smoke: a verdict failed or is undecided (series, controls, allocation pairs, soak), also when a run
-#        failed too; or a control did not pass, so the series was not started. summary.md names the verdicts
+#   8    --step4 or --hang without --smoke: a verdict failed or is undecided, also when a run failed too; or a control did not
+#        pass, so the series was not started. summary.md names the verdicts
 #   130  interrupted
 #
 # A framework process may take three times its calculated time plus 5 minutes; then it is ended, recorded with exit 124
@@ -54,12 +56,13 @@
 # for the tests only.
 set -uo pipefail
 
-mode=full; step4=0
-usage() { echo "usage: quiet-run.sh [--step4] [--smoke | --plan]" >&2; exit 2; }
+mode=full; step4=0; hang=0
+usage() { echo "usage: quiet-run.sh [--step4 | --hang] [--smoke | --plan]" >&2; exit 2; }
 for argument in "$@"; do
   case "$argument" in
     "") ;;
-    --step4) step4=1 ;;
+    --step4) [ "$hang" = 0 ] || usage; step4=1 ;;
+    --hang) [ "$step4" = 0 ] || usage; hang=1 ;;
     --smoke | --plan) [ "$mode" = full ] || usage; mode=${argument#--} ;;
     *) usage ;;
   esac
@@ -75,15 +78,21 @@ project=outbox-quiet-run
 compose=(docker compose -p "$project" -f "$bench/quiet-run.compose.yml")
 pg_port=${QR_PG_PORT:-26432}
 amqp_port=${QR_AMQP_PORT:-26672}
-export QR_PG_PORT=$pg_port QR_AMQP_PORT=$amqp_port
+amqp_r3_port=${QR_AMQP_R3_PORT:-26674}
+export QR_PG_PORT=$pg_port QR_AMQP_PORT=$amqp_port QR_AMQP_R3_PORT=$amqp_r3_port
 artifacts=${QR_ARTIFACTS:-$HOME/.cache/outbox-quiet-run}
 max_busy=${QR_MAX_BUSY_PERCENT:-5}
+shared_host=${QR_SHARED_HOST:-0}
+if [ "$shared_host" != 0 ] && [ "$hang" != 1 ]; then
+  echo "QR_SHARED_HOST is only supported with --hang." >&2
+  exit 2
+fi
 token_label=outbox-quiet-run.token
 lock_image=postgres:17.11-alpine # the session pulls it anyway
 
 # Sizes. A full run follows Q21 and Q22; a smoke run only proves that each phase works.
 if [ "$mode" = smoke ]; then
-  checkpoint_timeout=30s; warmup=200; fsync_seconds=1; quiet_seconds=5
+  checkpoint_timeout=30s; warmup=${QR_WARMUP:-200}; fsync_seconds=1; quiet_seconds=5
   pilot_rate=50; pilot_seconds=75
   sparse_runs=1; poll1_runs=1; sparse_seconds=10; steady_runs=2; steady_rate=100; steady_seconds=10
   classic_sparse_seconds=10; classic_steady_seconds=10; control_rate=10; control_seconds=15
@@ -91,8 +100,9 @@ if [ "$mode" = smoke ]; then
   fw_rounds=2; fw_samples=1; fw_producer_iterations=2; fw_broker_iterations=2; fw_payloads=512; fw_batches=1
   same_pairs=2; series_pairs=2; classic_pairs=1; edge_poll1_runs=1; ef_pairs=1; memory_pairs=1; memory_seconds=5; planted_seconds=10; stall_seconds=6
   soak_seconds=30; soak_rows=3000; soak_cleanup_ms=5000
+  hang_rate=${QR_HANG_RATE:-50}; hang_after=5; hang_short_seconds=20; hang_long_seconds=25; hang_post=10; hang_share=10; hang_drain=120; hang_rows=1
 else
-  checkpoint_timeout=5min; warmup=10000; fsync_seconds=5; quiet_seconds=60
+  checkpoint_timeout=5min; warmup=${QR_WARMUP:-10000}; fsync_seconds=5; quiet_seconds=60
   # The pilot must hold one whole checkpoint: after the CHECKPOINT before the run the next one starts at 5 min and, with a
   # completion target of 0.9, ends at about 9.5 min.
   pilot_rate=500; pilot_seconds=720
@@ -106,6 +116,7 @@ else
   # pairs are steady runs of 60 s. The soak's cleanup runs every 5 min, the library's default.
   same_pairs=8; series_pairs=10; classic_pairs=2; edge_poll1_runs=2; ef_pairs=2; memory_pairs=10; memory_seconds=60; planted_seconds=300; stall_seconds=30
   soak_seconds=1800; soak_rows=900000; soak_cleanup_ms=300000
+  hang_rate=${QR_HANG_RATE:-500}; hang_after=10; hang_short_seconds=600; hang_long_seconds=960; hang_post=30; hang_share=10; hang_drain=600; hang_rows=0
 fi
 capacity_rate=3000
 fw_producer_rows=PrinczArray,CAP,MassTransit,Wolverine-native-publish,Wolverine-native-publish-batched,Wolverine-native-store-batch
@@ -143,9 +154,32 @@ if [ "$step4" = 1 ]; then
   e2e_seconds=$((2 * pilot_seconds + 2 * (same_pairs + series_pairs) * (sparse_seconds + steady_seconds) + 2 * planted_seconds
     + stall_seconds + 2 * (classic_pairs + ef_pairs) * (classic_sparse_seconds + classic_steady_seconds) + edge_poll1_runs * sparse_seconds + 2 * memory_pairs * memory_seconds
     + capacity_runs * capacity_seconds + soak_seconds + 60 + soak_rows / 1500 + 60 * e2e_runs))
+elif [ "$hang" = 1 ]; then
+  fw_seconds=0
+  e2e_runs=4
+  e2e_seconds=$((2 * (hang_after + hang_short_seconds + hang_post + 120) + 2 * (hang_after + hang_long_seconds + hang_post + 180)))
 fi
 total=$((setup_seconds + e2e_seconds + fw_seconds))
-label=$mode; [ "$step4" = 1 ] && label="step4 $mode"
+label=$mode; [ "$step4" = 1 ] && label="step4 $mode"; [ "$hang" = 1 ] && label="hang $mode"
+
+print_hang_plan() {
+  cat <<EOF
+Mode: $label. Results: ${RESULTS:-\$HOME/results/quiet-<UTC time>}
+Services: PostgreSQL 17.11 (postgresql.conf, checkpoint_timeout $checkpoint_timeout) on 127.0.0.1:$pg_port, RabbitMQ 4.4
+  cluster r1 r2 r3 on one machine, healthy quorum queue led on r1 (127.0.0.1:$amqp_port), hanging 2-member quorum queue led on
+  r3 (127.0.0.1:$amqp_r3_port). Isolation on (--destination-timeout-ms 1000), $hang_rate/s total ($hang_share% hanging), both layouts.
+1 facts: as in the run without --hang, pg_test_fsync -s $fsync_seconds
+2 counters: Outbox.EndToEnd --check-counters, --check-event-ids and --check-allocations
+3 ten-minute hang (single and split): qr-r3 killed after ${hang_after} s, held down for ${hang_short_seconds} s under load, then
+  restarted until the consumer settles the last event. Checks the 100 ms limit (p99, commit to handler) for the healthy
+  destination over the whole hang on a quiet host, and reports the oldest healthy message of the first 10 s.
+4 over-15-minute hang (single and split): qr-r3 killed after ${hang_after} s, held down for ${hang_long_seconds} s (> 15 minutes,
+  reaching the second round of 1 hour) under load, then restarted until the consumer commits and settles the last event.
+In all runs: no event lost, no attempt spent by the pause, no dead letter, no healthy destination paused; duplicates counted.
+End-to-end runs: $e2e_runs. A shared machine decides correctness and leaves the 100 ms verdict to a quiet machine.
+Calculated duration: about $((total / 60)) minutes (setup $((setup_seconds / 60)), end to end $((e2e_seconds / 60))).
+EOF
+}
 
 print_step4_plan() {
   cat <<EOF
@@ -174,6 +208,7 @@ EOF
 
 print_plan() {
   if [ "$step4" = 1 ]; then print_step4_plan; return; fi
+  if [ "$hang" = 1 ]; then print_hang_plan; return; fi
   cat <<EOF
 Mode: $mode. Results: ${RESULTS:-\$HOME/results/quiet-<UTC time>}
 Services: PostgreSQL 17.11 (postgresql.conf, checkpoint_timeout $checkpoint_timeout) on 127.0.0.1:$pg_port, RabbitMQ 4.4
@@ -297,8 +332,11 @@ quiet_check() {
   busy=$(busy_percent "$quiet_seconds")
   [ "$busy" -gt "$max_busy" ] && problems+=("the CPUs were ${busy}% busy over ${quiet_seconds} s (limit ${max_busy}%, QR_MAX_BUSY_PERCENT)")
   quiet_note="quiet check: CPUs ${busy}% busy over ${quiet_seconds} s"
+  if [ "$shared_host" = 1 ]; then
+    warnings+=("shared host (QR_SHARED_HOST=1): correctness is judged here, 100 ms limit left to a quiet machine")
+  fi
   if [ ${#problems[@]} -gt 0 ]; then
-    if [ "$mode" = full ]; then
+    if [ "$mode" = full ] && [ "$shared_host" != 1 ]; then
       printf 'The machine is not quiet, so the full run does not start:\n' >&2
       printf '  - %s\n' "${problems[@]}" >&2
       printf 'Nothing was stopped and no results were written. Wait until they are gone, or run --smoke to check that everything works.\n' >&2
@@ -371,7 +409,7 @@ e2e() { # phase name rate seconds events_per_commit queue extra...
   OUTBOX_COMPARISON_CONNECTION=$e2e_connection run_child dotnet "$e2e_dll" --broker rabbitmq --rabbit-queue "$queue" \
     --separate-connection 1 --codec json --bytes 8192 --inbox "${inbox:-npgsql}" --poll-ms "${poll_ms:-5000}" --offered-rate "$rate" \
     --messages $((rate * seconds)) --warmup "$warmup" --producer-batch "$batch" "${shape[@]}" --producer-queue 256 \
-    --p99-budget-ms 100 --durable-p99-budget-ms 100 --run-timeout-seconds "${run_limit:-$((seconds + 600))}" --drain-timeout-seconds 120 \
+    --p99-budget-ms 100 --durable-p99-budget-ms 100 --run-timeout-seconds "${run_limit:-$((seconds + 600))}" --drain-timeout-seconds "${drain_limit:-120}" \
     "$@" --output "$stem.json" > "$stem.log" 2>&1
   code=$?; after=$(head -1 /proc/stat)
   [ "$interrupted" = 1 ] || notes+=$(disturbance after)
@@ -518,10 +556,37 @@ run_step4_phases() {
     --cleanup-interval-ms "$soak_cleanup_ms" --seed-rows "$soak_rows" --result-rows 0
 }
 
+hang_case() { # name hang_seconds layout
+  local name=$1 hang_seconds=$2 layout=$3
+  local window=$((hang_after + hang_seconds + hang_post))
+  if [ "$planning" = 0 ]; then
+    # Ensure qr-r3 is up, rejoined into the 3-node cluster, and accepting logins before declaring the next 2-member queue on it.
+    run_child docker start qr-r3 > /dev/null 2>&1 || true
+    wait_until 180 cluster_formed || say "warning: RabbitMQ cluster did not reach 3 nodes before $name"
+    wait_until 120 run_child timeout --foreground -k 5 10 docker exec qr-r3 rabbitmqctl -q authenticate_user compare compare > /dev/null 2>&1 \
+      || say "warning: RabbitMQ node qr-r3 login was not ready before $name"
+  fi
+  run_limit=$((window + hang_drain + 300)) drain_limit=$hang_drain e2e hang "$name" "$hang_rate" "$window" 1 quorum \
+    --outbox-layout "$layout" --destination-timeout-ms 1000 --hang-share-percent "$hang_share" \
+    --hang-after-seconds "$hang_after" --hang-duration-seconds "$hang_seconds" --hang-node qr-r3 \
+    --result-rows "$hang_rows"
+}
+
+run_hang_phases() {
+  phase "phase 3: ten-minute hang on both table layouts"
+  hang_case hang-10m-single "$hang_short_seconds" single
+  hang_case hang-10m-split "$hang_short_seconds" split
+
+  phase "phase 4: over-15-minute hang on both table layouts"
+  hang_case hang-16m-single "$hang_long_seconds" single
+  hang_case hang-16m-split "$hang_long_seconds" split
+}
+
 run_phases() {
   phase "phase 2: counter checks"
   counters
   if [ "$step4" = 1 ]; then run_step4_phases; return; fi
+  if [ "$hang" = 1 ]; then run_hang_phases; return; fi
 
   phase "phase 3: checkpoint pilot"
   e2e pilot pilot "$pilot_rate" "$pilot_seconds" 1 quorum
@@ -739,6 +804,7 @@ ready=$?
 stop_if_interrupted
 [ "$ready" = 0 ] || fail 4 "the RabbitMQ user compare could not log in within 2 minutes; see rabbit-r1.log"
 export OUTBOX_COMPARISON_AMQP="amqp://compare:compare@127.0.0.1:$amqp_port/"
+export OUTBOX_COMPARISON_HANG_AMQP="amqp://compare:compare@127.0.0.1:$amqp_r3_port/"
 export OUTBOX_COMPARISON_RABBITMQ="rabbitmq://127.0.0.1:$amqp_port/"
 export OUTBOX_BENCHMARK_SOURCE_COMMIT=$commit
 e2e_connection="Host=127.0.0.1;Port=$pg_port;Username=postgres;Password=outbox_compare"
@@ -759,7 +825,7 @@ build() {
 build e2e "$bench/Outbox.EndToEnd" --artifacts-path "$artifacts/e2e" || fail 5 "the build of Outbox.EndToEnd failed; see build/e2e.log"
 e2e_dll="$artifacts/e2e/bin/Outbox.EndToEnd/release/Outbox.EndToEnd.dll"
 failed_builds=""
-[ "$step4" = 1 ] && builds=() # no framework phase
+[ "$step4" = 1 ] || [ "$hang" = 1 ] && builds=() # no framework phase
 for entry in "${builds[@]+"${builds[@]}"}"; do
   if ! build "comparisons-${entry%%:*}" "$bench/Outbox.Comparisons" -p:WolverineVersion="${entry#*:}" \
       --artifacts-path "$artifacts/cmp-${entry#*:}"; then
@@ -768,8 +834,8 @@ for entry in "${builds[@]+"${builds[@]}"}"; do
     warnings+=("the comparisons build ${entry%%:*} failed, so its rows are recorded as failed and not run")
   fi
 done
-# Up to 10 minutes in a full run, which stops when the machine stays busy; a smoke run does not wait.
-for _ in $(seq 1 "$([ "$mode" = smoke ] && echo 1 || echo 60)"); do
+# Up to 10 minutes in a full run, which stops when the machine stays busy; a smoke or shared-host run does not wait.
+for _ in $(seq 1 "$([ "$mode" = smoke ] || [ "$shared_host" = 1 ] && echo 1 || echo 60)"); do
   stop_if_interrupted
   busy=$(busy_percent 10)
   stop_if_interrupted
@@ -777,7 +843,7 @@ for _ in $(seq 1 "$([ "$mode" = smoke ] && echo 1 || echo 60)"); do
   say "waiting for the load to fall: ${busy}% busy"
 done
 if [ "$busy" -gt "$max_busy" ]; then
-  [ "$mode" = full ] && fail 3 "the load stayed at ${busy}% (limit ${max_busy}%) for ten minutes after the build, so the full run stops"
+  [ "$mode" = full ] && [ "$shared_host" != 1 ] && fail 3 "the load stayed at ${busy}% (limit ${max_busy}%) for ten minutes after the build, so the full run stops"
   warnings+=("the load stayed at ${busy}% after the build")
 fi
 

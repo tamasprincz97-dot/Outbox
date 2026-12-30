@@ -955,6 +955,53 @@ if args[0].endswith('Outbox.EndToEnd.dll'):
                   cleanups=[dict(startedAtMs=1, durationMs=1, processed=1, failed=0, inbox=1, partitionsDropped=0, error=None)] if '--cleanup' in args else None,
                   memoryBefore=memory, memoryAfter=memory,
                   eventIds='admitted', stall=dict(timeline=[dict(second=0, offered=1, dropped=0), dict(second=1, offered=1, dropped=0)]))
+    if '--hang-duration-seconds' in args:
+        planned = int(value('--hang-duration-seconds'))
+        layout = value('--outbox-layout') if '--outbox-layout' in args else 'single'
+        retried = int(env.get('STUB_HANG_RETRIED', '0'))
+        entry_p99 = float(env.get('STUB_HANG_P99', '12.5'))
+        rate = int(value('--offered-rate')) if '--offered-rate' in args else 500
+        payload_bytes = int(value('--bytes')) if '--bytes' in args else 8192
+        first_round = 90 if planned > 900 else 100
+        second_round = 10 if planned > 900 else 0
+        put_off_before_heal = 110 if planned > 900 else 100
+        put_off_hanging = 115 if planned > 900 else 105
+        report['broker'] = value('--broker') if '--broker' in args else 'rabbitmq'
+        report['rabbitQueue'] = value('--rabbit-queue') if '--rabbit-queue' in args else 'quorum'
+        report['separateConnection'] = '--separate-connection' in args and value('--separate-connection') == '1'
+        report['offeredMessagesPerSecond'] = rate
+        report['encodedBodyBytes'] = payload_bytes
+        report['outboxLayout'] = layout
+        report['isolation'] = dict(
+            active=True, destinationTimeoutMs=int(value('--destination-timeout-ms')),
+            publisherType='RabbitMqConnectingPublisher', connectionsOpened=2,
+            healthyDestination='queue q', hangingDestination='queue q-hang',
+            pausedDestinationsSeen=['queue q-hang'], healthyDestinationEverPaused=False,
+            hangingDestinationPaused=True, pausedDestinationsAtEnd=[],
+            pauseStartsByDestination={'queue q-hang': 1},
+            messagesPutOffByDestination={'queue q-hang': put_off_hanging},
+            earlyClaimsByResult=dict(no_answer=2, confirmed=1), pathsReplacedByPath=dict(channel=1),
+            messagesRetried=retried, messagesFailedPermanently=0, publisherOutages=0,
+            peakMessagesPausedGauge=100, retriedRowsAtEnd=retried, deadLettersAtEnd=0)
+        report['hang'] = dict(
+            hangSharePercent=int(value('--hang-share-percent')), hangNode=value('--hang-node'),
+            hangAfterSeconds=int(value('--hang-after-seconds')), plannedHangSeconds=planned,
+            hangStartedAtMs=10_000.0, hangEndedAtMs=(10 + planned + 0.2) * 1000.0, actualHangSeconds=planned + 0.2,
+            healthyCount=900, hangingCount=100, healthyDuringHangCount=850, hangingDuringHangCount=100,
+            healthyDuplicates=0, hangingDuplicates=2,
+            healthyFirst10s=dict(samples=50, oldestCommitToHandlerMs=1200.0, oldestScheduledToBusinessCommitMs=1202.0),
+            healthyDuringHang=dict(samples=850, commitToHandlerMs=dict(p99=entry_p99), scheduledToProducerCommitMs=dict(p99=4.0)),
+            beforeHeal=dict(pausedRows=100, hangingPausedRows=100, firstRoundRows=first_round, secondRoundRows=second_round,
+                            hangingPutOffsBeforeHeal=put_off_before_heal, repeatedPutOffsBeforeHeal=max(0, put_off_before_heal - 100),
+                            retriedRows=retried, deadLetters=0, healthyPendingRows=0),
+            recovery=dict(backlogCount=100, lastBacklogBusinessCommitAtMs=(10 + planned + 5.0) * 1000.0,
+                          lastBacklogAcknowledgedAtMs=(10 + planned + 5.1) * 1000.0,
+                          toLastBacklogBusinessCommitSeconds=5.0, toLastBacklogAcknowledgementSeconds=5.1,
+                          lastHangingBusinessCommitAtMs=(10 + planned + 15.0) * 1000.0,
+                          lastHangingAcknowledgedAtMs=(10 + planned + 15.1) * 1000.0,
+                          toLastBusinessCommitSeconds=15.0, toLastAcknowledgementSeconds=15.1))
+        if '--result-rows' in args and value('--result-rows') == '0':
+            results = None
     json.dump(dict(report=report, results=results), open(value('--output'), 'w'))
     if env.get('STUB_E2E_DAMAGED'): open(value('--output'), 'w').write('{"rep')
     sys.exit(int(env.get('STUB_E2E_EXIT', '0')))
@@ -1287,6 +1334,309 @@ class Shell(unittest.TestCase):
     def test_a_failed_run_ends_the_session_with_6(self):
         code, text = self.finish(self.start(STUB_E2E_EXIT='1'))
         self.assertEqual(code, 6, text)
+
+    def test_the_hang_plan_names_both_durations_and_both_layouts(self):
+        code, text = self.finish(self.start(mode='--hang', extra=['--plan']))
+        self.assertEqual(code, 0, text)
+        for token in ('600 s', '960 s', 'single', 'split', '100 ms', '15 minutes'):
+            self.assertIn(token, text)
+        self.assertIn('End-to-end runs: 4.', text)
+        plan_full = subprocess.run(['bash', str(HERE / 'full-benchmark.sh'), '--plan'], capture_output=True, text=True)
+        self.assertEqual(plan_full.returncode, 0, plan_full.stderr)
+        self.assertIn('== hang', plan_full.stdout)
+
+    def test_a_hang_smoke_run_runs_both_durations_and_both_layouts(self):
+        code, text = self.finish(self.start(mode='--hang', extra=['--smoke']), timeout=180)
+        self.assertEqual(code, 0, text)
+        names = [line.split('\t')[1] for line in (self.root / 'home/results/runs.tsv').read_text().splitlines()[1:]]
+        self.assertEqual([n for n in names if n.startswith('hang-')],
+                         ['hang-10m-single', 'hang-10m-split', 'hang-16m-single', 'hang-16m-split'])
+        ran = [line for line in self.read('ran').splitlines() if 'Outbox.EndToEnd.dll' in line]
+        self.assertEqual(len(ran), 4)
+        self.assertTrue(all('--destination-timeout-ms 1000' in line for line in ran), ran)
+        self.assertTrue(all('--hang-node qr-r3' in line for line in ran), ran)
+        self.assertEqual(sum('--outbox-layout single' in line for line in ran), 2)
+        self.assertEqual(sum('--outbox-layout split' in line for line in ran), 2)
+        summary = (self.root / 'home/results/summary.md').read_text()
+        self.assertIn('## Long-hang isolation checks (step 6.6)', summary)
+
+    def test_full_hang_exit_codes_on_shared_host(self):
+        (self.stubs / 'pgrep').write_text('#!/bin/sh\nexit 1\n')
+        (self.stubs / 'pgrep').chmod(0o755)
+        # Shared host: correctness passes even with high latency or host steal, leaving 100 ms undecided -> exit 0.
+        code, text = self.finish(self.start(home='shared-ok', mode='--hang', QR_SHARED_HOST='1', STUB_HANG_P99='180.0'), timeout=180)
+        self.assertEqual(code, 0, text)
+        shared_summary = (self.root / 'shared-ok/results/summary.md').read_text()
+        self.assertIn('| **pass** | **undecided** |', shared_summary)
+        # Shared host: correctness failure still exits 8.
+        code, text = self.finish(self.start(home='shared-fail', mode='--hang', QR_SHARED_HOST='1', STUB_HANG_RETRIED='1'), timeout=180)
+        self.assertEqual(code, 8, text)
+        self.assertIn('correctness fail', (self.root / 'shared-fail/results/summary.md').read_text())
+
+    def test_shared_host_is_refused_outside_hang(self):
+        for mode in ('--step4', ''):
+            with self.subTest(mode=mode or 'default'):
+                code, text = self.finish(self.start(home='bad-shared-' + (mode.lstrip('-') or 'def'),
+                                                    mode=mode, extra=['--plan'], QR_SHARED_HOST='1'))
+                self.assertEqual(code, 2, text)
+                self.assertIn('QR_SHARED_HOST is only supported with --hang', text)
+
+
+def hang_report(planned_s=600, actual_s=600.2, entry_p99=12.5, wait_p99=4.0, first10_oldest=1350.0,
+                active=True, connections=2, healthy_paused=False, hanging_paused=True, paused_at_end=(),
+                retried_db=0, retried_metric=0, dead_db=0, dead_metric=0, paused_before=100,
+                hanging_paused_before=None, first_round=None, second_round=0,
+                put_off_before_heal=None, put_off_hanging=105, put_off_healthy=0,
+                pause_starts_healthy=0, hanging_count=100, hanging_during=100, dropped=0,
+                backlog_recovery_s=5.0, recovery_s=15.0, layout='single', rate=500,
+                payload_bytes=8192, broker='rabbitmq', rabbit_queue='quorum', separate_connection=True):
+    healthy_dest, hanging_dest = 'queue q', 'queue q-hang'
+    if hanging_paused_before is None:
+        hanging_paused_before = paused_before
+    if first_round is None:
+        first_round = max(0, hanging_paused_before - second_round)
+    if put_off_before_heal is None:
+        put_off_before_heal = hanging_paused_before + second_round
+    put_off = {hanging_dest: put_off_hanging}
+    if put_off_healthy:
+        put_off[healthy_dest] = put_off_healthy
+    pause_starts = {hanging_dest: 1}
+    if pause_starts_healthy:
+        pause_starts[healthy_dest] = pause_starts_healthy
+    return dict(
+        startedAtUtc=START.isoformat(), measurementWindowSeconds=planned_s + 40,
+        broker=broker, rabbitQueue=rabbit_queue, separateConnection=separate_connection,
+        offeredMessagesPerSecond=rate, encodedBodyBytes=payload_bytes,
+        admittedMessages=1000, droppedBeforeCommit=dropped, eventIds='admitted',
+        outboxLayout=layout,
+        postgresDisk=dict(otherClients=0, otherDatabaseWrites=0),
+        isolation=dict(
+            active=active, destinationTimeoutMs=1000, publisherType='RabbitMqConnectingPublisher',
+            connectionsOpened=connections, healthyDestination=healthy_dest, hangingDestination=hanging_dest,
+            pausedDestinationsSeen=[hanging_dest] + ([healthy_dest] if healthy_paused else []),
+            healthyDestinationEverPaused=healthy_paused, hangingDestinationPaused=hanging_paused,
+            pausedDestinationsAtEnd=list(paused_at_end),
+            pauseStartsByDestination=pause_starts,
+            messagesPutOffByDestination=put_off,
+            earlyClaimsByResult=dict(no_answer=5, confirmed=2, empty=1),
+            pathsReplacedByPath=dict(channel=1),
+            messagesRetried=retried_metric, messagesFailedPermanently=dead_metric,
+            publisherOutages=0, peakMessagesPausedGauge=paused_before,
+            retriedRowsAtEnd=retried_db, deadLettersAtEnd=dead_db,
+        ),
+        hang=dict(
+            hangSharePercent=10, hangNode='qr-r3', hangAfterSeconds=10, plannedHangSeconds=planned_s,
+            hangStartedAtMs=10_000.0, hangEndedAtMs=(10 + actual_s) * 1000.0, actualHangSeconds=actual_s,
+            nodeReturnedAtMs=(12 + actual_s) * 1000.0, pauseEndedAtMs=(18 + actual_s) * 1000.0,
+            healthyCount=900, hangingCount=hanging_count,
+            healthyDuringHangCount=850, hangingDuringHangCount=hanging_during,
+            healthyDuplicates=0, hangingDuplicates=4,
+            healthyFirst10s=dict(samples=50, oldestCommitToHandlerMs=first10_oldest,
+                                 oldestScheduledToBusinessCommitMs=(None if first10_oldest is None else first10_oldest + 2.0),
+                                 commitToHandlerMs=dict(p99=first10_oldest, max=first10_oldest)),
+            healthyDuringHang=dict(samples=850,
+                                   commitToHandlerMs=dict(p50=3.0, p95=8.0, p99=entry_p99, p999=entry_p99 * 2, max=first10_oldest),
+                                   scheduledToProducerCommitMs=dict(p99=wait_p99),
+                                   scheduledToBusinessCommitMs=dict(mean=5.0, p99=entry_p99 + wait_p99)),
+            healthyAfterFirst10s=dict(samples=800, commitToHandlerMs=dict(p99=8.0, max=25.0)),
+            beforeHeal=dict(pausedRows=paused_before, hangingPausedRows=hanging_paused_before,
+                            firstRoundRows=first_round, secondRoundRows=second_round,
+                            hangingPutOffsBeforeHeal=put_off_before_heal,
+                            repeatedPutOffsBeforeHeal=max(0, put_off_before_heal - hanging_paused_before),
+                            retriedRows=retried_db, deadLetters=dead_db, healthyPendingRows=0),
+            recovery=dict(backlogCount=hanging_during,
+                          lastBacklogBusinessCommitAtMs=(None if backlog_recovery_s is None else (10 + actual_s + backlog_recovery_s) * 1000.0),
+                          lastBacklogAcknowledgedAtMs=(None if backlog_recovery_s is None else (10 + actual_s + backlog_recovery_s + 0.1) * 1000.0),
+                          toLastBacklogBusinessCommitSeconds=backlog_recovery_s,
+                          toLastBacklogAcknowledgementSeconds=(None if backlog_recovery_s is None else backlog_recovery_s + 0.1),
+                          lastHangingBusinessCommitAtMs=(10 + actual_s + recovery_s) * 1000.0,
+                          lastHangingAcknowledgedAtMs=(10 + actual_s + recovery_s + 0.1) * 1000.0,
+                          toLastBusinessCommitSeconds=recovery_s,
+                          toLastAcknowledgementSeconds=recovery_s + 0.1),
+        ),
+    )
+
+
+class HangVerdicts(unittest.TestCase):
+    """Step 6.6 judgements: correctness on any host, 100 ms limit only on a quiet host at the full acceptance profile."""
+
+    def make_found(self, report, void=(), uncovered=(), name='hang-10m-single'):
+        return dict(name=name, run=dict(phase='hang', name=name, exit='0'),
+                    report=report, results=None, figures=None, limits=[], reasons=list(void),
+                    void=list(void), uncovered=list(uncovered), error=None)
+
+    def test_clean_ten_minute_hang_passes_both_correctness_and_latency(self):
+        corr, lat, text = q.hang_verdict(self.make_found(hang_report()), quiet_warnings=())
+        self.assertEqual((corr, lat), ('pass', 'pass'), text)
+
+    def test_shared_or_disturbed_host_decides_correctness_and_leaves_100ms_undecided(self):
+        corr, lat, text = q.hang_verdict(self.make_found(hang_report(entry_p99=180.0), void=['steal 2.50%']), quiet_warnings=())
+        self.assertEqual((corr, lat), ('pass', 'undecided'), text)
+        corr2, lat2, text2 = q.hang_verdict(self.make_found(hang_report(entry_p99=180.0)),
+                                            quiet_warnings=['CPUs were 15% busy'])
+        self.assertEqual((corr2, lat2), ('pass', 'undecided'), text2)
+
+    def test_ten_minute_hang_at_or_above_100ms_fails_latency_on_quiet_host(self):
+        for p99 in (100.0, 145.2):
+            corr, lat, text = q.hang_verdict(self.make_found(hang_report(entry_p99=p99)), quiet_warnings=())
+            self.assertEqual((corr, lat), ('pass', 'fail'), text)
+
+    def test_full_profile_rejects_low_rate_short_hang_wrong_layout_and_missing_wsl_preflight(self):
+        # 10/s cannot pass the 500/s acceptance gate even on a quiet host.
+        corr, lat, text = q.hang_verdict(self.make_found(hang_report(rate=10)), quiet_warnings=())
+        self.assertEqual((corr, lat), ('pass', 'undecided'), text)
+        self.assertIn('500/s', text)
+
+        # 20 s actual hang cannot pass a full 10-minute check.
+        corr, lat, text = q.hang_verdict(self.make_found(hang_report(planned_s=20, actual_s=20.2)), quiet_warnings=())
+        self.assertEqual((corr, lat), ('fail', 'undecided'), text)
+        self.assertIn('600 s', text)
+
+        # Wrong layout for canonical case name fails correctness.
+        corr, _, text = q.hang_verdict(self.make_found(hang_report(layout='split'), name='hang-10m-single'), quiet_warnings=())
+        self.assertEqual(corr, 'fail', text)
+        self.assertIn('outboxLayout', text)
+
+        # Wrong payload size cannot pass 100 ms acceptance gate.
+        corr, lat, text = q.hang_verdict(self.make_found(hang_report(payload_bytes=512)), quiet_warnings=())
+        self.assertEqual((corr, lat), ('pass', 'undecided'), text)
+        self.assertIn('8192 B', text)
+
+        # WSL2 without preflight.txt leaves 100 ms undecided.
+        corr, lat, text = q.hang_verdict(self.make_found(hang_report()), quiet_warnings=(), wsl=True, has_preflight=False)
+        self.assertEqual((corr, lat), ('pass', 'undecided'), text)
+        self.assertIn('preflight.txt', text)
+
+    def test_correctness_violations_fail_even_on_shared_host(self):
+        cases = (
+            dict(active=False),
+            dict(connections=1),
+            dict(healthy_paused=True),
+            dict(pause_starts_healthy=1),
+            dict(hanging_paused=False),
+            dict(paused_at_end=['queue q-hang']),
+            dict(retried_db=1),
+            dict(retried_metric=1),
+            dict(dead_db=1),
+            dict(dead_metric=1),
+            dict(paused_before=0),
+            dict(put_off_healthy=1),
+            dict(dropped=2),
+            dict(first10_oldest=None),
+            dict(backlog_recovery_s=None),
+            dict(broker='kafka'),
+            dict(rabbit_queue='classic'),
+            dict(separate_connection=False),
+        )
+        for overrides in cases:
+            with self.subTest(overrides=overrides):
+                corr, _, text = q.hang_verdict(self.make_found(hang_report(**overrides), void=['steal 2.00%']),
+                                               quiet_warnings=['busy'])
+                self.assertEqual(corr, 'fail', text)
+
+    def test_over_fifteen_minute_hang_requires_pre_heal_same_row_second_round(self):
+        # No second-round rows at all fails.
+        without = hang_report(planned_s=960, actual_s=960.5, first_round=100, second_round=0,
+                              put_off_before_heal=100, put_off_hanging=108, hanging_during=100)
+        corr, _, text = q.hang_verdict(self.make_found(without, name='hang-16m-single'), quiet_warnings=())
+        self.assertEqual(corr, 'fail', text)
+        self.assertIn('second round', text)
+
+        # Regression: 1-hour deadline on FIRST put-off (0 first-round rows, 100 first-time put-offs before heal)
+        # plus 8 post-heal first-time put-offs (total 108 > 100) MUST still fail!
+        one_hour_first_put_off = hang_report(planned_s=960, actual_s=960.5, paused_before=100, hanging_paused_before=100,
+                                             first_round=0, second_round=100, put_off_before_heal=100, put_off_hanging=108,
+                                             hanging_during=100)
+        corr, _, text = q.hang_verdict(self.make_found(one_hour_first_put_off, name='hang-16m-single'), quiet_warnings=())
+        self.assertEqual(corr, 'fail', text)
+        self.assertIn('15-minute first put-off', text)
+        self.assertIn('second put-off of the same row', text)
+
+        # Valid second round: both first-round and second-round rows present, and pre-heal put-offs > distinct paused rows.
+        with_second = hang_report(planned_s=960, actual_s=960.5, paused_before=100, hanging_paused_before=100,
+                                  first_round=75, second_round=25, put_off_before_heal=125, put_off_hanging=130,
+                                  hanging_during=100)
+        corr, lat, text = q.hang_verdict(self.make_found(with_second, name='hang-16m-single'), quiet_warnings=())
+        self.assertEqual(corr, 'pass', text)
+        self.assertEqual(lat, 'not-gated')
+
+    def test_summary_exit_codes_for_quiet_shared_missing_cases_and_wsl_preflight(self):
+        def run_case(entry_p99=12.5, steal=0, quiet_warnings=(), retried=0, rate=500,
+                     cases=('hang-10m-single', 'hang-10m-split', 'hang-16m-single', 'hang-16m-split'),
+                     machine='x, not WSL, y', write_preflight=True):
+            with tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                (folder / 'e2e').mkdir()
+                if write_preflight:
+                    (folder / 'preflight.txt').write_text('preflight ok\n')
+                t0, t1 = START, START + timedelta(seconds=20)
+                (folder / 'stat-samples.tsv').write_text(
+                    f'{t0:%Y-%m-%dT%H:%M:%SZ}\t{stat(0, 1000, 0)}\n'
+                    f'{t1:%Y-%m-%dT%H:%M:%SZ}\t{stat(100, 1900 - steal, steal)}\n')
+                s0, s1 = f'{t0:%Y-%m-%dT%H:%M:%SZ}', f'{t1:%Y-%m-%dT%H:%M:%SZ}'
+                rows = []
+                for name in cases:
+                    layout = 'split' if name.endswith('-split') else 'single'
+                    is_16m = '-16m-' in name
+                    rep = hang_report(
+                        planned_s=960 if is_16m else 600, actual_s=960.5 if is_16m else 600.2,
+                        entry_p99=entry_p99, layout=layout, rate=rate,
+                        first_round=80 if is_16m else 100, second_round=20 if is_16m else 0,
+                        put_off_before_heal=120 if is_16m else 100, put_off_hanging=125 if is_16m else 105,
+                        hanging_during=100, retried_db=retried, retried_metric=retried)
+                    (folder / f'e2e/{name}.json').write_text(json.dumps(dict(report=rep, results=None)))
+                    rows.append(row(phase='hang', name=name, exit=0, started=s0, ended=s1,
+                                    stat_before=stat(0, 1000, 0), stat_after=stat(100, 1900 - steal, steal),
+                                    report=f'e2e/{name}.json', log=f'e2e/{name}.log'))
+                write_summary_folder(folder, rows, dict(mode='hang full', machine=machine, exitCode=0,
+                                                        quietWarnings=list(quiet_warnings)))
+                code = q.main(['quiet_run.py', 'summary', str(folder)])
+                return code, (folder / 'summary.md').read_text()
+
+        # Quiet host, full 4-case 500/s session: pass -> exit 0.
+        code, text = run_case(entry_p99=12.5, steal=0)
+        self.assertEqual(code, 0, text)
+        self.assertIn('| **pass** | **pass** |', text)
+        self.assertIn('| **pass** | **not-gated** |', text)
+
+        # Missing 3 of the 4 cases -> exit 4 with missing cases listed.
+        code, text = run_case(cases=('hang-10m-single',))
+        self.assertEqual(code, 4, text)
+        for missing in ('verdict of hang-10m-split: missing', 'verdict of hang-16m-single: missing',
+                        'verdict of hang-16m-split: missing'):
+            self.assertIn(missing, text)
+
+        # Quiet host at 10/s -> undecided -> exit 4.
+        code, text = run_case(rate=10)
+        self.assertEqual(code, 4, text)
+        self.assertIn('500/s acceptance workload', text)
+
+        # WSL2 without preflight.txt -> undecided -> exit 4; with preflight.txt -> exit 0.
+        code, text = run_case(machine='x, WSL2 Ubuntu, y', write_preflight=False)
+        self.assertEqual(code, 4, text)
+        self.assertIn('preflight.txt', text)
+        code, text = run_case(machine='x, WSL2 Ubuntu, y', write_preflight=True)
+        self.assertEqual(code, 0, text)
+
+        code, text = run_case(entry_p99=120.0, steal=0)
+        self.assertEqual(code, 4, text)
+        self.assertIn('100ms fail', text)
+
+        code, text = run_case(entry_p99=12.5, steal=50)
+        self.assertEqual(code, 4, text)
+        self.assertIn('100ms undecided', text)
+
+        # Shared host at 10/s with all 4 cases passing correctness -> exit 0 (100 ms undecided).
+        code, text = run_case(entry_p99=180.0, steal=50, rate=10,
+                              quiet_warnings=['shared host (QR_SHARED_HOST=1): correctness is judged here'])
+        self.assertEqual(code, 0, text)
+        self.assertIn('| **pass** | **undecided** |', text)
+
+        # Shared host with correctness failure -> exit 4.
+        code, text = run_case(entry_p99=12.5, steal=50, rate=10, retried=1,
+                              quiet_warnings=['shared host (QR_SHARED_HOST=1): correctness is judged here'])
+        self.assertEqual(code, 4, text)
+        self.assertIn('correctness fail', text)
 
 
 if __name__ == '__main__':

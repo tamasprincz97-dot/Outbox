@@ -422,6 +422,7 @@ public sealed class OutboxDispatcher(
                     var claimStarted = OutboxInstrumentation.ActivitySource.HasListeners() ? Stopwatch.GetTimestamp() : 0;
                     var chained = await owned.SaveAndReadNextAsync(successes.AsMemory(0, successful), failures.AsMemory(0, failedCount),
                         _options.BatchSize, saveToken);
+                    saved = true;
                     outcome = chained.Saved;
                     chain.Next = chained.Next;
                     if (chained.Next is not null)
@@ -433,6 +434,7 @@ public sealed class OutboxDispatcher(
                 else
                 {
                     outcome = await owned.SaveAsync(successes.AsMemory(0, successful), failures.AsMemory(0, failedCount), saveToken);
+                    saved = true;
                 }
             }
             catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
@@ -448,7 +450,6 @@ public sealed class OutboxDispatcher(
                 saveEnded = Stopwatch.GetTimestamp();
                 OutboxInstrumentation.OutboxSaveDuration.Record(Stopwatch.GetElapsedTime(publishEnded, saveEnded).TotalMilliseconds);
             }
-            saved = true;
             // Only now is a dead letter certain: a save that fails rolls the batch back.
             if (deadLettered > 0) LogDeadLetters(batch, failures.AsSpan(0, failedCount));
             RecordAgeAtPublish(successes.AsSpan(0, successful));
@@ -467,6 +468,14 @@ public sealed class OutboxDispatcher(
         }
         finally
         {
+            if (_isolation is { Running: true } && chain is not OutboxEarlyRead)
+            {
+                for (var i = 0; i < count; i++)
+                {
+                    if (outcomes[i].State == PublishState.PutOff)
+                        _isolation.Of(batch[i].TypeId).EndPutOff(saved);
+                }
+            }
             // Every publisher has finished here, so the payloads can go back with the connection.
             // A batch that reached its save ends where the save ended; one that failed before it reads the clock here.
             var disposeStarted = saveEnded != 0 ? saveEnded : Stopwatch.GetTimestamp();
@@ -1055,8 +1064,12 @@ public sealed class OutboxDispatcher(
     }
 
     /// <summary>A row claimed early waits already, so nothing of it is written again: its claim is given back.</summary>
-    private static PublishResult PutOff(OutboxDestination destination, OutboxEarlyRead? early) =>
-        early is null ? new PublishResult(PublishState.PutOff, destination.Mark) : default;
+    private static PublishResult PutOff(OutboxDestination destination, OutboxEarlyRead? early)
+    {
+        if (early is not null) return default;
+        destination.BeginPutOff();
+        return new PublishResult(PublishState.PutOff, destination.Mark);
+    }
 
     /// <summary>
     /// The lone republish of an interrupted message under isolation. It has no limit of its own (the publisher holds every other
@@ -1103,7 +1116,8 @@ public sealed class OutboxDispatcher(
                 return default;
             case OutboxPublishStatus.NoAnswer:
                 if (ReferenceEquals(early?.Probe, destination)) return default;
-                if (!destination.OwnFailure(send.Sequence)) return PutOff(destination, early);
+                if (!destination.OwnFailure(send.Sequence, recordPutOff: early is null))
+                    return early is null ? new PublishResult(PublishState.PutOff, destination.Mark) : default;
                 return early is not null ? new PublishResult(PublishState.HandedOver, NoAnswerText)
                     : Classify(OutboxPublishResult.Failed(NoAnswerText), batch, index, alone, abandonToken);
             // A row claimed early waits already, so a silent broker costs it nothing, whatever its retry count.

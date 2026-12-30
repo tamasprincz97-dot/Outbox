@@ -32,6 +32,18 @@ WINDOW_S = 60
 AFTER_CHECKPOINT_S = 30
 # The sampler reads /proc/stat every 10 s; a longer gap averages a short steal away, so it proves nothing.
 SAMPLE_GAP_S = 30
+# Rows put off during a pause wait 15 minutes before the retry lane touches them again and moves them to 1 hour.
+SECOND_ROUND_AFTER_S = 900
+HANG_SHORT_MIN_S = 600
+HANG_ACCEPTANCE_RATE = 500
+HANG_PAYLOAD_BYTES = 8192
+HANG_EXPECTED = (
+    ('hang-10m-single', 'single', HANG_SHORT_MIN_S, False),
+    ('hang-10m-split', 'split', HANG_SHORT_MIN_S, False),
+    ('hang-16m-single', 'single', SECOND_ROUND_AFTER_S, True),
+    ('hang-16m-split', 'split', SECOND_ROUND_AFTER_S, True),
+)
+HANG_BY_NAME = {name: (layout, min_s, needs_second) for name, layout, min_s, needs_second in HANG_EXPECTED}
 
 
 def percentile(values, p):
@@ -199,6 +211,13 @@ def judge_run(report, results, phase):
     schedule and the second by producer commit, as the harness's CountWindow does; a commit after the window belongs to
     no half but stays in the whole-run figures. A run of a million messages has no results (--result-rows 0); its figures
     come from the report. Returns the figures and the list of limits that failed."""
+    if phase == 'hang' and report.get('hang'):
+        healthy = report['hang'].get('healthyDuringHang') or {}
+        return judge_limits(report, phase, dict(
+            admitted=report.get('admittedMessages'), dropped=report.get('droppedBeforeCommit'),
+            entryP99=p99_of(healthy, 'commitToHandlerMs'), waitP99=p99_of(healthy, 'scheduledToProducerCommitMs'),
+            entryP99Halves=[None, None], waitP99Halves=[None, None],
+            screenReasons=screens(report)))
     if results is None:
         return judge_limits(report, phase, dict(
             admitted=report.get('admittedMessages'), dropped=report.get('droppedBeforeCommit'),
@@ -238,7 +257,8 @@ def judge_limits(report, phase, figures):
     sparse = phase == 'sparse'
     failed = []
     # Q22: delay and backlog must not grow, in every cell. The harness names a growing backlog in sustainableScreenReasons.
-    growth = [r for r in report.get('sustainableScreenReasons') or [] if r.startswith('backlogSlope')]
+    # A hang run intentionally holds back the hanging destination's rows until heal, so overall backlog growth is expected.
+    growth = [] if phase == 'hang' else [r for r in report.get('sustainableScreenReasons') or [] if r.startswith('backlogSlope')]
     if growth:
         failed.append('backlog grows: ' + '; '.join(growth))
     if figures['dropped']:
@@ -439,6 +459,146 @@ def soak_verdict(found):
     if found['void']:
         return 'undecided', 'The run was disturbed: ' + '; '.join(found['void']) + '.'
     return 'pass', f'{len(cleanups)} cleanups ran without an error, and the run kept the limits.'
+
+
+def hang_verdict(found, quiet_warnings=(), *, wsl=False, has_preflight=True, full_mode=True):
+    """Step 6.6 verdict: correctness on any host (no loss, no retry spent, no dead letter, no healthy pause, actual duration,
+    required evidence, and pre-heal same-row second-round proof above 15 minutes), and the 100 ms limit for the 10-minute hang
+    at the full 500/s acceptance workload on a quiet Linux host only. Returns (correctness, latency, text)."""
+    if not found.get('report'):
+        return 'fail', 'undecided', f"The run failed: {found.get('error')}."
+    report = found['report']
+    iso = report.get('isolation') or {}
+    hang = report.get('hang') or {}
+    if not iso or not hang:
+        return 'fail', 'undecided', 'The report has no isolation or hang section.'
+    failures = []
+    if report.get('broker') != 'rabbitmq':
+        failures.append(f"broker was {report.get('broker')!r}, expected 'rabbitmq'")
+    if report.get('rabbitQueue') != 'quorum':
+        failures.append(f"rabbitQueue was {report.get('rabbitQueue')!r}, expected 'quorum'")
+    if report.get('separateConnection') is not True:
+        failures.append('separateConnection was not enabled')
+    expected = HANG_BY_NAME.get(found.get('name'))
+    if expected and report.get('outboxLayout') != expected[0]:
+        failures.append(f"outboxLayout was {report.get('outboxLayout')!r}, expected {expected[0]!r}")
+    if report.get('droppedBeforeCommit'):
+        failures.append(f"{report['droppedBeforeCommit']} dropped before commit")
+    if not iso.get('active'):
+        failures.append('isolation was not active')
+    if (iso.get('connectionsOpened') or 0) < 2:
+        failures.append(f"only {iso.get('connectionsOpened') or 0} broker connection(s) opened")
+    if iso.get('healthyDestinationEverPaused'):
+        failures.append('the healthy destination was paused')
+    if not iso.get('hangingDestinationPaused'):
+        failures.append('the hanging destination was never paused')
+    paused_end = iso.get('pausedDestinationsAtEnd') or []
+    if paused_end:
+        failures.append('still paused at end: ' + ', '.join(paused_end))
+    if (iso.get('retriedRowsAtEnd') or 0) > 0:
+        failures.append(f"{iso['retriedRowsAtEnd']} outbox row(s) spent a retry")
+    if (iso.get('messagesRetried') or 0) > 0:
+        failures.append(f"{iso['messagesRetried']} retry counter increment(s)")
+    if (iso.get('deadLettersAtEnd') or 0) > 0:
+        failures.append(f"{iso['deadLettersAtEnd']} dead letter row(s)")
+    if (iso.get('messagesFailedPermanently') or 0) > 0:
+        failures.append(f"{iso['messagesFailedPermanently']} permanent failure counter increment(s)")
+    before = hang.get('beforeHeal') or {}
+    if (before.get('pausedRows') or 0) <= 0:
+        failures.append('no paused rows were in PostgreSQL before heal')
+    if (before.get('retriedRows') or 0) > 0:
+        failures.append(f"{before['retriedRows']} row(s) retried before heal")
+    if (before.get('deadLetters') or 0) > 0:
+        failures.append(f"{before['deadLetters']} dead letter(s) before heal")
+    put_off = iso.get('messagesPutOffByDestination') or {}
+    pause_starts = iso.get('pauseStartsByDestination') or {}
+    healthy_dest = iso.get('healthyDestination')
+    hanging_dest = iso.get('hangingDestination')
+    if healthy_dest and (put_off.get(healthy_dest) or 0) > 0:
+        failures.append(f"{put_off[healthy_dest]} healthy message(s) put off")
+    if healthy_dest and (pause_starts.get(healthy_dest) or 0) > 0:
+        failures.append(f"healthy destination logged {pause_starts[healthy_dest]} pause start(s)")
+    if (hang.get('healthyCount') or 0) <= 0 or (hang.get('hangingCount') or 0) <= 0:
+        failures.append('missing healthy or hanging observations')
+    if (hang.get('healthyDuringHangCount') or 0) <= 0 or (hang.get('hangingDuringHangCount') or 0) <= 0:
+        failures.append('missing healthy or hanging observations during the hang window')
+    first10 = hang.get('healthyFirst10s') or {}
+    if first10.get('oldestCommitToHandlerMs') is None:
+        failures.append('oldest healthy message of the first 10 s was not recorded')
+    healthy = hang.get('healthyDuringHang') or {}
+    entry_p99 = p99_of(healthy, 'commitToHandlerMs')
+    wait_p99 = p99_of(healthy, 'scheduledToProducerCommitMs')
+    if entry_p99 is None or wait_p99 is None:
+        failures.append('healthy during-hang latency percentiles were not recorded')
+    recovery = hang.get('recovery') or {}
+    if recovery.get('lastHangingBusinessCommitAtMs') is None or recovery.get('lastHangingAcknowledgedAtMs') is None:
+        failures.append('last hanging business commit or settlement timestamp was not recorded')
+    if recovery.get('toLastBusinessCommitSeconds') is None:
+        failures.append('recovery to last business commit was not recorded')
+    if recovery.get('toLastBacklogBusinessCommitSeconds') is None:
+        failures.append('backlog recovery to last pre-heal business commit was not recorded')
+
+    planned = hang.get('plannedHangSeconds') or 0
+    actual = hang.get('actualHangSeconds') or 0
+    is_long = expected[2] if (full_mode and expected) else (planned > SECOND_ROUND_AFTER_S)
+    if full_mode:
+        if is_long:
+            if planned <= SECOND_ROUND_AFTER_S or actual <= SECOND_ROUND_AFTER_S:
+                failures.append(f'hang lasted {fmt(actual)} s (planned {fmt(planned, 0)} s), not over 15 minutes')
+        else:
+            if planned < HANG_SHORT_MIN_S or actual < HANG_SHORT_MIN_S:
+                failures.append(f'hang lasted {fmt(actual)} s (planned {fmt(planned, 0)} s), below required {HANG_SHORT_MIN_S} s')
+    elif actual < max(1.0, planned - 1.0):
+        failures.append(f'hang lasted {fmt(actual)} s, shorter than planned {fmt(planned, 0)} s')
+
+    if is_long:
+        first_round = before.get('firstRoundRows') or 0
+        second_round = before.get('secondRoundRows') or 0
+        hanging_paused = before.get('hangingPausedRows') or 0
+        put_off_before_heal = before.get('hangingPutOffsBeforeHeal')
+        if first_round <= 0:
+            failures.append('no first-round rows (<= 20 min next_retry_at) before heal, so 15-minute first put-off is not shown')
+        if second_round <= 0:
+            failures.append('no rows reached the second round (> 30 min next_retry_at) before heal')
+        if hanging_paused <= 0 or put_off_before_heal is None:
+            failures.append('pre-heal hanging paused row or put-off count missing, so repeated put-off is not shown')
+        elif put_off_before_heal <= hanging_paused:
+            failures.append(f'pre-heal hanging put-offs ({put_off_before_heal}) did not exceed distinct paused hanging rows '
+                            f'({hanging_paused}), so a second put-off of the same row is not shown')
+    correctness = 'fail' if failures else 'pass'
+
+    disturbed = list(found.get('void') or []) + list(found.get('uncovered') or []) + list(quiet_warnings or ())
+    if wsl and not has_preflight:
+        disturbed.append('WSL2 session has no preflight.txt')
+    if full_mode and not is_long:
+        rate = report.get('offeredMessagesPerSecond') or 0
+        if rate < HANG_ACCEPTANCE_RATE:
+            disturbed.append(f'offered rate {rate}/s is below the {HANG_ACCEPTANCE_RATE}/s acceptance workload')
+        payload_bytes = report.get('encodedBodyBytes')
+        if payload_bytes != HANG_PAYLOAD_BYTES:
+            disturbed.append(f'payload size {payload_bytes} B is not {HANG_PAYLOAD_BYTES} B')
+        if actual < HANG_SHORT_MIN_S:
+            disturbed.append(f'hang lasted {fmt(actual)} s (< {HANG_SHORT_MIN_S} s)')
+        if (hang.get('hangSharePercent') or 0) <= 0:
+            disturbed.append('hangSharePercent missing')
+
+    if is_long:
+        latency = 'not-gated'
+        lat_note = f'healthy p99 {fmt(entry_p99)} ms (over-15-min check, 100 ms limit not gated here)'
+    elif disturbed:
+        latency = 'undecided'
+        lat_note = (f'healthy p99 {fmt(entry_p99)} ms, wait p99 {fmt(wait_p99)} ms '
+                    '(100 ms limit undecided: ' + '; '.join(disturbed) + ')')
+    elif entry_p99 is not None and entry_p99 < LIMIT_MS and wait_p99 is not None and wait_p99 <= LIMIT_MS:
+        latency = 'pass'
+        lat_note = f'healthy p99 {fmt(entry_p99)} ms (< {LIMIT_MS} ms), wait p99 {fmt(wait_p99)} ms'
+    else:
+        latency = 'fail'
+        lat_note = (f'healthy p99 {fmt(entry_p99)} ms, wait p99 {fmt(wait_p99)} ms '
+                    f'(limit < {LIMIT_MS} ms commit to handler, <= {LIMIT_MS} ms wait)')
+    corr_note = ('correctness failed: ' + '; '.join(failures) if failures
+                 else 'correctness passed (0 lost, 0 retries, 0 dead letters, healthy never paused)')
+    return correctness, latency, f'{corr_note}; {lat_note}.'
 
 
 def inspect(folder, run, stat_samples, wsl):
@@ -676,6 +836,62 @@ def soak_section(inspected, verdicts):
     return out
 
 
+def hang_section(inspected, meta, has_preflight=True):
+    """The part of the summary for step 6.6 (quiet-run.sh --hang), and its open verdicts."""
+    mode = meta.get('mode') or ''
+    is_hang_session = mode.startswith('hang')
+    full_mode = is_hang_session and 'smoke' not in mode
+    wsl = 'WSL2' in meta.get('machine', '')
+    runs = [found for found in inspected if found['run']['phase'] == 'hang']
+    if not runs and not is_hang_session:
+        return [], []
+    quiet_warnings = meta.get('quietWarnings') or []
+    shared_host = any('QR_SHARED_HOST=1' in w for w in quiet_warnings)
+    out = ['## Long-hang isolation checks (step 6.6)', '',
+           'Correctness (no event lost, no attempt spent by the pause, no dead letter, no healthy destination paused, and '
+           'pre-heal repeated put-off evidence when the hang exceeds 15 minutes) is decided on any host. The 100 ms limit '
+           '(commit to handler p99 for the healthy destination over the whole 10-minute hang at the 500/s acceptance workload) '
+           'is decided only on a quiet Linux host; on a shared or disturbed host its figures are leads and the 100 ms verdict '
+           'stays undecided.', '',
+           '| Run | Layout | Hang planned / actual, s | Healthy p99, ms | Oldest healthy first 10 s, ms | Wait p99, ms | '
+           'Duplicates healthy / hanging | Paused / 2nd-round rows | Backlog recovery, s | Correctness | 100 ms limit |',
+           '|---|---|---|---|---|---|---|---|---|---|---|']
+    details = []
+    open_verdicts = []
+    seen = set()
+    for found in runs:
+        seen.add(found['name'])
+        corr, lat, text = hang_verdict(found, quiet_warnings, wsl=wsl, has_preflight=has_preflight, full_mode=full_mode)
+        report = found.get('report') or {}
+        hang = report.get('hang') or {}
+        before = hang.get('beforeHeal') or {}
+        recovery = hang.get('recovery') or {}
+        healthy = hang.get('healthyDuringHang') or {}
+        first10 = hang.get('healthyFirst10s') or {}
+        layout = report.get('outboxLayout') or '?'
+        backlog_rec = recovery.get('toLastBacklogBusinessCommitSeconds')
+        if backlog_rec is None:
+            backlog_rec = recovery.get('toLastBusinessCommitSeconds')
+        out.append(f"| {found['name']} | {layout} | {fmt(hang.get('plannedHangSeconds'), 0)} / {fmt(hang.get('actualHangSeconds'))} | "
+                   f"{fmt(p99_of(healthy, 'commitToHandlerMs'))} | {fmt(first10.get('oldestCommitToHandlerMs'))} | "
+                   f"{fmt(p99_of(healthy, 'scheduledToProducerCommitMs'))} | "
+                   f"{hang.get('healthyDuplicates', 'none')} / {hang.get('hangingDuplicates', 'none')} | "
+                   f"{before.get('pausedRows', 'none')} / {before.get('secondRoundRows', 'none')} | "
+                   f"{fmt(backlog_rec)} | **{corr}** | **{lat}** |")
+        details.append(f"- {found['name']}: {text}")
+        if corr != 'pass':
+            open_verdicts.append(f"{found['name']} correctness {corr}")
+        if lat == 'fail' or (lat == 'undecided' and not shared_host):
+            open_verdicts.append(f"{found['name']} 100ms {lat}")
+    if full_mode:
+        for expected_name, _, _, _ in HANG_EXPECTED:
+            if expected_name not in seen:
+                details.append(f'- {expected_name}: missing from session.')
+                open_verdicts.append(f'{expected_name} missing')
+    out += ['', *details, '']
+    return out, open_verdicts
+
+
 def replacements(folder, group, wanted):
     """The numbers of the pairs to run in place of void ones, so that each order has half of `wanted` valid pairs. A number has
     the parity of the pair it replaces, because the parity decides the order."""
@@ -876,6 +1092,7 @@ def summary(folder):
     e2e = [r for r in runs if r['phase'] not in ('frameworks', 'facts', 'counters')]
     inspected = []
     has_pairs = any(PAIR.match(r['name']) for r in e2e)
+    has_hang = any(r['phase'] == 'hang' for r in e2e)
     for r in runs:
         if r['phase'] == 'counters':
             out += [f"Counter check (--check-counters, --check-event-ids and --check-allocations): {'passed' if r['exit'] == '0' else 'FAILED, ' + failure_reason(folder, r)}.", '']
@@ -886,6 +1103,7 @@ def summary(folder):
     steal_unmeasurable = False
     out += ['## End-to-end runs', '',
             ('The verdicts are in the section on the pairs. ' if has_pairs else
+             'The step 6.6 verdicts are in the long-hang section below. ' if has_hang else
              'A run is a lead, not a verdict: this session holds no pairs with a direct arm (quiet-run.sh --step4 runs them), so the '
              'promise of at most 30 ms extra is not measured here. ')
             + 'These rows say whether the two 100 ms limits and zero drops held in a run.', '',
@@ -948,12 +1166,18 @@ def summary(folder):
                 for c in all_checkpoints if overlaps(c, start_s, end_s)] or ['- none']
         out += ['']
 
-    verdicts = judge_session(inspected, meta, (folder / 'preflight.txt').is_file())
+    has_preflight = (folder / 'preflight.txt').is_file()
+    verdicts = judge_session(inspected, meta, has_preflight)
     out += pairs_section(inspected, runs, meta, verdicts, verdict)
     out += soak_section(inspected, verdicts)
+    hang_lines, hang_open = hang_section(inspected, meta, has_preflight)
+    out += hang_lines
     open_verdicts = []
     if (meta.get('mode') or '').startswith('step4') and 'smoke' not in meta['mode']:
         open_verdicts = not_passed(verdicts, ('series-sparse', 'series-steady', *CONTROLS, 'memory-steady', 'soak'))
+        disturbed_list += ['verdict of {}: {}'.format(*item.split(' ', 1)) for item in open_verdicts]
+    elif (meta.get('mode') or '').startswith('hang') and 'smoke' not in meta['mode']:
+        open_verdicts = hang_open
         disturbed_list += ['verdict of {}: {}'.format(*item.split(' ', 1)) for item in open_verdicts]
     cells, failed_rows, versions, disturbed_rows = frameworks(folder, runs, stat_samples, wsl)
     zero_exit = {r['name'] for r in runs if r['phase'] == 'frameworks' and r['exit'] == '0'}
@@ -1024,6 +1248,8 @@ def summary(folder):
             '- Allocation and counts (drops, duplicates) are results on any host. Times and rates are leads unless the host is '
             'quiet Linux with steal below 1% for the whole run, as benchmark-rules.md says; keep preflight.txt and facts/ '
             'with any figure.',
+            *(['- For the long-hang checks, correctness counts are results on any host; the 100 ms limit for the 10-minute hang '
+               'requires a quiet Linux host.'] if has_hang else []),
             *(['- The steal counter of /proc/stat never moved on this host (WSL2), so steal is not measurable here.'] if steal_unmeasurable else []),
             *([f"- The 10 s intervals of the sampler (stat-samples.tsv) do not cover {', '.join(uncovered)}, so the steal of each "
                '10 s of these runs was not checked.'] if uncovered else []),

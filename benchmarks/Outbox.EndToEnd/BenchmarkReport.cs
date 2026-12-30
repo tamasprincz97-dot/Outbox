@@ -315,6 +315,8 @@ internal static partial class Program
             seedRows = settings.SeedRows,
             memoryBefore = extras.MemoryBefore,
             memoryAfter = extras.MemoryAfter,
+            isolation = extras.Isolation,
+            hang = extras.Hang,
             // The cluster-wide counters behind postgresDisk span more than the process scopes: they are read before the measured
             // start and again after the host stopped, the pools closed and a 1.5 s pause; rates divide by start to host stop.
             postgresDiskScope = "load+drain+verification+host stop (cluster-wide; read after pool close)",

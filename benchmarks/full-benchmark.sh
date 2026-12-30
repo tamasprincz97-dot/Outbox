@@ -4,8 +4,9 @@
 #
 #   bash benchmarks/full-benchmark.sh [--smoke | --plan] [part ...]
 #
-# Parts, in this order: step4 outage masstransit wolverine6 wolverine7 cap. Without an argument all but wolverine6.
+# Parts, in this order: step4 hang outage masstransit wolverine6 wolverine7 cap. Without an argument all but wolverine6.
 #   step4        quiet-run.sh --step4, with the EF Core inbox and the poll of 1 s
+#   hang         quiet-run.sh --hang, ten-minute and >15-minute single-queue hangs on both table layouts (step 6.6)
 #   outage       MassTransit 8 and EF Core with this library on both sides: brokers down for an hour, then silent for 10 minutes
 #   the others   framework_comparison.py session: faults, highest rates and pairs against the outbox of that framework
 #
@@ -17,11 +18,11 @@ mode=full parts=()
 for argument in "$@"; do
   case "$argument" in
     --smoke | --plan) mode=${argument#--} ;;
-    step4 | outage | masstransit | wolverine6 | wolverine7 | cap) parts+=("$argument") ;;
+    step4 | hang | outage | masstransit | wolverine6 | wolverine7 | cap) parts+=("$argument") ;;
     *) sed -n '5,7p' "$0" >&2; exit 2 ;;
   esac
 done
-[ ${#parts[@]} -gt 0 ] || parts=(step4 outage masstransit wolverine7 cap)
+[ ${#parts[@]} -gt 0 ] || parts=(step4 hang outage masstransit wolverine7 cap)
 
 bench=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 compare=$bench/Outbox.FrameworkComparison
@@ -30,9 +31,9 @@ project() { case "$1" in masstransit | outage) echo MassTransit ;; cap) echo Cap
 
 run() { # part
   local command=session options=()
-  if [ "$1" = step4 ]; then
+  if [ "$1" = step4 ] || [ "$1" = hang ]; then
     [ "$mode" = full ] || options=("--$mode")
-    RESULTS=$results/step4 bash "$bench/quiet-run.sh" --step4 "${options[@]+"${options[@]}"}"
+    RESULTS=$results/$1 bash "$bench/quiet-run.sh" "--$1" "${options[@]+"${options[@]}"}"
     return
   fi
   if [ "$1" = outage ]; then
@@ -49,7 +50,7 @@ run() { # part
 interrupted=0; trap 'interrupted=1' INT TERM
 if [ "$mode" != plan ]; then
   # Everything is built before the first run, and no build server stays behind: it would void every run. quiet-run.sh builds its own.
-  for name in $(for part in "${parts[@]}"; do [ "$part" = step4 ] || project "$part"; done | sort -u); do
+  for name in $(for part in "${parts[@]}"; do [ "$part" = step4 ] || [ "$part" = hang ] || project "$part"; done | sort -u); do
     dotnet build -c Release "$compare/$name" -v quiet -nologo --disable-build-servers || { echo "the build of $name failed" >&2; exit 5; }
   done
   mkdir -p "$results"

@@ -41,7 +41,21 @@ class CounterTests(unittest.TestCase):
 
     def test_options_that_do_not_fit_are_refused(self):
         for options in (["--path", "direct", "--broker", "kafka"], ["--path", "direct", "--cleanup", "1"], ["--plant-delay-ms", "5"],
-                        ["--seed-rows", "10", "--offered-rate", "10"]):
+                        ["--seed-rows", "10", "--offered-rate", "10"],
+                        ["--destination-timeout-ms", "1000", "--batch-publish", "1"],
+                        ["--destination-timeout-ms", "1000", "--broker", "kafka"],
+                        ["--destination-timeout-ms", "1000", "--broker", "rabbitmq-amqp10"],
+                        ["--destination-timeout-ms", "1000", "--path", "direct"],
+                        ["--destination-timeout-ms", "50"],
+                        ["--hang-duration-seconds", "10", "--offered-rate", "50", "--messages", "2000", "--rabbit-queue", "quorum",
+                         "--hang-share-percent", "10", "--hang-node", "qr-r3"],
+                        ["--destination-timeout-ms", "1000", "--hang-duration-seconds", "10", "--messages", "100",
+                         "--rabbit-queue", "quorum", "--hang-share-percent", "10", "--hang-node", "qr-r3"],
+                        ["--destination-timeout-ms", "1000", "--hang-duration-seconds", "30", "--hang-after-seconds", "10",
+                         "--offered-rate", "50", "--messages", "1000", "--rabbit-queue", "quorum", "--hang-share-percent", "10",
+                         "--hang-node", "qr-r3"],
+                        ["--destination-timeout-ms", "1000", "--hang-duration-seconds", "10", "--offered-rate", "50",
+                         "--messages", "2000", "--rabbit-queue", "classic", "--hang-share-percent", "10", "--hang-node", "qr-r3"]):
             with self.subTest(options=options):
                 result = subprocess.run(["dotnet", str(DLL), *options], timeout=90, capture_output=True, text=True)
                 self.assertNotEqual(result.returncode, 0)
@@ -140,6 +154,21 @@ class PathTests(unittest.TestCase):
         self.assertTrue(all(run["error"] is None for run in inside))
         for memory in (report["memoryBefore"], report["memoryAfter"]):
             self.assertGreater(memory["residentBytes"], memory["liveBytes"])
+
+    def test_isolation_is_active_and_recorded_when_destination_timeout_is_set(self):
+        data, _ = self.run_case("--destination-timeout-ms", "1000")
+        report = data["report"]
+        isolation = report["isolation"]
+        self.assertIsNotNone(isolation)
+        self.assertIs(isolation["active"], True)
+        self.assertEqual(isolation["destinationTimeoutMs"], 1000)
+        self.assertGreaterEqual(isolation["connectionsOpened"], 1)
+        self.assertFalse(isolation["healthyDestinationEverPaused"])
+        self.assertEqual(isolation["pausedDestinationsAtEnd"], [])
+        self.assertEqual(isolation["retriedRowsAtEnd"], 0)
+        self.assertEqual(isolation["deadLettersAtEnd"], 0)
+        self.assertEqual(isolation["messagesRetried"], 0)
+        self.assertEqual(isolation["messagesFailedPermanently"], 0)
 
 
 class ReportTests(unittest.TestCase):
