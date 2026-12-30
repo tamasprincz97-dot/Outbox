@@ -238,7 +238,9 @@ Public types are `OutboxServiceCollectionExtensions`, `OutboxDispatcher`, `Outbo
   then it fails the start when the publisher, the store or `BatchPublish` cannot support it, and then runs one early claim at a
   time (probe, release, sweep). No pause can begin before it runs. [OutboxIsolationService.cs:StartAsync]
 - A row of a paused destination is put off with the error `Paused: <destination>` and an unchanged retry count, and is counted in
-  `OutboxDispatchResult.PutOff`, not as deferred. [OutboxDispatcher.cs:PutOff]
+  `OutboxDispatchResult.PutOff`, not as deferred. An empty probe waits while a batch is still saving put-off rows for that
+  destination (or saved new ones during the claim), and a put-off save that finishes after a pause ends triggers an immediate
+  release so rows are not stranded until the 60 s sweep. [OutboxDispatcher.cs:PutOff] [OutboxIsolation.cs:HasPendingOrNewPutOff]
 - A pause logs a warning when it starts and every 5 minutes, and an Information line when it ends. With each sweep the loop
   counts the marked rows for a gauge, for at most 5 seconds; a failed count is swallowed and takes the value away.
   [OutboxIsolation.cs:CountPausedAsync]

@@ -215,6 +215,91 @@ public sealed class OutboxIsolationTests
     }
 
     [Fact]
+    public async Task LateAnswerBeforePutOffSave_DoesNotEndPauseBeforeRowsAreSaved()
+    {
+        var broker = new ImitatedBroker();
+        broker.Set(Hung, Way.Answers, TimeSpan.FromMilliseconds(400));
+        var row = Row(Hung);
+        var saveEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowSave = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var store = new EarlyStore(row)
+        {
+            BeforeSave = async () =>
+            {
+                saveEntered.TrySetResult();
+                await allowSave.Task;
+            }
+        };
+        var dispatcher = Dispatcher(store, broker, o => o.IsolationTimes = Times with { Sweep = TimeSpan.FromMinutes(5) });
+        var isolation = dispatcher.Isolation!;
+        var destination = isolation.Of(Hung);
+
+        var dispatch = dispatcher.DispatchAsync().AsTask();
+        await saveEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(destination.IsPaused);
+        await isolation.WaitAsync(TimeSpan.FromSeconds(5), default); // The start of the pause.
+        await isolation.WaitAsync(TimeSpan.FromSeconds(5), default); // The late answer arrives before SaveAsync commits.
+
+        // Probe runs before SaveAsync has committed the put-off row, so the early claim comes back empty.
+        await isolation.TurnAsync(dispatcher, default);
+        Assert.True(destination.IsPaused, "An empty probe while the pausing batch is still saving must not end the pause and strand its rows.");
+
+        // Once SaveAsync commits, the row is visible and the immediate re-probe confirms and ends the pause.
+        store.Early.Enqueue([row]);
+        allowSave.SetResult();
+        await dispatch;
+
+        await isolation.WaitAsync(TimeSpan.FromSeconds(5), default);
+        await isolation.TurnAsync(dispatcher, default);
+        Assert.False(destination.IsPaused);
+        Assert.Equal(row.Id, Assert.Single(store.Batches[1].Confirmed!));
+    }
+
+    [Fact]
+    public async Task PutOffSavedAfterPauseEnded_TriggersImmediateRelease()
+    {
+        var broker = new ImitatedBroker();
+        broker.Set(Hung, Way.Hangs);
+        var row1 = Row(Hung);
+        var row2 = Row(Hung);
+        var store = new EarlyStore(row1);
+        var dispatcher = Dispatcher(store, broker, o => o.IsolationTimes = Times with { Sweep = TimeSpan.FromMinutes(5) });
+        var isolation = dispatcher.Isolation!;
+        var destination = isolation.Of(Hung);
+
+        await dispatcher.DispatchAsync();
+        Assert.True(destination.IsPaused);
+
+        // Second batch puts off row2, paused inside SaveAsync while a probe answers and ends the pause.
+        var saveEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowSave = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        store.Rows = [row2];
+        store.BeforeSave = async () =>
+        {
+            saveEntered.TrySetResult();
+            await allowSave.Task;
+        };
+        var batch2 = dispatcher.DispatchAsync().AsTask();
+        await saveEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        broker.Set(Hung, Way.Answers);
+        destination.AnsweredLate(TimeSpan.FromMilliseconds(50));
+        store.Early.Enqueue([row1]);
+        await isolation.TurnAsync(dispatcher, default); // Probe confirms row1, ends pause, starts release.
+        await isolation.TurnAsync(dispatcher, default); // Release sees empty (row2 not saved yet) and finishes.
+        Assert.False(destination.IsPaused);
+
+        // Now batch2 finishes saving row2 while the destination is already unpaused: release must run immediately without waiting for sweep.
+        store.BeforeSave = null;
+        store.Early.Enqueue([row2]);
+        allowSave.SetResult();
+        await batch2;
+
+        await isolation.TurnAsync(dispatcher, default);
+        Assert.Contains(store.Batches, b => b.Confirmed is { Length: 1 } c && c[0] == row2.Id);
+    }
+
+    [Fact]
     public async Task SendThatTheClientNeverTook_IsReleased_AndReadsNothingAfterItsBatch()
     {
         // The client takes one message; the others wait for it and are taken back at the limit.
@@ -327,17 +412,20 @@ public sealed class OutboxIsolationTests
     private sealed class EarlyStore(params OutboxStoredMessage[] rows) : IOutboxStore, IOutboxEarlyClaimStore
     {
         internal OutboxStoredMessage[] Rows { get; set; } = rows;
+        internal Func<Task>? BeforeSave { get; set; }
         internal Queue<OutboxStoredMessage[]> Early { get; } = new();
         internal List<FakeOutboxReadBatch> Batches { get; } = [];
 
-        private FakeOutboxReadBatch Batch(OutboxStoredMessage[] messages)
+        private FakeOutboxReadBatch Batch(OutboxStoredMessage[] messages, bool hookSave = false)
         {
-            var batch = new FakeOutboxReadBatch(messages);
+            var beforeSave = hookSave ? BeforeSave : null;
+            var batch = new FakeOutboxReadBatch(messages, beforeSave is null ? null : (_, _) => new ValueTask(beforeSave()));
             if (messages.Length > 0) Batches.Add(batch);
             return batch;
         }
 
-        public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default) => new(Batch(Rows));
+        public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default) =>
+            new(Batch(Rows, hookSave: true));
 
         public ValueTask<int> CountPausedAsync(int limit, CancellationToken ct = default) => throw new NotSupportedException();
         public ValueTask<OutboxEarlyClaim> ClaimEarlyAsync(int limit, string? mark, IReadOnlyCollection<string> exceptMarks, OutboxEarlyPosition? after,
