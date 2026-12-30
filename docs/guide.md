@@ -2783,14 +2783,16 @@ A queue can stop confirming while the broker is otherwise healthy, for example a
 its messages then hold every batch until `PublishBatchTimeout`, and healthy messages wait behind them.
 `OutboxOptions.DestinationTimeout` pauses such a destination and lets the others go on.
 
-**Who needs it.** A process that sends to several queues, on a cluster where those queues do not all have their copies on the same
-nodes. A quorum queue confirms only while most of its own copies are online, so one queue can stop alone when:
+**Who needs it.** A process that sends to several queues, most of all on a cluster where those queues do not all have their copies on
+the same nodes. A quorum queue confirms only while most of its own copies are online, so one queue can stop alone when:
 
 - it was declared while the cluster had one or two nodes. RabbitMQ does not add copies to it by itself unless that is configured;
-- the cluster has five or more nodes with three copies for each queue, and the two nodes that are away held two copies of one queue.
+- the cluster has five or more nodes with three copies for each queue, and the two nodes that are away held two copies of one queue;
+- a fault of RabbitMQ leaves one queue without a leader, on three healthy nodes too. It is rare:
+  [one report](https://github.com/rabbitmq/rabbitmq-server/discussions/14780) names 2 of 1,600 quorum queues after a rolling restart.
 
-`rabbitmqctl list_queues name type members online` shows the copies. On three nodes with three copies of every queue, one lost node
-stops no queue, and two lost nodes stop all of them, which is an outage. With one destination there is nothing to protect. A stopped
+`rabbitmqctl list_queues name type members online` shows the copies. On three nodes with three copies of every queue, the loss of one
+node stops no queue, and the loss of two stops all of them, which is an outage. With one destination there is nothing to protect. A stopped
 consumer is no case for it either: its queue still confirms.
 
 It is off by default. With a publisher that does not support it, a positive value makes the start of the host fail.
