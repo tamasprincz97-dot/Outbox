@@ -16,7 +16,7 @@ namespace Princz.Outbox.Persistence.Npgsql;
 /// batch, <see cref="NpgsqlLaneOutboxStore"/> keeps a few open ones. The caller owns the data source.
 /// </summary>
 #pragma warning disable CA1063, S3881 // A closed hierarchy (private protected constructors) without a finalizer: DisposeRetained is the extension point.
-public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDisposable, IAsyncDisposable
+public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxEarlyClaimStore, IOutboxRetention, IDisposable, IAsyncDisposable
 #pragma warning restore CA1063, S3881
 {
     private readonly NpgsqlDataSource? _dataSource;
@@ -248,6 +248,102 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
 #pragma warning restore CA2025
         else await NpgsqlOutboxReadBatch.EndAsync(connection, transaction, session, reusable: true);
         return EmptyOutboxReadBatch.Instance;
+    }
+
+    // The planner prices an ordered walk over many rows above a scan and sort of the whole table, which would read all of it for
+    // one row. Without sorting only the lane index gives the order. Back to the default before the second step.
+    private const string NoSortSql = "SET LOCAL enable_sort = off", SortSql = "SET LOCAL enable_sort TO DEFAULT";
+
+    /// <inheritdoc/>
+    /// <remarks>Rare, so its commands are neither kept nor prepared.</remarks>
+    public async ValueTask<OutboxEarlyClaim> ClaimEarlyAsync(int limit, string? mark, IReadOnlyCollection<string> exceptMarks,
+        OutboxEarlyPosition? after, CancellationToken ct = default)
+    {
+        ThrowIfDisposed();
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit);
+        ArgumentNullException.ThrowIfNull(exceptMarks);
+        var except = exceptMarks.ToArray();
+        var marked = new List<Guid>();
+        OutboxEarlyPosition? reached = null;
+        var (connection, session) = await AcquireAsync(ct);
+        NpgsqlTransaction? transaction = null;
+        OutboxMessageBatch? messages = null;
+        bool[]? external = null;
+        try
+        {
+            transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+            await using (var walk = new NpgsqlBatch(connection, transaction)
+            {
+                BatchCommands =
+                {
+                    new NpgsqlBatchCommand(NoSortSql),
+                    new NpgsqlBatchCommand(Sql.EarlyWalk)
+                    {
+                        Parameters =
+                        {
+                            new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = limit },
+                            new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.TimestampTz, Value = (object?)after?.RetryAt ?? DBNull.Value },
+                            new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = after?.Id ?? default },
+                            Text(mark), Texts(except),
+                        },
+                    },
+                    new NpgsqlBatchCommand(SortSql),
+                },
+            })
+            await using (var reader = await walk.ExecuteReaderAsync(ct))
+            {
+                var rows = 0;
+                var last = false;
+                while (await reader.ReadAsync(ct))
+                {
+                    var row = new OutboxEarlyPosition(reader.GetDateTime(1), reader.GetGuid(0));
+                    if (reader.GetBoolean(2)) marked.Add(row.Id);
+                    last = reader.GetInt64(3) == OutboxLayoutSql.EarlyWalkRows;
+                    reached = row;
+                    rows++;
+                }
+                // Fewer rows than asked for, and not the last one it may look at: there is nothing behind them.
+                if (rows < limit && !last) reached = null;
+            }
+            if (marked.Count > 0)
+            {
+                await using var command = new NpgsqlCommand(Sql.EarlyRead, connection, transaction)
+                {
+                    Parameters =
+                    {
+                        new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = limit },
+                        new NpgsqlParameter<List<Guid>> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid, TypedValue = marked },
+                        Text(mark), Texts(except),
+                    },
+                };
+                await using var reader = await command.ExecuteReaderAsync(ReadBehavior, ct);
+                if (await reader.ReadAsync(ct))
+                {
+                    messages = _batches.Get();
+                    messages.Lease(limit, StrictContentLeases);
+                    if (Completion == OutboxCompletion.DeleteInline) external = ArrayPool<bool>.Shared.Rent(limit);
+                    await ReadMessagesAsync(reader, messages, ct, onRow: true, external);
+                }
+            }
+        }
+        catch
+        {
+            // As in ReadBatchAsync.
+            try { await NpgsqlOutboxReadBatch.EndAsync(connection, transaction, session, reusable: false); }
+            finally
+            {
+                if (messages is not null) _batches.Return(messages);
+                if (external is not null) ArrayPool<bool>.Shared.Return(external);
+            }
+            throw;
+        }
+        if (messages is not null)
+            return new(new NpgsqlOutboxReadBatch(connection, transaction, messages, external, session, this, OutboxReadLane.Due), reached, Found: true);
+        await NpgsqlOutboxReadBatch.EndAsync(connection, transaction, session, reusable: true);
+        return new(EmptyOutboxReadBatch.Instance, reached, Found: marked.Count > 0);
+
+        static NpgsqlParameter Text(string? value) => new() { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)value ?? DBNull.Value };
+        static NpgsqlParameter Texts(string[] values) => new NpgsqlParameter<string[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text, TypedValue = values };
     }
 
     /// <summary>

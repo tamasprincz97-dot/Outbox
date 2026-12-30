@@ -64,7 +64,7 @@ public sealed class OutboxSchemaNameTests
         var statements = DefaultSchemaTexts.Of(sql).Where(static t => !t.StartsWith("InboxPurgeSql", StringComparison.Ordinal)
             && !t.StartsWith("PendingShareSql", StringComparison.Ordinal) && !t.StartsWith("MessageTimeFunctionSql", StringComparison.Ordinal)
             && !t.StartsWith("SplitTypeId", StringComparison.Ordinal));
-        var texts = statements.Append(sql.InboxPurge).Append(OutboxSchema.PostCreateSql(layout, "orders")).Append(OutboxSchema.PayloadCompressionSql(layout, "orders"))
+        var texts = statements.Append(sql.InboxPurge).Append(sql.EarlyWalk).Append(sql.EarlyRead).Append(OutboxSchema.PostCreateSql(layout, "orders")).Append(OutboxSchema.PayloadCompressionSql(layout, "orders"))
             .Append(OutboxSchema.ChurnFillFactorSql(layout, 80, "orders")).Append(OutboxSchema.CreateSql(layout, "orders"))
             .Append(OutboxPartitioning.EnableSql(layout, schema: "orders")).Append(OutboxPartitioning.FunctionsSqlFor("orders"));
 

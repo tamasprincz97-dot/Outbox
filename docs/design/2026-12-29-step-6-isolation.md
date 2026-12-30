@@ -3,8 +3,9 @@
 > **Newer version:** [the design, version 2](2026-12-29-design-v2.md) counts where the two differ.
 > This document stays for the full design of step 6.
 
-State on 2026-12-29: **decided, and nothing is built.** The owner took the recommended answer to each of the questions O1 to O6 and
-wants all six parts of [section 12](#12-parts), after step 5.7. Corrected on 2026-12-30 after two reviews
+State on 2026-12-29: **decided. Of the parts in section 12 only 6.1 is built.** The owner took the recommended
+answer to each of the questions O1 to O6 and wants all six parts of [section 12](#12-parts), after step 5.7.
+Corrected on 2026-12-30 after two reviews
 ([section 14](#14-changes-after-the-two-reviews)). Written against `main` at `48d560e`. It answers
 [section 5 of the guide](2026-12-28-steps-3-to-8-guide.md#5-step-6-isolation), which step 6 starts with (W24 in the
 [adoption design](2026-12-26-adoption-questions-q5-q30.md)).

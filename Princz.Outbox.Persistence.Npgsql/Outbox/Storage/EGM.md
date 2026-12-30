@@ -21,6 +21,8 @@ Stores:
 
 - `NpgsqlOutboxStore` (public, abstract) implements `IOutboxStore` and `IOutboxRetention`. Its constructors are
   `private protected`, so other assemblies cannot derive from it. [NpgsqlOutboxStore.cs:NpgsqlOutboxStore]
+- `ClaimEarlyAsync` (`IOutboxEarlyClaimStore`) looks at no more than 100,000 waiting rows and then claims the marked ones among
+  them, in one transaction. Its commands are not prepared. [NpgsqlOutboxStore.cs:ClaimEarlyAsync]
 - `ReadBatchAsync(batchSize, lane, ct)` locks and reads up to `batchSize` messages of one lane.
   [NpgsqlOutboxStore.cs:ReadBatchAsync]
 - `GetDeadLettersAsync(limit, ct)`, `ReplayAsync(id, ct)` and `GetBacklogAsync(ct)` are the administrative calls. Replay

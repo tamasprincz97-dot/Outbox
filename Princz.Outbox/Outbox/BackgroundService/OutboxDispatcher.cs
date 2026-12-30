@@ -33,6 +33,8 @@ public sealed class OutboxDispatcher(
     private readonly TimeProvider _timeProvider = timeProvider ?? TimeProvider.System;
     // Null unless OutboxOptions.BatchPublish is on and the publisher has a batch path of its own.
     private readonly IOutboxBatchPublisher? _batchPublisher = options.Value.BatchPublish ? publisher as IOutboxBatchPublisher : null;
+    // Null unless OutboxOptions.DestinationTimeout is on.
+    private readonly OutboxIsolation? _isolation = OutboxIsolation.Create(publisher, store, options.Value);
     // One window per batch in flight, reused, so a batch allocates none.
     private readonly ConcurrentQueue<PublishWindow> _windows = new();
     // The time limit of the phase a batch is in, reused like the windows. Nothing disposes the idle ones: a source that
@@ -64,7 +66,9 @@ public sealed class OutboxDispatcher(
     // 1 after the poll woke an idle worker, until the next fresh read takes it (outbox.messages_found_by_poll).
     private int _wokenByPoll;
     // NoDestination:Unavailable with OutboxPublishResult.DestinationMissing.
-    private enum PublishState : byte { Unfinished, Published, Failed, Rejected, Unavailable, Outage, Interrupted, UnknownType, NoDestination }
+    // PutOff: its destination is paused. HandedOver: a row claimed early that failed on its own; the retry lane judges it.
+    private enum PublishState : byte { Unfinished, Published, Failed, Rejected, Unavailable, Outage, Interrupted, UnknownType, NoDestination, PutOff, HandedOver }
+    private const string NoAnswerText = "The destination gave no answer to this message, but it answered a message sent after it.";
     // Type ids already logged as unknown, each with its boxed id for the counter's tag and the error text a deferral stores
     // (UnknownTypeOf), so a warm batch of them allocates nothing.
     private static readonly ConcurrentDictionary<int, (object Tag, string Error)> s_unknownTypes = new();
@@ -85,6 +89,8 @@ public sealed class OutboxDispatcher(
         internal string? Error { get; } = error;
         internal TimeSpan? RetryAfter => _hasRetryAfter ? TimeSpan.FromTicks(_retryTicks) : null;
     }
+
+    internal OutboxIsolation? Isolation => _isolation;
 
     /// <summary>Dispatches one batch of fresh rows. Await the returned value exactly once.</summary>
     public ValueTask<OutboxDispatchResult> DispatchAsync(CancellationToken ct = default) => DispatchAsync(OutboxReadLane.Fresh, null, null, ct);
@@ -164,7 +170,11 @@ public sealed class OutboxDispatcher(
             var publishToken = deadline.Start(_options.PublishBatchTimeout, ct);
             var batchNumber = Interlocked.Increment(ref _lastBatch);
             RecordBatchPhase("outbox.publish.started");
-            if (count == 1 || _options.PublishParallelism == 1)
+            if (_isolation is { Running: true })
+            {
+                await PublishInWindowAsync(batch, outcomes, publishToken, ct, _isolation, lane, chain as OutboxEarlyRead);
+            }
+            else if (count == 1 || _options.PublishParallelism == 1)
             {
                 for (var index = 0; index < count; index++)
                     await PublishAtAsync(index, batch, outcomes, alone: false, publishToken, ct);
@@ -184,7 +194,9 @@ public sealed class OutboxDispatcher(
             for (var i = 0; i < count; i++)
             {
                 if (outcomes[i].State != PublishState.Interrupted) continue;
-                await PublishAtAsync(i, batch, outcomes, alone: true, publishToken, ct);
+                if (_isolation is { Running: true })
+                    await PublishAloneIsolatedAsync(i, batch, outcomes, _isolation, chain as OutboxEarlyRead, publishToken, ct);
+                else await PublishAtAsync(i, batch, outcomes, alone: true, publishToken, ct);
                 if (outcomes[i].State is PublishState.Unavailable or PublishState.Outage) break;
             }
             var publishEnded = Stopwatch.GetTimestamp();
@@ -230,6 +242,7 @@ public sealed class OutboxDispatcher(
             var brokerOutage = false;
             var releasedUnknownTypes = 0;
             var deferred = 0;
+            var putOff = 0;
             long deferredAt = 0;
             Guid? newestReleasedUnknown = null;
             // Rows this process cannot send (unknown types, and missing destinations not charged) that stay first in the
@@ -335,6 +348,27 @@ public sealed class OutboxDispatcher(
                         }
                         break;
                     }
+                    // The stored count stays as it is, as for a deferral. The time counts only when nobody looks for the row
+                    // earlier; it is longer for an old event, because these updates add up over a long pause.
+                    case PublishState.PutOff:
+                    {
+                        var message = batch[i];
+                        if (deferredAt == 0) deferredAt = _timeProvider.GetUtcNow().ToUnixTimeMilliseconds();
+                        // ! Only isolation puts a row off, and always with the mark of its destination.
+                        var times = _isolation!.Times;
+                        var old = deferredAt - OutboxMessageIds.GetUnixMilliseconds(message.Id) > times.PutOff.TotalMilliseconds;
+                        failures[failedCount++] = new OutboxRetry(message.Id, message.RetryCount - 1, publishOutcome.Error!, old ? times.PutOffAgain : times.PutOff);
+                        putOff++;
+                        break;
+                    }
+                    // Due at once and without its mark: the retry lane gives it the whole time of a batch before it is charged.
+                    case PublishState.HandedOver:
+                    {
+                        var message = batch[i];
+                        failures[failedCount++] = new OutboxRetry(message.Id, message.RetryCount - 1, NoAnswerText, TimeSpan.Zero);
+                        deferred++;
+                        break;
+                    }
                     // Unfinished and Interrupted are released without spending a retry.
                 }
             }
@@ -382,7 +416,7 @@ public sealed class OutboxDispatcher(
             {
                 // The drain reads again after a full batch that made progress (OutboxPipeline.MayHaveMore), so that read rides
                 // on this save's round trip. Its rows stay locked from here until the next dispatch publishes them.
-                if (chain is not null && count >= _options.BatchSize && successful + failedCount > 0 && !publisherUnavailable
+                if (chain is not null and not OutboxEarlyRead && count >= _options.BatchSize && successful + failedCount > 0 && !publisherUnavailable
                     && !ct.IsCancellationRequested)
                 {
                     var claimStarted = OutboxInstrumentation.ActivitySource.HasListeners() ? Stopwatch.GetTimestamp() : 0;
@@ -423,13 +457,13 @@ public sealed class OutboxDispatcher(
             // they were given, so each row is counted under its type. A store that reports another number keeps the untagged
             // count it gave, clamped, so one that already left out its dead letters adds no negative.
             if (outcome.Retried != failedCount)
-                OutboxInstrumentation.MessagesRetried.Add(Math.Max(0, outcome.Retried - deadLettered - deferred));
+                OutboxInstrumentation.MessagesRetried.Add(Math.Max(0, outcome.Retried - deadLettered - deferred - putOff));
             CountFailures(batch, outcomes.AsSpan(0, count), failures.AsSpan(0, failedCount), countRetried: outcome.Retried == failedCount);
             ct.ThrowIfCancellationRequested();
             // Released rows of an unknown type come straight back on the next read, so they do not count as work left to do;
             // otherwise they would make the drain read them again in a tight loop. Deferred rows are in Retried: the lane
             // moved past them (OutboxPipeline.MayHaveMore).
-            return new OutboxDispatchResult(count, outcome.Completed, outcome.Retried, outcome.Released - releasedUnknownTypes, publisherUnavailable);
+            return new OutboxDispatchResult(count, outcome.Completed, outcome.Retried, outcome.Released - releasedUnknownTypes, publisherUnavailable) { PutOff = putOff };
         }
         finally
         {
@@ -670,12 +704,14 @@ public sealed class OutboxDispatcher(
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask PublishInWindowAsync(IReadOnlyList<OutboxStoredMessage> batch, PublishResult[] results,
-        CancellationToken publishToken, CancellationToken abandonToken)
+        CancellationToken publishToken, CancellationToken abandonToken, OutboxIsolation? isolation = null,
+        OutboxReadLane lane = OutboxReadLane.Fresh, OutboxEarlyRead? early = null)
     {
         var count = batch.Count;
         var limit = Math.Min(_options.PublishParallelism, count);
         if (!_windows.TryDequeue(out var window)) window = new PublishWindow(this);
         window.Start(limit, batch, results, publishToken, abandonToken);
+        if (isolation is not null) window.Isolate(isolation, limit, lane, early);
         // After an error nothing new starts, but publishers still read the batch's payloads, so every publish in flight
         // finishes before the error leaves.
         for (var index = 0; index < count && window.Error is null; index++)
@@ -750,6 +786,7 @@ public sealed class OutboxDispatcher(
             internal readonly Action Finished;
             internal ValueTask<OutboxPublishResult> Publish;
             internal int Index;
+            internal IsolatedSend Send;
 
             internal Entry(PublishWindow window)
             {
@@ -762,6 +799,7 @@ public sealed class OutboxDispatcher(
             internal void Clear()
             {
                 Publish = default;
+                Send = default;
                 Volatile.Write(ref _done, false);
             }
 
@@ -785,6 +823,12 @@ public sealed class OutboxDispatcher(
         private PublishResult[] _results = [];
         private CancellationToken _publishToken;
         private CancellationToken _abandonToken;
+        // The rest is used only with isolation.
+        private OutboxIsolation? _isolation;
+        private OutboxEarlyRead? _early;
+        private OutboxReadLane _lane;
+        private long _started;
+        private int _firstSends;
 
         internal int Unfinished { get; private set; }
 
@@ -808,12 +852,23 @@ public sealed class OutboxDispatcher(
             _abandonToken = abandonToken;
         }
 
+        internal void Isolate(OutboxIsolation isolation, int limit, OutboxReadLane lane, OutboxEarlyRead? early)
+        {
+            _isolation = isolation;
+            _early = early;
+            _lane = lane;
+            _firstSends = limit;
+            _started = Stopwatch.GetTimestamp();
+        }
+
         /// <summary>Ends the batch once nothing is unfinished, and returns its error.</summary>
         internal ExceptionDispatchInfo? End()
         {
             _batch = [];
             _results = [];
             _publishToken = _abandonToken = default;
+            _isolation = null;
+            _early = null;
             return Error;
         }
 
@@ -823,19 +878,25 @@ public sealed class OutboxDispatcher(
             // Not started before the deadline: left Unfinished, so it is released without spending a retry.
             if (_publishToken.IsCancellationRequested) return;
             ValueTask<OutboxPublishResult> publish;
+            IsolatedSend send = default;
             // A throw before the publisher returned a task is classified like a faulted task (error path only).
 #pragma warning disable CA2012 // The window keeps the publish and reads its result exactly once, in Observe.
-            try { publish = dispatcher.StartPublish(_batch[index], _publishToken); }
+            try
+            {
+                if (_isolation is null) publish = dispatcher.StartPublish(_batch[index], _publishToken);
+                else if (!TryStartIsolated(index, out send, out publish)) return;
+            }
             catch (Exception ex) { publish = ValueTask.FromException<OutboxPublishResult>(ex); }
 #pragma warning restore CA2012
             // Nothing is registered on it yet, so a publish that reads as completed has finished completing.
             if (publish.IsCompleted)
             {
-                Observe(index, publish);
+                Observe(index, publish, send);
                 return;
             }
             var entry = _entries[Unfinished++];
             entry.Publish = publish;
+            entry.Send = send;
             entry.Index = index;
             // A publisher whose ValueTask rejects the callback broke its contract. The error stops new publishes, and the
             // loop still drains those in flight before it leaves, because they read the batch's payloads.
@@ -846,6 +907,41 @@ public sealed class OutboxDispatcher(
                 Unfinished--;
                 Error ??= ExceptionDispatchInfo.Capture(ex);
             }
+        }
+
+        /// <summary>
+        /// Rules 1 and 3: puts a row of a paused destination off without sending it, and leaves one whose limit no longer fits
+        /// into the batch for the next batch. The first sends always go, so that each batch moves on.
+        /// </summary>
+        private bool TryStartIsolated(int index, out IsolatedSend send, out ValueTask<OutboxPublishResult> publish)
+        {
+            var isolation = _isolation!; // ! The caller has checked it.
+            var message = _batch[index];
+            send = default;
+            publish = default;
+            OutboxDestination destination;
+            // The name can come from the application. Its error is no message's: it ends the batch, and nobody is charged.
+            try { destination = isolation.Of(message.TypeId); }
+            catch (Exception ex)
+            {
+                Error ??= ExceptionDispatchInfo.Capture(ex);
+                return false;
+            }
+            var probe = _early is not null && ReferenceEquals(_early.Probe, destination);
+            if (destination.IsPaused && !probe)
+            {
+                _results[index] = PutOff(destination, _early);
+                return false;
+            }
+            var limit = isolation.LimitOf(destination, probe);
+            if (_firstSends > 0) _firstSends--;
+            else if (limit + isolation.Times.Questions > dispatcher._options.PublishBatchTimeout - Stopwatch.GetElapsedTime(_started)) return false;
+            send = new IsolatedSend(destination, destination.StartSend());
+            publish = dispatcher.StartPublish(message, _publishToken, new OutboxSendLimit(limit, probe)
+            {
+                Observer = destination, Sequence = send.Sequence, WaitsForOwnFailure = _lane == OutboxReadLane.Due && _early is null,
+            });
+            return true;
         }
 
         /// <summary>
@@ -867,13 +963,14 @@ public sealed class OutboxDispatcher(
                 _entries[Unfinished] = entry;
                 var finished = entry.Publish;
                 var index = entry.Index;
+                var send = entry.Send;
                 entry.Clear();
-                Observe(index, finished);
+                Observe(index, finished, send);
             }
         }
 
         /// <summary>Reads the result once, which also gives a pooled publish back, and records what it stands for.</summary>
-        private void Observe(int index, in ValueTask<OutboxPublishResult> finished)
+        private void Observe(int index, in ValueTask<OutboxPublishResult> finished, in IsolatedSend send)
         {
             try
             {
@@ -883,10 +980,12 @@ public sealed class OutboxDispatcher(
 #pragma warning restore S5034, VSTHRD002
                 catch (Exception ex)
                 {
-                    if (dispatcher.Threw(ex, _batch[index].Id, _publishToken, _abandonToken) is { } outcome) _results[index] = outcome;
+                    if (dispatcher.Threw(ex, _batch[index].Id, _publishToken, _abandonToken) is { } outcome)
+                        _results[index] = send.Destination is null ? outcome : IsolateThrown(outcome, send, _early);
                     return;
                 }
-                _results[index] = dispatcher.Classify(result, _batch, index, alone: false, _abandonToken);
+                _results[index] = send.Destination is null ? dispatcher.Classify(result, _batch, index, alone: false, _abandonToken)
+                    : dispatcher.ClassifyIsolated(result, send, _early, _batch, index, alone: false, _abandonToken);
             }
             catch (Exception ex) { Error ??= ExceptionDispatchInfo.Capture(ex); }
         }
@@ -946,17 +1045,102 @@ public sealed class OutboxDispatcher(
         results[index] = Classify(result, batch, index, alone, abandonToken);
     }
 
+    /// <summary>One send under isolation: its destination, its place in the order of that destination's sends, and its start.</summary>
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Auto)]
+    private readonly struct IsolatedSend(OutboxDestination destination, long sequence)
+    {
+        internal readonly OutboxDestination? Destination = destination;
+        internal readonly long Sequence = sequence;
+        internal readonly long Started = Stopwatch.GetTimestamp();
+    }
+
+    /// <summary>A row claimed early waits already, so nothing of it is written again: its claim is given back.</summary>
+    private static PublishResult PutOff(OutboxDestination destination, OutboxEarlyRead? early) =>
+        early is null ? new PublishResult(PublishState.PutOff, destination.Mark) : default;
+
+    /// <summary>
+    /// The lone republish of an interrupted message under isolation. It has no limit of its own (the publisher holds every other
+    /// send back meanwhile), but a paused destination gets none, and its answer counts.
+    /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask PublishAloneIsolatedAsync(int index, IReadOnlyList<OutboxStoredMessage> batch, PublishResult[] results,
+        OutboxIsolation isolation, OutboxEarlyRead? early, CancellationToken publishToken, CancellationToken abandonToken)
+    {
+        if (publishToken.IsCancellationRequested) return;
+        var message = batch[index];
+        var destination = isolation.Of(message.TypeId);
+        if (destination.IsPaused && !ReferenceEquals(early?.Probe, destination))
+        {
+            results[index] = PutOff(destination, early);
+            return;
+        }
+        var send = new IsolatedSend(destination, destination.StartSend());
+        OutboxPublishResult result;
+        try { result = await publisher.PublishAloneAsync(message, publishToken); }
+        catch (Exception ex)
+        {
+            if (Threw(ex, message.Id, publishToken, abandonToken) is { } outcome) results[index] = IsolateThrown(outcome, send, early);
+            return;
+        }
+        results[index] = ClassifyIsolated(result, send, early, batch, index, alone: true, abandonToken);
+    }
+
+    /// <summary>Rules 2 and 7: what an answer or a silence says about the destination. The rest is classified as without isolation.</summary>
+    private PublishResult ClassifyIsolated(in OutboxPublishResult result, in IsolatedSend send, OutboxEarlyRead? early,
+        IReadOnlyList<OutboxStoredMessage> batch, int index, bool alone, CancellationToken abandonToken)
+    {
+        var destination = send.Destination!; // ! Every isolated send has one.
+        switch (result.Status)
+        {
+            case OutboxPublishStatus.Published:
+            case OutboxPublishStatus.Failed:
+            case OutboxPublishStatus.Unavailable when result.DestinationMissing && !abandonToken.IsCancellationRequested:
+                destination.Answered(send.Sequence, Stopwatch.GetElapsedTime(send.Started));
+                if (early is not null && ReferenceEquals(early.Probe, destination)) early.Answered = true;
+                break;
+            // A host stop: the result is discarded, and nothing is paused for it.
+            case OutboxPublishStatus.NoAnswer when abandonToken.IsCancellationRequested:
+                return default;
+            case OutboxPublishStatus.NoAnswer:
+                if (ReferenceEquals(early?.Probe, destination)) return default;
+                if (!destination.OwnFailure(send.Sequence)) return PutOff(destination, early);
+                return early is not null ? new PublishResult(PublishState.HandedOver, NoAnswerText)
+                    : Classify(OutboxPublishResult.Failed(NoAnswerText), batch, index, alone, abandonToken);
+            // A row claimed early waits already, so a silent broker costs it nothing, whatever its retry count.
+            case OutboxPublishStatus.Unavailable or OutboxPublishStatus.Outage when early is not null && !abandonToken.IsCancellationRequested:
+                early.BrokerSilent = true;
+                return new PublishResult(PublishState.Outage, ErrorOf(result));
+        }
+        return Classify(result, batch, index, alone, abandonToken);
+    }
+
+    /// <summary>A send that the end of the batch cut short: its own failure, part of a pause, or as without isolation.</summary>
+    private static PublishResult IsolateThrown(in PublishResult outcome, in IsolatedSend send, OutboxEarlyRead? early)
+    {
+        if (outcome.State != PublishState.Unavailable) return outcome;
+        if (early is not null)
+        {
+            early.BrokerSilent = true;
+            return new PublishResult(PublishState.Outage, outcome.Error);
+        }
+        var destination = send.Destination!; // ! Every isolated send has one.
+        if (destination.AnsweredAfter(send.Sequence)) return new PublishResult(PublishState.Failed, NoAnswerText);
+        return destination.BelongsToPause(send.Sequence) ? PutOff(destination, null) : outcome;
+    }
+
     /// <summary>
     /// The start of one publish. A row in an encoding this version does not know is not handed over: the publisher would send
     /// its body without naming the encoding, and the consumer could not tell. The same holds for metadata of a newer version,
     /// which would go out incomplete. Metadata that is no metadata at all cannot get better by waiting: a dead letter.
     /// </summary>
-    private ValueTask<OutboxPublishResult> StartPublish(in OutboxStoredMessage message, CancellationToken publishToken)
+    private ValueTask<OutboxPublishResult> StartPublish(in OutboxStoredMessage message, CancellationToken publishToken, in OutboxSendLimit? limit = null)
     {
         if (!Knows(message.Encoding)) return new(OutboxPublishResult.UnknownType);
         return MetadataState(message) switch
         {
-            OutboxMetadataState.Readable => publisher.PublishAsync(message, publishToken),
+            // ! A limit is given only with isolation.
+            OutboxMetadataState.Readable => limit is null ? publisher.PublishAsync(message, publishToken)
+                : _isolation!.Publisher.PublishWithinAsync(message, limit.GetValueOrDefault(), publishToken),
             OutboxMetadataState.NewerVersion => new(OutboxPublishResult.UnknownType),
             _ => new(OutboxPublishResult.Rejected("The row's metadata is not valid.")),
         };
@@ -1078,6 +1262,7 @@ public sealed class OutboxDispatcher(
             ref readonly var failure = ref failures[j];
             if (row.Id != failure.Id) continue;
             j++;
+            if (outcomes[i].State == PublishState.PutOff) continue;
             var tag = new KeyValuePair<string, object?>("outbox.type_id", TypeTag(row.TypeId));
             if (failure.RetryAfter is null) OutboxInstrumentation.MessagesFailedPermanently.Add(1, tag);
             else if (failure.RetryCount < row.RetryCount) OutboxInstrumentation.MessagesDeferred.Add(1, tag);

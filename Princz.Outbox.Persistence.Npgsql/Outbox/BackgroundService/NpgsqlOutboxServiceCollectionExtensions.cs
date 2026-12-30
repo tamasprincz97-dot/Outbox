@@ -152,8 +152,10 @@ public static class NpgsqlOutboxServiceCollectionExtensions
     }
 
     // One held lane per fresh batch, plus one for the retry lane's single batch, so it never opens and drops a connection
-    // per poll. Fresh batches never wait for a lane (a busy store opens another), so the retry lane cannot starve them.
-    internal static int Lanes(IServiceProvider sp) => sp.GetRequiredService<IOptions<OutboxOptions>>().Value.ConcurrentBatches + 1;
+    // per poll, and one for the early claim when destinations are isolated. Fresh batches never wait for a lane (a busy
+    // store opens another), so the retry lane cannot starve them.
+    internal static int Lanes(IServiceProvider sp) => sp.GetRequiredService<IOptions<OutboxOptions>>().Value is var options && options.IsolatesDestinations
+        ? options.ConcurrentBatches + 2 : options.ConcurrentBatches + 1;
 
     /// <summary>
     /// Selects what the dispatcher does with a published message (<see cref="OutboxCompletion"/>; default MarkProcessed, which

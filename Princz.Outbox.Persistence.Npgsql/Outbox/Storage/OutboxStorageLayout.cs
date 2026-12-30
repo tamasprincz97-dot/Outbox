@@ -81,6 +81,36 @@ internal sealed class OutboxLayoutSql
     /// </summary>
     internal string FreshReadFrom => field ??= Once(FreshRead, "next_retry_at IS NULL", "next_retry_at IS NULL AND id >= (SELECT $2::uuid)");
     internal required string DueRead { get; init; }
+    /// <summary>
+    /// The first step of an early claim: up to $1 waiting rows whose retry time is in the future and that carry the mark
+    /// (<see cref="MarkSql"/>, $4 and $5), behind the place $2 timestamptz NULL and $3 uuid. Columns: id, next_retry_at, whether the row
+    /// carries the mark, its number. It stops after <see cref="EarlyWalkRows"/> rows and then returns the last one, whatever its
+    /// text, so the caller knows where to go on. One comparison bounds the start: with a second condition on the time the index
+    /// scan could start at the first waiting row each time and skip the rest by a filter. Locks nothing.
+    /// </summary>
+    internal string EarlyWalk => field ??= $"""
+        SELECT id, next_retry_at, marked, n FROM (
+            SELECT id, next_retry_at, coalesce({MarkSql("$4", "$5")}, false) AS marked, row_number() OVER (ORDER BY next_retry_at, id) AS n
+            FROM (
+                SELECT id, next_retry_at, error FROM {Prefix}{Tables[^1]}
+                WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NOT NULL
+                  AND (next_retry_at, id) > (greatest($2, statement_timestamp()),
+                      CASE WHEN $2 > statement_timestamp() THEN $3 ELSE 'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid END)
+                ORDER BY next_retry_at, id LIMIT {EarlyWalkRows}) waiting) numbered
+        WHERE marked OR n = {EarlyWalkRows}
+        ORDER BY next_retry_at, id LIMIT $1
+        """;
+    /// <summary>
+    /// The second step: DueRead for the rows $2 uuid[] of the first, with their time still in the future and their mark ($3, $4)
+    /// checked again, because another process can have released one in between.
+    /// </summary>
+    internal string EarlyRead => field ??= Once(DueRead, "next_retry_at <= statement_timestamp()",
+        $"next_retry_at > statement_timestamp() AND id = ANY($2::uuid[]) AND {MarkSql("$3", "$4")}");
+    /// <summary>The most waiting rows that one early claim looks at.</summary>
+    internal const int EarlyWalkRows = 100_000;
+    // A mark is one text, or, when that is NULL, every text that starts as marks do but for the given ones.
+    private static string MarkSql(string mark, string except) =>
+        $"({mark}::text IS NOT NULL AND error = {mark}::text OR {mark}::text IS NULL AND starts_with(error, '{IOutboxEarlyClaimStore.MarkPrefix}') AND error <> ALL({except}::text[]))";
     internal required string Complete { get; init; }
     internal required string DeleteMessage { get; init; }
     internal required string Retry { get; init; }

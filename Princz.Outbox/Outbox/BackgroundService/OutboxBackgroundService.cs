@@ -111,8 +111,9 @@ internal sealed class OutboxBackgroundService(
     {
         var now = _timeProvider.GetUtcNow();
         // A charged batch (ChargeUnavailableAfter) reports no outage, and the result cannot tell it from one whose messages
-        // all failed, so during an outage both count as the broker still being down.
-        if (result.PublisherUnavailable || (result.Acquired > 0 && result.Acknowledged == 0 && state.OutageSince is not null))
+        // all failed, so during an outage both count as the broker still being down. Rows put off for a paused destination were
+        // mostly not even sent, so a drain of only such rows counts as an empty one.
+        if (result.PublisherUnavailable || (result.Acquired > result.PutOff && result.Acknowledged == 0 && state.OutageSince is not null))
         {
             _lastUnavailableAt = now;
             if (result.PublisherUnavailable) state.OutageStarted(now);

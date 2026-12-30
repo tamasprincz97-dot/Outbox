@@ -234,7 +234,12 @@ Public types are `OutboxServiceCollectionExtensions`, `OutboxDispatcher`, `Outbo
 - Database access goes only through `IOutboxStore` and its batches. Each running batch holds one connection, one
   transaction and the locks of its rows. This directory contains no SQL. [OutboxDispatcher.cs:ReadBatchAsync]
 - Broker access goes only through the registered `IOutboxPublisher`. [OutboxDispatcher.cs:StartPublish]
-- Two hosted services run for the life of the host. The fresh worker also runs a poll loop, and a wake relay loop when
+- `OutboxIsolationService` starts before the two workers. It does nothing unless `OutboxOptions.DestinationTimeout` is positive;
+  then it fails the start when the publisher, the store or `BatchPublish` cannot support it, and then runs one early claim at a
+  time (probe, release, sweep). No pause can begin before it runs. [OutboxIsolationService.cs:StartAsync]
+- A row of a paused destination is put off with the error `Paused: <destination>` and an unchanged retry count, and is counted in
+  `OutboxDispatchResult.PutOff`, not as deferred. [OutboxDispatcher.cs:PutOff]
+- Besides it, two hosted services run for the life of the host. The fresh worker also runs a poll loop, and a wake relay loop when
   `ConcurrentBatches` is above 1. [OutboxServiceCollectionExtensions.cs:AddHostedService]
   [OutboxBackgroundService.cs:ExecuteAsync]
 - The fresh worker queries the backlog at most every 5 seconds (a poll tick up to half a second early counts), with a 5

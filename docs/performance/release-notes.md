@@ -218,6 +218,16 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
 
 ## Changes since 0.2.0
 
+- Added: `OutboxOptions.DestinationTimeout` pauses a destination (a queue, a topic, a stream) that hangs while the broker still
+  answers. Its messages wait without spending a retry, the other destinations go on, and the waiting messages are sent as soon
+  as the destination answers again. `OutboxOptions.DestinationForType` gives types that share a queue one name. **No publisher of
+  the library supports it yet**: the default, null, is off everywhere, and a positive value makes the start of the host fail. A
+  publisher of your own can implement `IOutboxIsolatingPublisher`, and a store of your own `IOutboxEarlyClaimStore`; the Npgsql
+  and EF Core stores already do. With it on, a dispatcher needs one more database connection: pass `isolatesDestinations: true` to
+  `UseOutboxDispatchSettings`. With it off, the SQL texts are as before. There is no schema change. New: the status
+  `OutboxPublishStatus.NoAnswer` and `OutboxDispatchResult.PutOff`. Design:
+  [isolation of a destination that hangs](../design/2026-12-29-step-6-isolation.md). Tests: `OutboxIsolationTests`,
+  `OutboxDestinationPauseTests`.
 - Added: one setting for the schema of all library tables, so that several services can share a database. Without EF Core it is
   `AddOutboxSchema("orders")`; with EF Core it is `UseOutboxSchema("orders")` in the options of an `OutboxDbContext`, or the
   second argument of `AddOutboxEntities`. The store, the writers, the inbox, the cleanup, the partition maintenance and both

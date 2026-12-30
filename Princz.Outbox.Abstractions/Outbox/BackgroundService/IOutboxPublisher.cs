@@ -92,6 +92,13 @@ public enum OutboxPublishStatus : byte
     /// always in the due lane, so that they do not hold back the rows behind them. At the first such read they are released,
     /// so that another version that knows the type can take them at once.</summary>
     UnknownType = 7,
+    /// <summary>
+    /// Only from <see cref="IOutboxIsolatingPublisher.PublishWithinAsync"/>: the destination gave no answer within the limit, while
+    /// the broker answers. The dispatcher pauses the destination and puts the message off without spending a retry. When the
+    /// destination has answered a message sent after this one, the failure is this message's own and is charged like
+    /// <see cref="Failed"/>.
+    /// </summary>
+    NoAnswer = 8,
 }
 
 /// <summary>
@@ -126,4 +133,5 @@ public readonly record struct OutboxPublishResult(OutboxPublishStatus Status, st
     public static OutboxPublishResult Interrupted(string? error = null) => new(OutboxPublishStatus.Interrupted, error);
     public static OutboxPublishResult NotSent => new(OutboxPublishStatus.NotSent);
     public static OutboxPublishResult UnknownType => new(OutboxPublishStatus.UnknownType);
+    public static OutboxPublishResult NoAnswer => new(OutboxPublishStatus.NoAnswer);
 }

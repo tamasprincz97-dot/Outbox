@@ -29,7 +29,10 @@ The rules below are documented obligations unless they say that the code enforce
 - `IOutboxBatchPublisher` extends `IOutboxPublisher` with `PublishBatchAsync(messages, results, maxInFlight, ct)`, which
   sends a whole batch in one call. [IOutboxPublisher.cs:PublishBatchAsync]
 - `OutboxPublishStatus` has the values `Failed` = 0, `Published` = 1, `Rejected` = 2, `Unavailable` = 3, `Outage` = 4,
-  `Interrupted` = 5, `NotSent` = 6 and `UnknownType` = 7. [IOutboxPublisher.cs:OutboxPublishStatus]
+  `Interrupted` = 5, `NotSent` = 6, `UnknownType` = 7 and `NoAnswer` = 8. [IOutboxPublisher.cs:OutboxPublishStatus]
+- `IOutboxIsolatingPublisher` extends `IOutboxPublisher` with `GetDestination(typeId)` and `PublishWithinAsync(message, limit,
+  ct)`, the only call that may return `NoAnswer`. Its remarks state what the publisher does at the limit.
+  [IOutboxIsolatingPublisher.cs:PublishWithinAsync]
 - `OutboxPublishResult(Status, Error, RetryAfter)` is the outcome of one message. It has a static property or factory
   method for each status. [IOutboxPublisher.cs:OutboxPublishResult]
 - `OutboxPublishResult.DestinationMissing` (init only) marks an `Unavailable` result whose destination the transport

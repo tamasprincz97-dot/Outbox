@@ -26,14 +26,23 @@ public static class NpgsqlOutboxDataSourceExtensions
     /// Pass the same <paramref name="connections"/> mode as the outbox registration. Use it only for a data source the dispatcher owns. <c>synchronous_commit=off</c> stays a separate choice; see the README.
     /// </summary>
     public static NpgsqlDataSourceBuilder UseOutboxDispatchSettings(this NpgsqlDataSourceBuilder builder, int concurrentBatches,
-        OutboxDispatchConnections connections)
+        OutboxDispatchConnections connections) => builder.UseOutboxDispatchSettings(concurrentBatches, connections, isolatesDestinations: false);
+
+    /// <summary>
+    /// <see cref="UseOutboxDispatchSettings(NpgsqlDataSourceBuilder, int, OutboxDispatchConnections)"/> for a dispatcher with
+    /// <see cref="OutboxOptions.DestinationTimeout"/> on: with <paramref name="isolatesDestinations"/> both pool sizes grow by one, for
+    /// the early claim (<c>Minimum Pool Size</c> stays 0 with held lanes).
+    /// </summary>
+    public static NpgsqlDataSourceBuilder UseOutboxDispatchSettings(this NpgsqlDataSourceBuilder builder, int concurrentBatches,
+        OutboxDispatchConnections connections, bool isolatesDestinations)
     {
+        var early = isolatesDestinations ? 1 : 0;
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(concurrentBatches);
         var settings = builder.ConnectionStringBuilder;
 #pragma warning disable CS0618 // Keep existing Lanes configurations working during deprecation.
-        settings.MinPoolSize = connections == OutboxDispatchConnections.Lanes ? 0 : concurrentBatches + 1;
+        settings.MinPoolSize = connections == OutboxDispatchConnections.Lanes ? 0 : concurrentBatches + 1 + early;
 #pragma warning restore CS0618
-        settings.MaxPoolSize = concurrentBatches + ConnectionsBesideFreshLanes;
+        settings.MaxPoolSize = concurrentBatches + ConnectionsBesideFreshLanes + early;
         settings.NoResetOnClose = true;
         settings.Enlist = false;
         settings.Pooling = true;

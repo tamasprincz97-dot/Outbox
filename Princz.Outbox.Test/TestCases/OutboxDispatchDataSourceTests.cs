@@ -63,6 +63,31 @@ public abstract class OutboxDispatchDataSourceTests(LayoutDatabases databases, O
         Assert.Equal("outbox-dispatcher", builder.ConnectionStringBuilder.ApplicationName);
     }
 
+    [Theory]
+    [InlineData(OutboxDispatchConnections.Pooled, 6)]
+#pragma warning disable CS0618 // Verify compatibility with existing Lanes configurations.
+    [InlineData(OutboxDispatchConnections.Lanes, 0)]
+#pragma warning restore CS0618
+    public void UseOutboxDispatchSettings_AddsAConnectionForTheEarlyClaim(OutboxDispatchConnections connections, int minPoolSize)
+    {
+        var builder = new NpgsqlDataSourceBuilder("Host=unused").UseOutboxDispatchSettings(concurrentBatches: 4, connections, isolatesDestinations: true);
+        Assert.Equal((minPoolSize, 8), (builder.ConnectionStringBuilder.MinPoolSize, builder.ConnectionStringBuilder.MaxPoolSize));
+    }
+
+    [Theory]
+    [InlineData(null, 5)]
+    [InlineData(0, 5)]
+    [InlineData(1, 6)]
+    public void HeldLanes_GrowByOneForTheEarlyClaim(int? seconds, int lanes)
+    {
+        using var provider = new ServiceCollection().Configure<OutboxOptions>(o =>
+        {
+            o.ConcurrentBatches = 4;
+            o.DestinationTimeout = seconds is { } value ? TimeSpan.FromSeconds(value) : null;
+        }).BuildServiceProvider();
+        Assert.Equal(lanes, NpgsqlOutboxServiceCollectionExtensions.Lanes(provider));
+    }
+
     // Testcontainers starts PostgreSQL with synchronous_commit=off, so the durable source has to ask for "on" where a real server would default to it.
     private NpgsqlDataSource Source(string name, bool synchronousCommit = true)
     {
