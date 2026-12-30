@@ -7,7 +7,7 @@ name: Build, test and pack
 on:
   pull_request:
     paths: ['**/*.cs', '**/*.csproj', '**/*.props', '**/*.sln', '**/*.sql', '**/xunit.runner.json', 'nuget.config',
-            'ci/pack.sh', 'ci/test-masstransit-floor.sh', 'ci/test-npgsql-11.sh', '.github/workflows/tests.yml']
+            'ci/pack.sh', 'ci/test-masstransit-floor.sh', 'ci/test-npgsql-11.sh', '.github/workflows/tests.yml', '!.claude/**']
   push:
     branches: [main]
   workflow_dispatch:
@@ -67,6 +67,8 @@ jobs:
     env:
       OUTBOX_TEST_LAYOUT: ${{ matrix.layout }}
       OUTBOX_TEST_POSTGRES_IMAGE: postgres:18-alpine
+      # The Split run also keeps the tables in another schema than the default; empty means the default.
+      OUTBOX_TEST_SCHEMA: ${{ matrix.layout == 'Split' && 'orders' || '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4

@@ -150,8 +150,9 @@ public sealed class OutboxOptions
     /// <item>Null, the default: the library decides. Today that means off with every publisher.</item>
     /// <item><see cref="TimeSpan.Zero"/>: off, always.</item>
     /// <item>100 ms up to half of <see cref="PublishBatchTimeout"/>: on. The start of the host fails when the publisher does not
-    /// implement <see cref="IOutboxIsolatingPublisher"/> (none of the library's publishers does yet), when the store does not
-    /// implement <see cref="IOutboxEarlyClaimStore"/>, when <see cref="BatchPublish"/> is on, or without the background workers.</item>
+    /// implement <see cref="IOutboxIsolatingPublisher"/> (of the library's, only RabbitMqIsolatingOutboxPublisher does, over
+    /// AMQP 0.9.1), when the store does not implement <see cref="IOutboxEarlyClaimStore"/>, when <see cref="BatchPublish"/> is on,
+    /// or without the background workers.</item>
     /// </list>
     /// </summary>
     /// <remarks>

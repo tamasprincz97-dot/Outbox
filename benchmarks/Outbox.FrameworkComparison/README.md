@@ -167,6 +167,25 @@ framework that sends itself is cut off from the broker during `producer-switched
 Not covered: the loss of one node of a cluster (the fault tests use one broker), a lost disk, and a network that drops packets
 without closing the connection.
 
+### Results of 2026-12-29 and 2026-12-30
+
+One run for each fault and arm on a busy machine, with the versions of this folder. They say what is lost or doubled, and nothing
+about speed. The two library arms (`library-native`, `library-library`) passed all 11 faults with each framework; Wolverine 7 has
+only `library-native`.
+
+| Framework | `native-default` failed | `native-tuned` failed |
+|---|---|---|
+| MassTransit 8 | `no-route` (lost 20 of 20) | none |
+| Wolverine 6 and 7 | `no-route` (lost 20 of 20), and see the note | `no-route` (lost 20 of 20), and see the note |
+| CAP 10 | `no-route` (lost 20 of 20), `long-outage` (lost 112), and one event doubled in `broker-restart`, `database-restart` and both kills of the consumer | `no-route` (lost 20 of 20) |
+
+- **Note:** of the native arms of Wolverine only `no-route` is listed here. For CAP the table covers nine faults; the two that kill
+  the sender (`stop-after-commit`, `kill-between-send-and-save`) ran earlier, and only the result of the library arms was kept.
+- `library-library` of CAP failed `producer-switched` once through a fault of the harness, which was repaired, and then passed.
+- `no-route` matters where a sender can start before the queues and bindings exist. RabbitMQ confirms an event that no queue takes,
+  unless the sender sets `mandatory`. Whoever creates every queue first does not meet this loss.
+- **Consequence:** `native-tuned` of Wolverine and CAP gets no speed result, so `session` can form no pairs for them.
+
 ## Outage runs
 
 `outage` runs MassTransit 8 and EF Core with this library on both sides (`library-library`; `--arms` changes that) on three RabbitMQ
