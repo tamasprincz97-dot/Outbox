@@ -219,6 +219,12 @@ def faster(pairs):
     return 'no difference shown', text
 
 
+def single_message(verdict):
+    """The goal for one message at a time (C21), from the verdict of `faster` in the sparse cell, where every event is alone: a
+    framework that is still faster there means a missed goal."""
+    return {'library faster': 'reached', 'native faster': 'missed'}.get(verdict, 'undecided')
+
+
 def cpu_claim(pairs):
     """30% less CPU time per event in producer, dispatcher and consumer together: the median of what each pair saved. No claim
     when in the median pair PostgreSQL and the broker rise by more than was saved. Only pairs in which both runs passed. `pairs` are ((roles, servers) native, (roles, servers) library)."""

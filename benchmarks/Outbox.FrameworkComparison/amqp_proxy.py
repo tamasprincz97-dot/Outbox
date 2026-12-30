@@ -5,6 +5,8 @@ and proved. Three things can be held back while the connection stays open and ev
     drop_acks       the consumer's acknowledgements (basic.ack to the broker)
     hold_publishes  the next basic.publish and everything that the client sends after it
 
+And `cut` ends every connection and refuses new ones until `restore`, as when the broker cannot be reached.
+
 It is used in the fault tests only. A measured run connects to the broker directly.
 """
 import asyncio
@@ -56,7 +58,8 @@ class Tags:
 class AmqpProxy:
     def __init__(self, broker_port):
         self.broker_port = broker_port
-        self.drop_confirms = self.drop_acks = self.hold_publishes = False
+        self.drop_confirms = self.drop_acks = self.hold_publishes = self._refuse = False
+        self._open = set()
         self.count = Counter()          # what passed or was held back, by name
         self.published = Counter()      # message id -> how often it was sent to the broker
         self.returned = 0
@@ -90,7 +93,20 @@ class AmqpProxy:
         self._loop.call_soon_threadsafe(self._loop.stop)
         self._thread.join(10)
 
+    def cut(self):
+        def end():
+            self._refuse = True
+            for task in self._open:
+                task.cancel()
+        self._loop.call_soon_threadsafe(end)
+
+    def restore(self):
+        self._refuse = False
+
     async def _serve(self, client_in, client_out):
+        if self._refuse:
+            client_out.close()
+            return
         try:
             broker_in, broker_out = await asyncio.open_connection('127.0.0.1', self.broker_port)
         except OSError:
@@ -102,7 +118,9 @@ class AmqpProxy:
         directions = {
             asyncio.ensure_future(self._from_client(client_in, broker_out, connection, publishes, deliveries)): 'client',
             asyncio.ensure_future(self._from_broker(broker_in, client_out, connection, publishes, deliveries)): 'broker'}
+        self._open |= set(directions)
         done, rest = await asyncio.wait(directions, return_when=asyncio.FIRST_COMPLETED)
+        self._open -= set(directions)
         connection.update(closed=time.monotonic(), closed_by=directions[next(iter(done))])
         for task in rest:
             task.cancel()

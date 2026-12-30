@@ -1,17 +1,14 @@
 using System.Diagnostics;
-using System.Text.Json;
 using MassTransit;
 using MassTransit.Configuration;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
-using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Npgsql;
 using Outbox.FrameworkComparison;
 using Princz.Outbox;
 using Princz.Outbox.Persistence.EFCore;
-using Princz.Outbox.Persistence.Npgsql;
 using Princz.Outbox.Transport.MassTransit;
 using Princz.Outbox.Transport.RabbitMq;
 using RabbitMQ.Client;
@@ -19,59 +16,41 @@ using RabbitMQ.Client;
 // One role of one arm: Outbox.FrameworkComparison.MassTransit <settings.json>. ../framework_comparison.py starts it.
 var settings = RoleSettings.Load(args[0]);
 await using var notifySource = NpgsqlDataSource.Create(settings.Database);
-var builder = Host.CreateApplicationBuilder();
-builder.Logging.ClearProviders();
-builder.Logging.AddSimpleConsole(o => { o.SingleLine = true; o.TimestampFormat = "HH:mm:ss.fff "; o.UseUtcTimestamp = true; });
-builder.Logging.SetMinimumLevel(LogLevel.Warning);
-builder.Services.Configure<Microsoft.Extensions.Logging.Console.ConsoleLoggerOptions>(o => o.LogToStandardErrorThreshold = LogLevel.Trace);
-var services = builder.Services;
 var times = new ConsumerTimes();
-services.AddSingleton(times);
+var builder = ArmHost.CreateBuilder(times);
+var services = builder.Services;
 
 switch (settings.Role)
 {
     case "schema":
-        await using (var db = new SchemaDb(new DbContextOptionsBuilder<SchemaDb>().UseNpgsql(settings.Database).Options)) await db.CreateAsync();
+        await ArmHost.CreateSchemaAsync(settings);
         return;
     case "exchange":
         // The event's exchange without a queue behind it, for the test of a message without a route.
-        await using (var connection = await Arm.ConnectAsync(settings, CancellationToken.None))
+        await using (var connection = await ArmHost.ConnectAsync(settings, CancellationToken.None))
             await RabbitMqMassTransitTopology.DeclareAsync(connection, [typeof(OrderPlaced)]);
         return;
     case "producer": Arm.AddProducer(services, settings, notifySource); break;
     case "dispatcher" when settings.System == "native": Arm.AddNativeBus(services, settings, dispatch: true); break;
-    case "dispatcher": Arm.AddLibraryDispatcher(services, settings, notifySource); break;
+    case "dispatcher": LibrarySide.AddDispatcher(services, settings, notifySource, Arm.Serializer, Arm.Wire(settings)); break;
     case "consumer": Arm.AddConsumer(services, settings); break;
     default: throw new ArgumentException($"Unknown role {settings.Role}.");
 }
 
 using var host = builder.Build();
 await host.StartAsync();
-var lifetime = host.Services.GetRequiredService<IHostApplicationLifetime>();
-await RoleProcess.ReadyAsync(settings, Arm.Active(host.Services, settings));
-if (settings.Role == "producer")
-    await new ProducerLoop(settings, Arm.Writer(host.Services, settings)).RunAsync(lifetime.ApplicationStopping);
-await host.WaitForShutdownAsync();
-if (settings.Role == "consumer") times.Write(settings.OutputFile);
+await ArmHost.RunAsync(host, settings, Arm.Active(host.Services, settings), settings.Role == "producer" ? Arm.Writer(host.Services, settings) : null, times);
 
 namespace Outbox.FrameworkComparison
 {
     internal static class Arm
     {
-        private const int TypeId = 7001, LibraryConsumerId = 7001;
         private const string Queue = "order-placed";
 
         // The tuned native arm. A dispatcher in a process of its own learns of a commit only by its poll, so the poll is short.
         private static readonly TimeSpan TunedDispatchPoll = TimeSpan.FromMilliseconds(25);
         // The time for which this library's default remembers duplicates (OutboxOptions.InboxRetentionDuration).
         private static readonly TimeSpan TunedDuplicateWindow = TimeSpan.FromDays(32);
-
-        public static Task<IConnection> ConnectAsync(RoleSettings settings, CancellationToken ct) => new ConnectionFactory
-        {
-            HostName = settings.BrokerHost, Port = settings.BrokerPort, VirtualHost = settings.VirtualHost,
-            UserName = settings.BrokerUser, Password = settings.BrokerPassword,
-            RequestedHeartbeat = TimeSpan.FromSeconds(10) // docs/guide.md, "Direct RabbitMQ publishing"
-        }.CreateConnectionAsync(ct);
 
         // ------------------------------------------------------------------ producer
 
@@ -87,51 +66,25 @@ namespace Outbox.FrameworkComparison
                     AddNativeBus(services, settings, dispatch: settings.DispatchInProducer);
                     break;
                 case "library":
-                    services.AddDbContext<AppDb>((sp, o) => o.UseNpgsql(settings.Database).UseOutbox(sp));
-                    AddLibrarySerializer(services);
-                    services.AddOutboxWriter(o => o.AddType<OrderPlaced>(TypeId));
-                    if (settings.DispatchInProducer) AddLibraryDispatcher(services, settings, notifySource);
-                    else services.AddOutboxListenNotify(notifySource); // the producer's half: one NOTIFY after each commit
+                    LibrarySide.AddProducer(services, settings, notifySource, Serializer, Wire(settings));
                     break;
             }
         }
 
-        public static ProducerLoop.WriteAsync Writer(IServiceProvider root, RoleSettings settings) =>
-            async (message, headers, rollback, committed) =>
+        public static ProducerLoop.WriteAsync Writer(IServiceProvider root, RoleSettings settings)
+        {
+            return EventWriter.Create(root, settings,
+                native: (scope, message, headers) => PublishAsync(scope.GetRequiredService<IPublishEndpoint>(), message, headers),
+                direct: (scope, message, headers) => PublishAsync(scope.GetRequiredService<IBus>(), message, headers));
+
+            Task PublishAsync(IPublishEndpoint endpoint, OrderPlaced message, Dictionary<string, object> headers) => endpoint.Publish(message, context =>
             {
-                var planted = settings.Plant != "" && message.Sequence == settings.FirstSequence + 3 ? settings.Plant : "";
-                await using var scope = root.CreateAsyncScope();
-                var db = scope.ServiceProvider.GetRequiredService<AppDb>();
-                db.Orders.Add(new Order { Id = message.OrderId, Sequence = message.Sequence, Amount = message.Amount });
-                if (planted != "loss") await AddEventAsync();
-                if (planted == "duplicate") await AddEventAsync();
-                if (rollback || planted == "rolled-back")
-                {
-                    await using var transaction = await db.Database.BeginTransactionAsync();
-                    await db.SaveChangesAsync(); // the order and the event are in the tables now
-                    await transaction.RollbackAsync();
-                    if (planted != "") await PublishAsync(scope.ServiceProvider.GetRequiredService<IBus>());
-                    return;
-                }
-                await db.SaveChangesAsync();
-                committed();
-                if (settings.System == "direct") await PublishAsync(scope.ServiceProvider.GetRequiredService<IBus>());
-
-                Task PublishAsync(IPublishEndpoint endpoint) => endpoint.Publish(message, context =>
-                {
-                    // Without it, the default, RabbitMQ confirms and drops an event that no queue takes. The outbox stores it with
-                    // the message; set on the dispatcher's bus it does not reach the broker.
-                    if (settings.Tuned) context.Mandatory = true;
-                    foreach (var (name, value) in headers) context.Headers.Set(name, value);
-                });
-
-                async Task AddEventAsync()
-                {
-                    if (settings.System == "native") await PublishAsync(scope.ServiceProvider.GetRequiredService<IPublishEndpoint>());
-                    else if (settings.System == "library")
-                        scope.ServiceProvider.GetRequiredService<IOutbox>().For(db).Stage(message, options: new() { Headers = headers });
-                }
-            };
+                // Without it, the default, RabbitMQ confirms and drops an event that no queue takes. The outbox stores it with
+                // the message; set on the dispatcher's bus it does not reach the broker.
+                if (settings.Tuned) context.Mandatory = true;
+                foreach (var (name, value) in headers) context.Headers.Set(name, value);
+            });
+        }
 
         // ------------------------------------------------------------------ MassTransit
 
@@ -176,32 +129,14 @@ namespace Outbox.FrameworkComparison
         // ------------------------------------------------------------------ this library
 
         /// <summary>MassTransit's own JSON for the event, so an unchanged MassTransit consumer reads it (step 3).</summary>
-        private static void AddLibrarySerializer(IServiceCollection services) =>
-            services.AddOutboxSerializers(new SystemTextJsonOutboxSerializer(new JsonSerializerOptions(JsonSerializerDefaults.Web)),
-                s => s.For<OrderPlaced>(SystemTextJsonOutboxSerializer.CreateMassTransit()));
+        public static IOutboxSerializer Serializer => SystemTextJsonOutboxSerializer.CreateMassTransit();
 
-        public static void AddLibraryDispatcher(IServiceCollection services, RoleSettings settings, NpgsqlDataSource listenSource)
+        public static Action<IServiceCollection, RabbitMqOutboxPublisherOptions> Wire(RoleSettings settings) => (services, publisher) =>
         {
-            MessageTypeHelper.Add(TypeId, typeof(OrderPlaced));
-            var formats = new OutboxWireFormats().MassTransit<OrderPlaced>(m => m.Publish().NativeContent(
+            publisher.WireFormats = new OutboxWireFormats().MassTransit<OrderPlaced>(m => m.Publish().NativeContent(
                 new Uri($"rabbitmq://{settings.BrokerHost}:{settings.BrokerPort}/{settings.VirtualHost}"), "orders"));
-            if (settings.Role == "dispatcher") AddLibrarySerializer(services); // else the producer's part did
-            services.AddOutboxWireFormats(formats);
-            services.AddRabbitMqOutboxPublisher((_, ct) => ConnectAsync(settings, ct), o => o.WireFormats = formats);
-            services.AddDbContextFactory<OutboxDbContext>(o => o.UseNpgsql(settings.Database));
-            services.AddOutboxServices<OutboxDbContext>();
-            if (settings.DeleteAtOnce) services.AddOutboxCompletion(OutboxCompletion.DeleteMessage);
-            services.AddOutboxListenNotify(listenSource);
-            services.Configure<OutboxOptions>(o =>
-            {
-                // Everything else is the default. These two are what samples/Orders.Worker sets for a load.
-                o.BatchPublish = settings.Tuned;
-                o.ClaimWithSave = settings.Tuned;
-                o.CleanupInterval = TimeSpan.FromSeconds(settings.CleanupIntervalSeconds);
-            });
-            services.AddOutboxProcessorBackgroundService();
-            services.AddOutboxCleanupService();
-        }
+            services.AddOutboxWireFormats(publisher.WireFormats);
+        };
 
         // ------------------------------------------------------------------ consumer
 
@@ -211,17 +146,14 @@ namespace Outbox.FrameworkComparison
             if (settings.System == "library")
             {
                 services.AddInboxServicesOnSharedContext<AppDb>();
-                services.AddDbContextFactory<OutboxDbContext>(o => o.UseNpgsql(settings.Database));
-                services.AddOutboxServices<OutboxDbContext>(); // for the retention only: this host starts no dispatcher
-                services.Configure<OutboxOptions>(o => o.CleanupInterval = TimeSpan.FromSeconds(settings.CleanupIntervalSeconds));
-                services.AddOutboxCleanupService();
+                LibrarySide.AddInboxRetention(services, settings);
             }
 
             AddBus(services, settings, x =>
             {
                 if (settings.System == "library")
                     x.AddConsumer<OrderPlacedConsumer>((context, c) =>
-                        c.Message<OrderPlaced>(m => m.UseFilter(new InboxFilter<OrderPlaced>(context, LibraryConsumerId))));
+                        c.Message<OrderPlaced>(m => m.UseFilter(new InboxFilter<OrderPlaced>(context, LibrarySide.ConsumerId))));
                 else
                 {
                     x.AddConsumer<OrderPlacedConsumer>();
@@ -251,12 +183,7 @@ namespace Outbox.FrameworkComparison
         private static void DatabaseOutage(IRetryConfigurator retry)
         {
             retry.Interval(30, TimeSpan.FromSeconds(2));
-            retry.Handle<Exception>(Matches);
-
-            static bool Matches(Exception? error) =>
-                error is NpgsqlException { InnerException: System.Net.Sockets.SocketException or IOException }
-                    or PostgresException { SqlState: "57P01" or "57P02" or "57P03" }
-                || error?.InnerException is { } inner && Matches(inner);
+            retry.Handle<Exception>(ArmHost.IsDatabaseOutage);
         }
 
         // ------------------------------------------------------------------ what is really active
@@ -264,17 +191,7 @@ namespace Outbox.FrameworkComparison
         /// <summary>Read from the built container, not from the settings, so a setting that did not arrive shows.</summary>
         public static Dictionary<string, object?> Active(IServiceProvider sp, RoleSettings settings)
         {
-            var active = new Dictionary<string, object?>
-            {
-                ["role"] = settings.Role, ["system"] = settings.System, ["tuned"] = settings.Tuned,
-                ["versions"] = new Dictionary<string, string?>
-                {
-                    ["MassTransit"] = Version(typeof(IBus)), ["Princz.Outbox"] = Version(typeof(OutboxOptions)),
-                    ["Npgsql"] = Version(typeof(NpgsqlConnection)), ["RabbitMQ.Client"] = Version(typeof(IConnection)),
-                    ["Microsoft.EntityFrameworkCore"] = Version(typeof(DbContext)), [".NET"] = Environment.Version.ToString()
-                },
-                ["hostedServices"] = sp.GetServices<IHostedService>().Select(s => s.GetType().Name).ToArray()
-            };
+            var active = ArmHost.Active(sp, settings, ("MassTransit", typeof(IBus)));
             if (settings.System == "native")
             {
                 var delivery = sp.GetRequiredService<IOptions<OutboxDeliveryServiceOptions>>().Value;
@@ -286,20 +203,8 @@ namespace Outbox.FrameworkComparison
                 active["duplicatesRememberedSeconds"] = inbox.DuplicateDetectionWindow.TotalSeconds;
                 active["inboxCleanup"] = new { inbox.QueryDelay, inbox.QueryMessageLimit };
             }
-            if (settings.System == "library" && settings.Role != "producer" || settings is { System: "library", DispatchInProducer: true })
-            {
-                var o = sp.GetRequiredService<IOptions<OutboxOptions>>().Value;
-                active["outboxOptions"] = o;
-                if (settings.Role == "consumer") active["duplicatesRememberedSeconds"] = o.InboxRetentionDuration.TotalSeconds;
-                else
-                {
-                    active["publishedRowsKeptSeconds"] = settings.DeleteAtOnce ? 0 : o.ProcessedRetentionDuration.TotalSeconds;
-                    active["completion"] = (sp.GetRequiredService<IOutboxStore>() as NpgsqlOutboxStore)?.Completion.ToString();
-                }
-            }
+            LibrarySide.AddActive(active, sp, settings);
             return active;
-
-            static string? Version(Type type) => type.Assembly.GetName().Version?.ToString();
         }
     }
 
@@ -311,7 +216,7 @@ namespace Outbox.FrameworkComparison
             var handled = Stopwatch.GetTimestamp();
             db.Effects.Add(new Effect
             {
-                OrderId = context.Message.OrderId, MessageId = context.MessageId ?? Guid.Empty, Fingerprint = context.Message.Fingerprint(),
+                OrderId = context.Message.OrderId, MessageId = $"{context.MessageId}", Fingerprint = context.Message.Fingerprint(),
                 Headers = EventHeaders.Text(context.Headers.Get<string>(EventHeaders.Tenant), context.Headers.Get<long>(EventHeaders.Attempt)),
                 Persistent = context.ReceiveContext.TryGetPayload<RabbitMqBasicConsumeContext>(out var rabbit) && rabbit.Properties.DeliveryMode == DeliveryModes.Persistent,
                 Handled = handled
@@ -326,7 +231,7 @@ namespace Outbox.FrameworkComparison
         public async Task Send(ConsumeContext context, IPipe<ConsumeContext> next)
         {
             await next.Send(context);
-            times.Add(context.MessageId ?? Guid.Empty);
+            times.Add($"{context.MessageId}");
         }
 
         public void Probe(ProbeContext context) => context.CreateScope("times");

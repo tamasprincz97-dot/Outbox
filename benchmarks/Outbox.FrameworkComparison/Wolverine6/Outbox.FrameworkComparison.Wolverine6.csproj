@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The version that the repository tests, from Directory.Packages.props. The code is the one of Wolverine 7, in ../Wolverine. -->
+  <Import Project="../Shared/Arms.props" />
+  <ItemGroup>
+    <PackageReference Include="WolverineFx.EntityFrameworkCore" />
+    <PackageReference Include="WolverineFx.Postgresql" />
+    <PackageReference Include="WolverineFx.RabbitMQ" />
+    <PackageReference Include="WolverineFx.RuntimeCompilation" />
+    <ProjectReference Include="../../../Princz.Outbox.Inbox.Wolverine/Princz.Outbox.Inbox.Wolverine.csproj" />
+    <Compile Include="../Wolverine/*.cs" LinkBase="Wolverine" />
+  </ItemGroup>
+</Project>

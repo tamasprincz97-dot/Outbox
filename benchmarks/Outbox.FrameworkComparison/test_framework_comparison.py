@@ -217,6 +217,60 @@ class Pairs(unittest.TestCase):
         self.assertEqual((0, 1), rules.outside_cpu_window(events, effects, {'a': 350, 'b': 450}, 1, 360, 800))   # no time at all
 
 
+class SingleMessage(unittest.TestCase):
+    def test_a_gap_that_stays_is_a_missed_goal(self):
+        self.assertEqual('missed', rules.single_message('native faster'))
+        self.assertEqual('reached', rules.single_message('library faster'))
+        # No difference is no gain, and too few pairs show nothing.
+        self.assertEqual('undecided', rules.single_message('no difference shown'))
+        self.assertEqual('undecided', rules.single_message('undecided'))
+
+
+class Frameworks(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(runner.select, 'masstransit')
+
+    def test_every_framework_has_its_executable_and_complete_arms(self):
+        programs = set()
+        for name in runner.FRAMEWORKS:
+            runner.select(name)
+            programs |= {arm['exe'] for arm in runner.ARMS.values()}
+            self.assertEqual([], [row for row in runner.SEARCHED if row.split(',')[0] not in runner.ARMS])
+            self.assertIn('native-tuned', runner.ARMS)
+            for arm in runner.ARMS.values():
+                # An outbox of this library always has a dispatcher, and a system that waits has a query for its waiting messages.
+                self.assertTrue(arm['producer'][0] != 'library' or arm['dispatcher'])
+                self.assertTrue(arm['producer'][0] == 'direct' or runner.FRAMEWORK['waiting'][arm['producer'][0]])
+        self.assertEqual(len(runner.FRAMEWORKS), len(programs))
+
+    def test_masstransit_stays_the_default_with_the_arms_of_part_one(self):
+        self.assertEqual(['direct', 'native-default', 'native-tuned', 'library-native', 'library-library'], list(runner.ARMS))
+        self.assertEqual(9, len(runner.SEARCHED))
+        self.assertEqual(('native', True), runner.ARMS['native-tuned']['dispatcher'])
+
+    def test_a_framework_that_sends_from_its_producer_has_no_native_dispatcher(self):
+        for name in ('wolverine6', 'wolverine7', 'cap'):
+            runner.select(name)
+            self.assertIsNone(runner.ARMS['native-tuned']['dispatcher'])
+            self.assertNotIn('native-tuned, dispatch in the producer', runner.SEARCHED)
+
+    def test_wolverine_7_has_no_arm_with_the_inbox_of_this_library(self):
+        runner.select('wolverine7')
+        self.assertNotIn('library-library', runner.ARMS)
+        self.assertEqual(('library-native',), runner.COMPARED)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            runner.main(['faults', '--framework', 'wolverine7', '--arms', 'library-library'])
+
+    def test_the_plan_counts_the_rows_of_the_framework(self):
+        plans = []
+        for name in ('masstransit', 'wolverine7'):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                runner.main(['session', '--plan', '--framework', name])
+            plans.append(out.getvalue())
+        self.assertIn('9 rows', plans[0])
+        self.assertIn('6 rows', plans[1])
+
+
 class Session(unittest.TestCase):
     LIMITS = {'direct': 1000, 'native-default': 0, 'native-tuned': 500, 'library-native': 900, 'library-library': 900}
 
@@ -248,6 +302,20 @@ class Session(unittest.TestCase):
         self.assertIn("**library-library, schedule to the consumer's commit:** library faster", text)
         self.assertIn('| native-default | none | 100 |', text)
         self.assertIn('Version 9 was not run', text)
+
+    def test_a_session_of_wolverine(self):
+        self.addCleanup(runner.select, 'masstransit')
+        runner.select('wolverine6')
+        text = self.summary()
+        self.assertIn('Wolverine 6', text)
+        self.assertNotIn('MassTransit', text)
+        self.assertIn('**library-library, one message at a time (C21):** reached', text)
+        # Wolverine sends in the producer anyway, so that is what this library's dispatcher in the producer is compared with.
+        self.assertIn('library-library, dispatch in the producer, 1.5 times the tuned native path: reached', text)
+        self.assertIn('one message at a time (C21): undecided', self.summary({('native-tuned', 'no-route'): 'failed'}))
+
+    def test_the_single_message_is_judged_against_wolverine_only(self):
+        self.assertNotIn('C21', self.summary())
 
     def test_failed_runs_give_no_claim(self):
         # Failed runs look faster here: 10 ms against 20 ms, and less CPU time.
@@ -360,6 +428,18 @@ class Proxy(unittest.TestCase):
         self.client.sendall(ack(9) + HEARTBEAT)
         self.assertEqual(HEARTBEAT, self.read(self.broker, len(HEARTBEAT)))
         self.assertEqual({'m9'}, self.proxy.withheld_acks)
+
+    def test_a_cut_ends_the_connection_and_refuses_the_next(self):
+        self.proxy.cut()
+        self.assertEqual(b'', self.client.recv(1))
+        with socket.create_connection(('127.0.0.1', self.proxy.port), 5) as refused:
+            self.assertEqual(b'', refused.recv(1))
+        self.proxy.restore()
+        with socket.create_connection(('127.0.0.1', self.proxy.port), 5) as again:
+            again.sendall(b'AMQP\0\0\x09\x01' + HEARTBEAT)
+            with self.server.accept()[0] as broker:
+                broker.settimeout(5)
+                self.assertEqual(HEARTBEAT, self.read(broker, 8 + len(HEARTBEAT))[8:])
 
     def test_who_closed(self):
         self.client.close()

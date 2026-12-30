@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="../Shared/Arms.props" />
+  <PropertyGroup><CapVersion>10.1.1</CapVersion></PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="DotNetCore.CAP" VersionOverride="$(CapVersion)" />
+    <PackageReference Include="DotNetCore.CAP.InMemoryStorage" VersionOverride="$(CapVersion)" />
+    <PackageReference Include="DotNetCore.CAP.PostgreSql" VersionOverride="$(CapVersion)" />
+    <PackageReference Include="DotNetCore.CAP.RabbitMQ" VersionOverride="$(CapVersion)" />
+  </ItemGroup>
+</Project>

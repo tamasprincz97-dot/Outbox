@@ -4,8 +4,16 @@ These tools compare this library with the outbox that a framework brings itself:
 faults, and, for the arms that lose none, the highest steady rate, the latency and the CPU time at equal limits. The design is
 [section 6 of the steps guide](../../docs/design/2026-12-28-steps-3-to-8-guide.md); the rules were fixed before the first run.
 
-So far it holds the five MassTransit arms. MassTransit is the version that the repository tests (`MassTransitTestVersion` in
-`Directory.Packages.props`). **MassTransit 9 was not run.** No figure of a run belongs in this file.
+Each framework, and each major version of one, is an executable of its own, and a run compares one of them:
+
+| `--framework` | Version | Where it is pinned |
+|---|---|---|
+| `masstransit` (without the option) | MassTransit 8, the version that the repository tests | `MassTransitTestVersion` in `Directory.Packages.props` |
+| `wolverine6` | Wolverine 6, the version that the repository tests | `Directory.Packages.props` |
+| `wolverine7` | Wolverine 7.4.3 | `Wolverine7/Outbox.FrameworkComparison.Wolverine7.csproj` |
+| `cap` | CAP 10.1.1 | `Cap/Outbox.FrameworkComparison.Cap.csproj` |
+
+**MassTransit 9 was not run.** No figure of a run belongs in this file.
 
 ## The arms
 
@@ -14,16 +22,24 @@ same clock. PostgreSQL and RabbitMQ run in containers.
 
 | Arm | Producer and dispatcher | Consumer |
 |---|---|---|
-| `direct` | commits, then publishes; no outbox, no dispatcher | MassTransit's inbox, defaults |
-| `native-default` | MassTransit's bus outbox, defaults | MassTransit's inbox, defaults |
-| `native-tuned` | MassTransit's bus outbox, tuned | MassTransit's inbox, tuned |
-| `library-native` | this library, MassTransit's message format | MassTransit's inbox, tuned: the same consumer as above |
-| `library-library` | this library, MassTransit's message format | the same MassTransit consumer behind this library's `InboxFilter` |
+| `direct` | commits, then publishes; no outbox, no dispatcher | the framework's own, defaults |
+| `native-default` | the framework's outbox, defaults | the framework's own, defaults |
+| `native-tuned` | the framework's outbox, tuned | the framework's own, tuned |
+| `library-native` | this library, the framework's message format | the same consumer as in `native-tuned` |
+| `library-library` | this library, the framework's message format | the framework's consumer with this library's inbox |
 
-The handler is one class in all arms: it writes one business row through the scoped `DbContext`. All arms use EF Core,
-8 KiB of text per event, persistent messages and the retry policy of [the guide](../../docs/guide.md) for a database restart.
+The handler of a framework writes one business row through the scoped `DbContext`. All arms use EF Core, 8 KiB of text per
+event, persistent messages where the outbox sends them, and the retry policy of [the guide](../../docs/guide.md) for a database
+restart where the framework needs one. "The framework's own" is its inbox; CAP has none, see below.
 
-What differs from the defaults:
+`wolverine7` has no `library-library`: `Princz.Outbox.Inbox.Wolverine` is limited to versions below 7.0.
+
+**Wolverine and CAP send in the producer's process**, right after the commit, and have no dispatcher of their own. So their native
+arms are two processes and not three, and the session has no row "native-tuned, dispatch in the producer" for them: this library's
+row of that name is compared with the plain `native-tuned`. When a fault test kills their producer, it starts one more node of the
+same application, which publishes nothing and has to finish what is left in the outbox.
+
+### What differs from the defaults: MassTransit
 
 | Setting | `native-tuned` | library arms |
 |---|---|---|
@@ -38,31 +54,78 @@ wakes it without a poll; the rows "dispatch in the producer" of the session meas
 `Mandatory`, its default, RabbitMQ confirms an event that no queue takes, so `native-default` can lose events in the test
 `no-route`.
 
+### What differs from the defaults: Wolverine 6 and 7
+
+Both versions compile the same source, `Wolverine/Program.cs`. The library arms have the settings of the table above.
+
+| Setting | `native-tuned` |
+|---|---|
+| Sending | publisher confirmations with tracking (default: neither, so an event leaves the outbox when it is written to the socket) |
+| Listener | `PreFetchCount(100)` and `ListenerCount(5)`, the example of Wolverine's page about listening (default: one listener) |
+| Duplicates remembered | `KeepAfterMessageHandling` 32 days, like this library's default (default: 5 minutes) |
+| Cleanup | `HandledMessageCleanupPollingTime` 30 s, like this library's here (default: 1 minute) |
+
+- Version 7 brings Npgsql 11, version 6 has Npgsql 10. This library's side of `wolverine7` runs on Npgsql 11 as well.
+- Wolverine 7 expects handler code that was generated at build time. Here both versions generate it when they start.
+- Every native arm uses the durable outbox and the durable inbox, and a context registered with
+  `AddDbContextWithWolverineIntegration`, so Wolverine's rows are part of the application's own save.
+- `library-library` runs the handler inline on the listener, with `UseHandlerInbox` and a dispatch concurrency of 20: this
+  library's inbox needs no copy of the message in Wolverine's own.
+- `direct` sends from Wolverine's memory, and such messages are not persistent.
+- Wolverine never sets `Mandatory` for an exchange, and it has no option for it there. An event that no queue takes is lost in every
+  native arm. Its option `ServerlessWithOutbox` sets it for a message that goes straight to a queue, which is another topology.
+- **One message at a time (C21).** Against Wolverine the sparse rate counts as a goal of its own, because there every event is
+  alone. The summary says for each library arm whether it is reached, missed or undecided.
+
+### What differs from the defaults: CAP
+
+| Setting | `native-tuned` |
+|---|---|
+| Sending | `PublishConfirms` and `EnablePublishParallelSend` (default: no confirmations, and the send is part of the caller's commit) |
+| Consumer | `ConsumerThreadCount` 20 with a prefetch of 100 (default: one message at a time) |
+| What was left behind | a pass every 10 s over rows older than 30 s (default: every 60 s, older than 240 s), with `UseStorageLock` |
+| Duplicates | a marker in the handler's transaction, kept 32 days (default: none) |
+| Cleanup | `CollectorCleaningInterval` 30 s (default: 5 minutes) |
+
+- CAP has no inbox. It delivers at least once, and its documentation leaves the protection against a second copy to the handler.
+  `native-default` has none, `native-tuned` has a marker table in the handler, and `library-library` has `TryClaimInboxAsync` there.
+- `direct` uses CAP's storage in memory.
+- This library has no CAP format. It needs none: the two headers `cap-msg-id` and `cap-msg-name`, the exchange
+  `cap.default.router` and JSON with the names of the properties as they are in C# are enough for an unchanged CAP consumer.
+- CAP never sets `Mandatory`, and `PublishConfirms` turns the confirmations on without anything that waits for them.
+
 ## Commands
 
 On Linux with Docker, Python 3.12 and the .NET 10 SDK. Everything runs in containers named `step7-*` on the ports 27432
 and 27672, which the script removes at its end.
 
 ```bash
-dotnet build -c Release benchmarks/Outbox.FrameworkComparison/MassTransit
+dotnet build -c Release benchmarks/Outbox.FrameworkComparison/MassTransit   # or Wolverine6, Wolverine7, Cap
 cd benchmarks/Outbox.FrameworkComparison
 
 python3 -m unittest -v test_framework_comparison   # the judgements and the proxy; no container
 python3 framework_comparison.py control            # the harness must find three planted faults
 python3 framework_comparison.py faults             # every fault on every arm
 python3 framework_comparison.py faults --arms native-tuned,library-library --faults no-route,broker-restart
+python3 framework_comparison.py faults --framework wolverine6 --arms native-tuned
 python3 framework_comparison.py smoke              # 20 seconds at 20 events per second on each arm and mode; no result
 python3 framework_comparison.py session --plan     # the calculated duration
 python3 framework_comparison.py session            # everything; only on a quiet machine
 ```
 
-Results go to `~/outbox-framework-comparison/<time>-<command>/` (`--results` changes that). Each run has a folder of its own
-with the settings, the log and the ledger of each process, and `*.active.json`: the settings read back from the running process.
-A session writes `summary.md`.
+Each command takes `--framework`. Results go to `~/outbox-framework-comparison/<time>-<command>[-<framework>]/` (`--results` changes
+that). Each run has a folder of its own with the settings, the log and the ledger of each process, and `*.active.json`: the
+settings read back from the running process. A session writes `summary.md`.
 
-**Duration.** A full session takes at most 14.0 hours by calculation: 2.0 h for the control and the faults, 7.7 h for the highest
-rates, 4.3 h for the pairs. Repeated void runs come on top, at most three for each run. `session --plan` prints it;
-`--seconds`, `--sparse-seconds`, `--steady-rate` and `--outage-seconds` change it.
+**Duration.** What a full session takes at most by calculation. Repeated void runs come on top, at most three for each run.
+`session --plan` prints it; `--seconds`, `--sparse-seconds`, `--steady-rate` and `--outage-seconds` change it.
+
+| Framework | Control and faults | Highest rates | Pairs | Together |
+|---|---|---|---|---|
+| `masstransit` | 2.0 h | 7.7 h | 4.3 h | 14.0 h |
+| `wolverine6` | 1.3 h | 6.8 h | 4.3 h | 12.4 h |
+| `wolverine7` | 1.3 h | 5.1 h | 2.9 h | 9.3 h |
+| `cap` | 2.1 h | 6.8 h | 4.3 h | 13.3 h |
 
 ## Fault tests
 
@@ -78,12 +141,12 @@ of frame while the connection stays open. Measured runs have no proxy.
 
 | Fault | What happens | Proof |
 |---|---|---|
-| `stop-after-commit` | the producer is killed after commits whose events are not sent yet | outbox arms: rows in the outbox and no effect; `direct`: a held back send and more business rows than sends |
-| `kill-between-send-and-save` | the dispatcher is killed after the broker's confirmation and before it saved that | the confirmed message is still open in the outbox at the kill |
+| `stop-after-commit` | the producer is killed after commits whose events are not sent yet | outbox arms: rows in the outbox that were not sent; `direct`: a held back send and more business rows than sends |
+| `kill-between-send-and-save` | the sender is killed after the broker had the message and before it saved that | the confirmed or already handled message is still open in the outbox at the kill |
 | `broker-restart` | `docker restart` under load | another start time, and commits meanwhile |
 | `lost-confirmation` | confirmations are held back for 40 s on an open connection | the held back confirmations, and how long the connection stayed open |
 | `database-restart` | `docker restart` under load | another start time, and transactions of the producer that ended with an error |
-| `consumer-killed-before-commit` | the consumer is killed with inserted, uncommitted effects | sessions that wait for a lock inside their transaction, and a second delivery |
+| `consumer-killed-before-commit` | the consumer is killed with inserted, uncommitted effects | sessions that wait for a lock inside their transaction, and a second delivery or an unhandled row in the inbox |
 | `consumer-killed-after-commit` | the consumer is killed with committed, unacknowledged effects | the same messages are delivered again |
 | `no-route` | events are sent while no queue is bound; the consumer comes later | no queue exists and events left the sender |
 | `long-outage` | the broker is killed for `--outage-seconds` and started again | commits during the outage |
@@ -93,7 +156,12 @@ of frame while the connection stays open. Measured runs have no proxy.
 `direct` must lose an event in `stop-after-commit`; if it does not, that test is void, because it then finds nothing in the other
 arms either. `kill-between-send-and-save` does not apply to `direct`.
 
-An outbox that is slow is not lossy: a run waits until nothing has moved for 150 s before a missing effect counts as lost.
+An outbox that is slow is not lossy: a run waits until nothing has moved for 150 s before a missing effect counts as lost. For
+Wolverine it is 240 s and for CAP 420 s, which is longer than their defaults need to take over the messages of a process that is
+gone. An inbox that still holds an unhandled message counts as work too.
+
+A sender without confirmations, as Wolverine and CAP by default, has none to hold back. `lost-confirmation` is then void. A
+framework that sends itself is cut off from the broker during `producer-switched`, so that its messages wait as well.
 
 Not covered: the loss of one node of a cluster (the fault tests use one broker), a lost disk, and a network that drops packets
 without closing the connection.
@@ -138,6 +206,6 @@ and whether the messages arrived as persistent.
 ## Another framework
 
 One executable that takes the settings file (`Shared/RoleSettings.cs`), prints `ready`, `measuring` and `done`, and writes the
-ledger and the consumer's times (`Shared/ProducerLoop.cs`), and the tables `orders` and `effects` (`MassTransit/AppDb.cs`). `ARMS`
-in `framework_comparison.py` gets a row for each arm, and `WAITING` the query for its unsent messages. Projects of different major
-versions stay apart, because each is an executable of its own.
+ledger and the consumer's times. `Shared/` has all of that, the tables `orders` and `effects`, and this library's side; the project
+imports `Shared/Arms.props`. `FRAMEWORKS` in `framework_comparison.py` gets a row with the arms and the queries for the messages
+that are not sent or not handled yet, and `seed_old_rows` the tables that keep rows.
