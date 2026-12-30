@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The code is the one of Wolverine 6, in ../Wolverine. Princz.Outbox.Inbox.Wolverine is limited to versions below 7.0, so it is
+       not here, and neither is the arm that needs it. -->
+  <Import Project="../Shared/Arms.props" />
+  <PropertyGroup>
+    <WolverineVersion>7.4.3</WolverineVersion>
+    <DefineConstants>$(DefineConstants);WOLVERINE7</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="WolverineFx.EntityFrameworkCore" VersionOverride="$(WolverineVersion)" />
+    <PackageReference Include="WolverineFx.Postgresql" VersionOverride="$(WolverineVersion)" />
+    <PackageReference Include="WolverineFx.RabbitMQ" VersionOverride="$(WolverineVersion)" />
+    <PackageReference Include="WolverineFx.RuntimeCompilation" VersionOverride="$(WolverineVersion)" />
+    <Compile Include="../Wolverine/*.cs" LinkBase="Wolverine" />
+  </ItemGroup>
+</Project>

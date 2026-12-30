@@ -1,0 +1,21 @@
+<Project>
+  <!-- What every executable here has in common. Each framework, and each major version of one, is an executable of its own, so two
+       versions never meet in a process. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RunAnalyzers>false</RunAnalyzers>
+  </PropertyGroup>
+  <ItemGroup><GlobalPackageReference Remove="@(GlobalPackageReference)" /></ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.Hosting" />
+    <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" />
+    <ProjectReference Include="$(MSBuildThisFileDirectory)../../../Princz.Outbox.Persistence.EFCore/Princz.Outbox.Persistence.EFCore.csproj" />
+    <ProjectReference Include="$(MSBuildThisFileDirectory)../../../Princz.Outbox.Persistence.Npgsql/Princz.Outbox.Persistence.Npgsql.csproj" />
+    <ProjectReference Include="$(MSBuildThisFileDirectory)../../../Princz.Outbox.Transport.RabbitMq/Princz.Outbox.Transport.RabbitMq.csproj" />
+    <Compile Include="$(MSBuildThisFileDirectory)*.cs" LinkBase="Shared" />
+    <Content Include="$(MSBuildThisFileDirectory)../../../Princz.Outbox.Persistence.Npgsql/outbox.sql" Link="outbox.sql" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

@@ -1,14 +1,13 @@
-using MassTransit;
 using Microsoft.EntityFrameworkCore;
 using Princz.Outbox.Persistence.EFCore;
 
 namespace Outbox.FrameworkComparison;
 
 /// <summary>
-/// The context of every arm, in the producer's and in the consumer's database: the business table, the effects, MassTransit's
-/// tables and this library's tables. Every arm uses the same one, so the work of EF Core on the business data is equal.
+/// The context of every arm, in the producer's and in the consumer's database: the business table, the effects, the
+/// framework's tables and this library's tables. Every arm uses the same one, so the work of EF Core on the business data is equal.
 /// </summary>
-public class AppDb : OutboxDbContext
+public partial class AppDb : OutboxDbContext
 {
     // The typed options: a host that registers OutboxDbContext as well, for its dispatcher, would otherwise hand over those.
     public AppDb(DbContextOptions<AppDb> options) : base(options) { }
@@ -40,10 +39,11 @@ public class AppDb : OutboxDbContext
             effect.Property(e => e.Persistent).HasColumnName("persistent");
             effect.Property(e => e.Handled).HasColumnName("handled");
         });
-        model.AddInboxStateEntity();
-        model.AddOutboxMessageEntity();
-        model.AddOutboxStateEntity();
+        AddFrameworkTables(model);
     }
+
+    /// <summary>For the frameworks whose tables are part of the application's model.</summary>
+    partial void AddFrameworkTables(ModelBuilder model);
 }
 
 /// <summary>Creates the tables. This library's come from its own script, with the settings and functions EF Core would leave out.</summary>
@@ -80,7 +80,7 @@ public sealed class Effect
 {
     public long Id { get; set; }
     public Guid OrderId { get; set; }
-    public Guid MessageId { get; set; }
+    public string MessageId { get; set; } = "";              // the AMQP message id as it was sent: CAP's is a number
     public string Fingerprint { get; set; } = "";
     public string Headers { get; set; } = "";
     public bool Persistent { get; set; }

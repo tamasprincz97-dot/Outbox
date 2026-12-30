@@ -79,10 +79,10 @@ public sealed class ProducerLoop(RoleSettings settings, ProducerLoop.WriteAsync 
     }
 }
 
-/// <summary>When each delivery left the consumer's pipe, which is after its commit. Kept in memory and written at the stop.</summary>
+/// <summary>When each delivery was committed, or left the consumer's pipe after its commit. Kept in memory and written at the stop.</summary>
 public sealed class ConsumerTimes
 {
-    private readonly ConcurrentQueue<(Guid MessageId, long Done)> _done = new();
-    public void Add(Guid messageId) => _done.Enqueue((messageId, Stopwatch.GetTimestamp()));
+    private readonly ConcurrentQueue<(string MessageId, long Done)> _done = new();
+    public void Add(string messageId) => _done.Enqueue((messageId, Stopwatch.GetTimestamp()));
     public void Write(string file) => File.WriteAllLines(file, _done.Select(static d => $"{d.MessageId} {d.Done}"));
 }

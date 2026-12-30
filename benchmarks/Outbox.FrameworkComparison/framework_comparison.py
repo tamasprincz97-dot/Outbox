@@ -4,6 +4,8 @@
     python3 framework_comparison.py faults [--arms a,b] [--faults x,y] [--outage-seconds 60]
     python3 framework_comparison.py smoke                         one short run of each arm and mode; shows that the tools work, no result
     python3 framework_comparison.py session [--plan]              control, faults, rates and pairs; hours, on a quiet machine
+
+Each takes --framework masstransit (the default), wolverine6, wolverine7 or cap.
 """
 import argparse
 import json
@@ -24,26 +26,66 @@ from amqp_proxy import AmqpProxy
 from quiet_run import host_reasons  # rules.py puts its folder on the path
 
 HERE = Path(__file__).resolve().parent
-MASSTRANSIT = HERE / 'MassTransit/bin/Release/net10.0/Outbox.FrameworkComparison.MassTransit'
 PG, BROKERS, NETWORK = 'step7-pg', ('step7-r1', 'step7-r2', 'step7-r3'), 'step7-net'
 PG_PORT, BROKER_PORT = 27432, 27672
 ROLES = ('producer', 'dispatcher', 'consumer')
 PASSWORD = 'compare'
 
-# An arm: the executable, and for each role (system, tuned). Another framework is one more executable that reads the same settings
-# file and writes the same ledger, effects and times, and its arms are more rows here.
-ARMS = {
-    'direct': dict(exe=MASSTRANSIT, producer=('direct', False), dispatcher=None, consumer=('native', False)),
-    'native-default': dict(exe=MASSTRANSIT, producer=('native', False), dispatcher=('native', False), consumer=('native', False)),
-    'native-tuned': dict(exe=MASSTRANSIT, producer=('native', True), dispatcher=('native', True), consumer=('native', True)),
-    'library-native': dict(exe=MASSTRANSIT, producer=('library', True), dispatcher=('library', True), consumer=('native', True)),
-    'library-library': dict(exe=MASSTRANSIT, producer=('library', True), dispatcher=('library', True), consumer=('library', True)),
+
+def arms(project, sends_itself=False):
+    """The arms of a framework: the executable, and for each role (system, tuned). It reads the settings file and writes the ledger,
+    the effects and the times. A framework that `sends_itself` does so in the process that published, so its own arms have no
+    dispatcher; the fault tests then start one more node of the same application after a kill."""
+    exe = HERE / project / f'bin/Release/net10.0/Outbox.FrameworkComparison.{project}'
+
+    def native(tuned):
+        return None if sends_itself else ('native', tuned)
+    return {
+        'direct': dict(exe=exe, producer=('direct', False), dispatcher=None, consumer=('native', False)),
+        'native-default': dict(exe=exe, producer=('native', False), dispatcher=native(False), consumer=('native', False)),
+        'native-tuned': dict(exe=exe, producer=('native', True), dispatcher=native(True), consumer=('native', True)),
+        'library-native': dict(exe=exe, producer=('library', True), dispatcher=('library', True), consumer=('native', True)),
+        'library-library': dict(exe=exe, producer=('library', True), dispatcher=('library', True), consumer=('library', True)),
+    }
+
+
+def wolverine(version, title, **more):
+    return dict(title=title, sends_itself=True, quiet=240, fault_seconds=4200, outbox='wolverine.wolverine_outgoing_envelopes',
+                waiting='select id from wolverine.wolverine_outgoing_envelopes',
+                inbox="select id from wolverine.wolverine_incoming_envelopes where status <> 'Handled'",
+                arms=arms(f'Wolverine{version}', sends_itself=True), **more)
+
+
+# `outbox` is the framework's table and `waiting` gives the ids of the messages that it still has to send, as they are in the AMQP
+# message. `inbox` gives those that its consumer has stored and not handled yet. `quiet` is how long nothing may move before a missing
+# effect counts as lost: longer than the framework needs until it takes over the messages of a process that is gone.
+FRAMEWORKS = {
+    'masstransit': dict(title='MassTransit 8. Version 9 was not run.', sends_itself=False, quiet=150, fault_seconds=6600,
+                        outbox='"OutboxMessage"', waiting='select "MessageId" from "OutboxMessage"', inbox=None, arms=arms('MassTransit')),
+    'wolverine6': wolverine(6, 'Wolverine 6.'),
+    'wolverine7': wolverine(7, "Wolverine 7. This library's Wolverine inbox does not support it, so there is no arm with this library on both sides."),
+    'cap': dict(title='CAP 10.', sends_itself=True, quiet=420, fault_seconds=7200,
+                outbox='cap.published', waiting="""select "Id" from cap.published where "StatusName" <> 'Succeeded'""",
+                inbox="""select "Id" from cap.received where "StatusName" <> 'Succeeded'""", arms=arms('Cap', sends_itself=True)),
 }
-# The ids of the messages that a system's outbox still has to send.
-WAITING = {
-    'native': 'select "MessageId" from "OutboxMessage"',
-    'library': 'select id from outbox.outbox_messages where processed_on_utc is null and failed_permanently_on_utc is null',
-}
+del FRAMEWORKS['wolverine7']['arms']['library-library']
+for framework in FRAMEWORKS.values():
+    framework['waiting'] = dict(native=framework['waiting'],
+                                library='select id from outbox.outbox_messages where processed_on_utc is null and failed_permanently_on_utc is null')
+
+
+def select(name):
+    """One process compares one framework, so its arms are global."""
+    global FRAMEWORK, ARMS, SEARCHED, COMPARED
+    FRAMEWORK, ARMS = FRAMEWORKS[name], FRAMEWORKS[name]['arms']
+    COMPARED = tuple(a for a in ('library-native', 'library-library') if a in ARMS)
+    SEARCHED = {a: {} for a in ARMS} | {f'{a}, delete at once': dict(delete_at_once=True) for a in COMPARED}
+    # A framework that sends itself does so in its producer in every native row.
+    in_producer = COMPARED[-1:] if FRAMEWORK['sends_itself'] else ('native-tuned', 'library-library')
+    SEARCHED |= {f'{a}, dispatch in the producer': dict(dispatch_in_producer=True) for a in in_producer}
+
+
+select('masstransit')
 # The seeded old rows: 16 bits of version and a fixed ending tell them from the run's own.
 OLD_ID = "(lpad(to_hex((extract(epoch from {at}) * 1000)::bigint), 12, '0') || '7' || substr(md5(n::text), 1, 3) || '8' || substr(md5(n::text), 4, 15))::uuid"
 CLEANUP_SECONDS = 30          # the library's CleanupInterval in every run here; the default of 5 minutes outlives a run
@@ -166,6 +208,9 @@ class Process:
         fields = Path(f'/proc/{self.process.pid}/stat').read_text().rsplit(')', 1)[1].split()
         return (int(fields[11]) + int(fields[12])) * 1000 / os.sysconf('SC_CLK_TCK')
 
+    def pause(self, on=True):
+        self.process.send_signal(signal.SIGSTOP if on else signal.SIGCONT)
+
     def kill(self):
         """SIGKILL, never a normal stop."""
         self.process.send_signal(signal.SIGKILL)
@@ -244,6 +289,10 @@ class Run:
         """The arm's dispatcher, or None for the direct arm."""
         return self.start('dispatcher') if ARMS[self.arm]['dispatcher'] and not self.dispatch_in_producer else None
 
+    def recover(self):
+        """One more node of the application, for a framework that sends itself: after a kill it must finish what is in the outbox."""
+        return self.start('dispatcher', ARMS[self.arm]['producer'])
+
     def produce(self, rate, count, warmup=0, side=None, flush=True, **more):
         producer = self.start('producer', side, rate=rate, count=count, warmup=warmup, firstSequence=self.next_sequence, flush=flush, **more)
         self.next_sequence += warmup + count
@@ -268,9 +317,20 @@ class Run:
 
     def waiting(self, *systems):
         """The messages that the outbox still has to send, those of this arm's system without an argument."""
-        if not systems:
-            systems = [ARMS[self.arm]['dispatcher'][0]] if ARMS[self.arm]['dispatcher'] else []
-        return {row[0] for system in systems for row in self.servers.sql(self.orders_db, WAITING[system])}
+        systems = systems or [s for s in (ARMS[self.arm]['producer'][0],) if s != 'direct']
+        return {row[0] for system in systems for row in self.servers.sql(self.orders_db, FRAMEWORK['waiting'][system])}
+
+    def unhandled(self):
+        """The messages in the framework's inbox that no handler finished yet."""
+        native = FRAMEWORK['inbox'] and ARMS[self.arm]['consumer'][0] == 'native'
+        return {row[0] for row in self.servers.sql(self.shipping_db, FRAMEWORK['inbox'])} if native else set()
+
+    def handled(self):
+        return {row[0] for row in self.servers.sql(self.shipping_db, 'select message_id from effects')}
+
+    def sent(self):
+        """The messages that reached the broker."""
+        return {message for proxy in self.proxies.values() for message in proxy.published}
 
     def events(self):
         events = {}
@@ -282,14 +342,14 @@ class Run:
         orders = {row[0] for row in self.servers.sql(self.orders_db, 'select id from orders')}
         return rules.check_effects(self.events(), orders, self.effect_rows())
 
-    def settle(self, quiet=150, systems=(), longest=3600):
-        """Waits until every committed event has an effect and no outbox has work left, or nothing moves for `quiet` seconds, and
+    def settle(self, quiet=None, systems=(), longest=3600):
+        """Waits until every committed event has an effect and no outbox or inbox has work left, or nothing moves for `quiet` seconds, and
         then a little longer for second copies. Whatever is missing then counts as lost. A slow outbox is not a lossy one, so
         only standing still ends the wait. After `longest` seconds, `late` is the number of events that were still on their way."""
-        end = time.monotonic() + longest
+        end, quiet = time.monotonic() + longest, quiet or FRAMEWORK['quiet']
         before, moved = None, time.monotonic()
         while time.monotonic() < min(end, moved + quiet):
-            handled, waiting = self.number(self.shipping_db, 'select count(distinct order_id) from effects'), len(self.waiting(*systems))
+            handled, waiting = self.number(self.shipping_db, 'select count(distinct order_id) from effects'), len(self.waiting(*systems) | self.unhandled())
             if handled >= self.orders() and not waiting:
                 break
             if (handled, waiting) != before:
@@ -319,6 +379,25 @@ def sender(run):
     return run.proxies['dispatcher' if ARMS[run.arm]['dispatcher'] else 'producer']
 
 
+def sends_itself(run):
+    """Whether the producer's process sends the events of this arm's outbox."""
+    return FRAMEWORK['sends_itself'] and ARMS[run.arm]['producer'][0] == 'native'
+
+
+def lock_holder(database, key):
+    """Holds an advisory lock in a session of its own, until `release` ends it."""
+    return subprocess.Popen(['docker', 'exec', PG, 'psql', '-U', 'postgres', '-d', database, '-c',
+                             f"set application_name = 'step7-holder'; select pg_advisory_lock({key}); select pg_sleep(600)"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def release(run, holder, *applications):
+    """Ends the sessions of these applications and then the one that holds the lock."""
+    for name in (*applications, 'step7-holder'):
+        run.servers.sql('postgres', f"select pg_terminate_backend(pid, 5000) from pg_stat_activity where application_name = '{name}'")
+    holder.wait(10)
+
+
 def stop_after_commit(run, _):
     run.start('consumer')
     if run.arm == rules.REFERENCE:
@@ -330,6 +409,23 @@ def stop_after_commit(run, _):
         producer.kill()
         unsent = run.orders() - len(proxy.published)
         proof = f'the producer was killed when {unsent} committed event(s) had not left it'
+    elif sends_itself(run):
+        # It sends right after the commit, so the process is stopped again and again until an event is found between the two.
+        producer, proxy = run.produce(400, 400 * 120), run.proxies['producer']
+        until(lambda: run.effects() >= 20, 60, 'the first 20 effects')
+
+        def between():
+            producer.pause()
+            time.sleep(0.2)  # what it wrote before arrives
+            found = run.waiting() - set(proxy.published)
+            if not found:
+                producer.pause(False)
+            return found
+        found = until(between, 90, 'a commit whose event was not sent')
+        producer.kill()
+        unsent = len(found & run.waiting() - set(proxy.published))
+        proof = f'the producer was killed with {unsent} committed event(s) in the outbox that it had not sent'
+        run.recover()
     else:
         producer = run.produce(RATE, RATE * 60)
         until(lambda: run.orders() >= 40, 60, '40 commits')
@@ -337,10 +433,34 @@ def stop_after_commit(run, _):
         unsent = len(run.waiting()) if not run.effects() else 0
         proof = f'the producer was killed with {unsent} committed event(s) in the outbox and none sent'
         run.dispatch()
-    return unsent > 0, proof, run.settle(quiet=20 if run.arm == rules.REFERENCE else 150)
+    return unsent > 0, proof, run.settle(quiet=20 if run.arm == rules.REFERENCE else None)
+
+
+def kill_sender_before_its_save(run):
+    """For a framework that sends itself, with or without confirmations: its change to the outbox row waits for a lock. The
+    message is handled by the consumer then, so the broker had it."""
+    run.servers.sql(run.orders_db, f"""
+        create function wait_for_test() returns trigger language plpgsql as $$ begin
+        perform pg_advisory_xact_lock_shared(8); return case tg_op when 'DELETE' then old else new end; end $$;
+        create trigger wait_for_test before update or delete on {FRAMEWORK['outbox']} for each row execute function wait_for_test();""")
+    _, _, producer = steady(run)
+    holder = lock_holder(run.orders_db, 8)
+    try:
+        until(lambda: run.number(run.orders_db, "select count(*) from pg_stat_activity where wait_event = 'advisory' and application_name = 'producer' "
+                                 "and datname = current_database()") and run.waiting() & run.handled(), 30, 'a sent event that is not saved as sent')
+        producer.kill()
+    finally:
+        release(run, holder, 'producer')  # the producer's sessions first, or its waiting change would still be stored
+    between = run.waiting() & run.handled()
+    run.recover()
+    problems = run.settle()
+    twice = sum(sum(p.published[m] for p in run.proxies.values()) > 1 for m in between)
+    return bool(between), f'{len(between)} message(s) sent, handled and not saved as sent at the kill; {twice} of them were sent again', problems
 
 
 def kill_between_send_and_save(run, _):
+    if sends_itself(run):
+        return kill_sender_before_its_save(run)
     _, dispatcher, producer = steady(run)
     proxy = sender(run)
     proxy.drop_confirms = True  # the broker has the message, and the dispatcher cannot save it as sent
@@ -371,6 +491,8 @@ def restart_broker(run, _):
 def lose_confirmation(run, _):
     _, _, producer = steady(run)
     proxy = sender(run)
+    if not proxy.count['confirm_select']:
+        return False, 'the sender asks the broker for no confirmation, so there is none to hold back', []
     proxy.drop_confirms = True
     until(lambda: proxy.withheld_confirms, 30, 'a confirmation to hold back')
     time.sleep(40)  # longer than the deadline of a send on both sides: 5 s in MassTransit's outbox, 30 s in the library
@@ -386,8 +508,11 @@ def lose_confirmation(run, _):
         # A publish without a deadline waits for its confirmation for ever. What was committed until then is judged.
         producer.kill()
         hangs = '; the producer hung in its publish and was killed after a minute'
+        if sends_itself(run):
+            hangs += ', and another node of the application was started'
+            run.recover()
     problems = run.settle()
-    twice = sum(proxy.published[m] > 1 for m in lost)
+    twice = sum(sum(p.published[m] for p in run.proxies.values()) > 1 for m in lost)
     return open_for >= 4 and not by_broker, (f'{len(lost)} confirmation(s) held back, the connection stayed open for {open_for:.0f} s after the first; '
                                              f'{twice} of these messages were sent again{hangs}'), problems
 
@@ -410,30 +535,29 @@ def kill_consumer_before_commit(run, _):
         create function wait_for_test() returns trigger language plpgsql as $$ begin perform pg_advisory_xact_lock_shared(7); return null; end $$;
         create trigger wait_for_test after insert on effects for each row execute function wait_for_test();""")
     consumer, _, producer = steady(run)
-    holder = subprocess.Popen(['docker', 'exec', PG, 'psql', '-U', 'postgres', '-d', run.shipping_db, '-c',
-                               "set application_name = 'step7-holder'; select pg_advisory_lock(7); select pg_sleep(600)"],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    holder = lock_holder(run.shipping_db, 7)
     try:
         inside = until(lambda: run.number(run.shipping_db, "select count(*) from pg_stat_activity where wait_event = 'advisory' "
                                           "and application_name = 'consumer' and datname = current_database()"), 30, 'an effect before its commit')
         consumer.kill()
     finally:
-        run.servers.sql('postgres', "select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'step7-holder'")
-        holder.wait(10)
+        release(run, holder)
+    stored = len(run.unhandled())  # an inbox that stores first has acknowledged the message, and must handle it itself
     run.start('consumer')
     producer.wait_for('done', 60)
     problems = run.settle()
     again = len(run.proxies['consumer'].redelivered)
-    return inside > 0 and again > 0, f'killed with {inside} effect(s) inserted and not committed; the broker delivered {again} message(s) again', problems
+    return inside > 0 and again + stored > 0, (f'killed with {inside} effect(s) inserted and not committed; the broker delivered {again} message(s) again'
+                                               + (f', {stored} were open in the inbox' if stored else '')), problems
 
 
 def kill_consumer_after_commit(run, _):
     consumer, _, producer = steady(run)
     proxy = run.proxies['consumer']
     proxy.drop_acks = True  # the effect is committed, and the broker does not learn of it
-    until(lambda: proxy.withheld_acks, 30, 'an acknowledgement to hold back')
+    until(lambda: proxy.withheld_acks & run.handled(), 30, 'an acknowledgement of a committed effect to hold back')
     consumer.kill()
-    committed = proxy.withheld_acks & {e['message_id'] for e in run.effect_rows()}
+    committed = proxy.withheld_acks & run.handled()
     proxy.drop_acks = False
     run.start('consumer')
     producer.wait_for('done', 60)
@@ -476,7 +600,8 @@ def long_outage(run, options):
 
 
 def switch_producer(run, _):
-    """From the other system to this arm's and back, while the messages of both wait. The dispatchers start only then."""
+    """From the other system to this arm's and back, while the messages of both wait. The dispatchers start only then. A framework
+    that sends itself cannot reach the broker meanwhile, so its messages wait too."""
     new = ARMS[run.arm]['producer']
     old = ('library', True) if new[0] == 'native' else ('native', True)
     run.start('consumer')
@@ -484,16 +609,20 @@ def switch_producer(run, _):
     for side in (old, new, old):
         waited = len(run.waiting('native', 'library'))
         producer = run.produce(RATE, RATE, side=side)
-        producer.wait_for('done', 30)
+        alone = FRAMEWORK['sends_itself'] and side[0] == 'native'
+        if alone:
+            run.proxies['producer'].cut()
+        producer.wait_for('done', 90)
         producer.stop()
+        if alone:
+            run.proxies['producer'].restore()
         seen.append(waited)
     native, library = run.waiting('native'), run.waiting('library')
-    direct = run.arm == rules.REFERENCE
-    once = not native & library and len(native) + len(library) + (RATE if direct else 0) == run.orders()
+    once = not native & library and len(native | library | run.sent()) == run.orders()
     for side in {old, new} - {('direct', False)}:
         run.start('dispatcher', side)
     problems = run.settle(systems=('native', 'library'))
-    return once and all(seen[1:]), (f'{seen[1]} and {seen[2]} message(s) waited at the switch from {old[0]} to {new[0]} and back, '
+    return all(seen[1:]) and (once or bool(problems)), (f'{seen[1]} and {seen[2]} message(s) waited at the switch from {old[0]} to {new[0]} and back, '
                                     f"each in one outbox only: {'yes' if once else 'no'}"), problems
 
 
@@ -504,7 +633,7 @@ def roll_back(run, _):
     problems = run.settle()
     told, stored = sum(e['state'] == 'rolled back' for e in run.events().values()), run.orders()
     # PostgreSQL counts the inserts of a rolled back transaction too, so the inserts above the rows that stayed are those rolled back.
-    tables = {'direct': ['orders'], 'native': ['orders', 'OutboxMessage'], 'library': ['orders', 'outbox_messages']}[ARMS[run.arm]['producer'][0]]
+    tables = {'direct': ['orders'], 'native': ['orders', FRAMEWORK['outbox'].split('.')[-1].strip('"')], 'library': ['orders', 'outbox_messages']}[ARMS[run.arm]['producer'][0]]
     undone = [run.number(run.orders_db, f"select n_tup_ins from pg_stat_user_tables where relname = '{t}'") - stored for t in tables]
     seen = ', '.join(f'{n} in {t}' for t, n in zip(tables, undone))
     return told > 0 and all(n == told for n in undone), f'{told} transaction(s) rolled back; inserts that PostgreSQL undid: {seen}', problems
@@ -537,6 +666,8 @@ def run_faults(servers, folder, arms, faults, options):
                 try:
                     with Run(servers, arm, folder / f'{fault}--{arm}', proxied=True) as run:
                         proved, proof, problems = FAULTS[fault](run, options)
+                        if problems and (stuck := len(run.waiting())):
+                            proof += f'; {stuck} event(s) were still in the outbox at the end'
                     status, reason = rules.judge_fault(arm, fault, proved, proof, problems)
                 except (RuntimeError, TimeoutError, OSError, subprocess.SubprocessError) as error:
                     # A step that did not come, or a process that ended by itself: no fault was tested.
@@ -582,20 +713,38 @@ def seed_old_rows(run, rate, seconds):
     count, first = math.ceil(rate * seconds), 10
     arm, seeded = ARMS[run.arm], []
 
-    def insert(database, table, columns, values, keep, column):
-        at = f"now() - interval '{keep}' + ({first} + n / {rate}::float8) * interval '1 second'"
+    def insert(database, table, columns, values, keep, column, now='now()'):
+        at = f"{now} - interval '{keep}' + ({first} + n / {rate}::float8) * interval '1 second'"
         run.servers.sql(database, f"""insert into {table} ({columns}) with noise as materialized (
             select string_agg(decode(md5(random()::text), 'hex'), ''::bytea) as bytes from generate_series(1, 65536))
             select {values.format(id=OLD_ID.format(at=at), at=at)} from generate_series(1, {count}) n, noise;""")
         run.servers.sql(database, f'vacuum analyze {table}')
-        seeded.append(dict(database=database, table=table, seeded=count, left=f"select count(*) from {table} where {column} < now() - interval '{keep}'",
+        seeded.append(dict(database=database, table=table, seeded=count, left=f"select count(*) from {table} where {column} < {now} - interval '{keep}'",
                            total=f'select count(*) from {table}'))
 
     if arm['dispatcher'] and arm['dispatcher'][0] == 'library' and not run.delete_at_once:
         insert(run.orders_db, 'outbox.outbox_messages', 'id, processed_on_utc, type_id, content_format, content_encoding, content',
                '{id}, {at}, 7001, 0, 0, substr(bytes, 1 + (n * 97) % 1000000, 8500)', '7 days', 'processed_on_utc')
+    cap = FRAMEWORK is FRAMEWORKS['cap']
+    # CAP stores the time of this machine without its zone, and the moment at which the row may go.
+    local = f"(now() at time zone 'utc' + interval '{datetime.now().astimezone().utcoffset().total_seconds():.0f} seconds')"
+
+    def insert_cap(database, table, group):
+        insert(database, f'cap.{table}', f'"Id", "Version", "Name", {group}"Content", "Retries", "Added", "ExpiresAt", "StatusName"',
+               "n, 'v1', 'order.placed', " + ("'order-placed.v1', " if group else '') + "encode(substr(bytes, 1 + (n * 97) % 1000000, 4500), 'hex'), 0, {at}, {at}, 'Succeeded'",
+               '0 seconds', '"ExpiresAt"', local)
+    if cap and arm['producer'][0] == 'native':
+        insert_cap(run.orders_db, 'published', '')
+    if cap:  # its table of received messages is part of every CAP consumer
+        insert_cap(run.shipping_db, 'received', '"Group", ')
     if arm['consumer'][0] == 'library':
         insert(run.shipping_db, 'outbox.inbox_messages', 'processed_on_utc, message_id, consumer_id', '{at}, {id}, 7001', '32 days', 'processed_on_utc')
+    elif cap:
+        if arm['consumer'][1]:
+            insert(run.shipping_db, 'handled_messages', 'id, handled_at', "{id}::text, {at}", '32 days', 'handled_at')
+    elif FRAMEWORK['sends_itself']:  # Wolverine stores the moment at which the row may go
+        insert(run.shipping_db, 'wolverine.wolverine_incoming_envelopes', 'id, status, owner_id, attempts, body, message_type, received_at, keep_until',
+               "{id}, 'Handled', 0, 0, substr(bytes, 1 + (n * 97) % 1000000, 9000), 'old', 'rabbitmq://queue/order-placed', {at}", '0 seconds', 'keep_until')
     else:
         insert(run.shipping_db, '"InboxState"', '"MessageId", "ConsumerId", "LockId", "Received", "ReceiveCount", "Consumed", "Delivered"',
                "{id}, '00000000-0000-0000-0000-000000007001', gen_random_uuid(), {at}, 1, {at}, {at}",
@@ -661,19 +810,13 @@ def write(file, value):
 
 # ---------------------------------------------------------------------- the session
 
-SEARCHED = {'direct': {}, 'native-default': {}, 'native-tuned': {}, 'library-native': {}, 'library-library': {},
-            'library-native, delete at once': dict(delete_at_once=True), 'library-library, delete at once': dict(delete_at_once=True),
-            'native-tuned, dispatch in the producer': dict(dispatch_in_producer=True),
-            'library-library, dispatch in the producer': dict(dispatch_in_producer=True)}
-COMPARED = ('library-native', 'library-library')
 MAX_VOID = 3
 AROUND_RUN_SECONDS = 35       # databases, old rows, start of the processes, drain and stop
 
 
 def plan(options):
     """The calculated duration, as text. The search halves 42 rates, so a row needs at most 6 steps of 3 runs."""
-    # An allowance and no result: more for native-default, which polls every 10 s and waits longer after each serialization error.
-    faults = len(FAULTS) * ((len(ARMS) - 1) * 45 + 420) + len(ARMS) * options.outage_seconds
+    faults = FRAMEWORK['fault_seconds'] + len(ARMS) * options.outage_seconds  # an allowance and no result
     steps = math.ceil(math.log2(len(rules.GRID) + 1))
     search = len(SEARCHED) * steps * rules.RUNS_PER_STEP * (WARMUP_SECONDS + options.seconds + AROUND_RUN_SECONDS)
     pairs = sum(rules.PAIRS * (1 + len(COMPARED)) * (WARMUP_SECONDS + s + AROUND_RUN_SECONDS) for _, _, s in cells(options))
@@ -701,7 +844,7 @@ def attempt(servers, folder, name, arm, rate, seconds, mode):
 
 
 def session(folder, options):
-    lines = ['# Comparison with the native outbox', '', 'MassTransit 8. Version 9 was not run.', '']
+    lines = ['# Comparison with the native outbox', '', FRAMEWORK['title'], '']
 
     def say(text):
         lines.append(text)
@@ -760,7 +903,8 @@ def measured(servers, folder, options, allowed, say):
     say('')
     for row, (passed, _) in highest.items():
         if row.startswith('library'):
-            native = highest.get('native-tuned' + (', dispatch in the producer' if 'producer' in row else ''), (None,))[0]
+            same = row.replace(row.split(',')[0], 'native-tuned')
+            native = highest.get(same if 'producer' in row and same in SEARCHED else 'native-tuned', (None,))[0]
             verdict, text = rules.rate_claim(*(None if n is None else rules.GRID[n] for n in (passed, native)))
             say(f'- {row}, 1.5 times the tuned native path: {verdict}. {text}')
 
@@ -769,6 +913,8 @@ def measured(servers, folder, options, allowed, say):
         found = {arm: [] for arm in compared}
         if 'native-tuned' not in compared:
             say('\nNo pairs: the tuned native arm gets no speed result, so there is nothing to compare with.')
+            if single_message_counts():
+                say('So the case of one message at a time (C21): undecided.')
             break
         for number in range(rules.PAIRS):
             for arm in compared if number % 2 == 0 else reversed(compared):
@@ -778,10 +924,17 @@ def measured(servers, folder, options, allowed, say):
             both = [(n, o) for n, o in zip(found['native-tuned'], found[arm]) if n['status'] == o['status'] == 'passed']
             for number, (n, o) in enumerate(zip(found['native-tuned'], found[arm]), 1):
                 say(f"- pair {number}: native {pair_text(n)}, {arm} {pair_text(o)}")
-            say(f"- **{arm}, schedule to the consumer's commit:** " + ': '.join(rules.faster([(n['meanMs'], o['meanMs']) for n, o in both])))
+            verdict = rules.faster([(n['meanMs'], o['meanMs']) for n, o in both])
+            say(f"- **{arm}, schedule to the consumer's commit:** " + ': '.join(verdict))
+            if cell == 'sparse' and single_message_counts():
+                say(f'- **{arm}, one message at a time (C21):** {rules.single_message(verdict[0])}')
             say(f'- **{arm}, CPU time:** ' + ': '.join(rules.cpu_claim([(cpu_parts(n), cpu_parts(o)) for n, o in both
                                                                                if not n['cpuWindow']['endedAfter'] and not o['cpuWindow']['endedAfter']])))
     say('\nEvery run has a folder with its run.json: status, reasons, limits, CPU time by process, and the settings that were active.')
+
+
+def single_message_counts():
+    return 'Wolverine' in FRAMEWORK['title']
 
 
 def file_name(row):
@@ -807,7 +960,8 @@ def cpu_parts(result):
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('command', choices=('control', 'faults', 'smoke', 'session'))
-    parser.add_argument('--arms', default=','.join(ARMS))
+    parser.add_argument('--framework', choices=FRAMEWORKS, default='masstransit')
+    parser.add_argument('--arms', help='separated by commas; all without it')
     parser.add_argument('--faults', default=','.join(FAULTS))
     parser.add_argument('--outage-seconds', type=int, default=60)
     parser.add_argument('--seconds', type=int, default=120, help='the measured time of a run')
@@ -816,13 +970,15 @@ def main(argv):
     parser.add_argument('--results', type=Path, default=Path.home() / 'outbox-framework-comparison')
     parser.add_argument('--plan', action='store_true', help='print the calculated duration and stop')
     options = parser.parse_args(argv)
+    select(options.framework)
     if options.plan:
         print(plan(options))
         return 0
-    arms, faults = options.arms.split(','), options.faults.split(',')
+    arms, faults = options.arms.split(',') if options.arms else list(ARMS), options.faults.split(',')
     if unknown := [x for x in arms if x not in ARMS] + [x for x in faults if x not in FAULTS]:
         parser.error(f"unknown: {', '.join(unknown)}")
-    folder = options.results / f'{datetime.now():%Y%m%d-%H%M%S}-{options.command}'
+    of = '' if options.framework == 'masstransit' else f'-{options.framework}'
+    folder = options.results / f'{datetime.now():%Y%m%d-%H%M%S}-{options.command}{of}'
     folder.mkdir(parents=True)
     print(f'results in {folder}', flush=True)
     if options.command == 'session':
