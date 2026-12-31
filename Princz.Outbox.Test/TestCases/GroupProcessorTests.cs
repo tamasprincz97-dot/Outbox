@@ -24,11 +24,12 @@ public sealed class GroupProcessorTests(TestDbInDockerFixture fixture, ITestOutp
     public sealed record WorkDone(Guid Message, int Number);
 
     private const int ConsumerId = 7_911;
+    private const int WorkDoneTypeId = 9875;
     private readonly ConcurrentQueue<int> _calls = new();
 
     public async Task InitializeAsync()
     {
-        MessageTypeHelper.Add(9874, typeof(WorkDone));
+        MessageTypeHelper.Add(WorkDoneTypeId, typeof(WorkDone));
         await ExecuteAsync("""
             CREATE TABLE IF NOT EXISTS group_effects (message_id uuid NOT NULL, number int NOT NULL CHECK (number >= 0), note text);
             CREATE TABLE IF NOT EXISTS group_deferred (number int UNIQUE DEFERRABLE INITIALLY DEFERRED);
@@ -529,7 +530,7 @@ public sealed class GroupProcessorTests(TestDbInDockerFixture fixture, ITestOutp
         Assert.Equal(rows.Select(row => row[..36]).Order(), markers.Order());
         var events = await RowsAsync($"""
             SELECT convert_from(content, 'UTF8') FROM {TestLayout.Tables.FirstInsert}
-            WHERE type_id = 9874 AND substring(convert_from(content, 'UTF8') FROM '[0-9a-f-]{"{36}"}')::uuid = ANY($1)
+            WHERE type_id = {WorkDoneTypeId} AND substring(convert_from(content, 'UTF8') FROM '[0-9a-f-]{"{36}"}')::uuid = ANY($1)
             """, group);
         Assert.Equal(rows.Order(), events.Select(json => JsonSerializer.Deserialize<WorkDone>(json, JsonSerializerOptions.Web)!)
             .Select(done => $"{done.Message} {done.Number}").Order());
