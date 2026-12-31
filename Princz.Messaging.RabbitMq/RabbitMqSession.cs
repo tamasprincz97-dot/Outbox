@@ -105,17 +105,25 @@ internal sealed class RabbitMqSession : IAsyncBasicConsumer
                 return;
             }
             (delivery.Session, delivery.Tag) = (this, deliveryTag);
+            bool listed, queued = false;
             lock (_lock)
             {
                 // After the end nobody reads the list, and its deliveries may already be in that of another session.
-                if (_closed) return;
-                (delivery.Previous, delivery.Next) = (_last, null);
-                if (_last is null) _first = delivery;
-                else _last.Next = delivery;
-                _last = delivery;
-                _outstanding++;
+                listed = !_closed;
+                if (listed)
+                {
+                    (delivery.Previous, delivery.Next) = (_last, null);
+                    if (_last is null) _first = delivery;
+                    else _last.Next = delivery;
+                    _last = delivery;
+                    _outstanding++;
+                    // Under the lock: once the session hands nothing out, none of its deliveries can come into the buffer any more.
+                    queued = !_ending && _receiver.Enqueue(delivery);
+                }
             }
-            _receiver.Enqueue(delivery);
+            // A queued one belongs to its reader already. The end gives a listed one back to the broker and needs only its tag.
+            if (!listed) _receiver.Release(delivery);
+            else if (!queued) _receiver.ReturnBody(delivery);
         }
         catch (Exception e)
         {
@@ -136,6 +144,12 @@ internal sealed class RabbitMqSession : IAsyncBasicConsumer
 
     // The event of the channel tells it too, also without a consumer.
     public Task HandleChannelShutdownAsync(object channel, ShutdownEventArgs reason) => Task.CompletedTask;
+
+    /// <summary>From now on workers get nothing more from this session, and it puts nothing into the buffer.</summary>
+    internal void StopHandingOut()
+    {
+        lock (_lock) _ending = true;
+    }
 
     /// <summary>Takes a delivery for a group, or refuses it because the broker has it back or gets it back. A refused one is still in the
     /// list of this session, so it must not be used again.</summary>
@@ -184,6 +198,8 @@ internal sealed class RabbitMqSession : IAsyncBasicConsumer
         }
         // Below the lowest tag that is still open, one acknowledgement is enough.
         var open = Remove(group, start, end);
+        // Lost since the first answer. The broker delivers these again, and their markers settle them.
+        if (open == 0) return;
         var together = 0UL;
         for (var i = start; i < end; i++)
         {
@@ -203,6 +219,7 @@ internal sealed class RabbitMqSession : IAsyncBasicConsumer
         _ => Channel.BasicNackAsync(tag, multiple: false, requeue: true, CancellationToken.None),
     };
 
+    /// <returns>The lowest tag that is still open, or 0 after the end.</returns>
     private ulong Remove(List<Delivery> group, int start, int end)
     {
         lock (_lock)

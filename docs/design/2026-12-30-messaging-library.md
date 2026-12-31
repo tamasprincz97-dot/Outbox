@@ -405,12 +405,12 @@ never given to another message. A test registers them in two orders with a regis
 ### Performance work in each step
 
 The [performance guide](../performance/messaging-performance-guide-2026-12-31.md) has the findings, the changes, the measurements and the
-rule that decides each item. Built from this table are MSG-1 and FIX-1 to FIX-4. The faults FIX-5 and FIX-6 come first.
+rule that decides each item. Built from this table are MSG-1 and FIX-1 to FIX-5. The fault FIX-6 comes first.
 
 | Step | Performance work | Decision of the owner |
 |---|---|---|
 | **M1b**, before the registration is merged | The age of an unknown name from the AMQP timestamp and not from the id (FIX-1); a failed start that ends (FIX-2); one database for handlers and dispatcher (FIX-3); ownership of the pool and the check of handlers (FIX-4). All built | |
-| **M1b**, before the packages are published | Old messages leave memory at a reconnect (FIX-5). A handler that does not return is ended and counted (FIX-6). A scope ends when a handler throws (MSG-1, built). Short consumer tag (RMQ-1), a bound for the pool of statements (GC-2), tight allocation limits and counted round trips in CI (MEA-3, MEA-4), prepared statements by default (DB-1), wake one worker (RMQ-2), a bound for the bytes that a receiver holds (GC-1), the pool against the handlers (DB-2). With the open features: a pooled `DbContext` (DB-3), the last insert with the commit (DB-4), one activity for each group (MSG-5) | FIX-6, DB-1, DB-2, DB-3, GC-1, MSG-5; the leaders of the queues (RMQ-3) and one bad queue (OUT-3) |
+| **M1b**, before the packages are published | Old messages leave memory at a reconnect (FIX-5, built). A handler that does not return is ended and counted (FIX-6). A scope ends when a handler throws (MSG-1, built). Short consumer tag (RMQ-1), a bound for the pool of statements (GC-2), tight allocation limits and counted round trips in CI (MEA-3, MEA-4), prepared statements by default (DB-1), wake one worker (RMQ-2), a bound for the bytes that a receiver holds (GC-1), the pool against the handlers (DB-2). With the open features: a pooled `DbContext` (DB-3), the last insert with the commit (DB-4), one activity for each group (MSG-5) | FIX-6, DB-1, DB-2, DB-3, GC-1, MSG-5; the leaders of the queues (RMQ-3) and one bad queue (OUT-3) |
 | **M2** | The destination from the row and not from the type (OUT-2), before the API is fixed; a key at most once in a group (MSG-3); filters and group handlers without a cost when unused (MSG-10) | Order after a failure and over instances (RMQ-9); its queue argument is needed before the first release |
 | **M3** | A paced move of due rows, or 100,000 of them hold up normal traffic for seconds (OUT-1); the table and its ids (PG-4) | |
 | **M4** | HOT updates, the state outside the row and one lock order (PG-5) | |

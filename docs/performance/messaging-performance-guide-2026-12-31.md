@@ -7,7 +7,7 @@ change in which order, how to measure each change, and which rule then decides. 
 ([design](../design/2026-12-30-messaging-library.md)), the dispatcher, PostgreSQL, Npgsql and EF Core, RabbitMQ, Kafka and NATS, memory and
 garbage collection, and the measuring itself.
 
-**It is a plan.** Built are [MSG-1](#msg-1-one-failure-must-not-fail-the-neighbours-built) and the corrections [FIX-1 to FIX-4](#faults-to-correct-first). Three reviews came in after it was written; [section 12](#12-what-three-later-reviews-changed) says what they changed. The main claims were read again in the code; [section 11](#11-what-was-not-checked) lists what was not.
+**It is a plan.** Built are [MSG-1](#msg-1-one-failure-must-not-fail-the-neighbours-built) and the corrections [FIX-1 to FIX-5](#faults-to-correct-first). Three reviews came in after it was written; [section 12](#12-what-three-later-reviews-changed) says what they changed. The main claims were read again in the code; [section 11](#11-what-was-not-checked) lists what was not.
 
 - [1. The short version](#1-the-short-version)
 - [2. Rules for the work](#2-rules-for-the-work)
@@ -24,7 +24,7 @@ garbage collection, and the measuring itself.
 
 ## 1. The short version
 
-**Correct the faults first.** [FIX-1 to FIX-6](#faults-to-correct-first) come before any performance work. FIX-1 to FIX-4 are corrected; FIX-5 and FIX-6 are open.
+**Correct the faults first.** [FIX-1 to FIX-6](#faults-to-correct-first) come before any performance work. FIX-1 to FIX-5 are corrected; FIX-6 is open.
 
 1. **The runtime itself is nearly free of allocations.** Of the 849 B for each message in groups of 16, about 760 B are RabbitMQ.Client. Our own
    processor takes 53 to 160 B in groups. More pooling in our code gains nothing that a user could see.
@@ -168,7 +168,7 @@ Effort: S is up to a day, M some days, L more than a week for one engineer.
 |---|---|---|
 | **0. Built** | MSG-1 | A correctness fault |
 | **0b. Before the registration is merged** | FIX-3, FIX-1, FIX-2, FIX-4, in this order | FIX-3: events are never sent. FIX-1: dead letters of healthy messages. FIX-2: a start that hangs |
-| **1. Before M1b is published, any host** | FIX-5 with GC-1, FIX-6, then RMQ-1, GC-2, MEA-3 with MSG-6, MEA-4 with DB-6, DB-1, RMQ-2, DB-2 | Small, or they set defaults and public names that are hard to change later |
+| **1. Before M1b is published, any host** | FIX-5 (built), GC-1, FIX-6, then RMQ-1, GC-2, MEA-3 with MSG-6, MEA-4 with DB-6, DB-1, RMQ-2, DB-2 | Small, or they set defaults and public names that are hard to change later |
 | **1. Decide before M1b is published** | RMQ-3, the queue argument of RMQ-9, OUT-3 | The arguments of a queue cannot change afterwards |
 | **2. With the open parts of M1b** | DB-3 (EF Core), DB-4 (`IHandleInTransaction<T>`), MSG-5 (activities), the rules for compressed bodies in MSG-10, MSG-7, GC-4 | Part of those features |
 | **3. The harness** | MEA-1 and MEA-9 first, then MEA-2, MEA-6, MEA-8, MEA-10, GC-5 | Nothing about time can be decided before |
@@ -182,14 +182,15 @@ Effort: S is up to a day, M some days, L more than a week for one engineer.
 
 ### Faults to correct first
 
-Two later reviews of the registration and the receiver named FIX-1 to FIX-5, and a third led to FIX-6. FIX-1 to FIX-4 were reproduced with throw-away tests on 2026-12-31 at `88481248`; FIX-5 and FIX-6 rest on reading. Each starts with the test that fails today.
+Two later reviews of the registration and the receiver named FIX-1 to FIX-5, and a third led to FIX-6. FIX-1 to FIX-4 were reproduced with throw-away tests on 2026-12-31 at `88481248`, and FIX-5 at `87c24e4a` with the test that stayed; FIX-6 rests on reading. Each starts with the test that fails today.
 
-**FIX-1 to FIX-4 are built**, each with tests that failed before. The findings below describe the code before that. What came out differently from the text:
+**FIX-1 to FIX-5 are built**, each with tests that failed before. The findings below describe the code before that. What came out differently from the text:
 
 - **FIX-1:** the counters are `inbox.unknown_names_returned` and `inbox.unknown_names_counted` ([monitoring](../monitoring.md)).
 - **FIX-2:** RabbitMQ.Client looks at a token only before it sends a request, and then waits 20 s for the answer (measured with 7.3.1), so each of these waits has a limit of its own. While the broker is away all queues of a host wait together.
 - **FIX-3:** the servers are asked also when both addresses are equal, because the handlers need a database that answers. The store of the application, which nothing can compare, stops the start too.
 - **FIX-4:** the faults found after an outage are part of FIX-2. The pool is made with the container, so two containers from one registration do not share it. A connection string without a host still fails in `UseNpgsql`.
+- **FIX-5:** with 2 workers and a prefetch of 4 the receiver held 8 arrays after the first lost connection and 44 after the tenth; now 6 after each (MEASURED). The limit is one prefetch and the running groups, also those that began before the loss. A session puts a delivery into the buffer under its lock, so none can arrive after the buffer was emptied. A consumer that the broker canceled frees its bodies too, but its messages go back only when its running groups end: that is part of FIX-6. After a loss in the middle of the answers nothing more is written to the channel.
 
 #### FIX-1. The age of an unknown name must not come from the message id
 
@@ -695,7 +696,7 @@ The rule in an item wins over this table. The pair is the sample, not the messag
 | **RMQ-7** Confirms for many messages | 16 messages in one confirm make 16 work items | One item for the range. Adopt at half the items and less time in 4 of 5 pairs | M, quiet host |
 | **RMQ-8** One connection for several handlers | 20 handlers open 21 connections | Measure first. An option only if an idle connection holds more than 10 times the memory of a channel. Never share with the publisher | M |
 | **RMQ-10** Larger reads from the socket | 2.1 reads for a message of 8 KiB (MEASURED) | Leave it to M6 | |
-| **GC-7** A body that comes after the end of a session | `RabbitMqSession.cs:103` leaves the rented array to the collector. No leak and no lost message | Give it back outside the lock, together with FIX-5. A double return would be much worse | S |
+| **GC-7** A body that comes after the end of a session | `RabbitMqSession.cs:103` leaves the rented array to the collector. No leak and no lost message | **Built with FIX-5:** it goes back outside the lock, and so does one that comes while the session ends | S |
 | **GC-8** Buffers kept by each thread | At most about 4 MiB for each thread that saw large bodies (ESTIMATE) | Only if the soak shows more than 10% of the live heap | S |
 | **OUT-9** The first batch of a drain | At one lane it does not claim the next batch with its save (`RunWaveAsync`). Matters only with `ClaimWithSave`, which is off by default | Count round trips. Adopt if a drain of two full batches needs one fewer and a single batch no more | S |
 | **OUT-10** `NOTIFY` under load | One round trip follows another | Wait 2 to 5 ms between two, never before the first. The whole way takes 4.5 ms at p50 today (RECORDED), so: at least 50% fewer at 1,000/s, and p99 at most 1 ms higher | S, quiet host |
@@ -767,7 +768,7 @@ Sorted by when they are needed.
 ## 11. What was not checked
 
 - **No time was decided.** Every time and CPU figure here is a lead or recorded elsewhere.
-- **The three reviews** of section 12 read and calculated; none ran anything. FIX-5 and FIX-6 were not reproduced. Read again in the code for this page: MSG-1, DB-1, GC-2, RMQ-1 to RMQ-3, OUT-2, OUT-4, MEA-1, MEA-3, MEA-9 and the throw of GC-3. The other items rest on one reading.
+- **The three reviews** of section 12 read and calculated; none ran anything. FIX-6 was not reproduced. Read again in the code for this page: MSG-1, DB-1, GC-2, RMQ-1 to RMQ-3, OUT-2, OUT-4, MEA-1, MEA-3, MEA-9 and the throw of GC-3. The other items rest on one reading.
 - The whole path with a scoped handler, with our publisher's headers, or on Npgsql 11 with these changes. The figures by part come from Npgsql 10.0.3.
 - The fix of RMQ-2, the live heap of the real receiver (GC-1), the stall of DB-2 and the endless claim of GC-3. All four are findings from a part or from reading.
 - DB-4 with 1 and 5 events; the SQL of GC-3, PG-4 and PG-5; PG-3 with autovacuum on; PG-6 with several sessions.
