@@ -13,6 +13,7 @@
 
   <ItemGroup>
     <ProjectReference Include="../Princz.Messaging/Princz.Messaging.csproj" />
+    <ProjectReference Include="../Princz.Outbox.Transport.RabbitMq/Princz.Outbox.Transport.RabbitMq.csproj" />
     <PackageReference Include="RabbitMQ.Client" />
   </ItemGroup>
 </Project>

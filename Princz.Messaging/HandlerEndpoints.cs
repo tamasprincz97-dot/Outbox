@@ -1,0 +1,130 @@
+using System.Reflection;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
+using CommunityToolkit.Diagnostics;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Princz.Outbox;
+using Princz.Outbox.Persistence.Npgsql;
+
+namespace Princz.Messaging;
+
+/// <summary>One handler class with everything that a receiver needs.</summary>
+internal sealed record HandlerEndpoint(Type Handler, string Queue, int ConsumerId, int GroupSize, int Concurrency,
+    IReadOnlyDictionary<string, HandlerRoute> Routes, Func<GroupProcessor> CreateProcessor);
+
+/// <summary>Builds the endpoints when the host starts, by reflection, so that a delivery needs none. Owns the handlers that are one instance.</summary>
+internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvider services) : IAsyncDisposable, IDisposable
+{
+    // The limit of AMQP 0.9.1 for a name, less that of ".dead-letters".
+    private const int MaxQueueBytes = 255 - 13;
+
+    private readonly List<object> _instances = [];
+    private HandlerEndpoint[]? _all;
+
+    internal IReadOnlyList<HandlerEndpoint> All => _all ??= Create();
+
+    /// <summary>Makes each handler once: a service that is missing must fail the start, and not each message.</summary>
+    internal async Task CheckHandlersAsync()
+    {
+        await using var scope = services.CreateAsyncScope();
+        foreach (var endpoint in All)
+            if (messaging.Services.Last(service => service.ServiceType == endpoint.Handler).Lifetime != ServiceLifetime.Singleton && !_instances.Any(endpoint.Handler.IsInstanceOfType))
+                scope.ServiceProvider.GetRequiredService(endpoint.Handler);
+    }
+
+    internal static HandlerAttribute SettingsOf(Type handler) => handler.GetCustomAttribute<HandlerAttribute>(inherit: false) ?? new();
+
+    private HandlerEndpoint[] Create()
+    {
+        var endpoints = messaging.Handlers.Select(Create).ToArray();
+        foreach (var queue in endpoints.GroupBy(endpoint => endpoint.Queue, StringComparer.Ordinal))
+            if (queue.Count() > 1)
+                ThrowHelper.ThrowInvalidOperationException($"{string.Join(" and ", queue.Select(endpoint => endpoint.Handler))} have the same queue '{queue.Key}', so each would get messages of the other. Give one of them [Handler(Queue = \"…\")].");
+        return endpoints;
+    }
+
+    private HandlerEndpoint Create(Type handler)
+    {
+        var settings = SettingsOf(handler);
+        var instance = InstanceOf(handler);
+        var routes = MessagingBuilder.MessagesOf(handler).ToDictionary(message => message.GetCustomAttribute<MessageAttribute>(inherit: false)!.Name,
+            message => Route(handler, message, instance), StringComparer.Ordinal);
+        var consumerId = settings.OwnConsumerId ?? InboxConsumerId.Of(handler);
+        var source = services.GetRequiredService<MessagingDataSource>().Source;
+        var writer = services.GetRequiredService<NpgsqlOutboxWriter>();
+        var logger = services.GetRequiredService<ILoggerFactory>().CreateLogger(handler);
+        var scopes = instance is null ? services.GetRequiredService<IServiceScopeFactory>() : null;
+        var time = services.GetRequiredService<TimeProvider>();
+        return new(handler, settings.Queue ?? QueueOf(handler), consumerId, settings.GroupSize, settings.Concurrency, routes,
+            () => new GroupProcessor(source, writer, consumerId, null, time, logger, scopes));
+    }
+
+    private string QueueOf(Type handler)
+    {
+        if (handler.IsGenericType) ThrowHelper.ThrowInvalidOperationException($"{handler} is generic, so its class name is no name for a queue. Add [Handler(Queue = \"…\")].");
+        var service = messaging.Service ?? services.GetService<IHostEnvironment>()?.ApplicationName;
+        if (string.IsNullOrWhiteSpace(service)) ThrowHelper.ThrowInvalidOperationException("The service has no name for its queues. Call ForService(\"shipping\").");
+        var queue = $"{MessagingNames.Kebab(service)}.{MessagingNames.Kebab(handler.Name)}";
+        if (Encoding.UTF8.GetByteCount(queue) > MaxQueueBytes) ThrowHelper.ThrowInvalidOperationException($"The queue name '{queue}' has more than {MaxQueueBytes} bytes. Add [Handler(Queue = \"…\")] to {handler}.");
+        return queue;
+    }
+
+    private HandlerRoute Route(Type handler, Type message, object? instance)
+    {
+        if (services.GetRequiredService<IOutboxSerializer>().For(message) is not SystemTextJsonOutboxSerializer json)
+            return ThrowHelper.ThrowInvalidOperationException<HandlerRoute>($"{message} needs a SystemTextJsonOutboxSerializer: a named message is JSON on the wire.");
+        JsonTypeInfo info = json.Options.GetTypeInfo(message);
+        return (HandlerRoute)(instance is null
+            ? Activator.CreateInstance(typeof(ScopedHandlerRoute<>).MakeGenericType(message), handler, info)
+            : Activator.CreateInstance(typeof(HandlerRoute<>).MakeGenericType(message), instance, info))!;
+    }
+
+    // Null for a handler that needs a scope.
+    private object? InstanceOf(Type handler)
+    {
+        var descriptor = messaging.Services.Last(service => service.ServiceType == handler);
+        if (descriptor is not MessagingBuilder.HandlerDescriptor) return descriptor.Lifetime == ServiceLifetime.Singleton ? services.GetRequiredService(handler) : null;
+        if (!NeedsNoScope(handler)) return null;
+        var instance = ActivatorUtilities.CreateInstance(services, handler);
+        _instances.Add(instance);
+        return instance;
+    }
+
+    // Only when everything it asks for is surely a singleton. A transient service can hold a scoped one, and IServiceProvider stands
+    // for whatever is asked of it.
+    private bool NeedsNoScope(Type handler) => handler.GetConstructors() is [var constructor]
+        && constructor.GetParameters().All(parameter => !parameter.IsDefined(typeof(FromKeyedServicesAttribute)) && IsSingleton(parameter.ParameterType));
+
+    private bool IsSingleton(Type type)
+    {
+        if (type == typeof(IServiceScopeFactory)) return true;
+        var definition = type.IsConstructedGenericType ? type.GetGenericTypeDefinition() : null;
+        var registered = messaging.Services.LastOrDefault(service => !service.IsKeyedService && service.ServiceType == type)
+            ?? messaging.Services.LastOrDefault(service => !service.IsKeyedService && service.ServiceType == definition);
+        return registered?.Lifetime == ServiceLifetime.Singleton;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        foreach (var instance in _instances)
+        {
+            if (instance is IAsyncDisposable asynchronous) await asynchronous.DisposeAsync();
+            else (instance as IDisposable)?.Dispose();
+        }
+        _instances.Clear();
+    }
+
+    // A container that is disposed synchronously. It refuses services that can only be disposed asynchronously, and so does this.
+    public void Dispose()
+    {
+        foreach (var instance in _instances)
+        {
+            if (instance is IDisposable synchronous) synchronous.Dispose();
+            else if (instance is IAsyncDisposable) ThrowHelper.ThrowInvalidOperationException($"{instance.GetType()} can only be disposed asynchronously. Dispose the host with DisposeAsync.");
+        }
+        _instances.Clear();
+    }
+}

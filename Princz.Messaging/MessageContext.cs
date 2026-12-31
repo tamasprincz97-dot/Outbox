@@ -57,6 +57,9 @@ public sealed class MessageContext
         return _batch.Publish(message, options?.EventId, options);
     }
 
+    /// <summary>The scope of the group, for a handler that needs one.</summary>
+    internal IServiceProvider? Services { get; set; }
+
     internal RecordedSqlPool Pool
     {
         get

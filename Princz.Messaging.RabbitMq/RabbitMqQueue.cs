@@ -49,6 +49,10 @@ internal sealed record RabbitMqQueue(string Name)
             throw new InvalidOperationException($"RabbitMQ {Oldest} or later is needed, and this broker says '{text}'. Before {Oldest} a message that is only given back uses up its delivery limit.");
     }
 
+    /// <summary>The exchange of a message name, for its sender and for each of its queues.</summary>
+    internal static Task DeclareExchangeAsync(IChannel channel, string messageName, CancellationToken ct) =>
+        channel.ExchangeDeclareAsync(messageName, ExchangeType.Fanout, durable: true, autoDelete: false, cancellationToken: ct);
+
     /// <summary>Creates what is missing: a durable fanout exchange for each name, both queues, and the bindings. It removes nothing.</summary>
     /// <exception cref="RabbitMQ.Client.Exceptions.OperationInterruptedException">A queue or an exchange exists with other arguments.
     /// The broker then closes the channel.</exception>
@@ -60,7 +64,7 @@ internal sealed record RabbitMqQueue(string Name)
         await channel.QueueDeclareAsync(Name, durable: true, exclusive: false, autoDelete: false, Arguments, cancellationToken: ct);
         foreach (var name in messageNames)
         {
-            await channel.ExchangeDeclareAsync(name, ExchangeType.Fanout, durable: true, autoDelete: false, cancellationToken: ct);
+            await DeclareExchangeAsync(channel, name, ct);
             await channel.QueueBindAsync(Name, name, "", cancellationToken: ct);
         }
     }

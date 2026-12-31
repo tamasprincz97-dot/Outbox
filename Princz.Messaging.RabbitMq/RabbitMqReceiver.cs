@@ -5,6 +5,7 @@ using System.Threading.Channels;
 using Microsoft.Extensions.Logging;
 using Princz.Outbox;
 using RabbitMQ.Client;
+using RabbitMQ.Client.Exceptions;
 
 namespace Princz.Messaging.RabbitMq;
 
@@ -87,9 +88,11 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
     internal long ReturnedUnknown => Volatile.Read(ref _returnedUnknown);
 
     /// <summary>Connects, creates what is missing on the broker, and begins to receive.</summary>
+    /// <param name="ct">Ends the start.</param>
+    /// <param name="waitForBroker">False returns also when the broker cannot be reached, and connects later.</param>
     /// <exception cref="InvalidOperationException">The broker is too old.</exception>
     /// <exception cref="RabbitMQ.Client.Exceptions.RabbitMQClientException">The broker cannot be reached, or the queue exists with other arguments.</exception>
-    internal async Task StartAsync(CancellationToken ct)
+    internal async Task StartAsync(CancellationToken ct, bool waitForBroker = true)
     {
         // First, because a processor refuses a data source that it cannot use.
         var processors = new List<GroupProcessor>(_options.Workers);
@@ -98,6 +101,10 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
             while (processors.Count < _options.Workers) processors.Add(_createProcessor());
             _session = await OpenAsync(ct);
         }
+        catch (BrokerUnreachableException e) when (!waitForBroker && !IsRefusal(e))
+        {
+            LogNotConnected(_logger, e, _options.Queue.Name);
+        }
         catch
         {
             foreach (var processor in processors) processor.Dispose();
@@ -105,6 +112,14 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
         }
         _workers = Task.WhenAll(processors.Select(processor => Task.Run(() => WorkAsync(processor), CancellationToken.None)));
         _running = Task.Run(StayConnectedAsync, CancellationToken.None);
+    }
+
+    // The broker answered, and will answer the same the next time.
+    private static bool IsRefusal(BrokerUnreachableException error)
+    {
+        for (var inner = error.InnerException; inner is not null; inner = inner.InnerException)
+            if (inner is PossibleAuthenticationFailureException or AuthenticationFailureException) return true;
+        return false;
     }
 
     /// <summary>Finishes the running groups and gives everything else back uncounted. Can be called more than once.</summary>
@@ -141,6 +156,8 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
     private async Task StayConnectedAsync()
     {
         var stop = Task.Delay(Timeout.Infinite, _stopping.Token);
+        // Null when the broker was away at the start.
+        _session ??= await OpenAgainAsync();
         while (_session is { } session)
         {
             await Task.WhenAny(session.Ended, stop);

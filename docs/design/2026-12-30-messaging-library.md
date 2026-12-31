@@ -1,8 +1,8 @@
 # The messaging library
 
-State on 2026-12-30: **decided by the owner: a full messaging library, as convenient as MassTransit, as fast and with as few
+State on 2026-12-31: **decided by the owner: a full messaging library, as convenient as MassTransit, as fast and with as few
 allocations
-as possible.** Of the library itself only the groundwork, M1a, is built. Its hot path exists as a
+as possible.** Of the library itself M1a and, of M1b, group processing, the RabbitMQ receiver and the registration are built; nothing is published. Its hot path exists as a
 [prototype](../../benchmarks/Experiments/e27-messaging-prototype/README.md)
 with measurements. Written against `main` at `1bd2ade6`, which contains steps 5.7, 6 (RabbitMQ over AMQP 0.9.1) and 7 (tools).
 
@@ -191,7 +191,7 @@ server connection (read).
 | SQL | `Execute` finds its statement by the text parts of the interpolated string and reuses the command and its `NpgsqlParameter<T>` |
 | Events | Serialized into one buffer for each worker; the insert gets slices of it |
 | Waiting | `ValueTask` with pooled state machines |
-| Handler | One instance for the process, unless it asks for scoped services; then one scope for each group |
+| Handler | One instance for the process when its constructor asks only for singletons; otherwise one scope for each group, and a new one when it runs again (built) |
 | Acknowledgements | One for all tags of a group below the lowest tag that is still open, on the channel the delivery came from (built, see [section 5](#5-when-something-fails)) |
 | A group of one message | Its marker and its one event go as plain values, because Npgsql allocates about 90 B for each array that it writes: about 0.5 KB less for each message (built) |
 | Pooled statements | Parameter values are cleared when the group ends (proposed; the prototype keeps them). The pools live in generation 2, and a value left there keeps the user's message alive beyond generation 0 and adds an old-to-young reference that each generation-0 collection must scan (read: Kokosa, rules 12 and 18; Stephens, `MarkOldGen`) |
@@ -247,7 +247,7 @@ partly random wait.
   another message: it is still in that session's list.
 - **A stop whose time is over** cancels the handlers, waits 5 s more, and returns what is not settled, uncounted. A handler that ignores its
   token is left behind, and what it recorded is not sent.
-- **Not in it yet:** registration and conventions, activities and the trace context, compressed content, one connection for several queues.
+- **Not in it yet:** activities and the trace context, compressed content, one connection for several queues.
 
 **Needs from the outside:** Npgsql names the failing command only with `Include Failed Batched Command=true` (read, run). The
 runtime sets it on its own
@@ -344,7 +344,7 @@ complete the packages are previews.
 | Step | Content | Changes in the present code | Done when |
 |---|---|---|---|
 | **M1a**, built | The parts of the present packages, internal until M1b uses them | **Persistence.Npgsql:** `NpgsqlRecordedBatch` sends markers without `ON CONFLICT`, recorded statements and events in one round trip, and takes a failed or processed message out; the public `NpgsqlOutage.IsDatabaseAway` replaces the copies in the guide, the README and the samples. **Core:** `OutboxWireFormats.Named` takes the message name, the exchange and the type id from `[Message]`. **Inbox metrics:** `InboxProcessor.CountRecordedGroup`. | Their own tests; `OutboxDispatcherAllocationTests` unchanged |
-| **M1b**, begun: group processing (`Princz.Messaging`) and the receiver with explicitly given routes (`Princz.Messaging.RabbitMq`) are built, not published yet | Handlers, conventions, recorded batch, `IHandleInTransaction<T>`, failure rules, clean stop, reconnect, `HandlerTest` | `InternalsVisibleTo` for the new packages, `[Message]` public, and `Directory.Build.targets` and `ci/pack-release.sh` also for `Princz.Messaging*` | The tests and gates of section 8 for M1 (M1a and M1b). |
+| **M1b**, begun: group processing and `AddMessaging` (`Princz.Messaging`), the receiver and `UseRabbitMq` (`Princz.Messaging.RabbitMq`) are built, not published yet | Handlers, conventions, recorded batch, `IHandleInTransaction<T>`, failure rules, clean stop, reconnect, `HandlerTest`. Still missing: `IHandleInTransaction<T>`, EF Core, `HandlerTest`, activities, compressed content, packages. | `InternalsVisibleTo` for the new packages, `[Message]` public, and `Directory.Build.targets` and `ci/pack-release.sh` also for `Princz.Messaging*` | The tests and gates of section 8 for M1 (M1a and M1b). |
 | **M0**, later | Repair the guide's clean stop as in [section 5](#5-when-something-fails) | `docs/guide.md`, `ConsumerOutageTests.cs` | More clean stops than the delivery limit, and no dead letter |
 | **M2** | Send, `Faulted<T>`, filters, order by key, group handlers, harness in memory, MassTransit guide | `OutboxMetadata` version 3, `OutboxDispatcher`, the isolating publisher | Both directions of a move under load without a lost or doubled effect |
 | **M3** | Schedule, recurring messages | One table in `outbox.sql` and a migration | 100,000 messages due in one second do not break the latency limits of normal traffic |
@@ -369,7 +369,21 @@ Nothing between the commit and the acknowledgement may throw because of a metric
 
 **Names and numbers are permanent.** The type id is stored in every outbox row. All processes that write to or dispatch from one outbox
 register the same contracts with the same ids, the dispatcher first when a contract is new. An id or a name that was used once is
-never given to another message. M1b tests a producer and a dispatcher that register in a different order.
+never given to another message. A test registers them in two orders with a registry each and gets the same ids (built).
+
+**The registration** (built). `AddMessaging` collects the calls and registers at its end, so their order does not matter.
+
+- **Queue:** `<service>.<handler class>`, both in kebab case. The service is `ForService(…)` or else the application name of the host. A
+  renamed class keeps its queue and its number with `[Handler(Queue = "…", ConsumerId = …)]`.
+- **What fails the start:** no database or broker, a message without `[Message]`, two handlers with one number or one queue, a service that a
+  handler needs and the host lacks, a data source that does not name failed commands, a refused password, a broker before 4.3, a queue with
+  other arguments. A broker that is only away does not: the receivers connect later, as the publisher does.
+- **Scope:** a handler is one instance only when each constructor argument is registered as a singleton. A transient service counts as
+  one that needs a scope, because it can hold a `DbContext`. The new scope for a second run matters for `ExecuteOne`: EF Core would answer
+  the new read from the rows that it already tracks.
+- **Included:** the dispatcher, the cleanup of outbox and inbox, and the exchanges of all messages that the host can send. An event
+  without any queue is tried again and then a dead letter of the outbox, not dropped as in MassTransit; `AllowNoSubscribers` changes that.
+- **Connections:** one for each handler and one for the dispatcher. Sharing one between queues is open.
 
 ### Open points of the later steps
 

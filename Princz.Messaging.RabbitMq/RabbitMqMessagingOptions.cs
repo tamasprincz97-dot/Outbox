@@ -1,0 +1,41 @@
+using RabbitMQ.Client;
+
+namespace Princz.Messaging.RabbitMq;
+
+/// <summary>The settings of <see cref="RabbitMqMessagingBuilderExtensions.UseRabbitMq(MessagingBuilder, Uri, Action{RabbitMqMessagingOptions})"/>.</summary>
+/// <remarks><see cref="DeliveryLimit"/>, <see cref="RetryMinimum"/> and <see cref="RetryMaximum"/> are fixed when a queue is created. A host with
+/// other values than an existing queue does not start; the queue must be new.</remarks>
+public sealed class RabbitMqMessagingOptions
+{
+    /// <summary>Called for each connection factory, for TLS, a cluster's credentials provider or a heartbeat. The recovery of the client is set afterwards.</summary>
+    public Action<ConnectionFactory>? ConfigureConnection { get; set; }
+
+    /// <summary>How often a message may fail; the next failure makes it a dead letter. 5 by default.</summary>
+    public int DeliveryLimit { get; set; } = 5;
+
+    /// <summary>How long the broker holds a message back before it comes again, and by how much that grows with each failure. 1 s by default.</summary>
+    public TimeSpan RetryMinimum { get; set; } = TimeSpan.FromSeconds(1);
+
+    /// <summary>The longest that the broker holds a message back. 30 s by default.</summary>
+    public TimeSpan RetryMaximum { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// How old a message with a name that this host does not know may be and still go back without a count, for a newer instance on the
+    /// same queue. Make it longer than a deployment takes. 1 day by default.
+    /// </summary>
+    public TimeSpan UnknownNameWait { get; set; } = TimeSpan.FromDays(1);
+
+    /// <summary>The wait before a lost connection is opened again. It doubles up to 30 s, and half of it is random. 1 s by default.</summary>
+    public TimeSpan ReconnectMinimum { get; set; } = TimeSpan.FromSeconds(1);
+
+    internal void Validate()
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(DeliveryLimit, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(RetryMinimum, TimeSpan.FromMilliseconds(1));
+        ArgumentOutOfRangeException.ThrowIfLessThan(RetryMaximum, RetryMinimum);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(RetryMaximum, TimeSpan.FromMilliseconds(int.MaxValue));
+        ArgumentOutOfRangeException.ThrowIfLessThan(UnknownNameWait, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfLessThan(ReconnectMinimum, TimeSpan.FromMilliseconds(1));
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(ReconnectMinimum, TimeSpan.FromSeconds(30));
+    }
+}
