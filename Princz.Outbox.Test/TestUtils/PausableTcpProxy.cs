@@ -16,8 +16,9 @@ internal sealed class PausableTcpProxy : IAsyncDisposable
     private readonly int _port;
     private readonly Lock _gate = new();
     private readonly List<Task> _running = [];
-    private readonly List<TcpClient> _clients = [];
+    private readonly List<TcpClient> _sockets = [];
     private volatile TaskCompletionSource? _paused, _held;
+    private volatile bool _atOnce;
     private long _serverBytesLeft = long.MaxValue;
     private long _refuseUntil;
 
@@ -40,8 +41,16 @@ internal sealed class PausableTcpProxy : IAsyncDisposable
     /// <summary>Stops forwarding the client's bytes after the read in progress.</summary>
     public void Pause() => _paused ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
+    /// <summary>Holds also what the read in progress brings. It waits for <see cref="Resume"/>, or is lost by a <see cref="Cut"/>.</summary>
+    public void PauseAtOnce()
+    {
+        _atOnce = true;
+        Pause();
+    }
+
     public void Resume()
     {
+        _atOnce = false;
         var paused = _paused;
         _paused = null;
         paused?.TrySetResult();
@@ -69,8 +78,8 @@ internal sealed class PausableTcpProxy : IAsyncDisposable
         Interlocked.Exchange(ref _refuseUntil, Environment.TickCount64 + (long)refuseFor.TotalMilliseconds);
         lock (_gate)
         {
-            foreach (var client in _clients) client.Dispose();
-            _clients.Clear();
+            foreach (var socket in _sockets) socket.Dispose();
+            _sockets.Clear();
         }
     }
 
@@ -96,7 +105,7 @@ internal sealed class PausableTcpProxy : IAsyncDisposable
                     continue;
                 }
 
-                lock (_gate) _clients.Add(client);
+                lock (_gate) _sockets.Add(client);
                 Track(ServeAsync(client));
             }
         }
@@ -112,6 +121,8 @@ internal sealed class PausableTcpProxy : IAsyncDisposable
         try
         {
             await server.ConnectAsync(_host, _port, _stop.Token);
+            // Both ends, or a cut would still deliver what a pause holds.
+            lock (_gate) _sockets.Add(server);
             // When either direction ends, the sockets close and the other direction ends with them.
             await Task.WhenAny(PumpAsync(client.GetStream(), server.GetStream(), pausable: true),
                 PumpAsync(server.GetStream(), client.GetStream(), pausable: false));
@@ -131,6 +142,7 @@ internal sealed class PausableTcpProxy : IAsyncDisposable
                 if (pausable && _paused is { } paused) await paused.Task.WaitAsync(_stop.Token);
                 var read = await from.ReadAsync(buffer, _stop.Token);
                 if (read == 0) return;
+                if (pausable && _atOnce && _paused is { } later) await later.Task.WaitAsync(_stop.Token);
                 if (!pausable && _held is { } held) await held.Task.WaitAsync(_stop.Token);
                 if (!pausable && Interlocked.Read(ref _serverBytesLeft) is var left and not long.MaxValue)
                 {

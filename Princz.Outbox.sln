@@ -48,6 +48,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Princz.Outbox.Inbox.Wolveri
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Princz.Messaging", "Princz.Messaging\Princz.Messaging.csproj", "{BF53D0E2-7683-44E4-869E-2D67D5145013}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Princz.Messaging.RabbitMq", "Princz.Messaging.RabbitMq\Princz.Messaging.RabbitMq.csproj", "{88AD68F2-7315-44F8-B8BE-C832712F3537}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -286,6 +288,18 @@ Global
 		{BF53D0E2-7683-44E4-869E-2D67D5145013}.Release|x64.Build.0 = Release|Any CPU
 		{BF53D0E2-7683-44E4-869E-2D67D5145013}.Release|x86.ActiveCfg = Release|Any CPU
 		{BF53D0E2-7683-44E4-869E-2D67D5145013}.Release|x86.Build.0 = Release|Any CPU
+		{88AD68F2-7315-44F8-B8BE-C832712F3537}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{88AD68F2-7315-44F8-B8BE-C832712F3537}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{88AD68F2-7315-44F8-B8BE-C832712F3537}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{88AD68F2-7315-44F8-B8BE-C832712F3537}.Debug|x64.Build.0 = Debug|Any CPU
+		{88AD68F2-7315-44F8-B8BE-C832712F3537}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{88AD68F2-7315-44F8-B8BE-C832712F3537}.Debug|x86.Build.0 = Debug|Any CPU
+		{88AD68F2-7315-44F8-B8BE-C832712F3537}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{88AD68F2-7315-44F8-B8BE-C832712F3537}.Release|Any CPU.Build.0 = Release|Any CPU
+		{88AD68F2-7315-44F8-B8BE-C832712F3537}.Release|x64.ActiveCfg = Release|Any CPU
+		{88AD68F2-7315-44F8-B8BE-C832712F3537}.Release|x64.Build.0 = Release|Any CPU
+		{88AD68F2-7315-44F8-B8BE-C832712F3537}.Release|x86.ActiveCfg = Release|Any CPU
+		{88AD68F2-7315-44F8-B8BE-C832712F3537}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

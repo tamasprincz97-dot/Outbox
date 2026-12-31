@@ -1,0 +1,311 @@
+using System.Runtime.CompilerServices;
+using RabbitMQ.Client;
+using RabbitMQ.Client.Events;
+
+namespace Princz.Messaging.RabbitMq;
+
+/// <summary>A delivery with its tag and the session that owns the tag. Used again for later deliveries.</summary>
+internal sealed class RabbitMqDelivery : Delivery
+{
+    internal RabbitMqSession Session { get; set; } = null!;
+
+    internal ulong Tag { get; set; }
+
+    /// <summary>The pooled array under <see cref="Delivery.Body"/>.</summary>
+    internal byte[] Rented { get; set; } = [];
+
+    // The neighbours in the list of the session.
+    internal RabbitMqDelivery? Previous { get; set; }
+
+    internal RabbitMqDelivery? Next { get; set; }
+}
+
+/// <summary>
+/// One connection with one channel and one consumer: the generation of its delivery tags. A tag means something only on the channel it
+/// came from, so a delivery is settled through the session it belongs to and never through the present one. A lost session is not
+/// repaired: the receiver opens another.
+/// </summary>
+/// <remarks>
+/// <para>The session keeps its unsettled deliveries in the order of their tags. That tells how far one acknowledgement can reach, and
+/// what is left to give back at the end.</para>
+/// <para>All answers go through one gate. An acknowledgement for several tags covers every lower one that the broker still waits for, so
+/// it must not overtake the reject of one of them, and a tag must not be answered twice: the broker closes the channel for that.</para>
+/// </remarks>
+internal sealed class RabbitMqSession : IAsyncBasicConsumer
+{
+    private static readonly TimeSpan CloseTimeout = TimeSpan.FromSeconds(5);
+
+    private readonly IConnection _connection;
+    private readonly RabbitMqReceiver _receiver;
+    private readonly Lock _lock = new();
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly TaskCompletionSource _lost = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource _lastCallback = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private RabbitMqDelivery? _first, _last;
+    private int _outstanding;
+    // Deliveries that a worker has taken and not settled.
+    private int _taken;
+    private TaskCompletionSource? _idle;
+    // Ending: workers take nothing more. Closed: no answer is sent any more.
+    private bool _ending, _closed;
+    private string _consumerTag = "";
+
+    internal RabbitMqSession(IConnection connection, IChannel channel, RabbitMqReceiver receiver)
+    {
+        _connection = connection;
+        Channel = channel;
+        _receiver = receiver;
+        channel.ChannelShutdownAsync += (_, reason) =>
+        {
+            Lose(reason.Initiator == ShutdownInitiator.Application ? null : reason.Exception ?? new IOException(reason.ReplyText));
+            return Task.CompletedTask;
+        };
+    }
+
+    public IChannel Channel { get; }
+
+    /// <summary>Ends when the channel is lost, or when the broker cancelled the consumer.</summary>
+    internal Task Ended => _ended ??= Task.WhenAny(_lost.Task, _lastCallback.Task);
+
+    private Task? _ended;
+
+    /// <summary>Why the channel was lost, if it was.</summary>
+    internal Exception? LostBecause { get; private set; }
+
+    /// <summary>What was received and has no answer yet.</summary>
+    internal int OutstandingCount
+    {
+        get { lock (_lock) return _outstanding; }
+    }
+
+    internal async Task ConsumeAsync(string queue, ushort prefetch, CancellationToken ct)
+    {
+        await Channel.BasicQosAsync(0, prefetch, global: false, ct);
+        _consumerTag = await Channel.BasicConsumeAsync(queue, autoAck: false, this, ct);
+    }
+
+    // The callbacks come one after another, in the order of their tags.
+    public async Task HandleBasicDeliverAsync(string consumerTag, ulong deliveryTag, bool redelivered, string exchange, string routingKey,
+        IReadOnlyBasicProperties properties, ReadOnlyMemory<byte> body, CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            if (_receiver.Read(properties, body, out var requeue) is not { } delivery)
+            {
+                // Without the gate: every tag that an acknowledgement can cover is lower, and the next callback waits for this one.
+                await Channel.BasicRejectAsync(deliveryTag, requeue, CancellationToken.None);
+                return;
+            }
+            (delivery.Session, delivery.Tag) = (this, deliveryTag);
+            lock (_lock)
+            {
+                // After the end nobody reads the list, and its deliveries may already be in that of another session.
+                if (_closed) return;
+                (delivery.Previous, delivery.Next) = (_last, null);
+                if (_last is null) _first = delivery;
+                else _last.Next = delivery;
+                _last = delivery;
+                _outstanding++;
+            }
+            _receiver.Enqueue(delivery);
+        }
+        catch (Exception e)
+        {
+            Lose(e);
+        }
+    }
+
+    public Task HandleBasicConsumeOkAsync(string consumerTag, CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+    // Both come after the last delivery.
+    public Task HandleBasicCancelOkAsync(string consumerTag, CancellationToken cancellationToken = default) => HandleBasicCancelAsync(consumerTag, cancellationToken);
+
+    public Task HandleBasicCancelAsync(string consumerTag, CancellationToken cancellationToken = default)
+    {
+        _lastCallback.TrySetResult();
+        return Task.CompletedTask;
+    }
+
+    // The event of the channel tells it too, also without a consumer.
+    public Task HandleChannelShutdownAsync(object channel, ShutdownEventArgs reason) => Task.CompletedTask;
+
+    /// <summary>Takes a delivery for a group, or refuses it because the broker has it back or gets it back. A refused one is still in the
+    /// list of this session, so it must not be used again.</summary>
+    internal bool TryTake()
+    {
+        lock (_lock)
+        {
+            if (_closed || _ending) return false;
+            _taken++;
+            return true;
+        }
+    }
+
+    /// <summary>Sends the settlements of the deliveries from <paramref name="start"/> to <paramref name="end"/>, all of this session.
+    /// Never throws: when the channel is gone, the broker delivers again and the markers show what was done.</summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    internal async ValueTask SettleAsync(List<Delivery> group, int start, int end)
+    {
+        await _gate.WaitAsync();
+        try
+        {
+            if (!_closed) await AnswerAsync(group, start, end);
+        }
+        catch (Exception e)
+        {
+            Lose(e);
+        }
+        finally
+        {
+            _gate.Release();
+            lock (_lock)
+            {
+                _taken -= end - start;
+                if (_taken == 0) _idle?.TrySetResult();
+            }
+        }
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask AnswerAsync(List<Delivery> group, int start, int end)
+    {
+        for (var i = start; i < end; i++)
+        {
+            var delivery = (RabbitMqDelivery)group[i];
+            // From RabbitMQ 4.3 a reject counts the attempt and a nack does not.
+            if (delivery.Settlement == Settlement.Reject) await Channel.BasicRejectAsync(delivery.Tag, requeue: true, CancellationToken.None);
+            else if (delivery.Settlement == Settlement.DeadLetter) await Channel.BasicRejectAsync(delivery.Tag, requeue: false, CancellationToken.None);
+            else if (delivery.Settlement != Settlement.Acknowledge) await Channel.BasicNackAsync(delivery.Tag, multiple: false, requeue: true, CancellationToken.None);
+        }
+        // Below the lowest tag that is still open, one acknowledgement is enough.
+        var open = Remove(group, start, end);
+        var together = 0UL;
+        for (var i = start; i < end; i++)
+        {
+            var delivery = (RabbitMqDelivery)group[i];
+            if (delivery.Settlement != Settlement.Acknowledge) continue;
+            if (delivery.Tag < open) together = Math.Max(together, delivery.Tag);
+            else await Channel.BasicAckAsync(delivery.Tag, multiple: false, CancellationToken.None);
+        }
+        if (together != 0) await Channel.BasicAckAsync(together, multiple: true, CancellationToken.None);
+    }
+
+    private ulong Remove(List<Delivery> group, int start, int end)
+    {
+        lock (_lock)
+        {
+            if (_closed) return 0;
+            for (var i = start; i < end; i++)
+            {
+                var delivery = (RabbitMqDelivery)group[i];
+                if (delivery.Previous is { } previous) previous.Next = delivery.Next;
+                else _first = delivery.Next;
+                if (delivery.Next is { } next) next.Previous = delivery.Previous;
+                else _last = delivery.Previous;
+                delivery.Previous = delivery.Next = null;
+            }
+            _outstanding -= end - start;
+            return _first?.Tag ?? ulong.MaxValue;
+        }
+    }
+
+    /// <summary>The channel is gone, or can no longer be trusted. Its deliveries come again.</summary>
+    internal void Lose(Exception? reason)
+    {
+        lock (_lock)
+        {
+            if (_closed) return;
+            _closed = true;
+            LostBecause = reason;
+        }
+        _lost.TrySetResult();
+    }
+
+    /// <summary>
+    /// Ends the session without costing a message an attempt: cancel, wait for the last delivery, let the running groups finish, give the
+    /// rest back, close. Closing alone would count for every message without an answer. Never throws.
+    /// </summary>
+    /// <param name="abortWait">How long groups may go on after <paramref name="abort"/>. A handler can ignore its token.</param>
+    /// <param name="abort">Canceled when the handlers are no longer waited for.</param>
+    internal async Task EndAsync(TimeSpan abortWait, CancellationToken abort)
+    {
+        try
+        {
+            if (!_lastCallback.Task.IsCompleted && !_lost.Task.IsCompleted)
+            {
+                await Channel.BasicCancelAsync(_consumerTag, noWait: false, CancellationToken.None);
+                await Task.WhenAny(_lastCallback.Task, _lost.Task);
+            }
+            using (var waiting = CancellationTokenSource.CreateLinkedTokenSource(abort))
+            {
+                await Task.WhenAny(RunningGroupsAsync(), _lost.Task, AfterAsync(abortWait, waiting.Token));
+                await waiting.CancelAsync();
+            }
+            // A connection that takes no more bytes can hold the gate.
+            using var timeout = new CancellationTokenSource(CloseTimeout);
+            await _gate.WaitAsync(timeout.Token);
+            try
+            {
+                ulong last;
+                lock (_lock)
+                {
+                    // What a group still settles after this is dropped: its messages have gone back.
+                    last = _closed ? 0 : _last?.Tag ?? 0;
+                    _closed = true;
+                }
+                if (last != 0) await Channel.BasicNackAsync(last, multiple: true, requeue: true, timeout.Token);
+            }
+            finally
+            {
+                _gate.Release();
+            }
+        }
+        catch (Exception e)
+        {
+            Lose(e);
+        }
+        await CloseAsync();
+    }
+
+    private Task RunningGroupsAsync()
+    {
+        lock (_lock)
+        {
+            _ending = true;
+            if (_taken == 0) return Task.CompletedTask;
+            _idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            return _idle.Task;
+        }
+    }
+
+    private static async Task AfterAsync(TimeSpan wait, CancellationToken abort)
+    {
+        await Task.Delay(Timeout.Infinite, abort).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        await Task.Delay(wait, CancellationToken.None);
+    }
+
+    /// <summary>Closes the connection. Never throws.</summary>
+    internal async Task CloseAsync()
+    {
+        try
+        {
+            using var timeout = new CancellationTokenSource(CloseTimeout);
+            // The channel first and with an answer, so the broker has read every settlement.
+            if (Channel.IsOpen) await Channel.CloseAsync(timeout.Token);
+            await _connection.CloseAsync(timeout.Token);
+        }
+        catch (Exception)
+        {
+            // It is gone already, or the broker does not answer.
+        }
+        try
+        {
+            await Channel.DisposeAsync();
+            await _connection.DisposeAsync();
+        }
+        catch (Exception)
+        {
+            // As above.
+        }
+    }
+}

@@ -192,7 +192,8 @@ server connection (read).
 | Events | Serialized into one buffer for each worker; the insert gets slices of it |
 | Waiting | `ValueTask` with pooled state machines |
 | Handler | One instance for the process, unless it asks for scoped services; then one scope for each group |
-| Acknowledgements | Written together for a group, on the channel the delivery came from |
+| Acknowledgements | One for all tags of a group below the lowest tag that is still open, on the channel the delivery came from (built, see [section 5](#5-when-something-fails)) |
+| A group of one message | Its marker and its one event go as plain values, because Npgsql allocates about 90 B for each array that it writes: about 0.5 KB less for each message (built) |
 | Pooled statements | Parameter values are cleared when the group ends (proposed; the prototype keeps them). The pools live in generation 2, and a value left there keeps the user's message alive beyond generation 0 and adds an old-to-young reference that each generation-0 collection must scan (read: Kokosa, rules 12 and 18; Stephens, `MarkOldGen`) |
 
 **Tried and left out:** a connection that each worker keeps saved 180 B at groups of 1 and 50 B at 16 (run), and would hold
@@ -214,7 +215,7 @@ service. Sending from memory after the commit stays retired
 | The database is away | Wait 1 s, return the group with a nack. Never one by one. | no |
 | The answer of the commit was lost | As above. The next attempt finds the markers. | no |
 | Content or message id cannot be read | Dead letter | at once |
-| Unknown message name | Reject with requeue; the broker delays it and dead-letters it at the limit. Old instances see new messages during a deployment. | yes |
+| Unknown message name, or none | Reject with requeue; the broker delays it and dead-letters it at the limit. Old instances see new messages during a deployment. | yes |
 | Clean stop | Cancel, wait for the last callback, finish the running groups, nack the last received tag with `multiple: true, requeue: true`, close. Closing alone counts, and a nack of tag 0 does nothing (run). | no |
 | Lost connection or killed process | The broker delivers again. Tags of a channel that was replaced are never acknowledged on its successor. | yes |
 | A marker waits longer than its limit | Nack the group; it comes again. A message whose handler threw is still rejected and counted (built). | no |
@@ -232,17 +233,33 @@ With 1% of handlers throwing, 1% of statements failing and 5% repeated messages,
 effects and 126 dead
 letters, all of them bad messages or their repeats. 966 groups needed 1,436 batches, although 504 deliveries were bad ones (run).
 
+**The receiver** (built, `Princz.Messaging.RabbitMq`, RabbitMQ.Client 7.3.1). One connection with one channel is a *session*, and a session is
+the generation of its delivery tags. A delivery keeps its session, and is settled only through it. The recovery of RabbitMQ.Client is off,
+because it keeps one channel object over several channels of the broker. A lost session is not repaired; the receiver opens another one with a growing,
+partly random wait.
+
+- **Order of the answers.** The session keeps its unsettled deliveries in the order of their tags and sends the answers of one group at a time:
+  first rejects and nacks, then single acknowledgements above the lowest tag still open, then one with `multiple: true` for all below it.
+  An acknowledgement for several tags that overtakes a reject, or covers a message that still runs, would lose that message.
+- **A session that ends while a group runs** still takes that group's answers if its channel lives. When it does not, the answers are
+  dropped, the broker delivers again and the markers show what was committed. A delivery that an ending session refused is not used again for
+  another message: it is still in that session's list.
+- **A stop whose time is over** cancels the handlers, waits 5 s more, and returns what is not settled, uncounted. A handler that ignores its
+  token is left behind, and what it recorded is not sent.
+- **Not in it yet:** registration and conventions, activities and the trace context, compressed content, one connection for several queues.
+
 **Needs from the outside:** Npgsql names the failing command only with `Include Failed Batched Command=true` (read, run). The
 runtime sets it on its own
 data source and refuses one without it at the start. The exception text did not hold the parameter value (run, with
 Npgsql's default `Include Error Detail=false`); dead-letter reasons and logs must not carry it. RabbitMQ must be 4.3 or later, because before that a nack counts towards the delivery limit.
 From 4.3 `basic.reject` with requeue counts and `basic.nack` with requeue does not (read, RabbitMQ 4.3 documentation): the runtime
-rejects a bad message and nacks everything else.
+rejects a bad message and nacks everything else. The receiver reads the broker's version and does not start on an older one (built).
 
 **Rules for the queue** come from [the broker trials](../archive/2026-12-30-rabbitmq-inbox-host.md#34-the-queue): a quorum queue,
 delivery limit 5,
 delayed retry from 1 s to 30 s, dead letters `at-least-once` together with `reject-publish`, and **no** length limit, because a full
-queue would cost healthy events their attempts.
+queue would cost healthy events their attempts. The dead-letter queue is a quorum queue without a delivery limit, because a tool that looks at a
+dead letter and closes counts as a delivery, and the default limit of 20 would delete the message (built). A queue that exists with other arguments fails the start.
 
 **What is promised:** each effect in PostgreSQL happens once while its marker is kept. Delivery stays at least once. A call to
 another system from a handler
@@ -319,7 +336,7 @@ complete the packages are previews.
 | Step | Content | Changes in the present code | Done when |
 |---|---|---|---|
 | **M1a**, built | The parts of the present packages, internal until M1b uses them | **Persistence.Npgsql:** `NpgsqlRecordedBatch` sends markers without `ON CONFLICT`, recorded statements and events in one round trip, and takes a failed or processed message out; the public `NpgsqlOutage.IsDatabaseAway` replaces the copies in the guide, the README and the samples. **Core:** `OutboxWireFormats.Named` takes the message name, the exchange and the type id from `[Message]`. **Inbox metrics:** `InboxProcessor.CountRecordedGroup`. | Their own tests; `OutboxDispatcherAllocationTests` unchanged |
-| **M1b**, begun: group processing without a broker is built (`Princz.Messaging`, not published yet) | Handlers, conventions, recorded batch, `IHandleInTransaction<T>`, failure rules, clean stop, reconnect, `HandlerTest` | `InternalsVisibleTo` for the new packages, `[Message]` public, and `Directory.Build.targets` and `ci/pack-release.sh` also for `Princz.Messaging*` | The tests and gates of section 8 for M1 (M1a and M1b). |
+| **M1b**, begun: group processing (`Princz.Messaging`) and the receiver with explicitly given routes (`Princz.Messaging.RabbitMq`) are built, not published yet | Handlers, conventions, recorded batch, `IHandleInTransaction<T>`, failure rules, clean stop, reconnect, `HandlerTest` | `InternalsVisibleTo` for the new packages, `[Message]` public, and `Directory.Build.targets` and `ci/pack-release.sh` also for `Princz.Messaging*` | The tests and gates of section 8 for M1 (M1a and M1b). |
 | **M0**, later | Repair the guide's clean stop as in [section 5](#5-when-something-fails) | `docs/guide.md`, `ConsumerOutageTests.cs` | More clean stops than the delivery limit, and no dead letter |
 | **M2** | Send, `Faulted<T>`, filters, order by key, group handlers, harness in memory, MassTransit guide | `OutboxMetadata` version 3, `OutboxDispatcher`, the isolating publisher | Both directions of a move under load without a lost or doubled effect |
 | **M3** | Schedule, recurring messages | One table in `outbox.sql` and a migration | 100,000 messages due in one second do not break the latency limits of normal traffic |
@@ -388,7 +405,7 @@ does not end; an error that names no statement; recovery after a 60 s database o
 
 | Gate | Limit |
 |---|---|
-| Allocated by the runtime for each message, without the decoded message, 512 B, one insert and one event | RabbitMQ.Client: 1,300 B in groups of 16, 2,400 B alone. Own receiver: 500 B and 1,600 B. An allocation test in CI. |
+| Allocated by the runtime for each message, without the decoded message, 512 B, one insert and one event | RabbitMQ.Client: 1,300 B in groups of 16, 2,400 B alone. Own receiver: 500 B and 1,600 B. An allocation test in CI. **Met with RabbitMQ.Client** (run, medians of three): Npgsql 10.0.3 849 B and 2,028 B, Npgsql 11.0.0 875 B and 1,988 B. One target serves both versions. |
 | Rate against the guide's loop with the same group size | Not lower than 95%, and with 1 ms more to the database higher at groups of 1 |
 | Rate and CPU against MassTransit and Wolverine, tuned, one message at a time and at full load | C20 and C21, in the harness of step 7 with one more arm |
 | Sparse and steady traffic, 10 and 500 per second, sent at a fixed rate and measured from sending to the business commit, so that a slow consumer cannot hide its worst waits | Both limits of 100 ms at p99 in every run |

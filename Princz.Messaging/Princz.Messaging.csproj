@@ -4,7 +4,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <RootNamespace>Princz.Messaging</RootNamespace>
-    <!-- No package yet: it gets its PackageId, and its place in ci/pack-release.sh, with the first receiver. -->
+    <!-- No package yet: it gets its PackageId, and its place in ci/pack-release.sh, once an application can register it. -->
     <IsPackable>false</IsPackable>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);CS1591</NoWarn>
