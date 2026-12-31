@@ -1,0 +1,689 @@
+# Performance guide for the messaging library and the outbox below it
+
+Date: 2026-12-31. Code read at commit `f9d822b3`; line numbers are of that commit, so check a line before you edit it.
+
+This page is for an engineer who was not here and who will review this work or carry it out. It says what the paths cost today, what to
+change in which order, how to measure each change, and which rule then decides. It covers the messaging library
+([design](../design/2026-12-30-messaging-library.md)), the dispatcher, PostgreSQL, Npgsql and EF Core, RabbitMQ, Kafka and NATS, memory and
+garbage collection, and the measuring itself.
+
+**It is a plan.** Only one item is built, [MSG-1](#msg-1-one-failure-must-not-fail-the-neighbours-built). Nobody has reviewed the page
+independently. The main claims were read again in the code; [section 11](#11-what-was-not-checked) lists what was not.
+
+- [1. The short version](#1-the-short-version)
+- [2. Rules for the work](#2-rules-for-the-work)
+- [3. What the paths cost today](#3-what-the-paths-cost-today)
+- [4. Order of work](#4-order-of-work)
+- [5. Items before the packages are published (M1b)](#5-items-before-the-packages-are-published-m1b)
+- [6. Items of the later milestones](#6-items-of-the-later-milestones)
+- [7. Measuring](#7-measuring)
+- [8. Small or conditional items](#8-small-or-conditional-items)
+- [9. Do not do](#9-do-not-do)
+- [10. Decisions for the owner](#10-decisions-for-the-owner)
+- [11. What was not checked](#11-what-was-not-checked)
+
+## 1. The short version
+
+1. **The runtime itself is nearly free of allocations.** Of the 849 B for each message in groups of 16, about 760 B are RabbitMQ.Client. Our own
+   processor takes 53 to 160 B in groups. More pooling in our code gains nothing that a user could see.
+2. **The largest cheap gain is a setting.** `UseNpgsql(string)` leaves automatic preparation off, so PostgreSQL parses and plans every
+   statement of every group. All gates were measured with it on ([DB-1](#db-1-prepare-the-statements-by-default)).
+3. **Three things have no limit that need one:** the bytes that a receiver holds ([GC-1](#gc-1-bound-the-bytes-that-a-receiver-holds)), the
+   statements that a worker keeps ([GC-2](#gc-2-bound-the-pool-of-recorded-statements)) and the bytes of a claimed batch ([GC-3](#gc-3-bound-the-bytes-of-a-claimed-batch)).
+4. **Some choices cannot be changed after the first release,** above all the arguments of a queue ([RMQ-3](#rmq-3-decide-where-the-queue-leaders-go)).
+5. **M2 and M3 need rules before they are built:** a key at most once in a group ([MSG-3](#msg-3-a-group-holds-a-key-once-m2)), the destination
+   from the row ([OUT-2](#out-2-take-the-destination-from-the-row-m2)) and a paced scheduler ([OUT-1](#out-1-pace-the-scheduler-m3)).
+6. **Rates and latency of the library are unproven.** It has no end-to-end harness ([MEA-2](#mea-2-the-end-to-end-harness)), and the comparison with other
+   frameworks runs with the wrong garbage collector ([MEA-1](#mea-1-the-framework-comparison-needs-server-gc)).
+
+## 2. Rules for the work
+
+**Order of goals:** no lost message, effects once, clean stop and documented contracts come first. Then performance and few allocations.
+
+**Labels.** Each figure has one of these:
+
+| Label | Meaning |
+|---|---|
+| MEASURED | Measured for this page on 2026-12-31, on a shared virtual machine with 4 cores: .NET 10, Npgsql 10.0.3, PostgreSQL 17.11, RabbitMQ 4.4.2 |
+| RECORDED | From another document of this repository |
+| ESTIMATE | Arithmetic or reading; no run behind it |
+| LEAD | A time or a rate from a shared machine. It decides nothing |
+
+**What counts where** ([benchmark rules](benchmark-rules.md)):
+
+- Bytes, statements, round trips, plans, buffers and WAL bytes are results on any host.
+- Time, rate, CPU and p99 count only from a quiet Linux host. **There is none at present.** Items that need one are marked.
+- Counts that depend on how full a group gets, such as acknowledgement frames, depend on time as well.
+- Production is Linux with Server GC.
+
+**How to carry out one item**
+
+1. Read the item, then the `EGM.md` of the folder and the code. Search the performance documents for earlier trials.
+2. Write the test or the measurement first and see it fail, or write down the figure of today.
+3. The decision rule stands in the item. If you need another rule, write it down and commit it **before** the run.
+4. Make the smallest change. Run the tests that the item names and then the whole suite: one table and Split layout, Npgsql 10.0.3 and 11.0.0.
+5. Apply the rule word for word. A missed part means "not adopted" and the default stays. That does not prove that there is no gain. A new attempt
+   needs a new rule, and the owner decides whether to make one.
+6. Write down the result, also a bad one, with commit, host, samples and what was not measured.
+
+**Safety.** Tests and harnesses create, truncate and drop. Point them only at a database that you made for them. Do not build or test
+while a measurement runs on the machine.
+
+**Settled; do not reopen:** Kafka's `linger.ms=0`; `AsyncWakeEvent`; `PublishParallelism` and `ConcurrentBatches` change only by a rule written before a run;
+the default completion is `MarkProcessed` (`OutboxOptions.cs:205`) and `DeleteMessage` is the option.
+
+**The probes** behind the MEASURED figures were throw-away programs and are not in the repository. Each item says enough to build its probe again.
+
+## 3. What the paths cost today
+
+### 3.1 Receive, handle, commit, acknowledge
+
+| Step | Where | Cost |
+|---|---|---|
+| Read the frame, make the delivery | RabbitMQ.Client | About 790 B with single acknowledgements and 786 B with one for 16. 8 KiB bodies cost the same (MEASURED) |
+| Copy the body into a rented array, find the route | `RabbitMqReceiver.cs:212-230` | One copy; the client takes its buffer back after the callback |
+| Take what waits, up to `GroupSize` | `RabbitMqReceiver.cs:255-267` | No wait for a fuller group. Wakes every idle worker ([RMQ-2](#rmq-2-wake-one-worker)) |
+| One DI scope for each group, only if the handler needs it | `GroupProcessor.cs:165-175` | 336 B with the handler (MEASURED) |
+| Decode and run the handlers one after another | `GroupProcessor.cs:120-133` | One virtual call of ours |
+| `Execute` | `RecordedSql.cs` | 0 B for each statement when warm (MEASURED) |
+| One batch: lock limit, markers, statements, events | `NpgsqlRecordedBatch.cs:158-183` | One round trip and one commit for the group |
+| Acknowledge | `RabbitMqSession.cs:170-188` | Usually one frame for the group |
+
+**Bytes for each message, without broker and without the decoded message** (MEASURED, last three of four repeats, spread 10 B or less):
+
+| Handler | Group of 16 | Alone |
+|---|---:|---:|
+| Only the marker, or one insert | 53 | 772 |
+| One or four inserts and one event | 128 | 806 |
+| Scoped handler | 149 | 1,142 |
+| Scoped handler with a scoped service | 150 | 1,165 |
+| Transient handler | 160 | 957 |
+
+About 800 B is the fixed price of one send. A group of 16 divides it by 16.
+
+**The whole path** (RECORDED, medians of three, Npgsql 10.0.3): 849 B in groups of 16 (gate 1,300 B) and 2,028 B alone (gate 2,400 B). This
+is what is left for new features when messages come alone (ESTIMATE; the parts come from different programs, so measure the sum):
+
+| Addition | Bytes | Sum alone |
+|---|---:|---:|
+| Today, singleton handler | | 2,028 |
+| Scoped handler | +336 | 2,364 |
+| One activity for each message, with its trace parent parsed | +472 | 2,500 without the scope: **over the gate** |
+| Short consumer tag ([RMQ-1](#rmq-1-send-a-short-consumer-tag)) | -64 to -68 | |
+
+**When something fails** (MEASURED, groups of 16):
+
+| Case | Round trips | Handler runs |
+|---|---:|---:|
+| Healthy | 1 | 16 |
+| 1, 4 or 16 failing statements | 3, 6, 17 | 16 |
+| 1, 4 or 16 throwing handlers | 2, 2, 1 | 16 |
+| 1 or 16 duplicates | 3, 2 | 16 |
+| A constraint that is checked at the commit | 18 | 32 |
+| 16 `ExecuteOne` on 16 rows | 1 | 16 |
+| 16 `ExecuteOne` on **one** row | **31** | **31** |
+
+### 3.2 The group on the wire
+
+MEASURED with a counting proxy over 100 groups; one insert and one event for each message. CPU of the server process is a LEAD.
+
+| Group | Settings | B/message | Server CPU, µs/group | Parse messages | Bytes sent for a group |
+|---:|---|---:|---:|---:|---:|
+| 1 | as `UseNpgsql(string)` makes them | 836 | 527 | 5 | 1,179 |
+| 1 | + automatic preparation | 801 | 253 | 0 | 510 |
+| 1 | + that and `No Reset On Close` | 728 | 153 | 0 | 377 |
+| 16 | as `UseNpgsql(string)` makes them | 129 | 1,100 | 20 | 5,653 |
+| 16 | + automatic preparation | 128 | 660 | 0 | 3,778 |
+| 16 | + that and `No Reset On Close` | 123 | 520 | 0 | 3,645 |
+
+### 3.3 Dispatch
+
+| Step | Where | Cost |
+|---|---|---|
+| Signal after the commit | `OutboxNotifier.cs:21-25` | No allocation. A handler's own events wake the dispatcher of the same process without `NOTIFY` |
+| Claim | `NpgsqlOutboxStore.cs:203-251` | One round trip. A claim of 100 out of 100,000 pending rows reads 117 buffers and writes 5,400 B of WAL (MEASURED) |
+| Publish | `OutboxDispatcher.cs:715-1036` | At most `PublishParallelism` (16) unanswered |
+| Save, commit, next claim | `NpgsqlOutboxReadBatch.cs:65-151` | One round trip for a full batch |
+
+- The warm core allocates 0.0 B for each row without a listener (MEASURED). `WarmSequentialDispatch_AllocatesNothing` guards it.
+- A batch keeps its connection and its row locks until its slowest message has finished. With one lane, the default, nothing else is claimed
+  meanwhile. The limit is `PublishBatchTimeout`, 30 s.
+- With `MarkProcessed` a row of 480 B writes 493 B of WAL for the insert and 490 B for the mark (MEASURED). The mark is never a HOT update, because
+  `processed_on_utc` stands in the conditions of the partial indexes.
+- The publisher over AMQP 0.9.1 takes 352 to 356 B for each message (RECORDED, [options](options.md)).
+
+### 3.4 Good already; leave it
+
+One round trip for each group and no connection held while handlers run. Typed parameters, reused statements, plain values for a group of one. Partial
+indexes, sorted marker ids, the lower bound of the claim, `NOTIFY` outside the business transaction. Our own confirm tracking and pooled builders. One pooled
+buffer for the payloads of a batch. No finalizers, no pinned handles, no `GC.Collect`. Open-loop load and planted faults in the harnesses.
+
+## 4. Order of work
+
+Effort: S is up to a day, M some days, L more than a week for one engineer.
+
+| Phase | Items | Why now |
+|---|---|---|
+| **0. Built** | MSG-1 | A correctness fault |
+| **1. Before M1b is published, any host** | RMQ-1, GC-2, MEA-3 with MSG-6, MEA-4 with DB-6, DB-1, RMQ-2, GC-1, DB-2 | Small, or they set defaults and public names that are hard to change later |
+| **1. Decide before M1b is published** | RMQ-3, the queue argument of RMQ-9, OUT-3 | The arguments of a queue cannot change afterwards |
+| **2. With the open parts of M1b** | DB-3 (EF Core), DB-4 (`IHandleInTransaction<T>`), MSG-5 (activities), the rules for compressed bodies in MSG-10, MSG-7, GC-4 | Part of those features |
+| **3. The harness** | MEA-1 and MEA-9 first, then MEA-2, MEA-6, MEA-8, MEA-10, GC-5 | Nothing about time can be decided before |
+| **4. Quiet host** | The time part of DB-1; MSG-4, RMQ-6, OUT-3 (b), GC-6 | Needs the host |
+| **5. M2** | OUT-2, MSG-3, RMQ-9, MSG-10 | Rules of the milestone |
+| **6. M3, M4** | OUT-1 and PG-4; PG-5 | Rules of the milestones |
+| **7. M6, M7** | RMQ-4; KFK-1 to KFK-3 and NAT-1 | Largest work. KFK-1 comes before both new receivers |
+| **Any time** | PG-3 (reproduce), OUT-4, PG-7 and section 8 | Independent |
+
+## 5. Items before the packages are published (M1b)
+
+### MSG-1. One failure must not fail the neighbours (built)
+
+- **Where:** `GroupProcessor.RecordAsync`.
+- **Finding:** after a handler threw, the group went on in the same DI scope. If the exception left a scoped service unusable, as a `DbContext` that keeps what
+  it could not save, each later message of the group failed too, and its attempt counted. MEASURED: of 8 messages with one bad one, 6 were rejected, 5 of them healthy.
+  Repeated, that can bring healthy messages to the delivery limit.
+- **Change:** the scope ends when a handler throws, and the next message gets a new one. What earlier messages recorded is values and does not need the scope.
+  Cost: about 336 B for each message that throws; nothing for healthy groups.
+- **Test:** `HandlerThatThrows_LeavesNothingInTheScopeOfItsNeighbours`. It failed before the change and passes after it.
+- **What stays open:** a service that breaks without an exception. A test with a real `DbContext` belongs to [DB-3](#db-3-pool-the-context-of-ef-core).
+
+### DB-1. Prepare the statements by default
+
+- **Where:** `MessagingBuilder.cs:50-53`; the batch in `NpgsqlRecordedBatch.cs:158-183`.
+- **Finding:** `UseNpgsql(string)` sets only `Include Failed Batched Command`. Npgsql's `Max Auto Prepare` is 0 by default, and nothing else prepares the group. So the server parses and plans the
+  lock limit, the markers, the outbox insert and each statement of the handlers, for every group. The allocation tests use `Max Auto Prepare=20` and the prototype used 50. **A user does not get what the gates measured.**
+- **Change:** when the string does not name the setting, set `Max Auto Prepare=50` and `Auto Prepare Min Usages=2`. A value of the caller wins, also 0. Ask a plain `DbConnectionStringBuilder` whether the key was
+  given; check first how `NpgsqlConnectionStringBuilder.ContainsKey` answers for a known key without a value. For `UseNpgsql(NpgsqlDataSource)` change nothing and write one line at the start when the value is 0.
+  50 is a proposal: it must be more than the number of different texts that one connection sees.
+- **Gain:** Parse messages from 5 to 0 for a group of 1 and from 20 to 0 for 16; bytes sent -57% and -33% (MEASURED). Server CPU -52% and -40% (LEAD). Allocation hardly moves. Round trips and WAL do not change, so with a slow disk the rate can stay the same.
+- **Risks and tests:**
+  - PgBouncer in transaction mode needs `max_prepared_statements` above 0, the default since 1.24. The dispatcher prepares explicitly, so it has that need already. Document `Max Auto Prepare=0` as the way out.
+  - A text that sees the limit too late: the insert must not be parsed before the lock limit is set (`NpgsqlLockLimitedInsert.cs:15-18`). Within the batch the order holds. Add a test: a `LOCK TABLE` on the inbox still ends after `MarkerWait`, on a cold and on a warm connection.
+  - A table that changes between two groups can raise "cached plan must not change result type". Add a test.
+  - Handlers that read over the same data source have no protection against half-prepared statements after a local error. Add a test with a lock timeout there.
+- **Rule:** adopt if (a) a warm group sends 0 Parse messages; (b) `GroupProcessorTests`, `InboxLockWaitTests` and `NpgsqlRecordedBatchTests` pass with the new default; (c) bytes for each message rise by at most 2%; and (d) on a quiet host
+  the rate is at least 98% of the old one in the median of six alternating pairs, for groups of 1 and of 16. Until (d) can run, the owner may accept (a) to (c), because the prototype was measured with this setting.
+- **History:** new here. For EF Core and handler SQL open as item 9 of [performance ideas](performance-ideas-2026-12-22.md).
+- **Effort S.** Owner decision.
+
+### DB-2. Compare the pool with the handlers at the start
+
+- **Where:** `MessagingBuilder.cs:50-90`; `GroupProcessor.cs:245-248`.
+- **Finding:** all handlers, the dispatcher, the cleanup and the handlers' own reads share one pool. Npgsql allows 100 connections and waits 15 s for one. 13 handlers with 8 workers can ask for 104. When the wait ends, the group is treated as if the database were away: it goes back and
+  the worker pauses. Nothing is lost, but a small pool looks like an outage. (Read, not reproduced.)
+- **Change:** compute `sum(Concurrency) + ConcurrentBatches + 3` at the start. If the string names no `Maximum Pool Size`, set the larger of 100 and that sum; else, and for a given data source, warn when it is too small. Name an exhausted pool in the log. Document that
+  `instances × Maximum Pool Size` must stay below `max_connections`. An `IHandleInTransaction<T>` handler holds its connection longer and can take a second one: count it twice.
+- **Gain:** no throughput. It prevents 15 s of standstill and a wrong diagnosis. A connection is held only for the batch, so 1,000 groups/s at 3 ms need 3 of them (ESTIMATE).
+- **Test and rule:** a pool of 1, two workers and one connection held outside: the new log line, and a commit afterwards. Adopt when it passes.
+- **Effort S.** Owner decision: raise the pool, or only warn.
+
+### GC-1. Bound the bytes that a receiver holds
+
+- **Where:** `RabbitMqReceiver.cs:36, 55, 226`; `RabbitMqMessagingOptions.cs`.
+- **Finding:** the prefetch, 128 by default, bounds messages and not bytes. Arrays come from `ArrayPool`, which rounds up to a power of two: 128 bodies of 1 MiB and one byte take **256 MiB**, and all of it was still held after more than 20 full collections (MEASURED for the pool alone).
+  Ten such handlers would need 2.5 GiB (ESTIMATE). A database outage or a slow handler keeps the prefetch full. The gate "memory inside a limit set before" has no such limit to use.
+- **Change:** a `Prefetch` setting for each handler, and optional `MaxMessageBytes` and `MaxBufferedBytes`. At the start:
+  ```csharp
+  var bucket = (long)BitOperations.RoundUpToPowerOf2((ulong)Math.Max(16, maxMessageBytes));
+  prefetch = (ushort)Math.Clamp(maxBufferedBytes / bucket, 1, workers * Math.Max(2, groupSize));
+  ```
+  Log the worst case. **Never 0:** in AMQP that means no limit. **Do not wait for a byte budget in the delivery callback:** the client has an unbounded queue of its own, and the memory would only move there.
+- **Gain:** 64 instead of 256 MiB for those bodies with a limit of 64 MiB (ESTIMATE). Nothing for small bodies: 128 × 2 KiB is 256 KiB. A low prefetch makes smaller groups and so more commits.
+- **Tests:** a body above the budget is still handled; prefetch 1 with 8 workers and groups of 16 goes on; a stop settles everything.
+- **Rule:** with blocked handlers and a full prefetch the live heap is at most `MaxBufferedBytes` + 10% in three of three samples, and without the options the bytes for each message do not change.
+- **Effort S to M.** Owner decision on the names. Apply the same limit to Kafka and NATS in M7.
+
+### GC-2. Bound the pool of recorded statements
+
+- **Where:** `RecordedSql.cs:88-134`. The comment says that the pool "grows to a fixed size". That is wrong for a handler that calls `Execute` in a loop.
+- **Finding:** a worker keeps one command for each statement of the largest group that it ever saw (MEASURED, three parameters): 100,312 B after 100 statements, 1,008,752 B after 1,000 and 10,233,392 B after 10,000. After 1,000 small groups it was still 10 MB. With 8 workers that is about 82 MB for one handler (ESTIMATE).
+- **Change:** `if (_free.Count < 256) _free.Push(pooled);` in `Shape.Return`. Replace `Used` when its capacity is above 4,096. Correct the comment.
+- **Rule:** at most 300 KB kept after the 10,000 case, and `WarmGroup_AllocatesLittleForEachMessage` keeps its limits. A group above 256 statements of one text then allocates about 1 KB for each further one.
+- **Effort S.**
+
+### GC-3. Bound the bytes of a claimed batch
+
+- **Where:** `OutboxMessageBatch.cs:179-190, 229-232`.
+- **Finding:** a claim is limited by rows. 100 rows of 1 MiB need at least 100 MiB, and while the buffer doubles, the old and the new one live together: about 192 MiB for a moment (ESTIMATE). Above `Array.MaxLength`, about 2 GiB, line 182 throws. From reading, the same rows would then be claimed and fail again, without an end. That needs rows of 21 MB on average at 100 rows, or 2.1 MB at 1,000.
+- **First:** a test for that loop, with a small limit injected instead of 2 GiB. If it is real, the fix is a correctness fix and does not wait for the rule below. Also record the size of the buffer (`outbox.batch.payload_bytes`).
+- **Then, by the rule:** an optional `MaxBatchBytes`. The claim stops at the row that passes the limit and always takes at least one. PostgreSQL allows no window function beside `FOR UPDATE`, so the sum must stand over a CTE with the locked rows:
+  ```sql
+  WITH locked AS MATERIALIZED (SELECT id, octet_length(content) AS size, … ORDER BY id LIMIT $1 FOR NO KEY UPDATE SKIP LOCKED)
+  SELECT … FROM (SELECT *, sum(size) OVER (ORDER BY id) - size AS before FROM locked) q WHERE before < $2
+  ```
+  This is a sketch and was not run. Rows that are locked and not taken stay locked until the commit.
+- **Rule:** build the option only if the recorded buffer passes 64 MiB in a workload that the owner names. Else document `BatchSize × largest body × (ConcurrentBatches + 1)`.
+- **History:** open in [remaining ideas](remaining-ideas.md), section 3. Reading piece by piece was tried and closed. **Effort M.**
+
+### RMQ-1. Send a short consumer tag
+
+- **Where:** `RabbitMqSession.cs:84`.
+- **Finding:** without a tag of ours the broker makes a long one, and the client builds it as a new string for each delivery.
+- **Change:** `BasicConsumeAsync(queue, autoAck: false, "c", this, ct)`. A tag must be unique in its channel, and a session has one channel with one consumer.
+- **Gain:** 64 to 68 B for each delivery, 8% of the client's part: 790 to 722 B with single acknowledgements, 786 to 722 B with one for 16 (MEASURED).
+- **Rule:** keep it if `WarmReceiver_StaysInsideItsAllocationGate` falls by at least 40 B for both group sizes, in the median of three. The management page then shows "c" for each consumer; the name of the connection tells them apart.
+- **Effort S.** Do it first.
+
+### RMQ-2. Wake one worker
+
+- **Where:** `RabbitMqReceiver.cs:55, 255-267`.
+- **Finding:** all idle workers wait in `WaitToReadAsync`, and one message wakes them all (MEASURED, one message at a time):
+
+  | Waiting workers | Wake-ups for a message | Bytes for a message |
+  |---:|---:|---:|
+  | 1 | 1.00 | 0 to 2 |
+  | 2 | 1.90 to 1.99 | 92 to 96 |
+  | 8, the default | 7.84 to 7.98 | 659 to 670 |
+  | 16 | 15.92 to 15.98 | 1,433 to 1,438 |
+
+  The gate test starts with a full queue and hardly shows this. Sparse and steady traffic pays it.
+- **Change:** only one worker waits at a time, and it passes the turn on before it runs its group.
+  ```csharp
+  await _turn.WaitAsync();                       // SemaphoreSlim(1, 1)
+  try { more = await reader.WaitToReadAsync(CancellationToken.None); if (more) Fill(group); }
+  finally { _turn.Release(); }
+  if (!more) break;                              // The next one sees the end of the buffer too.
+  ```
+  The semaphore allocates as well when a worker waits, so the gain is less than 660 B. It was not measured.
+- **Tests:** a stop while all wait; a stop during a reconnect; one blocked handler while the others go on.
+- **Rule:** with 8 workers and one message at a time at most 2 wake-ups and at least 300 B less for each message, and the gate test rises by at most 10 B.
+- **Effort S to M.**
+
+### RMQ-3. Decide where the queue leaders go
+
+- **Where:** `RabbitMqQueue.cs:27-39`.
+- **Finding:** a queue's leader is created on the node that the declaring connection reached. With one node in the connection string all leaders can gather there. The argument `x-queue-leader-locator` cannot be added later: the broker refuses the same queue with another value, code 406, in both directions (MEASURED). Every new instance would then fail its start.
+- **Change, recommended:** document the policy `queue-leader-locator: balanced`, which needs no argument. The other way is the argument, now.
+- **Rule:** on three nodes with 20 queues declared by one host: recommend it if without it one node holds more than half of the leaders and with it none holds more than 8.
+- **Effort S.** Owner decision before the first release.
+
+### OUT-3. One bad queue must not hold the others
+
+- **Where:** `MessagingBuilder.cs:85-90`; `OutboxIsolation.cs:41-60`.
+- **Finding:** a messaging host sends to many queues with one lane and without isolation. A queue that does not confirm holds its batch for up to 30 s, and all others wait. At 500/s these are 15,000 messages (ESTIMATE). The RabbitMQ publisher supports isolation already.
+- **Change:** two separate switches for `AddMessaging`: (a) `DestinationTimeout` = 1 s and (b) `ConcurrentBatches` = 2. The defaults of the outbox packages stay.
+- **Cost:** (a) needs one more database connection for each dispatcher and every dispatcher must know it; it must stay off where confirms normally take longer than half of `PublishBatchTimeout`. (b) weakens the order between batches and holds up to 200 rows locked.
+- **Rule:** (a) if in five of five samples at least 95% of the healthy messages offered during a hang of 30 s complete within it and nothing is lost. (b) only by the gate that the owner kept on 2026-12-24 in the [performance plan](performance-plan-2026-12-22.md).
+- **Effort S, tests M.** Owner decision. (a) works on any host, (b) needs the quiet one.
+
+### DB-3. Pool the context of EF Core
+
+- **Where:** the planned `UseEntityFramework<TContext>()`; one scope for each group in `GroupProcessor.cs`.
+- **Finding** (MEASURED, bytes for each message with `IHandle<T>` and a scoped handler):
+
+  | Handler | Context | Alone | Group of 16 |
+  |---|---|---:|---:|
+  | Touches the context | `AddDbContext` | 62,553 | 4,152 |
+  | Touches the context | `AddDbContextPool` | 1,441 | 333 |
+  | One LINQ read | `AddDbContextPool` | 12,157 | 11,026 |
+  | The same, compiled query | `AddDbContextPool` | 4,975 | 3,850 |
+  | The same, plain Npgsql | none | 3,391 | 2,365 |
+
+- **Change:** register the context with `AddDbContextPool` on the messaging data source. Refuse at the start, in clear words, a context whose constructor does not fit a pool, and offer `pooled: false`. Recommend `EF.CompileAsyncQuery` for frequent reads.
+- **Risk:** fields of the user's own context survive a lease, for example a tenant. Repeat the tenant test of [options](options.md), and test that a failed message leaves nothing for the next one, now that [MSG-1](#msg-1-one-failure-must-not-fail-the-neighbours-built) ends the scope.
+- **Rule:** the pooled arm stays within 500 B of the same handler without a context, alone and in 16.
+- **Effort M.** Owner decision: pooled by default.
+
+### DB-4. `IHandleInTransaction<T>`: the last insert travels with the commit
+
+- **Where:** planned. Reuse `NpgsqlInboxInsert`, `NpgsqlCheckedCommit`, `NpgsqlArrayWriteBuffer.BindRecorded` and `EFCoreCheckedSave`.
+- **Finding:** the gate is 3 round trips and those of the handler. As tracked rows of EF Core, one event costs 21.1 KB and five cost 62.0 KB, against 11.6 KB with the array insert; that insert needed one more round trip in the unit of work and was undone (RECORDED, [EF commit](ef-commit-2026-12-24.md)). Here the runtime owns the transaction and the events, so the insert and `COMMIT` can share one batch.
+- **Change:** (1) `BEGIN` with the claim; a duplicate ends here. (2) Use that transaction in the context, without EF's savepoints, and run the handler. (3) `SaveChangesAsync` only if there is something to save. (4) One batch with the events and `COMMIT`; without events the checked commit.
+- **Risks and tests:**
+  - PostgreSQL answers `COMMIT` of a failed transaction with a rollback and no error. Test: a handler that catches a failed statement must not be acknowledged.
+  - EF's own commit interceptors do not run. Write that into the contract, and wake the dispatcher from the runtime.
+  - Whether `NpgsqlTransaction` ends cleanly after a `COMMIT` sent as text is open. Try that first.
+- **Rule:** use the batch if it needs no more writes to the socket than tracked rows with 1 and 5 events, allocates at least 5 KB less with one event, and all risk tests pass. Else use tracked rows.
+- **Effort L.**
+
+### MSG-5. Activities: one for each group
+
+- **Where:** missing; `GroupProcessor.cs`, `NpgsqlOutboxWriter.cs:479`.
+- **Finding** (MEASURED with a listener): an activity for each message costs 472 B with its parent parsed; one for 16 messages with a link to each costs 282 B a message, 144 B of it for parsing the string. For each message the gates would be missed: 849 + 472 = 1,321 B and 2,028 + 472 = 2,500 B (ESTIMATE).
+- **Change:** nothing at all without a listener. With one: a span for each group with links, as the dispatcher has, and one for each message in groups of 1. Read the header as bytes with `TraceParentUtf8`. **Keep the parent of each message with its delivery and give it to the events which that message publishes,** or all events of a group join one trace.
+- **Test:** two messages of two traces in one group; each event stays in its own trace.
+- **Rule:** without a listener at most 16 B more. With one, report the figure; the owner says whether the gates cover it.
+- **Effort M.** Owner decision. Users of MassTransit expect one span for each message.
+
+### MSG-7. Say which message types are cheap
+
+With reflection metadata and eight number and `Guid` fields, a positional record costs 320 B to decode, `required init` 128 B and plain `init` 64 B, which is the object itself (MEASURED). System.Text.Json collects constructor arguments first. Add a paragraph to the guide: `init` properties for messages of high volume, and `required` to notice a missing field.
+First check that source-generated metadata has the same order. **Effort S.**
+
+### GC-4. One memory recipe for the host
+
+Put this table into the [user guide](../guide.md):
+
+| Setting | Advice | Change it when |
+|---|---|---|
+| Server GC | `<ServerGarbageCollection>true</ServerGarbageCollection>` in worker projects; web projects have it | One CPU: the runtime takes Workstation GC anyway |
+| DATAS | Leave it on | Pauses above 3% at full load, and below with `DOTNET_GCDynamicAdaptationMode=0` in the same run |
+| Memory limit of the container | Always set. Bodies in flight (GC-1) + batches (GC-3) + base + native memory + 30% | |
+| `GCHeapHardLimitPercent` | Leave it | Native memory, as the queues of librdkafka, needs more than the rest |
+| `GCHeapCount`, `GCConserveMemory`, thread-pool minimum | Do not set | Only with a measurement of your own service |
+
+The environment values of the heap settings are **hexadecimal**: 75 is `0x4B`. The settings were not compared for this library. Also state that trimming and native AOT are not supported: the handlers are found by reflection, once at the start. **Effort S.**
+
+## 6. Items of the later milestones
+
+### OUT-2. Take the destination from the row (M2)
+
+- **Where:** `OutboxIsolation.cs:62-68` keeps the destination for each **type**; callers `OutboxDispatcher.cs:476, 933, 1084`; `RabbitMqIsolatingOutboxPublisher.cs:163`.
+- **Finding:** in M2 the metadata of a row names a queue. One type then goes to several queues, and the pause for a hanging queue would stop healthy ones or be booked to the wrong one.
+- **Change:** resolve one destination object for each message: from the metadata bytes if they name a queue, else from the type id. Keep a frozen table of the allowed queues, made at the start, with UTF-8 bytes as key and no string for a message. Pass the object to the publisher instead of `GetDestination(int)`. Parse the metadata once.
+  An unknown name must not add an entry to the table.
+- **Do this before the API of M2 is fixed:** `GetDestination(int)` is part of `IOutboxIsolatingPublisher`. A second method with a default body avoids a break.
+- **Rule:** one type, two queues, one hangs and the other goes on; and rows with a destination allocate less than 1 B more than rows without.
+- **Effort M.**
+
+### MSG-3. A group holds a key once (M2)
+
+- **Finding:** all handlers of a group read before anything is committed. So the second message for one row is always out of date: 2, 4, 8 and 16 messages for one row take 3, 7, 15 and 31 batches **and** handler runs (MEASURED). Alone they would take 2, 4, 8 and 16.
+- **Change:** for `InOrderOf` it is not enough to run a key one after another. When a worker meets a key that its open group has, it closes the group and keeps the message as the first of the next. Until then the text of `ExecuteOne` should say: a row that many messages change belongs in `GroupSize = 1` or `IHandleInTransaction<T>`.
+- **Risk:** the kept message is taken and in no group. A stop must settle it or give it back. Test that.
+- **Decide first** where the key comes from. If the message must be decoded for it, do not decode twice.
+- **Rule:** at most N batches and N runs for N messages of one key, and one batch for 16 keys.
+- **Effort M.**
+
+### RMQ-9. What the broker can do for order (M2)
+
+- **Finding:** order over all instances needs `x-single-active-consumer`. That is an argument of the queue, and adding it later is refused with 406 (MEASURED). Also a returned message comes back behind later ones, so a failed message loses its place.
+- **Change:** `InOrderOf` within a process maps the key to a worker. Order over instances is a choice when the queue is created. After a failure, later messages of that key wait instead of passing the failed one.
+- **Rule:** two instances, one key and a failure in the middle: the committed order is right 100 times. Handlers without `InOrderOf` allocate at most 10 B more.
+- **Effort M to L.** Owner decision: what order means after a failure, and the queue argument before the first release.
+
+### MSG-10. Rules for filters, group handlers, sagas and compressed bodies
+
+- **Filters:** compose the routes at the start. No `Func<Task> next` made for each message; pass a small readonly struct. A filter that returns after `next` still runs before the commit. Say so.
+- **Group handlers:** a view over a list that the worker reuses and clears. A failure names no message, so one bad message costs up to 18 round trips and 32 runs, as a constraint at the commit does today. Offer a way to name it.
+- **Sagas:** one read and one write for a group, with arrays. Several messages of one saga run on one loaded state.
+- **Compressed bodies:** decode in the worker, not in the callback. Do not use `TryDecompress` (`ZstdDictionaryOutboxSerializer.cs:149`), which makes a new array. An unknown dictionary is a fault of the deployment and goes back uncounted; a damaged frame is a dead letter.
+- **Rule for each:** 0 B in `WarmGroup_AllocatesLittleForEachMessage` when it is not used.
+
+### OUT-1. Pace the scheduler (M3)
+
+- **Finding:** the claim takes rows in the order of their ids. If all due rows move at once, every later normal message waits behind them: 100,000 rows are 9.2 s at 10,897/s, and one move of 1,000 rows is 92 ms of the 100 ms limit (ESTIMATE from a RECORDED rate on Windows). The gate of M3 would fail.
+- **Cost of a move** (MEASURED, rows of 1,008 B, claims of 100, delete on completion): the move writes 1,433 B of WAL for each message and the dispatch 123 B.
+- **Change, step 1:**
+  1. `pg_try_advisory_xact_lock`, so that one instance moves at a time.
+  2. Count the pending fresh rows up to a limit: `SELECT count(*) FROM (SELECT 1 … LIMIT $cap) q`.
+  3. Move `greatest($floor, $cap - count)` due rows. The floor keeps normal traffic from starving the scheduled messages.
+  4. Signal after the commit, and go on while rows are due and there is room.
+  Start with `cap` = drain rate × 50 ms, about 500 rows at 10,000/s.
+- **Step 2, only by the rule:** publish due rows straight from `scheduled_messages`. It saves the 1,433 B. It needs an id that was stored when the message was scheduled.
+- **Rule:** step 1 ships if the p99 of 500/s normal traffic stays within 100 ms in five of five samples while 100,000 messages fall due in one second, and nothing is lost. Step 2 is built only if it then drains them at least 1.3 times faster in five of five pairs.
+- **Effort M; step 2 L.** Quiet host for the gate.
+
+### PG-4. The table of scheduled messages (M3)
+
+Sketch, **not run**:
+
+```sql
+CREATE TABLE outbox.scheduled_messages (
+  id uuid PRIMARY KEY, due_at timestamptz NOT NULL,
+  type_id int NOT NULL, content_format smallint NOT NULL, content_encoding smallint NOT NULL,
+  correlation_id uuid, traceparent text, metadata text, content bytea COMPRESSION lz4 NOT NULL
+) WITH (/* the parameters of OutboxSchema.cs:22-32 */);
+CREATE INDEX ON outbox.scheduled_messages (due_at, id);
+
+WITH picked AS MATERIALIZED (
+  SELECT id FROM outbox.scheduled_messages WHERE due_at <= statement_timestamp()
+  ORDER BY due_at, id LIMIT $1 FOR UPDATE SKIP LOCKED),
+moved AS (DELETE FROM outbox.scheduled_messages s USING picked p WHERE s.id = p.id RETURNING s.*)
+INSERT INTO outbox.outbox_messages (…) SELECT … FROM moved;
+```
+
+- **The id of a moved row must come from the time of the move,** not from the due time. `FreshClaimBound` skips ids that are too old, and such a row would wait. `uuidv7()` exists only from PostgreSQL 18; else send the ids from .NET.
+- **Cancel** is `DELETE … WHERE id = $1`, without `SKIP LOCKED`. One row means in time; none means too late. No status column.
+- **Recurring messages:** a unique key of schedule and due time with `ON CONFLICT DO NOTHING`, so that two hosts create an occurrence once.
+- No updates, so no free space in the pages. A new due time is a delete and an insert.
+- **Rule:** each message moves exactly once in 20 runs with two hosts, and the last move reads at most twice the buffers for a message that the first one reads.
+
+### PG-5. The tables of sagas (M4)
+
+- Sketch, not run: `id`, `version`, `state jsonb COMPRESSION lz4`, `completed_at`; `fillfactor = 80`; one partial index on `completed_at`. **No index on a column that changes at each step,** so that the updates stay HOT.
+- **One lock order everywhere:** the inbox markers sorted by id, then the insert of missing sagas, then `SELECT … ORDER BY id FOR UPDATE`, then one update for each saga with the last state of the group.
+- **Purge** a completed saga only after the inbox retention and a margin, so that it outlives its last marker.
+- **Measure** the share of HOT updates and the WAL for a step at fill factors 100, 90, 80 and 70 and states of 300 B, 1 KB and 4 KB. Above about 2 KB the state goes to TOAST, and each step writes it anew.
+- **Rule:** the highest fill factor with at least 90% HOT updates at 1 KB; if none reaches it, 100. And no deadlock with 1,000 sagas and one hot one on 8 workers.
+
+### RMQ-4. A receiver of our own (M6)
+
+- **Finding:** after RMQ-1 the client still takes about 720 B for a delivery. No setting avoids its strings, its properties object and its copy of the frame. The prototype took 7 B (RECORDED).
+- **The gates are not safe with it alone:** the prototype with its own receiver needed 1,252 B in groups of 16 and 2,344 B alone, against gates of 500 and 1,600 B. That count includes the decoded message, and the gates do not, so measure the real path first.
+- **Parts:** a reader over a large pooled segment; each delivery holds a count on its segment, and a body that crosses segments is copied; answers of a group in one write, rejects first; `basic.qos` as today and also a limit for the segments held.
+- **Missing in the prototype:** heartbeats, TLS, SASL EXTERNAL, `connection.blocked`, a close or a cancel by the broker, a new secret, reconnect.
+- **Stages:** (1) the parser, fed at every split position of a recorded stream and with random damage; (2) plain TCP behind an internal setting; (3) TLS and the rest; (4) all receiver tests against both receivers and a long run with faults; (5) opt-in release. RabbitMQ.Client stays the default until that has run in production.
+- **Rule:** the gates of the design: at most 50 B for a delivery, 500 B and 1,600 B for the path. **Effort L.** Owner decision: whether to carry an implementation of AMQP.
+
+### KFK-1. A failed Kafka message moves on with its marker (M7)
+
+- **Finding:** Kafka cannot return one message. The design writes a row for a retry or dead-letter topic "into the same batch", but the failed message was taken out of that batch. An insert of its own without a guard is wrong too: after a crash between the insert and the offset the message comes again, has no marker, fails again and makes a **second** retry event.
+- **Change:** a step of the processor for brokers that do not count deliveries. For each failed message one transaction writes the marker of the original **and** one outbox row for the retry topic, or at the limit for the dead-letter topic. If the marker exists, the row is not written. Then the offset may pass.
+  The retry needs a marker id of its own, derived from original id, consumer and attempt. Keep the time bits, because the inbox and the wait for unknown names read the age from the id. The original id and the attempt travel as headers. The retry topic belongs to one consumer. A message without a valid id gets one from topic, partition and offset.
+- **Cost:** nothing without failures; one commit for each failed message.
+- **Rule:** the process is killed between that commit and the offset, 100 of 100 times with one retry event for each attempt and at most one effect; the normal path has the same statements and 0 B more.
+- **Effort M.** Owner decision: does the key of a failed message wait and block its partition, or move on and lose its order? Recommended: chosen for each handler, with "move on" as the default.
+
+### KFK-2. The Kafka receiver (M7)
+
+1. One thread polls, and only it calls pause, resume, seek and assign. It never waits for a handler.
+2. Each assigned partition is a session with a generation, a bounded queue and at most one group in flight. Groups hold records of one partition in order; partitions run in parallel.
+3. After the commit, store the offset behind the longest prefix that is finished. What comes again finds its marker.
+4. `EnableAutoOffsetStore=false`, `EnableAutoCommit=true`, one `StoreOffset` for each group.
+5. A full queue pauses its partition and goes on at half.
+6. Database away: pause, new generation, seek back to the first open offset, resume later.
+7. Revoked: take no new group, wait for the running one for a bounded time, commit the prefix, unassign. Lost: wait for nothing and commit nothing.
+8. Only the incremental assign calls, with `cooperative-sticky` as the default.
+9. Lower `queued.max.messages.kbytes`. Its default is 64 MiB of native memory for each consumer; start with 8 MiB. This is the limit of [GC-1](#gc-1-bound-the-bytes-that-a-receiver-holds) for Kafka.
+
+Keep the offsets in Kafka. An offset row in PostgreSQL adds an update for each group and does not replace the marker. **Rule:** no lost and no doubled effect in each failure test of M1, in a rebalance with a group in flight and in a stop with a gap. Rates only on the quiet host. **Effort L,** after KFK-1.
+
+### KFK-3. Choose the Kafka client by its bytes (M7)
+
+- **Finding:** from the client's code, Confluent makes about 1.0 to 1.3 KB of objects for a record with five headers (ESTIMATE). Dekaf has a raw batch API with structs.
+- **Change:** a small internal interface around the client: poll, pause, resume, seek, store, revoked. With Confluent: only the headers in `ConsumeResultFields`, and a deserializer that copies the body into a rented array.
+- **Rule:** if the raw path of Dekaf takes at least 500 B less for a record and passes the failure tests, offer it as the second receiver. Confluent comes first. **Effort S** to measure; owner decision.
+
+### NAT-1. The NATS receiver must not spend deliveries on an outage (M7)
+
+- **Finding:** `MaxDeliver` counts each delivery, also after a `Nak` or a timeout. The design's "`Nak` with a delay" while the database is away uses up the attempts of healthy messages. At the limit the server stops delivering, and it has no dead-letter queue.
+- **Change:** a durable pull consumer with `MaxDeliver=-1`; the receiver decides about dead letters by the delivery number. Database away: keep the group, send `AckProgress` before half of `AckWait` has passed, and fetch nothing. `AckWait` of 2 minutes, longer than a group may take. A plain `Ack`; a lost one brings a duplicate that its marker skips. A dead letter is written as in KFK-1, then `Term`. A crash still costs one attempt; document it.
+- **Rule:** no dead letter and no lost message when the database is away for ten minutes with a limit of 5. **Effort L.** Owner decision on `MaxDeliver=-1`.
+
+## 7. Measuring
+
+### MEA-1. The framework comparison needs Server GC
+
+- **Where:** `framework_comparison.py:194`; `Shared/RoleSettings.cs:60`.
+- **Finding:** the harness starts its processes without `DOTNET_gcServer`, and no project sets it. The mode is written down and nobody checks it. A session of up to 20 hours would answer the question for the wrong collector. The fault results stay valid.
+- **Change:** `env=dict(os.environ, DOTNET_gcServer='1')`, and a run with a role that says `serverGc: false` is void. Leave DATAS on for times.
+- **Rule:** no measured session before every role says true. **Effort S.** The same for the gates and experiments that force Workstation GC (GC-6): write the mode into each result.
+
+### MEA-9. A failed control must fail the session
+
+`session()` returns early when the control fails (`framework_comparison.py:917-919`), and `main` returns 0 (`1062-1064`). `full-benchmark.sh` then does not name the part. Return the result, with a unit test. **Effort S,** together with MEA-1.
+
+### MEA-3. Tight limits beside the gates
+
+- **Where:** `GroupProcessorTests.cs:609-636`, `RabbitMqReceiverTests.cs:568-605`, `WarmAllocation.cs`.
+- **Finding:** the limit for a group of one is 1,640 B, and the path needs 802 to 832 B; for 16 it is 540 B against 108 to 147 B (MEASURED, one process, ten rounds). Commit `9992133c` made it that cheap and could be undone without a failing test. `WarmAllocation` also stops at the first round below the limit, so one lucky round hides an increase.
+- **Change:** keep the gates of the design. Add a second limit in a process of its own with `DOTNET_TieredCompilation=0`, median of nine rounds, no early stop: the recorded median + the larger of 24 B and 3%, one constant for each Npgsql version. A figure 5% below asks for a lower constant.
+- **With it (MSG-6):** add an arm with a scoped handler, limits + 40 B in 16 and + 400 B alone, and send the headers and properties that our own publisher sends.
+- **Rule:** adopt when ten unchanged processes pass on two hosts and the undone commit fails ten of ten times. If the spread is above 3%, keep only the test of the group. **Effort M.** Do it before M2.
+
+### MEA-4. Count round trips in CI
+
+- **Finding:** the gate "one round trip for a group" has no test. The gate counts `ReadyForQuery`, and with the shipped settings a warm group answers with 2 of them, because the session reset of the pool has its own. It is still one round trip (MEASURED). Read literally, the gate fails although the code is right (DB-6).
+- **Change:** a proxy that reads the frames and counts the **`Sync` messages of the client**. 20 fixed groups, straight into `GroupProcessor`, after the warm-up. The same for the claim and save of the dispatcher, a duplicate group and a failed group. One added `SELECT 1` must make the test fail.
+- **Rule:** the same whole number in 20 of 20 runs. **Effort M.** The new wording of the gate is the owner's decision.
+
+### MEA-2. The end-to-end harness
+
+New arms of `benchmarks/Outbox.FrameworkComparison`. It makes seven gates of the design decidable.
+
+- **Path:** business commit with event, outbox, dispatcher, RabbitMQ, receive, handler, commit, acknowledgement. Producer, dispatcher and consumer are processes of their own on one host. Three RabbitMQ nodes with quorum queues; PostgreSQL with `benchmarks/postgresql.conf`; Server GC.
+- **Arms:**
+
+  | Arm | Consumer | Purpose |
+  |---|---|---|
+  | `guide-1`, `guide-16` | The loop of the user guide | Reference of the 95% gate |
+  | `messaging-1`, `messaging-16` | `Princz.Messaging` | Under test |
+  | `masstransit-tuned` (version 8), `wolverine6-tuned`, `wolverine7-tuned` | Theirs, tuned | C20 and C21 |
+  | `library-library` | Framework handler with our inbox | What users have today |
+
+  Compare 1 with 1 and 16 with 16. Never compare 16 with 1 and call it the speed of the library.
+- **Cells:** 8 KiB, one insert and one event, one consumer, local database, `MarkProcessed`. Then change one factor at a time: 512 B and 64 KiB; groups of 4 and 64; an empty handler, a read with `ExecuteOne`, a wait of 20 ms, 1% bad messages; 2 and 4 consumers; 1 ms more to the database; `DeleteMessage`.
+- **Load:** open loop. Event *n* is due at `start + n / rate`, and its latency starts there. What cannot be sent counts as dropped. 10/s for 300 s, 500/s for 120 s, then the highest rate in steps of 10%, three passes each.
+- **A hook is needed:** a handler returns before its group commits, so a time taken in it is too early. `GroupProcessor` should call an internal hook with the ids after the commit. Check that it allocates nothing.
+- **In every run:** each confirmed business commit has exactly one effect for each consumer, a rolled-back one has none, and an unknown one has zero or one. One lost or doubled effect fails the run and gives no speed.
+- **Controls first:** a planted loss, a planted double, a planted event of a rolled-back transaction, an arm against itself, and a planted delay of 35 ms that must read as 25 to 45 ms.
+- **Faults beside the present eleven:** the channel alone closed; the consumer cancelled; one of three nodes lost; packets dropped; the database away for 60 s; a marker held by an open transaction; a poison message. Each must show that it happened.
+- **Recovery** ends at the last business commit of the backlog, not at an empty outbox.
+- **Overload:** ten minutes at 1.5 times the highest rate with a memory limit (proposed 512 MB): no restart, and flat memory in the second half.
+- **Rules:** at least 95% of the guide's loop with the same group size, and at 1 ms more and groups of 1 at least one step higher; C20 and C21 as they are; p99 within 100 ms in every run; with 1% bad messages at least 80% of the healthy rate; below 3% of the time in pauses.
+- **Order:** the role and the controls, the faults, a smoke run, allocations and round trips, then the quiet session, about 7.5 hours (ESTIMATE). **Effort L.**
+
+### GC-5. How to look at memory
+
+Release build, Server GC, two minutes of warm-up, a constant rate. The commands were not run for this page.
+
+```bash
+dotnet-counters collect -p $PID --counters System.Runtime --refresh-interval 5 --duration 00:10:00 --format csv -o counters.csv
+dotnet-trace collect -p $PID --profile gc-collect --duration 00:10:00 -o gc.nettrace
+dotnet-gcdump collect -p $PID -o before.gcdump
+```
+
+Take a second dump after at least 30 minutes of the same load. A dump forces a full collection, so never take one inside a timed window.
+
+| Metric | Limit | Counts on a shared host |
+|---|---|---|
+| Bytes for each message | The gates | Yes, with `DOTNET_GCDynamicAdaptationMode=0`: with DATAS the counter can read too low (RECORDED) |
+| Live bytes after a full collection, first against last quarter of 30 minutes | +2% or 2 MB, the larger | Yes |
+| Bytes promoted from generation 0, over ten minutes | Slope at most 5% | Mostly |
+| Share of time in pauses | Below 3% | No |
+
+The soak contains three lost broker connections, three outages of the database, one group with 10,000 statements and one burst of large bodies. Runs for bytes turn DATAS off, runs for pauses leave it on. Do not mix them.
+
+### The protocol for the quiet host
+
+1. Linux on x86-64 with dedicated cores: at least 8 for end-to-end runs (a proposal), 4 for micro runs. .NET 10, Docker, Python 3.12. At least 100 GB free for the outage of one hour.
+2. Check out one commit, with MEA-1 and MEA-9 in it. No worktree inside the folder.
+3. Write the question, the one main result, the threshold and the reasons for a void run into a file, and commit it before the run.
+4. Stop `cron` and the timers of the updates. `sudo bash benchmarks/Outbox.Gates/host.sh tune` on bare metal.
+5. `bash benchmarks/Outbox.Gates/host.sh check`: no steal and no CPU pressure. Again after an hour. Steal of 1% or more: stop.
+6. Keep the output of `pg_test_fsync` on the volume of the WAL.
+7. `RESULTS=$HOME/results/smoke bash benchmarks/full-benchmark.sh --smoke`, then look for `serverGc` in the results. Every value must be true.
+8. Run in `tmux`. Nobody logs in, builds or tests meanwhile. Step 4 takes about 9 hours, all parts at most about 36 (calculated by the script).
+9. Before reading a result: the controls passed, an arm against itself shows no difference, and each void run has a reason from the list.
+10. Apply the rule word for word. Write the document with commit, host, collector, samples, ranges, void runs and what was not measured.
+11. `host.sh restore`, start the stopped services, copy the results away.
+
+**Statistics:**
+
+| Question | Samples | Rule |
+|---|---|---|
+| Faster | 10 pairs, order alternating | Ahead in 9 of 10, **and** the median gain is at least the threshold: 5% shared, 3% dedicated, 1% bare metal, or twice the spread of an arm against itself |
+| Not slower | 10 pairs | `mean - 1.833 × sd / √10` of the ratio is at least 0.95 |
+| Highest rate | 3 passes for each step | All three hold the limits |
+
+The rule in an item wins over this table. The pair is the sample, not the message. No further rounds after looking. Never average percentiles. "No difference shown" is not "equal".
+
+### Smaller items for the harnesses
+
+- **MEA-6:** build `Outbox.EndToEnd`, `Outbox.Comparisons` and the comparison projects in `tests.yml` too. A change of the library can break them today without a sign in its pull request. All of them compile at this commit. Rule: less than 2 more minutes. **S.**
+- **MEA-7:** start the allocation comparison of base and head by a label and once a week, with a lane for messaging. Rule: three runs of base against itself report no difference. Owner decision, because it costs CI minutes. **S to M.**
+- **MEA-8:** `host.sh:6-8` advises `isolcpus` for harnesses with many threads. The kernel then does not spread them, and all can end on one core. Use a cpuset or `taskset` there and keep `isolcpus` for one busy thread. From the kernel's documentation, not reproduced. In the same edit: `ServerGarbageCollector` in `protopromise-benchmarks-guide.md:285` and `e15-pipeline-allocations.csproj:6` is no property of the SDK; it is `ServerGarbageCollection`. **S.**
+- **MEA-10:** `Outbox.Micro/dedicated-host.md` checks out an old branch in step 1. Move the protocol above into [benchmark rules](benchmark-rules.md) when it has been used once. **S.**
+- **MEA-5:** use `WarmAllocation` only for tests that count the whole process in one round. No false failure was reproduced. **S.**
+
+## 8. Small or conditional items
+
+| Item | Finding | Change and rule | Effort |
+|---|---|---|---|
+| **MSG-4** Commit slow groups in parts | With handlers of 5 ms and 16 waiting messages the mean time to the commit was 128 ms in a group of 16, 81 ms in groups of 4 and 71 ms alone (LEAD). Nothing commits before the last handler | Send when 10 ms have passed since the last send. Adopt if p99 falls by at least 20% at 5 ms in five of five pairs and the rate at 0 ms stays at 98%. Until then advise a small `GroupSize` for handlers that read | S to M, quiet host |
+| **MSG-9** Two checks for our own commands | `Execute` searches all recorded commands for the same object (`NpgsqlRecordedBatch.cs:92`): S²/2 comparisons | A path for pooled commands that skips it. Only if it takes over 5% of the time of 1,000 messages with 10 statements. `COMMIT` must still be refused | S |
+| **PG-2** Vacuum of the inbox | `inbox_messages` has the server's defaults, so a vacuum starts after 20% dead rows. One marker takes 119 B (MEASURED). Two documents disagree on the change | In the planned soak compare scale factor 0.02 and `vacuum_truncate = false` with today. Adopt if the size is at least 15% smaller, vacuum reads at most 1.5 times as much, and the p99 of the insert rises by at most 5% | S, soak L |
+| **PG-3** The plan after `ANALYZE` of an empty outbox | After an `ANALYZE` with 0 to 20 rows and 7 polls the kept plan reads and sorts everything: 7,243 buffers and 53 MB on disk for one claim of 100, against 117 (MEASURED). Not shown without a manual `ANALYZE` | Reproduce with autovacuum on. If it comes in 1 of 5 runs, turn sorting off for the claim, as `NpgsqlOutboxStore.cs:255` does for another query. Else one sentence in the README | S |
+| **PG-6** Free space in the primary key | Fill factor 70 saves no WAL and leaves the key 29% smaller, in one session (MEASURED) | Repeat with 4 sessions that hold a claim for 5 and 50 ms. Adopt only at 20% smaller in both and at most 1% more WAL. Only for `MarkProcessed` | S |
+| **PG-7** Random message ids | A marker with a random id writes 3,230 B of WAL after a checkpoint, one with a time-ordered id 321 B (MEASURED) | Tell users to make their own ids with `Guid.CreateVersion7()`. Name `wal_compression=lz4` only if a quiet host shows 15% less WAL and at most 5% less throughput | S |
+| **PG-8** The two lock limits in each group | They cost no round trip | After DB-1 look at `pg_stat_statements`. Below 3% of the server's time: leave them | S |
+| **OUT-4** Links to traces that were not sampled | With a listener each row with its own trace parent costs 218 B, sampled or not (MEASURED) | Skip the parse and the link when the sampled bit is 0. Merge if such a row costs below 20 B and a sampled one no more than today. Owner decision, because the telemetry changes | S |
+| **OUT-5** Compression that does not help | Random or base64 bodies become up to 36 B larger, and the consumer still decompresses (MEASURED) | Keep the plain body unless the other is at least 1/16 smaller. No body may be larger than plain | S |
+| **OUT-6** The echo of `NOTIFY` | A process that sends and listens wakes twice: 100 wake-ups for 50 commits (MEASURED) | An id of the instance in the payload. The owner closed this earlier; messaging hosts do not use `NOTIFY` by themselves | S |
+| **OUT-7** The pause after an outage | The worker sleeps up to 5 s although the broker is back | End the pause when the publisher connects. Adopt if the last business commit comes at least 1 s earlier in five of five pairs | M, quiet host |
+| **OUT-8** One Zstd dictionary for all contexts | Each context has its own copy, at least 3.4 MiB for 32 of the largest (ESTIMATE) | Share it if the binding can. Adopt at 50% less memory. Open in [remaining ideas](remaining-ideas.md) | S to M |
+| **KFK-4** The batch path of Dekaf | One flush waits for the batches of all partitions and lanes. The time was never measured | A window of awaited sends, about 265 B more for a message (RECORDED). Only if E17 shows 20% less batch time with 4 lanes and a slow neighbour in 8 of 10 rounds, and at most 5% more with one lane | S to run, M to change; quiet host |
+| **KFK-5** Kafka without a broker | librdkafka has a mock cluster; it started here, and nothing was measured with it | An allocation benchmark over it. Keep it if three runs agree within 2%. Never use it to prove delivery | S |
+| **KFK-6** Locks of the Confluent publisher | Four for each message | Join them. Only at 5% less processor time in 8 of 10 rounds | M, quiet host |
+| **NAT-2** Strings of the NATS publisher | 1,912 B for a message, of which the client takes about 1,570 (MEASURED against a small stand-in for the server) | Reuse the correlation and trace strings of neighbouring rows, up to 232 B (ESTIMATE). Adopt at 200 B less for equal rows and at most 5 B more for others | S |
+| **DB-5** The session reset between groups | It costs no round trip but server CPU (table in 3.2, LEAD) | A second data source with `No Reset On Close` for groups and dispatcher. Then a `SET` in recorded SQL reaches other groups. **Advice: wait** | M, quiet host |
+| **DB-7** The insert command of `ExecuteBatchAsync` | It is built for each call; at most 2 KB for each commit (RECORDED) | Take it from the pool. Adopt at 1 KB less | S |
+| **DB-8** `CommitWithInsert` | Named parameters are parsed again on another connection, about 770 B (ESTIMATE) | Two positional commands. Adopt at 500 B less | S |
+| **RMQ-5** Acknowledgements out of order | A group that ends before an older one sends up to 16 single frames | Count first. Work on it only above 0.20 frames for a message | S to count |
+| **RMQ-6** A larger prefetch | A full group for each worker and no reserve while an acknowledgement travels | Twice the prefetch, only if the rate at 2 ms distance rises by 5% in 4 of 5 pairs. From RabbitMQ 4.3 a lost connection counts for **every** open message, so repeated crashes can make dead letters of healthy ones, and a larger prefetch makes that worse | S, quiet host |
+| **RMQ-7** Confirms for many messages | 16 messages in one confirm make 16 work items | One item for the range. Adopt at half the items and less time in 4 of 5 pairs | M, quiet host |
+| **RMQ-8** One connection for several handlers | 20 handlers open 21 connections | Measure first. An option only if an idle connection holds more than 10 times the memory of a channel. Never share with the publisher | M |
+| **RMQ-10** Larger reads from the socket | 2.1 reads for a message of 8 KiB (MEASURED) | Leave it to M6 | |
+| **GC-7** A body that comes after the end of a session | `RabbitMqSession.cs:103` leaves the rented array to the collector. No leak and no lost message | Give it back outside the lock, together with other work there. A double return would be much worse | S |
+| **GC-8** Buffers kept by each thread | At most about 4 MiB for each thread that saw large bodies (ESTIMATE) | Only if the soak shows more than 10% of the live heap | S |
+
+## 9. Do not do
+
+| Idea | Why not |
+|---|---|
+| Keep a connection for each worker | Tried: saves 180 B alone and 50 B in 16, and holds connections of an idle service |
+| Wait for a fuller group | Adds latency at low load, where a commit is cheap |
+| Run the handlers of a group in parallel | Context, recorder and scope belong to one thread. More workers do the same safely |
+| Pool the DI scope | The container has no reset. 21 B a message in groups is not worth a leak of state |
+| `ON CONFLICT` for the markers of a group | Saves dead rows, but the handlers have run already and the whole batch must fail |
+| Decode in the callback of the client, or a byte budget there | It holds up all other deliveries, or moves the memory into the client |
+| Higher dispatch concurrency of the consumer | Breaks the order of the tags that the acknowledgements need |
+| The client's own confirm tracking, or `tx` | Allocates for each message; ours exists |
+| `x-max-length` or another overflow | Trials showed refused events and lost dead letters |
+| A shared source with `No Reset On Close` | State of one user would reach another |
+| The array insert in the unit of work of EF Core | Tried: slower in all twelve cases |
+| Publish before or beside the commit | Breaks at-least-once delivery |
+| `NOTIFY` in the producer's transaction | 1,119 against 13,820 commits/s (RECORDED) |
+| `commit_delay`, asynchronous inbox commits, an unlogged outbox, the Split layout as default | Measured and rejected |
+| Batches of 250 or 500, `ClaimWithSave` as default, a shorter wake grace | Measured and closed |
+| Runtime async, or .NET 11 for speed | 410 to 535 B more for each message (RECORDED) |
+| `GC.Collect`, a no-GC region or a thread-pool minimum in the library | They belong to the host |
+| Linger above 0, or compression by default, for Kafka | The owner's decision; a run with 1 ms had a gap of 4.94 s (RECORDED). Small batches compress badly |
+| An atomic batch of JetStream | One doubled id rejects the whole batch |
+| Kafka transactions, or Kafka's share groups first | The first leave out PostgreSQL; the second give up the order in a partition |
+| Changes to the MassTransit and Wolverine bridges | What they allocate is the price of the other API |
+| Time gates on hosted runners | They measure the runner |
+
+## 10. Decisions for the owner
+
+Sorted by when they are needed.
+
+| Step of the flow | Options | Recommendation |
+|---|---|---|
+| **Before the first release:** a host creates its queues | Leaders by a broker policy: no code, operators must set it. By a queue argument: automatic, never changeable. Nothing: all leaders can gather on one node | The policy (RMQ-3) |
+| **Before the first release:** order over several instances | Offer it when the queue is created: one instance works at a time. Leave it out: a new queue is needed later | Leave it out of the default and name it in the design (RMQ-9) |
+| A group is sent to PostgreSQL | Prepare by default: 0 instead of 5 to 20 Parse messages, but an old PgBouncer in transaction mode needs a setting. Leave it: works everywhere, more CPU on the server | Prepare by default (DB-1) |
+| One queue hangs | `DestinationTimeout` 1 s for messaging hosts: one more connection. `ConcurrentBatches` 2: weaker order. Leave it: up to 30 s of standstill for all | The timeout after its test; two batches only by the old gate (OUT-3) |
+| Many handlers share a pool | Raise the pool: can reach `max_connections`. Only warn: the user must act | Raise it only when the string names no size, and log it (DB-2) |
+| Large bodies wait in memory | Names `Prefetch`, `MaxMessageBytes`, `MaxBufferedBytes`. Or only a sentence in the guide | The options (GC-1) |
+| A handler uses EF Core | Pooled by default: 1.4 instead of 62.6 KB alone, but fields of the context survive. Not pooled: the usual behaviour, far over the gate | Pooled, with a clear refusal and a way out (DB-3) |
+| Traces of handled messages | One span for each group with links: 282 B. One for each message: 472 B, over both gates, but what MassTransit users know | One for each group (MSG-5) |
+| The gate for round trips | Count `Sync` messages. Or keep the text, which today's correct code misses | Count `Sync` (MEA-4) |
+| Traces that were not sampled | No link: 209 B less for each such row. Keep it: nothing changes | No link (OUT-4) |
+| **M7:** a Kafka message fails | Its key waits: order stays, one bad message stops the partition. It moves to a retry topic: the flow goes on, its order is lost | Chosen for each handler, "move on" by default (KFK-1) |
+| Allocation comparison in CI | By a label and weekly: up to 120 minutes for a run. By hand: only when someone remembers | A label and weekly (MEA-7) |
+
+## 11. What was not checked
+
+- **No time was decided.** Every time and CPU figure here is a lead or recorded elsewhere.
+- **No independent review** took place. Read again in the code for this page: MSG-1, DB-1, GC-2, RMQ-1 to RMQ-3, OUT-2, OUT-4, MEA-1, MEA-3, MEA-9 and the throw of GC-3. The other items rest on one reading.
+- The whole path with a scoped handler, with our publisher's headers, or on Npgsql 11 with these changes. The figures by part come from Npgsql 10.0.3.
+- The fix of RMQ-2, the live heap of the real receiver (GC-1), the stall of DB-2 and the endless claim of GC-3. All four are findings from a part or from reading.
+- DB-4 with 1 and 5 events; the SQL of GC-3, PG-4 and PG-5; PG-3 with autovacuum on; PG-6 with several sessions.
+- Acknowledgement frames with 8 workers, writes for each publish, and memory for each connection and channel (RMQ-5, 7, 8).
+- Kafka: the bytes of both publishers and both consumers, a rebalance, and whether derived ids fit the age rules of the inbox. NATS: a real server.
+- PostgreSQL 18, a cluster of RabbitMQ, TLS, PgBouncer and a comparison of the GC settings.
+- Not read: `RabbitMqAmqp10OutboxPublisher.cs` for the most part, `NpgsqlWalOutboxNotifier.cs`, `OutboxPartitioning.cs`, the health checks and the plans of the retry and dead-letter queries.
+- The purge of the outbox starts at the lowest id each time. Whether it walks dead index entries, as the inbox purge did before its cursor, was not measured.

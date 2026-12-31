@@ -385,6 +385,21 @@ never given to another message. A test registers them in two orders with a regis
   without any queue is tried again and then a dead letter of the outbox, not dropped as in MassTransit; `AllowNoSubscribers` changes that.
 - **Connections:** one for each handler and one for the dispatcher. Sharing one between queues is open.
 
+### Performance work in each step
+
+The [performance guide](../performance/messaging-performance-guide-2026-12-31.md) has the findings, the changes, the measurements and the
+rule that decides each item. Nothing in this table is built except the first item.
+
+| Step | Performance work | Decision of the owner |
+|---|---|---|
+| **M1b**, before the packages are published | A scope ends when a handler throws (MSG-1, built). Short consumer tag (RMQ-1), a bound for the pool of statements (GC-2), tight allocation limits and counted round trips in CI (MEA-3, MEA-4), prepared statements by default (DB-1), wake one worker (RMQ-2), a bound for the bytes that a receiver holds (GC-1), the pool against the handlers (DB-2). With the open features: a pooled `DbContext` (DB-3), the last insert with the commit (DB-4), one activity for each group (MSG-5) | DB-1, DB-2, DB-3, GC-1, MSG-5; the leaders of the queues (RMQ-3) and one bad queue (OUT-3) |
+| **M2** | The destination from the row and not from the type (OUT-2), before the API is fixed; a key at most once in a group (MSG-3); filters and group handlers without a cost when unused (MSG-10) | Order after a failure and over instances (RMQ-9); its queue argument is needed before the first release |
+| **M3** | A paced move of due rows, or 100,000 of them hold up normal traffic for seconds (OUT-1); the table and its ids (PG-4) | |
+| **M4** | HOT updates and one lock order (PG-5) | |
+| **M6** | The own receiver in five stages (RMQ-4) | Whether to carry an implementation of AMQP |
+| **M7** | A failed Kafka message moves on together with its marker, which corrects the table in section 6 (KFK-1); one lane for each partition (KFK-2); NATS spends no delivery on an outage (NAT-1) | What happens to the key of a failed Kafka message |
+| **The harness**, beside the steps | Server GC and a failing control in the comparison (MEA-1, MEA-9), then the arms of this library (MEA-2) | |
+
 ### Open points of the later steps
 
 | Step | To decide before it is built |
