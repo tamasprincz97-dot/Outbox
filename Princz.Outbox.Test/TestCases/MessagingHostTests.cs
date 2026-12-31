@@ -110,6 +110,7 @@ public sealed class MessagingHostTests(TestDbInDockerFixture fixture, RabbitMqPu
         builder.Services.AddLogging();
         builder.Services.AddSingleton(_seen);
         builder.Services.AddScoped<Unit>();
+        builder.Services.AddScoped<Breakable>();
         builder.Services.AddTestSchema().AddOutboxStorageLayout(TestLayout.Current);
         builder.Services.Configure<OutboxOptions>(options => options.RetryIntervals = [.. Enumerable.Repeat(TimeSpan.FromMilliseconds(200), 20)]);
         builder.Services.AddMessaging(m =>
@@ -178,6 +179,44 @@ public sealed class MessagingHostTests(TestDbInDockerFixture fixture, RabbitMqPu
         // And the one of the check at the start.
         Assert.Equal(units.Length + 1, _seen.Disposed.Count);
         Assert.Empty(units.Except(_seen.Disposed));
+    }
+
+    // As a DbContext does that keeps what it could not save.
+    [Fact]
+    public async Task HandlerThatThrows_LeavesNothingInTheScopeOfItsNeighbours()
+    {
+        using var host = Host(m => m.AddHandler<BreakingHandler>());
+        // All before the start, so that they come in groups.
+        var orders = await PublishAsync(host, 16);
+        await host.StartAsync();
+        await EffectsAsync("unbroken", 15);
+        await host.StopAsync();
+
+        // A second delivery of a healthy message is a counted attempt that it did not earn.
+        var calls = _seen.Calls.Select(call => (Guid)call.Handler).CountBy(order => order).ToDictionary();
+        Assert.All(orders.Where((_, i) => i != 0), order => Assert.Equal(1, calls[order]));
+    }
+
+    public sealed class Breakable
+    {
+        public bool Broken { get; set; }
+    }
+
+    [Handler(Concurrency = 1)]
+    public sealed class BreakingHandler(Seen seen, Breakable state) : IHandle<Placed>
+    {
+        public ValueTask HandleAsync(Placed message, MessageContext context, CancellationToken ct)
+        {
+            seen.Calls.Enqueue((message.Order, null));
+            if (state.Broken) throw new InvalidOperationException("An earlier message broke this scope.");
+            if (message.Number == 0)
+            {
+                state.Broken = true;
+                throw new InvalidOperationException("This message is bad.");
+            }
+            context.Execute($"INSERT INTO host_effects VALUES ({message.Order}, 'unbroken')");
+            return ValueTask.CompletedTask;
+        }
     }
 
     // The provider is not validated in production.

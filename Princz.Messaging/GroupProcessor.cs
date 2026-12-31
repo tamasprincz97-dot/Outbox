@@ -179,6 +179,8 @@ internal sealed partial class GroupProcessor : IDisposable
         catch (Exception e)
         {
             _batch.Forget();
+            // What the failure left in a scoped service must not fail the next message.
+            if (_scope is not null) await EndScopeAsync();
             // A handler that reads finds an outage first. That is no fault of its message.
             if (ct.IsCancellationRequested) GoBack(e, outage: false);
             else if (NpgsqlOutage.IsDatabaseAway(e)) GoBack(e, outage: true);
