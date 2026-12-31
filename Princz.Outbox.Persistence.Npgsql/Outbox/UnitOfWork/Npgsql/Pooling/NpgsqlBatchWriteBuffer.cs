@@ -30,7 +30,7 @@ internal sealed class NpgsqlBatchWriteBuffer(OutboxLayoutSql sql) : IPooledReset
     private const int MaxRetained = 1024;
 
     [StructLayout(LayoutKind.Auto)]
-    private readonly struct Insert
+    internal readonly struct Insert
     {
         internal readonly NpgsqlParameter<Guid> Id = new() { NpgsqlDbType = NpgsqlDbType.Uuid };
         internal readonly NpgsqlParameter<int> Type = new() { NpgsqlDbType = NpgsqlDbType.Integer };
@@ -46,6 +46,14 @@ internal sealed class NpgsqlBatchWriteBuffer(OutboxLayoutSql sql) : IPooledReset
         {
             Parameters = { Id, Type, Format, Encoding, Correlation, TraceParent, Content, Metadata },
         };
+
+        /// <summary>Releases the payload slice and the strings.</summary>
+        internal void Clear()
+        {
+            Content.TypedValue = default;
+            TraceParent.TypedValue = null;
+            Metadata.TypedValue = null;
+        }
     }
 
     /// <summary>Drops the statement the command was prepared with, which belongs to the connection it last ran on.</summary>
@@ -99,11 +107,7 @@ internal sealed class NpgsqlBatchWriteBuffer(OutboxLayoutSql sql) : IPooledReset
         _batch.Connection = null;
         // Only the inserts the last unit bound hold anything; the rest were cleared when their unit ended.
         foreach (ref readonly var insert in CollectionsMarshal.AsSpan(_inserts)[.._bound])
-        {
-            insert.Content.TypedValue = default;
-            insert.TraceParent.TypedValue = null;
-            insert.Metadata.TypedValue = null;
-        }
+            insert.Clear();
         _bound = 0;
         // Trimmed rather than dropped, so a larger unit builds only the inserts beyond these. Neither a batch command nor a
         // parameter holds anything to dispose.

@@ -38,6 +38,9 @@ internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consume
         SELECT id, $2 FROM unnest($1) AS recorded(id) ORDER BY id
         """;
 
+    // Without the array of the insert above, which costs an allocation in Npgsql.
+    private const string OneMarkerSql = "INSERT INTO outbox.inbox_messages (message_id, consumer_id) VALUES ($1, $2)";
+
     private const string StoredSql = "SELECT message_id FROM outbox.inbox_messages WHERE message_id = ANY($1) AND consumer_id = $2";
 
     private readonly List<Guid> _messages = new(16);
@@ -46,6 +49,9 @@ internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consume
     private readonly List<NpgsqlBatchCommand> _commands = new(16);
     private readonly NpgsqlBatch _batch = new();
     private NpgsqlArrayWriteBuffer _events = writer.CreateBuffer();
+    private readonly NpgsqlParameter<Guid> _oneMarkerId = new();
+    private NpgsqlBatchCommand? _manyMarkers, _oneMarker;
+    // The one of them that was sent last.
     private NpgsqlBatchCommand? _markers;
     private NpgsqlBatchCommand? _limit, _restore, _outbox;
 
@@ -156,16 +162,7 @@ internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consume
         {
             commands.Add(_limit ??= new(NpgsqlLockLimitedInsert<Guid>.LimitSql) { Parameters = { new NpgsqlParameter<int> { TypedValue = wait } } });
         }
-        commands.Add(_markers ??= new(OutboxSchemaName.In(MarkerSql, writer.Schema))
-        {
-            Parameters =
-            {
-                new NpgsqlParameter<List<Guid>> { TypedValue = _messages, NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid },
-                new NpgsqlParameter<int> { TypedValue = consumerId },
-            },
-        });
-        // Npgsql reads while it still sends, so an error of the server can come before a long list is sent.
-        _markers.Parameters.MeasureListsAgain();
+        commands.Add(_markers = _messages.Count == 1 ? BindOneMarker() : BindMarkers());
         if (_limit is not null) commands.Add(_restore ??= new(NpgsqlLockLimitedInsert<Guid>.RestoreSql));
         foreach (var command in _commands) commands.Add(command);
         if (_events.Count > 0) commands.Add(_outbox = _events.BindRecorded());
@@ -185,6 +182,30 @@ internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consume
         }
     }
 
+    private NpgsqlBatchCommand BindOneMarker()
+    {
+        _oneMarkerId.TypedValue = _messages[0];
+        return _oneMarker ??= new(OutboxSchemaName.In(OneMarkerSql, writer.Schema))
+        {
+            Parameters = { _oneMarkerId, new NpgsqlParameter<int> { TypedValue = consumerId } },
+        };
+    }
+
+    private NpgsqlBatchCommand BindMarkers()
+    {
+        _manyMarkers ??= new(OutboxSchemaName.In(MarkerSql, writer.Schema))
+        {
+            Parameters =
+            {
+                new NpgsqlParameter<List<Guid>> { TypedValue = _messages, NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid },
+                new NpgsqlParameter<int> { TypedValue = consumerId },
+            },
+        };
+        // Npgsql reads while it still sends, so an error of the server can come before a long list is sent.
+        _manyMarkers.Parameters.MeasureListsAgain();
+        return _manyMarkers;
+    }
+
     // Npgsql 10.0.3 can leave the commands, and on an open connection also the statement, marked as being prepared; both then fail
     // for ever. So the commands go, and the server ends that one connection: Npgsql has no call for it but clearing the whole pool.
     private async Task RetireAsync(NpgsqlDataSource source, NpgsqlConnection connection)
@@ -192,7 +213,8 @@ internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consume
         Clear();
         _events.Dispose();
         _events = writer.CreateBuffer();
-        _markers = _limit = _restore = _outbox = null;
+        _oneMarker?.Parameters.Clear(); // The next one takes the parameter of the id.
+        _markers = _manyMarkers = _oneMarker = _limit = _restore = _outbox = null;
         if (connection.State != System.Data.ConnectionState.Open) return;
         try
         {

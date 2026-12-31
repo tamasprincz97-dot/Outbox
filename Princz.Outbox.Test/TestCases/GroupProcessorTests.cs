@@ -238,6 +238,35 @@ public sealed class GroupProcessorTests(TestDbInDockerFixture fixture, ITestOutp
         }
     }
 
+    // One message and one event go as plain values, several as arrays. Each form names its message, its duplicate and its events alike.
+    [Theory]
+    [InlineData(0)]
+    [InlineData(20)]
+    public async Task GroupsOfOneAndOfMany_InTurn_StoreTheSame_AndFindTheirDuplicates(int maxAutoPrepare)
+    {
+        await using var source = Source(maxAutoPrepare);
+        using var processor = Processor(source, (work, context) =>
+        {
+            Record(work, context);
+            if (work.Number == 90) context.Execute($"SELECT {new object()}");
+        });
+        foreach (var size in new[] { 1, 3, 1, 1, 2, 1 })
+        {
+            var group = Group(size);
+            await processor.ProcessAsync(group, default);
+            await AssertStoredAsync(group, [.. Enumerable.Range(0, size)]);
+            await processor.ProcessAsync(group, default);
+            Assert.All(group, delivery => Assert.Equal((Settlement.Acknowledge, true), (delivery.Settlement, delivery.Duplicate)));
+            await AssertStoredAsync(group, [.. Enumerable.Range(0, size)]);
+            // Npgsql gives the commands up, so the next group needs new ones.
+            var bad = Group(1, 90);
+            await processor.ProcessAsync(bad, default);
+            AssertSettled(bad, Settlement.Reject);
+        }
+        // The columns beside the content.
+        Assert.Equal(["1 0"], (await RowsAsync($"SELECT DISTINCT content_format || ' ' || content_encoding FROM {TestLayout.Tables.FirstInsert} WHERE type_id = {WorkDoneTypeId} AND $1 IS NOT NULL", [])));
+    }
+
     // A slow group must end before the broker loses patience, and must still get on: the first message is always tried.
     [Fact]
     public async Task GroupOverItsTime_TriesOneMessageAlone_CountsIt_AndReturnsTheRest()

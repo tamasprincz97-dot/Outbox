@@ -38,6 +38,8 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
     private NpgsqlCommand? _bound;
     // The insert of a recorded batch, which drops its prepared statement before every send (NpgsqlRecordedBatch).
     private NpgsqlBatchCommand? _recorded, _recordedFormats;
+    // For one row: Npgsql allocates about 90 B for each array that it writes, 0.6 KB for this insert.
+    private NpgsqlBatchWriteBuffer.Insert? _recordedRow;
 
     internal int Count => _ids.Count;
 
@@ -134,12 +136,28 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
     /// <summary>The positional insert of the rows that are left, for a recorded batch. It may be bound again after rows have left.</summary>
     internal NpgsqlBatchCommand BindRecorded()
     {
+        if (Count == 1) return BindRecordedRow();
         _contents.Clear();
         var command = Fill(Payload.WrittenMemory)
             ? _recordedFormats ??= CreateBatchCommand(perRowFormat: true)
             : _recorded ??= CreateBatchCommand(perRowFormat: false);
         Renew(command.Parameters);
         return command;
+    }
+
+    private NpgsqlBatchCommand BindRecordedRow()
+    {
+        var row = _recordedRow ??= new(sql.Insert);
+        var (offset, length) = _positions[0];
+        row.Id.TypedValue = _ids[0];
+        row.Type.TypedValue = _types[0];
+        row.Format.TypedValue = _formats[0];
+        row.Encoding.TypedValue = _encodings[0];
+        row.Correlation.TypedValue = _correlations[0];
+        row.TraceParent.TypedValue = _traceParents[0];
+        row.Content.TypedValue = Payload.WrittenMemory.Slice(offset, length);
+        row.Metadata.TypedValue = _metadata[0];
+        return row.Command;
     }
 
     private NpgsqlBatchCommand CreateBatchCommand(bool perRowFormat)
@@ -188,6 +206,7 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
         _correlations.Clear();
         _positions.Clear();
         _contents.Clear(); // List.Clear releases every retained payload slice.
+        _recordedRow?.Clear();
         _bound?.Unbind();
         _bound = null;
         Payload.Clear(); // after the slices and the command let go of it
