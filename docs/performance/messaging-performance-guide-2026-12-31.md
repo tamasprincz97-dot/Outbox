@@ -7,8 +7,7 @@ change in which order, how to measure each change, and which rule then decides. 
 ([design](../design/2026-12-30-messaging-library.md)), the dispatcher, PostgreSQL, Npgsql and EF Core, RabbitMQ, Kafka and NATS, memory and
 garbage collection, and the measuring itself.
 
-**It is a plan.** Only one item is built, [MSG-1](#msg-1-one-failure-must-not-fail-the-neighbours-built). Nobody has reviewed the page
-independently. The main claims were read again in the code; [section 11](#11-what-was-not-checked) lists what was not.
+**It is a plan.** Only one item is built, [MSG-1](#msg-1-one-failure-must-not-fail-the-neighbours-built). Two reviews came in after it was written; [section 12](#12-what-two-later-reviews-changed) says what they changed. The main claims were read again in the code; [section 11](#11-what-was-not-checked) lists what was not.
 
 - [1. The short version](#1-the-short-version)
 - [2. Rules for the work](#2-rules-for-the-work)
@@ -21,8 +20,11 @@ independently. The main claims were read again in the code; [section 11](#11-wha
 - [9. Do not do](#9-do-not-do)
 - [10. Decisions for the owner](#10-decisions-for-the-owner)
 - [11. What was not checked](#11-what-was-not-checked)
+- [12. What two later reviews changed](#12-what-two-later-reviews-changed)
 
 ## 1. The short version
+
+**Correct the faults first:** [FIX-1 to FIX-5](#faults-to-correct-first) come before any performance work.
 
 1. **The runtime itself is nearly free of allocations.** Of the 849 B for each message in groups of 16, about 760 B are RabbitMQ.Client. Our own
    processor takes 53 to 160 B in groups. More pooling in our code gains nothing that a user could see.
@@ -165,7 +167,8 @@ Effort: S is up to a day, M some days, L more than a week for one engineer.
 | Phase | Items | Why now |
 |---|---|---|
 | **0. Built** | MSG-1 | A correctness fault |
-| **1. Before M1b is published, any host** | RMQ-1, GC-2, MEA-3 with MSG-6, MEA-4 with DB-6, DB-1, RMQ-2, GC-1, DB-2 | Small, or they set defaults and public names that are hard to change later |
+| **0b. Before the registration is merged** | FIX-3, FIX-1, FIX-2, FIX-4, in this order | FIX-3: events are never sent. FIX-1: dead letters of healthy messages. FIX-2: a start that hangs |
+| **1. Before M1b is published, any host** | FIX-5 with GC-1, then RMQ-1, GC-2, MEA-3 with MSG-6, MEA-4 with DB-6, DB-1, RMQ-2, DB-2 | Small, or they set defaults and public names that are hard to change later |
 | **1. Decide before M1b is published** | RMQ-3, the queue argument of RMQ-9, OUT-3 | The arguments of a queue cannot change afterwards |
 | **2. With the open parts of M1b** | DB-3 (EF Core), DB-4 (`IHandleInTransaction<T>`), MSG-5 (activities), the rules for compressed bodies in MSG-10, MSG-7, GC-4 | Part of those features |
 | **3. The harness** | MEA-1 and MEA-9 first, then MEA-2, MEA-6, MEA-8, MEA-10, GC-5 | Nothing about time can be decided before |
@@ -176,6 +179,52 @@ Effort: S is up to a day, M some days, L more than a week for one engineer.
 | **Any time** | PG-3 (reproduce), OUT-4, PG-7 and section 8 | Independent |
 
 ## 5. Items before the packages are published (M1b)
+
+### Faults to correct first
+
+Two later reviews of the registration and the receiver named these. FIX-1 to FIX-4 were reproduced with throw-away tests on 2026-12-31 at `88481248`; FIX-5 rests on reading. Each starts with the test that fails today.
+
+#### FIX-1. The age of an unknown name must not come from the message id
+
+- **Where:** `RabbitMqReceiver.ForUnknownName`.
+- **Finding:** the age is read from the id on the wire. An event with an id from outside carries that id, so its time says nothing. MEASURED for a fresh message with a fresh AMQP timestamp: our own id goes back uncounted; a version 4 id and a version 7 id that is 40 days old are **counted**. In a deployment such messages reach the dead-letter queue, which is what the wait should prevent.
+- **Change:** read the age from the AMQP timestamp. `RabbitMqConfirmedChannel` already sets it from the id of the outbox row, in whole seconds. Without a timestamp, use the id as today. A time more than `UnknownNameWait` away in either direction counts. The id stays the key of the inbox. Limit the line for counted messages to one a minute for each name, and publish a counter for returned and for counted ones without the name as a label, because names come from outside.
+- **What stays:** the clock starts when the event is written. A replayed event, or one that waited in the outbox for more than a day, arrives too old and is counted. Say so, and say that `UnknownNameWait` can be raised for a long rollout.
+- **Tests:** an event with an outside id through the real publisher, returned more often than the delivery limit: the broker's count stays 0; then the new consumer starts: one marker, one effect, one event, nothing dead. Also: no timestamp, a timestamp in the far future, and a wait of zero, which counts at once.
+- **Effort S.**
+
+#### FIX-2. A failed start must end
+
+- **Where:** `RabbitMqReceivers.StartAsync`.
+- **Finding:** if one queue is refused while a handler of another queue already runs, the rollback waits for that handler without a limit. MEASURED: with a handler that waits for its token, the start had not ended after 20 s, and the error stayed hidden. Without a running handler the same error came after 56 ms.
+- **Change:** first connect and declare for all endpoints, then begin to consume. A refused queue is then found before any message is taken. If a start still fails, stop with a token that is canceled already: handlers are canceled, `AbortWait` (5 s) bounds the rest, and their messages go back uncounted. The first error is the one that is thrown.
+- **Tests:** the case above with a barrier; afterwards no queue of the host has a consumer, and the message of the canceled handler has a count of 0.
+- **Effort S to M.**
+
+#### FIX-3. Handlers and dispatcher must use one database
+
+- **Where:** `MessagingBuilder.AddStorage`; `OutboxRegistration.CheckAsync`.
+- **Finding:** if the host has registered the outbox for database A, `UseNpgsql(B)` changes nothing there. MEASURED: the store reads from A and the handlers commit to B. Their messages are acknowledged and **their events are never sent**. The present check compares the registered writer with the store, and both are A. So by reading it logs nothing in this case.
+- **Change:** give the data source of the handlers its own `OutboxRegistration`, so that the check sees it. For messaging a proven difference in server, database, layout or schema must fail the start and not only log. If only the text differs, ask both servers, as `CheckAsync` does, **before** the receivers take messages; while a server is away, the receivers wait.
+- **Tests:** two databases with the same schema and layout fail; two pools on one database pass; both in both layouts and with another schema.
+- **Effort M.**
+
+#### FIX-4. Ownership and the check of handlers
+
+- **The pool is not disposed.** `UseNpgsql(string)` disposes its data source only if somebody resolved `NpgsqlDataSource`. MEASURED: when nobody did, or when the host had registered one before, the pool still gave connections after the host was disposed. Let `MessagingDataSource` own it: the messaging services always resolve that one. A pool that the caller gave stays the caller's.
+- **Keyed handlers.** A handler that is registered only with a key counts as registered, and the start fails with "No service for type …" (MEASURED). Ignore keyed registrations in `Register`, `InstanceOf` and `CheckHandlersAsync`.
+- **A derived handler hides its base.** `CheckHandlersAsync` skips a type if any single instance is assignable to it. MEASURED outside Development: with a derived singleton the start passes although the base handler lacks a service, and then every message of the base fails. Remember the exact type for each endpoint.
+- **Faults found after an outage.** A host that starts while the broker is away learns of a wrong password, an old broker or a refused queue only later, and then writes the same warning as for an outage for ever (read). Log these as errors and show them in a health check.
+- **Tests:** each case above, with the registrations in both orders.
+- **Effort S to M.**
+
+#### FIX-5. Old messages must leave memory at a reconnect
+
+- **Where:** `RabbitMqReceiver._buffer`.
+- **Finding:** the prefetch bounds one channel, and the buffer is shared by all. If the workers are busy while the channel is lost, the copied bodies of the old channel stay until a worker reads them, and the new channel adds a full prefetch. N reconnects hold up to N + 1 of them (read, not reproduced).
+- **Change:** when a session refuses further use, take its deliveries out of the buffer and give their arrays back, before the next session opens. Do not wait for a worker. Together with it [GC-7](#8-small-or-conditional-items), the body that arrives after the end. An array must be given back exactly once.
+- **Test:** blocked workers and ten lost channels: the arrays held never exceed the prefetch plus the running groups; each array is returned once; all messages are committed once afterwards.
+- **Belongs to** [GC-1](#gc-1-bound-the-bytes-that-a-receiver-holds): without it the limit there does not hold. **Effort M.**
 
 ### MSG-1. One failure must not fail the neighbours (built)
 
@@ -678,7 +727,7 @@ Sorted by when they are needed.
 ## 11. What was not checked
 
 - **No time was decided.** Every time and CPU figure here is a lead or recorded elsewhere.
-- **No independent review** took place. Read again in the code for this page: MSG-1, DB-1, GC-2, RMQ-1 to RMQ-3, OUT-2, OUT-4, MEA-1, MEA-3, MEA-9 and the throw of GC-3. The other items rest on one reading.
+- **The two reviews** of section 12 read the code and measured nothing. FIX-5 was not reproduced. Read again in the code for this page: MSG-1, DB-1, GC-2, RMQ-1 to RMQ-3, OUT-2, OUT-4, MEA-1, MEA-3, MEA-9 and the throw of GC-3. The other items rest on one reading.
 - The whole path with a scoped handler, with our publisher's headers, or on Npgsql 11 with these changes. The figures by part come from Npgsql 10.0.3.
 - The fix of RMQ-2, the live heap of the real receiver (GC-1), the stall of DB-2 and the endless claim of GC-3. All four are findings from a part or from reading.
 - DB-4 with 1 and 5 events; the SQL of GC-3, PG-4 and PG-5; PG-3 with autovacuum on; PG-6 with several sessions.
@@ -687,3 +736,59 @@ Sorted by when they are needed.
 - PostgreSQL 18, a cluster of RabbitMQ, TLS, PgBouncer and a comparison of the GC settings.
 - Not read: `RabbitMqAmqp10OutboxPublisher.cs` for the most part, `NpgsqlWalOutboxNotifier.cs`, `OutboxPartitioning.cs`, the health checks and the plans of the retry and dead-letter queries.
 - The purge of the outbox starts at the lowest id each time. Whether it walks dead index entries, as the inbox purge did before its cursor, was not measured.
+
+## 12. What two later reviews changed
+
+On 2026-12-31 a review of the registration work and a performance audit with 32 items came in. Both read the code; neither measured. The claims that would change the plan were checked in the code, and those of the first review with tests. Only the audit's summary was at hand, and not the detailed text of its items.
+
+**The review of the registration work:** all five of its findings are taken, as FIX-1 to FIX-5. It also adds to the measurements:
+
+- Count a message as done by its row in PostgreSQL. The receiver's counters are no proof: a handler is counted before its commit, and the number of open deliveries can be 0 before the last acknowledgement is written ([MEA-2](#mea-2-the-end-to-end-harness)).
+- Test against RabbitMQ 4.3 as well. The library names it as the oldest version, and the tests use 4.4.
+- A round-trip count for `IHandleInTransaction<T>`: three and those of the handler ([MEA-4](#mea-4-count-round-trips-in-ci)). Build it for Npgsql first, then for EF Core.
+- Watch the pause share, the live heap after a drain, rented bytes and native memory, beside bytes for each message ([GC-5](#gc-5-how-to-look-at-memory)).
+
+**The audit, already covered here:**
+
+| Audit | Here | Note |
+|---|---|---|
+| M1b-01, array after the close | GC-7, FIX-5 | Real, but no leak: the collector takes the array. Not critical |
+| M1b-05, prepared statements | DB-1 | Agrees. It proposes 64 and we 50; either must exceed the number of texts |
+| M1b-06, the two lock limits | PG-8 | Agrees on the finding, not on the change: without the limit a marker in another transaction can hold a worker |
+| M1b-09, EF Core pooling | DB-3 | Agrees. Its scan of tracked entities runs on a new, empty context, so it costs almost nothing |
+| M1b-04, one connection | RMQ-8 | Measure first |
+| CORE-01, confirms inline | RMQ-7 | Same idea |
+| CORE-05, bytes of a batch | GC-3 | Same |
+| CORE-06, dictionaries and scratch buffers | OUT-8, GC-8 | Adds that `ZstdDictionaryOutboxSerializer` cannot be disposed: correct, belongs to OUT-8 |
+| DB-01, vacuum of the inbox | PG-2 | Not before the soak: two documents disagree |
+| DB-03, positional `CommitWithInsert` | DB-8 | Same |
+| M3-01, M4-01 | OUT-1, PG-4, PG-5 | Its fill factor of 70 is one arm of PG-5, not the answer |
+| M6-01 | RMQ-4 | Adds a real fault of the prototype: a message with an empty body is never delivered. Test it in stage 1 |
+| M7-01, M7-02 | KFK-1 to KFK-4, NAT-1 | Agrees |
+
+**New from the audit, with a condition:**
+
+| Item | Rule |
+|---|---|
+| **RMQ-5 as a watermark:** a worker leaves its acknowledgements to the one that finishes the oldest group | Only if RMQ-5 counts more than 0.20 frames for a message. A held acknowledgement is an open message, and from RabbitMQ 4.3 a lost connection counts for each of them. So bound it to one group for each worker |
+| **CORE-02:** at one lane the first batch of a drain does not claim the next one with its save | Real, only with `ClaimWithSave`, which is off by default. Count round trips; adopt if a drain of two full batches needs one fewer and a single batch no more |
+| **CORE-03:** wait 2 to 5 ms between two `NOTIFY` | Real: one round trip after another under load. But the whole way takes 4.5 ms at p50 today. Quiet host: at least 50% fewer at 1,000/s, and p99 at most 1 ms higher |
+| **M1b-11:** a shared pool of boxes for `ValueTask` without a result | The type is missing. The saving of up to 752 B cannot come from the messaging path, which takes 53 to 160 B in groups. Measure one method; adopt at 50 B less for a message |
+| **DB-02:** the purge returns 1,000 keys for each batch | Real, in a job that runs every five minutes. Do it only together with other work there. The claim of a plan 4 to 6 times slower needs a reproduction first |
+| **M2-01:** one event without arrays | The group path does that already. For a unit of work: adopt at 1 KB less for each commit |
+| **M2-03:** read the metadata once | Take it with version 3 of the metadata in M2 |
+
+**Not taken:**
+
+| Audit | Why |
+|---|---|
+| M1b-02, acknowledging on a closed channel | It happens only when the channel is lost at that moment. The call fails, `SettleAsync` catches it, and the message comes again and meets its marker. A check for 0 is a tidy-up |
+| M1b-02, `AllowSynchronousContinuations = false` | That is the default of the channel |
+| M1b-02, the changed `ConnectionFactory` | Each receiver gets one of its own |
+| M1b-02, twice the prefetch | Against RMQ-6: more open messages lose an attempt with each lost connection. Its rule stands |
+| M1b-07, fewer awaits and comparisons in a healthy group | 256 comparisons of ids for 16 messages, beside a commit. The path allocates 53 B. Open again only if a profile shows 5% |
+| M1b-07, `ConfigureAwait(false)` everywhere | The workers start with `Task.Run`, so there is no context to leave |
+| M1b-10, hyphens in the trace parent | MEASURED: the parser of the runtime accepts the same text, and ours follows it on purpose. A wrong text costs a wrong link at most |
+| Kafka with `linger.ms` 1 to 5 and `lz4` | Settled by the owner |
+| `Faulted<T>` with a version 5 UUID | The inbox and FIX-1's fallback read a time from the id. Derive it as in KFK-1, which keeps the time bits |
+| Skipping the checked commit on Npgsql 11 | The library supports 10.0.3 as well, and the check shares the round trip of the commit |
