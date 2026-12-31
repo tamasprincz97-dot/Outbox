@@ -440,7 +440,9 @@ public sealed class GroupProcessorTests(TestDbInDockerFixture fixture, ITestOutp
     public async Task WarmGroup_AllocatesLittleForEachMessage(int size)
     {
         await using var source = Source(maxAutoPrepare: 20);
-        var limit = size == 1 ? 1_640 : 540;
+        // With the same library assemblies, a group of one took 1,460 B on Npgsql 10.0.3 and 1,685 B on 11.0.0: the rest is Npgsql's own.
+        var npgsql11 = typeof(NpgsqlConnection).Assembly.GetName().Version!.Major >= 11;
+        var limit = size == 1 ? (npgsql11 ? 1_880 : 1_640) : 540;
         using var processor = Processor(source, static (work, context) => Record(work, context), count: false);
         var allocated = await WarmAllocation.MeasureAsync(async () =>
         {
