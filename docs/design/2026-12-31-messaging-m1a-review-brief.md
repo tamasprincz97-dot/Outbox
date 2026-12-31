@@ -104,7 +104,7 @@ Try to break each of these. A counterexample (input, order of events, wrong resu
 | A caller's own command that fails locally in the writers' `ExecuteAndInsert…` calls can leave its connection half prepared | Older than M1a and not examined further |
 | `ArmHost.IsDatabaseOutage` in `benchmarks/Outbox.FrameworkComparison` is still a copy | Part of measured comparison code |
 | The guide's clean stop loses a delivery attempt | M0, which the owner moved after M1 |
-| No measurement of the recorded batch itself | M1b gates. The numbers in the design come from the prototype, whose code is not in the repository. |
+| No measurement of the recorded batch itself | M1b gates. The numbers in the design come from the [prototype](../../benchmarks/Experiments/e27-messaging-prototype/README.md), not from this code. |
 
 ## How to check it
 
