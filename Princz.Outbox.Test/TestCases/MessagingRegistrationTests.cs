@@ -5,6 +5,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Princz.Messaging;
 using Princz.Messaging.RabbitMq;
+using Princz.Outbox.Persistence.Npgsql;
 using Xunit;
 
 namespace Princz.Outbox.Test.TestCases;
@@ -179,6 +180,7 @@ public sealed class MessagingRegistrationTests
         Assert.Contains("UseNpgsql", Refused(m => m.UseRabbitMq("amqp://nowhere")), StringComparison.Ordinal);
         Assert.Contains("UseRabbitMq", Refused(m => m.UseNpgsql(Database)), StringComparison.Ordinal);
         Assert.Contains("UseNpgsql", Refused(m => Complete(m).UseNpgsql(Database)), StringComparison.Ordinal);
+        Assert.Contains("Host", Refused(m => m.UseNpgsql("Database=none").UseRabbitMq("amqp://nowhere")), StringComparison.Ordinal);
         using var plain = NpgsqlDataSource.Create(Database);
         Assert.Contains("Include Failed Batched Command", Refused(m => m.UseNpgsql(plain).UseRabbitMq("amqp://nowhere")), StringComparison.Ordinal);
 
@@ -197,6 +199,28 @@ public sealed class MessagingRegistrationTests
         Assert.Equal(Endpoints(one).Select(e => (e.Queue, e.ConsumerId)), Endpoints(other).Select(e => (e.Queue, e.ConsumerId)));
         var connection = new NpgsqlConnectionStringBuilder(other.GetRequiredService<NpgsqlDataSource>().ConnectionString);
         Assert.True(connection.IncludeFailedBatchedCommand);
+    }
+
+    // A container that ends must not take the pool of another one with it.
+    [Fact]
+    public async Task EachContainer_HasAPoolOfItsOwn_ThatAllItsServicesShare()
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddMessaging(m => Complete(m).AddHandler<ShipOrder>());
+        await using var one = services.BuildServiceProvider();
+        await using var other = services.BuildServiceProvider();
+
+        var source = one.GetRequiredService<MessagingDataSource>().Source;
+
+        Assert.NotSame(source, other.GetRequiredService<MessagingDataSource>().Source);
+        Assert.Same(source, one.GetRequiredService<NpgsqlDataSource>());
+        Assert.Same(source, Assert.IsType<NpgsqlOutboxUnitOfWorkProvider>(one.GetRequiredService<IOutboxUnitOfWorkProvider>()).DataSource);
+        // The store does not show its source, but a source that has ended opens nothing, not even toward a host that does not exist.
+        var store = Assert.IsAssignableFrom<NpgsqlOutboxStore>(one.GetRequiredService<IOutboxStore>());
+        await source.DisposeAsync();
+        await using var connection = store.CreateUnopenedConnection();
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => connection.OpenAsync());
     }
 
     // The id is in every outbox row, so a producer and a dispatcher that register in opposite orders must agree. The registry

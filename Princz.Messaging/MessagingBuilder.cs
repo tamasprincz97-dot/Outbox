@@ -43,21 +43,22 @@ public sealed class MessagingBuilder
     }
 
     /// <summary>
-    /// Keeps the outbox and the inbox in PostgreSQL, over a data source of its own that is also registered as the
-    /// <see cref="NpgsqlDataSource"/> of the host, unless there is one, and disposed with it.
+    /// Keeps the outbox and the inbox in PostgreSQL, over a data source of its own that ends with the host. It is also the
+    /// <see cref="NpgsqlDataSource"/> of the host, unless there is one.
     /// </summary>
     /// <param name="connectionString">Gets <c>Include Failed Batched Command=true</c>, which names the statement that failed.</param>
     public MessagingBuilder UseNpgsql(string connectionString)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
         var settings = new NpgsqlConnectionStringBuilder(connectionString) { IncludeFailedBatchedCommand = true };
+        // The pool is made with the container, which would not report this before the start.
+        if (string.IsNullOrWhiteSpace(settings.Host)) ThrowHelper.ThrowArgumentException(nameof(connectionString), "The connection string has no Host.");
         return UseStorage(() =>
         {
-            var source = NpgsqlDataSource.Create(settings);
-            // By a factory, because a container does not dispose an instance that it was given.
-            Services.AddSingleton(_ => new OwnedDataSource(source));
-            Services.TryAddSingleton(sp => sp.GetRequiredService<OwnedDataSource>().Source);
-            AddStorage(source);
+            // By a factory: a container disposes only what it made.
+            Services.AddSingleton(_ => new MessagingDataSource(NpgsqlDataSource.Create(settings)));
+            Services.TryAddSingleton(static sp => sp.GetRequiredService<MessagingDataSource>().Source);
+            AddStorage();
         });
     }
 
@@ -71,7 +72,12 @@ public sealed class MessagingBuilder
     {
         ArgumentNullException.ThrowIfNull(dataSource);
         GroupProcessor.EnsureNamesFailedCommands(dataSource, nameof(dataSource));
-        return UseStorage(() => AddStorage(dataSource));
+        return UseStorage(() =>
+        {
+            // An instance, which the container leaves to its owner.
+            Services.AddSingleton(new MessagingDataSource(dataSource));
+            AddStorage();
+        });
     }
 
     private MessagingBuilder UseStorage(Action register)
@@ -81,12 +87,11 @@ public sealed class MessagingBuilder
         return this;
     }
 
-    private void AddStorage(NpgsqlDataSource source)
+    private void AddStorage()
     {
-        Services.AddNpgsqlOutboxServices(source);
+        Services.AddNpgsqlOutboxServicesOver(static sp => sp.GetRequiredService<MessagingDataSource>().Source);
         Services.AddOutboxProcessorBackgroundService();
         Services.AddOutboxCleanupService();
-        Services.AddSingleton(new MessagingDataSource(source));
         // What the handlers really use. The outbox services keep the store that was registered first.
         OutboxRegistration.Add(Services, new(nameof(MessagingServiceCollectionExtensions.AddMessaging), typeof(MessagingDataSource),
             static sp => (sp.GetRequiredService<MessagingDataSource>().Source.CreateConnection(), sp.GetRequiredService<NpgsqlOutboxWriter>().Sql)));
@@ -170,22 +175,24 @@ public sealed class MessagingBuilder
         Services.AddSingleton<HandlerEndpoints>();
         // Scoped is right for each of them. HandlerEndpoints makes one instance of those that allow it.
         foreach (var handler in _handlers)
-            if (!Services.Any(service => service.ServiceType == handler)) Services.Add(new HandlerDescriptor(handler));
+            if (!Services.Any(service => IsHandler(service, handler))) Services.Add(new HandlerDescriptor(handler));
         _transport();
     }
 
+    /// <summary>Whether this is what a receiver gets when it asks for <paramref name="handler"/>, unless a later one is. It asks without a key.</summary>
+    internal static bool IsHandler(ServiceDescriptor service, Type handler) => !service.IsKeyedService && service.ServiceType == handler;
+
     /// <summary>Tells the registration of this library from one of the application, whose lifetime is a decision.</summary>
     internal sealed class HandlerDescriptor(Type handler) : ServiceDescriptor(handler, handler, ServiceLifetime.Scoped);
-
-    private sealed class OwnedDataSource(NpgsqlDataSource source) : IAsyncDisposable, IDisposable
-    {
-        internal NpgsqlDataSource Source => source;
-
-        public ValueTask DisposeAsync() => source.DisposeAsync();
-
-        public void Dispose() => source.Dispose();
-    }
 }
 
-/// <summary>The data source of the recorded batches.</summary>
-internal sealed record MessagingDataSource(NpgsqlDataSource Source);
+/// <summary>The data source of the recorded batches and of the outbox. A container that made this object ends the source with it.</summary>
+/// <remarks>A container that also gave the source out as <see cref="NpgsqlDataSource"/> disposes it a second time, which does nothing.</remarks>
+internal sealed class MessagingDataSource(NpgsqlDataSource source) : IAsyncDisposable, IDisposable
+{
+    internal NpgsqlDataSource Source => source;
+
+    public ValueTask DisposeAsync() => source.DisposeAsync();
+
+    public void Dispose() => source.Dispose();
+}

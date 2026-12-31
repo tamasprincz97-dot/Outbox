@@ -7,7 +7,7 @@ change in which order, how to measure each change, and which rule then decides. 
 ([design](../design/2026-12-30-messaging-library.md)), the dispatcher, PostgreSQL, Npgsql and EF Core, RabbitMQ, Kafka and NATS, memory and
 garbage collection, and the measuring itself.
 
-**It is a plan.** Only one item is built, [MSG-1](#msg-1-one-failure-must-not-fail-the-neighbours-built). Three reviews came in after it was written; [section 12](#12-what-three-later-reviews-changed) says what they changed. The main claims were read again in the code; [section 11](#11-what-was-not-checked) lists what was not.
+**It is a plan.** Built are [MSG-1](#msg-1-one-failure-must-not-fail-the-neighbours-built) and the corrections [FIX-1 to FIX-4](#faults-to-correct-first). Three reviews came in after it was written; [section 12](#12-what-three-later-reviews-changed) says what they changed. The main claims were read again in the code; [section 11](#11-what-was-not-checked) lists what was not.
 
 - [1. The short version](#1-the-short-version)
 - [2. Rules for the work](#2-rules-for-the-work)
@@ -24,7 +24,7 @@ garbage collection, and the measuring itself.
 
 ## 1. The short version
 
-**Correct the faults first.** [FIX-1 to FIX-6](#faults-to-correct-first) come before any performance work. The worst: handlers and dispatcher can use different databases, and then events are never sent.
+**Correct the faults first.** [FIX-1 to FIX-6](#faults-to-correct-first) come before any performance work. FIX-1 to FIX-4 are corrected; FIX-5 and FIX-6 are open.
 
 1. **The runtime itself is nearly free of allocations.** Of the 849 B for each message in groups of 16, about 760 B are RabbitMQ.Client. Our own
    processor takes 53 to 160 B in groups. More pooling in our code gains nothing that a user could see.
@@ -183,6 +183,13 @@ Effort: S is up to a day, M some days, L more than a week for one engineer.
 ### Faults to correct first
 
 Two later reviews of the registration and the receiver named FIX-1 to FIX-5, and a third led to FIX-6. FIX-1 to FIX-4 were reproduced with throw-away tests on 2026-12-31 at `88481248`; FIX-5 and FIX-6 rest on reading. Each starts with the test that fails today.
+
+**FIX-1 to FIX-4 are built**, each with tests that failed before. The findings below describe the code before that. What came out differently from the text:
+
+- **FIX-1:** the counters are `inbox.unknown_names_returned` and `inbox.unknown_names_counted` ([monitoring](../monitoring.md)).
+- **FIX-2:** RabbitMQ.Client looks at a token only before it sends a request, and then waits 20 s for the answer (measured with 7.3.1), so each of these waits has a limit of its own. While the broker is away all queues of a host wait together.
+- **FIX-3:** the servers are asked also when both addresses are equal, because the handlers need a database that answers. The store of the application, which nothing can compare, stops the start too.
+- **FIX-4:** the faults found after an outage are part of FIX-2. The pool is made with the container, so two containers from one registration do not share it. A connection string without a host still fails in `UseNpgsql`.
 
 #### FIX-1. The age of an unknown name must not come from the message id
 

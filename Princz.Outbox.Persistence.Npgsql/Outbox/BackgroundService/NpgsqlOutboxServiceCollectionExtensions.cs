@@ -84,6 +84,16 @@ public static class NpgsqlOutboxServiceCollectionExtensions
         OutboxDispatchConnections connections = OutboxDispatchConnections.Pooled)
     {
         ArgumentNullException.ThrowIfNull(dataSource);
+        AddNpgsqlOutboxServicesOver(services, _ => dataSource, writerMode, dispatchDataSource, connections);
+        // Only a call of the application asks for a database of its own.
+        return services.AddSingleton(new RequestedOutboxSource(dataSource));
+    }
+
+    /// <summary>The same for a data source that belongs to the container. It is asked for when a service that needs it is made.</summary>
+    internal static IServiceCollection AddNpgsqlOutboxServicesOver(this IServiceCollection services, Func<IServiceProvider, NpgsqlDataSource> dataSource,
+        OutboxWriterMode writerMode = OutboxWriterMode.Array, NpgsqlDataSource? dispatchDataSource = null,
+        OutboxDispatchConnections connections = OutboxDispatchConnections.Pooled)
+    {
         if (!Enum.IsDefined(writerMode)) ThrowHelper.ThrowArgumentOutOfRangeException(nameof(writerMode));
         if (dispatchDataSource is not null && services.Any(service => service.ServiceType == typeof(IOutboxStore)))
             ThrowHelper.ThrowInvalidOperationException($"{nameof(dispatchDataSource)} cannot apply because an {nameof(IOutboxStore)} is already registered. Register it once, on the first call.");
@@ -94,19 +104,18 @@ public static class NpgsqlOutboxServiceCollectionExtensions
             sp.GetService<IOutboxSerializer>() is not null && sp.GetService<IOutboxUnitOfWorkProvider>() is NpgsqlOutboxUnitOfWorkProvider writer
                 ? (writer.DataSource.CreateConnection(), writer.Sql)
                 : null));
-        services.AddSingleton(new RequestedOutboxSource(dataSource));
         services.TryAddSingleton(TimeProvider.System);
         services.TryAddSingleton<IOutbox>(static sp => new OutboxService(sp));
 #pragma warning disable CS0618 // Keep existing Lanes configurations working during deprecation.
         services.TryAddSingleton<IOutboxStore>(sp => Configure(connections == OutboxDispatchConnections.Lanes
-            ? new NpgsqlLaneOutboxStore(dispatchDataSource ?? dataSource, Lanes(sp))
-            : new NpgsqlPooledOutboxStore(dispatchDataSource ?? dataSource), sp,
+            ? new NpgsqlLaneOutboxStore(dispatchDataSource ?? dataSource(sp), Lanes(sp))
+            : new NpgsqlPooledOutboxStore(dispatchDataSource ?? dataSource(sp)), sp,
                 OutboxLayoutSql.For(Layout(sp), RegisteredSchema(sp) ?? OutboxSchemaName.Default)));
 #pragma warning restore CS0618
         services.TryAddSingleton<IOutboxUnitOfWorkProvider>(sp =>
         {
             var options = sp.GetRequiredService<IOptions<OutboxOptions>>().Value;
-            return new NpgsqlOutboxUnitOfWorkProvider(dataSource, sp.GetRequiredService<IOutboxSerializer>(),
+            return new NpgsqlOutboxUnitOfWorkProvider(dataSource(sp), sp.GetRequiredService<IOutboxSerializer>(),
                 sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<IOutboxNotifier>(), writerMode,
                 options.CommitWithInsert, Layout(sp), options.MaxIdClockSkew, options.MaxIdAge, Schema(sp));
         });

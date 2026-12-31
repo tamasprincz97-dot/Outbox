@@ -23,7 +23,7 @@ internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvi
     // The limit of AMQP 0.9.1 for a name, less that of the dead-letter queue.
     private const int MaxQueueBytes = 255 - 13;
 
-    private readonly List<object> _instances = [];
+    private readonly Dictionary<Type, object> _instances = [];
     private HandlerEndpoint[]? _all;
 
     internal IReadOnlyList<HandlerEndpoint> All => _all ??= Create();
@@ -31,11 +31,16 @@ internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvi
     /// <summary>Makes each handler once: a service that is missing must fail the start, and not each message.</summary>
     internal async Task CheckHandlersAsync()
     {
-        await using var scope = services.CreateAsyncScope();
         foreach (var endpoint in All)
-            if (messaging.Services.Last(service => service.ServiceType == endpoint.Handler).Lifetime != ServiceLifetime.Singleton && !_instances.Any(endpoint.Handler.IsInstanceOfType))
-                scope.ServiceProvider.GetRequiredService(endpoint.Handler);
+        {
+            // Those that are one instance exist already. By the exact type: a handler can derive from another one.
+            if (_instances.ContainsKey(endpoint.Handler) || DescriptorOf(endpoint.Handler).Lifetime == ServiceLifetime.Singleton) continue;
+            await using var scope = services.CreateAsyncScope();
+            scope.ServiceProvider.GetRequiredService(endpoint.Handler);
+        }
     }
+
+    private ServiceDescriptor DescriptorOf(Type handler) => messaging.Services.Last(service => MessagingBuilder.IsHandler(service, handler));
 
     internal static HandlerAttribute SettingsOf(Type handler) => handler.GetCustomAttribute<HandlerAttribute>(inherit: false) ?? new();
 
@@ -96,11 +101,11 @@ internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvi
     // Null for a handler that needs a scope.
     private object? InstanceOf(Type handler)
     {
-        var descriptor = messaging.Services.Last(service => service.ServiceType == handler);
+        var descriptor = DescriptorOf(handler);
         if (descriptor is not MessagingBuilder.HandlerDescriptor) return descriptor.Lifetime == ServiceLifetime.Singleton ? services.GetRequiredService(handler) : null;
         if (!NeedsNoScope(handler)) return null;
         var instance = ActivatorUtilities.CreateInstance(services, handler);
-        _instances.Add(instance);
+        _instances.Add(handler, instance);
         return instance;
     }
 
@@ -120,7 +125,7 @@ internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvi
 
     public async ValueTask DisposeAsync()
     {
-        foreach (var instance in _instances)
+        foreach (var instance in _instances.Values)
         {
             if (instance is IAsyncDisposable asynchronous) await asynchronous.DisposeAsync();
             else (instance as IDisposable)?.Dispose();
@@ -131,7 +136,7 @@ internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvi
     // A container that is disposed synchronously. It refuses services that can only be disposed asynchronously, and so does this.
     public void Dispose()
     {
-        foreach (var instance in _instances)
+        foreach (var instance in _instances.Values)
         {
             if (instance is IDisposable synchronous) synchronous.Dispose();
             else if (instance is IAsyncDisposable) ThrowHelper.ThrowInvalidOperationException($"{instance.GetType()} can only be disposed asynchronously. Dispose the host with DisposeAsync.");

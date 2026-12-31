@@ -104,7 +104,8 @@ public sealed class MessagingHostTests(TestDbInDockerFixture fixture, RabbitMqPu
 
     public Task DisposeAsync() => Task.CompletedTask;
 
-    private IHost Host(Action<MessagingBuilder> configure, Uri? uri = null, string? environment = null)
+    private IHost Host(Action<MessagingBuilder> configure, Uri? uri = null, string? environment = null,
+        Action<IServiceCollection>? before = null, Action<IServiceCollection>? after = null, NpgsqlDataSource? source = null)
     {
         var builder = Microsoft.Extensions.Hosting.Host.CreateEmptyApplicationBuilder(new() { EnvironmentName = environment ?? Environments.Development });
         builder.Services.AddLogging();
@@ -113,13 +114,16 @@ public sealed class MessagingHostTests(TestDbInDockerFixture fixture, RabbitMqPu
         builder.Services.AddScoped<Breakable>();
         builder.Services.AddTestSchema().AddOutboxStorageLayout(TestLayout.Current);
         builder.Services.Configure<OutboxOptions>(options => options.RetryIntervals = [.. Enumerable.Repeat(TimeSpan.FromMilliseconds(200), 20)]);
+        before?.Invoke(builder.Services);
         builder.Services.AddMessaging(m =>
         {
             configure(m);
             // Last, to show that the order does not matter.
-            m.UseRabbitMq(uri ?? new Uri(broker.ConnectionString), options => options.ReconnectMinimum = TimeSpan.FromMilliseconds(50))
-                .UseNpgsql(TestDbContextFactory.ConnectionString).ForService(_service);
+            m.UseRabbitMq(uri ?? new Uri(broker.ConnectionString), options => options.ReconnectMinimum = TimeSpan.FromMilliseconds(50)).ForService(_service);
+            if (source is null) m.UseNpgsql(TestDbContextFactory.ConnectionString);
+            else m.UseNpgsql(source);
         });
+        after?.Invoke(builder.Services);
         return builder.Build();
     }
 
@@ -230,6 +234,112 @@ public sealed class MessagingHostTests(TestDbInDockerFixture fixture, RabbitMqPu
     public sealed class IncompleteHandler(IDisposable missing) : IHandle<Placed>
     {
         public ValueTask HandleAsync(Placed message, MessageContext context, CancellationToken ct) => throw new InvalidOperationException(missing.ToString());
+    }
+
+    public class HandlerWithAMissingService(IDisposable missing) : IHandle<Placed>
+    {
+        public ValueTask HandleAsync(Placed message, MessageContext context, CancellationToken ct) => throw new InvalidOperationException(missing.ToString());
+    }
+
+    /// <summary>One instance, which is also a <see cref="HandlerWithAMissingService"/>.</summary>
+    public sealed class DerivedHandler() : HandlerWithAMissingService(new MemoryStream()), IHandle<Shipped>
+    {
+        public ValueTask HandleAsync(Shipped message, MessageContext context, CancellationToken ct) => ValueTask.CompletedTask;
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task HandlerWithoutOneOfItsServices_FailsTheStart_AlsoBesideOneThatDerivesFromIt(bool derivedFirst)
+    {
+        using var host = Host(m => _ = derivedFirst ? m.AddHandler<DerivedHandler>().AddHandler<HandlerWithAMissingService>()
+            : m.AddHandler<HandlerWithAMissingService>().AddHandler<DerivedHandler>(), environment: Environments.Production);
+        Assert.Contains(nameof(IDisposable), (await Assert.ThrowsAsync<InvalidOperationException>(() => host.StartAsync())).Message, StringComparison.Ordinal);
+    }
+
+    // A registration with a key is for whoever asks with that key. The receivers ask without one.
+    [Theory]
+    [InlineData(false, true, false)]
+    [InlineData(false, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, true, true)]
+    [InlineData(true, false, false)]
+    [InlineData(true, false, true)]
+    public async Task HandlerThatIsAlsoRegisteredWithAKey_IsTheOneWithoutAKey(bool unkeyed, bool keyBefore, bool keyLast)
+    {
+        using (var host = Host(m => m.AddHandler<SharedHandler>(), before: keyBefore ? Register : null, after: keyBefore ? null : Register))
+        {
+            await host.StartAsync();
+            await PublishAsync(host, 3);
+            await EffectsAsync("shared", 3);
+            await host.StopAsync();
+            if (unkeyed) Assert.Same(host.Services.GetRequiredService<SharedHandler>(), _seen.Calls.First().Handler);
+        }
+        Assert.Same(Assert.Single(_seen.Calls.Select(call => call.Handler).Distinct()), Assert.Single(_seen.Disposed));
+
+        void Register(IServiceCollection services)
+        {
+            if (!keyLast) services.AddKeyedScoped<SharedHandler>("other");
+            if (unkeyed) services.AddSingleton<SharedHandler>();
+            if (keyLast) services.AddKeyedScoped<SharedHandler>("other");
+        }
+    }
+
+    // Open connections of a pool that nobody disposes stay with the server until the process ends.
+    [Theory]
+    [InlineData("none", false, false)]
+    [InlineData("none", false, true)]
+    [InlineData("none", true, false)]
+    [InlineData("none", true, true)]
+    [InlineData("before", false, false)]
+    [InlineData("before", false, true)]
+    [InlineData("before", true, false)]
+    [InlineData("before", true, true)]
+    [InlineData("after", false, false)]
+    [InlineData("after", false, true)]
+    [InlineData("after", true, false)]
+    [InlineData("after", true, true)]
+    public async Task PoolOfTheConnectionString_EndsWithTheHost_AndNoOtherDoes(string other, bool resolved, bool asynchronously)
+    {
+        await using var theirs = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        void Register(IServiceCollection services) => services.AddSingleton(theirs);
+        var host = Host(m => m.AddHandler<SharedHandler>(), before: other == "before" ? Register : null, after: other == "after" ? Register : null);
+        var source = host.Services.GetRequiredService<MessagingDataSource>().Source;
+        await host.StartAsync();
+        await OpensAsync(source);
+        await OpensAsync(theirs);
+        if (resolved) Assert.Same(other == "none" ? source : theirs, host.Services.GetRequiredService<NpgsqlDataSource>());
+        await host.StopAsync();
+
+        if (asynchronously) await ((IAsyncDisposable)host).DisposeAsync();
+        else host.Dispose();
+
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => OpensAsync(source));
+        await OpensAsync(theirs);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PoolOfTheCaller_OutlivesTheHost(bool asynchronously)
+    {
+        await using var source = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(TestDbContextFactory.ConnectionString) { IncludeFailedBatchedCommand = true });
+        var host = Host(m => m.AddHandler<SharedHandler>(), source: source);
+        Assert.Same(source, host.Services.GetRequiredService<MessagingDataSource>().Source);
+        await host.StartAsync();
+        await host.StopAsync();
+
+        if (asynchronously) await ((IAsyncDisposable)host).DisposeAsync();
+        else host.Dispose();
+
+        await OpensAsync(source);
+    }
+
+    private static async Task OpensAsync(NpgsqlDataSource source)
+    {
+        await using var connection = await source.OpenConnectionAsync();
+        await using var command = new NpgsqlCommand("SELECT 1", connection);
+        Assert.Equal(1, await command.ExecuteScalarAsync());
     }
 
     [Fact]
