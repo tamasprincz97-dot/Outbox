@@ -1,0 +1,77 @@
+using System.Runtime.CompilerServices;
+using CommunityToolkit.Diagnostics;
+using Princz.Outbox;
+using Princz.Outbox.Persistence.Npgsql;
+
+namespace Princz.Messaging;
+
+/// <summary>Records what a handler wants to happen. All of it is committed with the inbox marker of the message, or none of it.</summary>
+public sealed class MessageContext
+{
+    private readonly NpgsqlRecordedBatch _batch;
+    private readonly RecordedSqlPool _pool;
+    private Guid _messageId;
+    private bool _open;
+
+    internal MessageContext(NpgsqlRecordedBatch batch, RecordedSqlPool pool)
+    {
+        _batch = batch;
+        _pool = pool;
+    }
+
+    /// <summary>The id of the message, the same at every delivery.</summary>
+    public Guid MessageId
+    {
+        get
+        {
+            EnsureOpen();
+            return _messageId;
+        }
+    }
+
+    /// <summary>
+    /// Records a statement: <c>context.Execute($"INSERT INTO shipments (order_id) VALUES ({message.OrderId})")</c>. Each value in
+    /// braces becomes a typed parameter and never a part of the text.
+    /// </summary>
+    /// <remarks>Rows that the statement returns are dropped, and it may change any number
+    /// of rows, also none; see <see cref="ExecuteOne"/>.</remarks>
+    /// <param name="sql">One statement that begins with INSERT, UPDATE, DELETE, MERGE, SELECT or WITH.</param>
+    /// <exception cref="ArgumentException">The text begins with something else, or has a value between quotes.</exception>
+    public void Execute([InterpolatedStringHandlerArgument("")] ref RecordedSql sql) => _batch.Execute(sql.Record(one: false));
+
+    /// <summary>
+    /// Records a statement that must change exactly one row, such as an UPDATE with the version that was read in its WHERE. When it
+    /// changes none or several, nothing of this message is committed, and the handler runs again, up to three times, to read again.
+    /// After that the attempt counts as failed.
+    /// </summary>
+    /// <param name="sql">One INSERT, UPDATE, DELETE or, from PostgreSQL 17, MERGE, without RETURNING.</param>
+    public void ExecuteOne([InterpolatedStringHandlerArgument("")] ref RecordedSql sql) => _batch.Execute(sql.Record(one: true));
+
+    /// <summary>Records an event, which the outbox sends after the commit, and returns its id.</summary>
+    /// <param name="message">A message with a registered type.</param>
+    /// <param name="options">What else to set, or null.</param>
+    public Guid Publish<T>(T message, OutboxPublishOptions? options = null) where T : notnull
+    {
+        EnsureOpen();
+        return _batch.Publish(message, options: options);
+    }
+
+    internal RecordedSqlPool Pool
+    {
+        get
+        {
+            EnsureOpen();
+            return _pool;
+        }
+    }
+
+    internal void Open(Guid messageId) => (_messageId, _open) = (messageId, true);
+
+    internal void Close() => _open = false;
+
+    // One context serves a worker for its whole life, so a late call would record for another message.
+    private void EnsureOpen()
+    {
+        if (!_open) ThrowHelper.ThrowInvalidOperationException("The handler has returned, so its context is closed. Await everything that uses the context.");
+    }
+}

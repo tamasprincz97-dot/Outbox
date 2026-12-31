@@ -28,7 +28,9 @@ namespace Princz.Outbox.Persistence.Npgsql;
 /// </remarks>
 /// <param name="writer">Serializes the events, and wakes the dispatcher after the commit.</param>
 /// <param name="consumerId">The consumer half of the dedup key.</param>
-internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consumerId) : IDisposable
+/// <param name="markerWaitMilliseconds">How long a marker in another open transaction is waited for, as <c>lock_timeout</c> of the
+/// marker insert alone; the error then names it (<see cref="IsMarkerError"/>). Null keeps the setting of the connection.</param>
+internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consumerId, int? markerWaitMilliseconds = null) : IDisposable
 {
     /// <summary>The marker insert, for the default schema. The same key as <see cref="NpgsqlInboxInsertMany.Sql"/>, and a conflict is an error.</summary>
     private const string MarkerSql = """
@@ -45,9 +47,20 @@ internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consume
     private readonly NpgsqlBatch _batch = new();
     private NpgsqlArrayWriteBuffer _events = writer.CreateBuffer();
     private NpgsqlBatchCommand? _markers;
+    private NpgsqlBatchCommand? _limit, _restore;
 
     /// <summary>The messages that were kept and have not left.</summary>
     internal int Count => _messages.Count;
+
+    /// <summary>Replaces the content of <paramref name="ids"/> with the messages that were kept, in their order.</summary>
+    internal void CopyMessagesTo(List<Guid> ids)
+    {
+        ids.Clear();
+        ids.AddRange(_messages);
+    }
+
+    /// <summary>Whether the last <see cref="SendAsync"/> got a connection. Without one its error is no message's fault.</summary>
+    internal bool Connected { get; private set; }
 
     // Anything else can end the transaction, or needs to run outside one. PostgreSQL and Npgsql refuse a second statement in one command.
     private static readonly string[] Allowed = ["INSERT", "UPDATE", "DELETE", "MERGE", "SELECT", "WITH"];
@@ -112,8 +125,10 @@ internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consume
         // A statement without a marker would run again at every delivery.
         Forget();
         if (_messages.Count == 0) return;
+        Connected = false;
         await using (var connection = await OpenAsync(source, ct))
         {
+            Connected = true;
             try
             {
                 await ExecuteAsync(connection, ct);
@@ -137,6 +152,10 @@ internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consume
     private async ValueTask ExecuteAsync(NpgsqlConnection connection, CancellationToken ct)
     {
         var commands = _batch.BatchCommands;
+        if (markerWaitMilliseconds is { } wait)
+        {
+            commands.Add(_limit ??= new(NpgsqlLockLimitedInsert<Guid>.LimitSql) { Parameters = { new NpgsqlParameter<int> { TypedValue = wait } } });
+        }
         commands.Add(_markers ??= new(OutboxSchemaName.In(MarkerSql, writer.Schema))
         {
             Parameters =
@@ -147,14 +166,17 @@ internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consume
         });
         // Npgsql reads while it still sends, so an error of the server can come before a long list is sent.
         _markers.Parameters.MeasureListsAgain();
+        if (_limit is not null) commands.Add(_restore ??= new(NpgsqlLockLimitedInsert<Guid>.RestoreSql));
         foreach (var command in _commands) commands.Add(command);
         if (_events.Count > 0) commands.Add(_events.BindRecorded());
         NpgsqlOutboxWriter.Unprepare(commands);
         _batch.Connection = connection;
         try
         {
-            // Reads every result and the answer to the commit; disposing a reader would not throw all their errors.
-            await _batch.ExecuteNonQueryAsync(ct);
+            // Every result and the answer to the commit: disposing a reader would not throw all their errors. ExecuteNonQueryAsync does
+            // the same, with one state machine more.
+            await using var reader = await _batch.ExecuteReaderAsync(ct);
+            while (await reader.NextResultAsync(ct)) { }
         }
         finally
         {
@@ -170,7 +192,7 @@ internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consume
         Clear();
         _events.Dispose();
         _events = writer.CreateBuffer();
-        _markers = null;
+        _markers = _limit = _restore = null;
         if (connection.State != System.Data.ConnectionState.Open) return;
         try
         {
@@ -187,7 +209,10 @@ internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consume
 
     /// <summary>Whether a message of the group was processed before.</summary>
     internal bool IsMarkerConflict(PostgresException error) =>
-        error.SqlState == PostgresErrorCodes.UniqueViolation && error.BatchCommand is { } failed && ReferenceEquals(failed, _markers);
+        error.SqlState == PostgresErrorCodes.UniqueViolation && IsMarkerError(error);
+
+    /// <summary>Whether the marker insert failed, for any reason. Only its ids come from the messages.</summary>
+    internal bool IsMarkerError(PostgresException error) => error.BatchCommand is { } failed && ReferenceEquals(failed, _markers);
 
     /// <summary>The position of the message whose statement failed, or -1 when the error names none.</summary>
     internal int OwnerOf(PostgresException error)
@@ -214,14 +239,21 @@ internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consume
     /// <summary>After <see cref="IsMarkerConflict"/>: takes out every message that has a marker, and adds its id to <paramref name="stored"/>.</summary>
     internal async Task RemoveStoredAsync(NpgsqlDataSource source, List<Guid> stored, CancellationToken ct)
     {
+        var before = stored.Count;
+        await FindStoredAsync(source, [.. _messages], stored, ct);
+        for (var i = before; i < stored.Count; i++) RemoveAt(_messages.IndexOf(stored[i]));
+    }
+
+    /// <summary>Adds each of <paramref name="messages"/> that has a marker to <paramref name="stored"/>.</summary>
+    internal async Task FindStoredAsync(NpgsqlDataSource source, Guid[] messages, List<Guid> stored, CancellationToken ct)
+    {
         await using var connection = await OpenAsync(source, ct);
         await using var select = new NpgsqlCommand(OutboxSchemaName.In(StoredSql, writer.Schema), connection)
         {
-            Parameters = { new NpgsqlParameter<Guid[]> { TypedValue = [.. _messages] }, new NpgsqlParameter<int> { TypedValue = consumerId } },
+            Parameters = { new NpgsqlParameter<Guid[]> { TypedValue = messages }, new NpgsqlParameter<int> { TypedValue = consumerId } },
         };
         await using var reader = await select.ExecuteReaderAsync(ct);
-        while (await reader.ReadAsync(ct))
-            stored.Add(RemoveAt(_messages.IndexOf(reader.GetGuid(0))));
+        while (await reader.ReadAsync(ct)) stored.Add(reader.GetGuid(0));
     }
 
     /// <summary>Empties the recording for the next group.</summary>

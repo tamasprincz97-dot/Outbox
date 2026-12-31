@@ -6,9 +6,8 @@ namespace Princz.Outbox;
 /// </summary>
 /// <remarks>Never change it, and never give it to a message with another meaning: messages under the old name can still wait in a
 /// queue or in the outbox. A new meaning gets a new name.</remarks>
-// Internal until the messaging packages read it: alone it changes nothing.
 [AttributeUsage(AttributeTargets.Class | AttributeTargets.Struct, Inherited = false)]
-internal sealed class MessageAttribute : Attribute
+public sealed class MessageAttribute : Attribute
 {
     // The limit of the AMQP 0.9.1 specification for the name of an exchange.
     private const int MaxBytes = 127;

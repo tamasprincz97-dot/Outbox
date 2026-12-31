@@ -211,8 +211,11 @@ service. Sending from memory after the commit stays retired
 | Unknown message name | Reject with requeue; the broker delays it and dead-letters it at the limit. Old instances see new messages during a deployment. | yes |
 | Clean stop | Cancel, wait for the last callback, finish the running groups, nack the last received tag with `multiple: true, requeue: true`, close. Closing alone counts, and a nack of tag 0 does nothing (run). | no |
 | Lost connection or killed process | The broker delivers again. Tags of a channel that was replaced are never acknowledged on its successor. | yes |
-| A marker waits longer than its limit | Nack the group; it comes again | no |
-| An error that names no recorded statement: the marker or outbox insert, or an unknown server error | Send the messages one by one, each in a batch of its own (proposed; the prototype stops the worker) | Only a message that then fails alone |
+| A marker waits longer than its limit | Nack the group; it comes again. A message whose handler threw is still rejected and counted (built). | no |
+| The marker insert fails for another reason | It holds only ids, so the inbox table is the problem and no message. Wait 1 s, return the group (built). | no |
+| An error that names no recorded statement: the outbox insert, a constraint checked at the commit, or an unknown server error | Run the handlers again, one message at a time, as after a local error (built). Only that way does each message get a recording of its own. | Only a message that then fails alone |
+| A group takes longer than 1 min | Send nothing again and try no further message alone, but always the first; return the rest (built). It ends no running step: a handler and the command timeout have their own limits. | What failed: yes. The rest: no |
+| A value in braces between quotes, as in `'{name}'` | The message fails with an explanation (built). PostgreSQL would take the text and store `$1`. | yes |
 | `ExecuteOne` found no row or several | What the handler read is out of date. Run that handler again, alone, up to three times; then reject. | Only after the third try |
 
 `NpgsqlOutage.IsDatabaseAway` answers only for a lost connection and a server that stops or starts. Behind PgBouncer a lost server comes
@@ -311,7 +314,7 @@ complete the packages are previews.
 | Step | Content | Changes in the present code | Done when |
 |---|---|---|---|
 | **M1a**, built | The parts of the present packages, internal until M1b uses them | **Persistence.Npgsql:** `NpgsqlRecordedBatch` sends markers without `ON CONFLICT`, recorded statements and events in one round trip, and takes a failed or processed message out; the public `NpgsqlOutage.IsDatabaseAway` replaces the copies in the guide, the README and the samples. **Core:** `OutboxWireFormats.Named` takes the message name, the exchange and the type id from `[Message]`. **Inbox metrics:** `InboxProcessor.CountRecordedGroup`. | Their own tests; `OutboxDispatcherAllocationTests` unchanged |
-| **M1b** | Handlers, conventions, recorded batch, `IHandleInTransaction<T>`, failure rules, clean stop, reconnect, `HandlerTest` | `InternalsVisibleTo` for the new packages, `[Message]` public, and `Directory.Build.targets` and `ci/pack-release.sh` also for `Princz.Messaging*` | The tests and gates of section 8 for M1 (M1a and M1b). |
+| **M1b**, begun: group processing without a broker is built (`Princz.Messaging`, not published yet) | Handlers, conventions, recorded batch, `IHandleInTransaction<T>`, failure rules, clean stop, reconnect, `HandlerTest` | `InternalsVisibleTo` for the new packages, `[Message]` public, and `Directory.Build.targets` and `ci/pack-release.sh` also for `Princz.Messaging*` | The tests and gates of section 8 for M1 (M1a and M1b). |
 | **M0**, later | Repair the guide's clean stop as in [section 5](#5-when-something-fails) | `docs/guide.md`, `ConsumerOutageTests.cs` | More clean stops than the delivery limit, and no dead letter |
 | **M2** | Send, `Faulted<T>`, filters, order by key, group handlers, harness in memory, MassTransit guide | `OutboxMetadata` version 3, `OutboxDispatcher`, the isolating publisher | Both directions of a move under load without a lost or doubled effect |
 | **M3** | Schedule, recurring messages | One table in `outbox.sql` and a migration | 100,000 messages due in one second do not break the latency limits of normal traffic |

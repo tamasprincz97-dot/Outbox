@@ -1,0 +1,367 @@
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using Microsoft.Extensions.Logging;
+using Npgsql;
+using Princz.Outbox;
+using Princz.Outbox.Persistence.Npgsql;
+
+namespace Princz.Messaging;
+
+/// <summary>The limits of a <see cref="GroupProcessor"/>.</summary>
+internal sealed record GroupLimits
+{
+    /// <summary>How long a marker in another open transaction is waited for.</summary>
+    internal TimeSpan MarkerWait { get; init; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>After this time a group is not sent again, and no further message is tried alone; the rest goes back to the broker.
+    /// It ends no step that runs: the command timeout does that, and a handler has its own limits.</summary>
+    internal TimeSpan Group { get; init; } = TimeSpan.FromMinutes(1);
+
+    /// <summary>The wait before a group goes back because the database is away.</summary>
+    internal TimeSpan Outage { get; init; } = TimeSpan.FromSeconds(1);
+}
+
+/// <summary>
+/// Runs the handlers of a group of deliveries of one consumer, commits what they recorded in one round trip, and decides how each
+/// delivery is settled. It knows no broker. For one worker, which uses it for every group.
+/// </summary>
+/// <remarks>
+/// <para>A handler runs once for each delivery. When a message fails, or was done before, it leaves the recording, and the rest is sent
+/// again. A handler runs a second time, and then alone, in three cases: an error that names no statement, an error after
+/// which Npgsql cannot use the recording again, and a failed <see cref="MessageContext.ExecuteOne"/>.</para>
+/// <para>A failed message counts only when it has no marker: a repeated delivery of a finished message can fail, for example
+/// because it finds the row that it inserted.</para>
+/// </remarks>
+internal sealed partial class GroupProcessor : IDisposable
+{
+    // For deadlocks and serialization failures of one recording, and for the new reads of ExecuteOne.
+    private const int Repeats = 3;
+
+    private readonly NpgsqlDataSource _source;
+    private readonly GroupLimits _limits;
+    private readonly TimeProvider _time;
+    private readonly ILogger _logger;
+    private readonly NpgsqlRecordedBatch _batch;
+    private readonly RecordedSqlPool _pool = new();
+    private readonly MessageContext _context;
+    private readonly List<Guid> _ids = new(16);
+    // Why the group goes back to the broker, once that is decided, and whether to wait before it does.
+    private bool _returned, _outage;
+    private long _started;
+
+    /// <summary>Creates the processor of one worker.</summary>
+    /// <param name="source">Needs <c>Include Failed Batched Command=true</c>: without it no error names its message.</param>
+    /// <param name="writer">Serializes the events and wakes the dispatcher.</param>
+    /// <param name="consumerId">The consumer half of the inbox marker.</param>
+    /// <param name="limits">Null for the defaults.</param>
+    /// <param name="time">The clock.</param>
+    /// <param name="logger">Gets each failed message and each returned group.</param>
+    internal GroupProcessor(NpgsqlDataSource source, NpgsqlOutboxWriter writer, int consumerId, GroupLimits? limits, TimeProvider time, ILogger logger)
+    {
+        if (!new NpgsqlConnectionStringBuilder(source.ConnectionString).IncludeFailedBatchedCommand)
+            throw new ArgumentException("The data source needs Include Failed Batched Command=true: without it a failed statement does not name its message.", nameof(source));
+        _source = source;
+        _limits = limits ?? new();
+        _time = time;
+        _logger = logger;
+        _batch = new(writer, consumerId, checked((int)_limits.MarkerWait.TotalMilliseconds));
+        _context = new(_batch, _pool);
+    }
+
+    /// <summary>Decides the <see cref="Delivery.Settlement"/> of each delivery. Never throws.</summary>
+    /// <param name="group">At least one delivery, all of this consumer.</param>
+    /// <param name="ct">Canceled when the service no longer waits for its handlers; what is not committed then goes back.</param>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    internal async ValueTask ProcessAsync(List<Delivery> group, CancellationToken ct)
+    {
+        var startedAt = _time.GetUtcNow();
+        var started = _started = Stopwatch.GetTimestamp();
+        (_returned, _outage) = (false, false);
+        for (var i = 0; i < group.Count; i++) group[i].Begin(FirstCopy(group, i));
+        try
+        {
+            await TryTogetherAsync(group, ct);
+            if (!_returned) await TryAloneAsync(group, ct);
+            // Also when the rest goes back: what failed is known, and a message that uses up the time must be counted.
+            if (!_outage && !ct.IsCancellationRequested) await SettleFailedAsync(group, ct);
+        }
+        catch (Exception e)
+        {
+            // The steps handle what they know. Nothing is lost by a return: a marker shows what was committed.
+            GoBack(e, outage: !ct.IsCancellationRequested);
+        }
+        EndRecording();
+        Finish(group, startedAt, started);
+        if (_outage && !ct.IsCancellationRequested) await PauseAsync(ct);
+    }
+
+    private static Delivery? FirstCopy(List<Delivery> group, int index)
+    {
+        for (var i = 0; i < index; i++)
+            if (group[i].MessageId == group[index].MessageId) return group[i];
+        return null;
+    }
+
+    private bool IsOverTime => Stopwatch.GetElapsedTime(_started) > _limits.Group;
+
+    private static bool IsOpen(Delivery delivery) =>
+        delivery.Settlement == Settlement.Pending && delivery.Original is null && delivery.Failure is null;
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask TryTogetherAsync(List<Delivery> group, CancellationToken ct)
+    {
+        foreach (var delivery in group)
+        {
+            if (delivery.Original is not null) continue;
+            await RecordAsync(delivery, ct);
+            if (_returned) return;
+        }
+        await SendAsync(group, ct);
+    }
+
+    // What the group left open: each message with a recording of its own.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask TryAloneAsync(List<Delivery> group, CancellationToken ct)
+    {
+        var first = true;
+        foreach (var delivery in group)
+        {
+            if (!IsOpen(delivery)) continue;
+            // One at least, or a group that is slow every time would never get on.
+            if (!first && IsOverTime)
+            {
+                GoBack(null, outage: false);
+                return;
+            }
+            first = false;
+            var attempt = 0;
+            while (IsOpen(delivery) && !_returned)
+            {
+                EndRecording();
+                await RecordAsync(delivery, ct);
+                attempt++;
+                if (!_returned) await SendAsync(group, ct, attempt >= Repeats);
+            }
+            if (_returned) return;
+        }
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask RecordAsync(Delivery delivery, CancellationToken ct)
+    {
+        _context.Open(delivery.MessageId);
+        try
+        {
+            await delivery.Route.HandleAsync(delivery.Body.Span, _context, ct);
+            _batch.Keep(delivery.MessageId);
+        }
+        catch (Exception e)
+        {
+            _batch.Forget();
+            // A handler that reads finds an outage first. That is no fault of its message.
+            if (ct.IsCancellationRequested) GoBack(e, outage: false);
+            else if (NpgsqlOutage.IsDatabaseAway(e)) GoBack(e, outage: true);
+            else delivery.Failure = e;
+        }
+        finally
+        {
+            _context.Close();
+        }
+    }
+
+    /// <summary>Sends the recording until what is left of it is committed. A message stays open when it must be tried alone.</summary>
+    /// <param name="group">The deliveries of the recording, and others.</param>
+    /// <param name="ct">Cancels the batch.</param>
+    /// <param name="last">Whether a failed <see cref="MessageContext.ExecuteOne"/> now counts as a failed attempt.</param>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask SendAsync(List<Delivery> group, CancellationToken ct, bool? last = null)
+    {
+        var alone = _batch.Count == 1;
+        for (var repeats = 0; _batch.Count > 0 && !_returned;)
+        {
+            Exception error;
+            try
+            {
+                _batch.CopyMessagesTo(_ids);
+                await _batch.SendAsync(_source, ct);
+                foreach (var id in _ids) Find(group, id).Settlement = Settlement.Acknowledge;
+                return;
+            }
+            catch (PostgresException e) when (_batch.IsMarkerConflict(e))
+            {
+                await RemoveStoredAsync(group, ct);
+                // None found: it was removed in between.
+                if (_ids.Count == 0 && ++repeats > Repeats) GoBack(e, outage: false);
+                continue;
+            }
+            catch (Exception e)
+            {
+                error = e;
+                // As the batch does: Npgsql can leave the commands marked as being prepared.
+                if (_batch.Connected && e is not PostgresException) _pool.Return(reusable: false);
+            }
+
+            if (ct.IsCancellationRequested)
+            {
+                GoBack(error, outage: false);
+            }
+            else if (!_batch.Connected || IsAway(error))
+            {
+                GoBack(error, outage: true);
+            }
+            else if (error is PostgresException answer)
+            {
+                if (IsConflict(answer))
+                {
+                    if (++repeats > Repeats) GoBack(answer, outage: false);
+                }
+                // The insert has only ids: it waited too long, or the inbox table itself is the problem.
+                else if (_batch.IsMarkerError(answer))
+                {
+                    GoBack(answer, outage: answer.SqlState != PostgresErrorCodes.LockNotAvailable);
+                }
+                else if (_batch.OwnerOf(answer) is var owner and >= 0)
+                {
+                    var delivery = Find(group, _batch.RemoveAt(owner));
+                    // Out of date is what it read, so its handler must read again.
+                    var readAgain = last != true && answer.SqlState == PostgresErrorCodes.DivisionByZero
+                        && _pool.IsOne(answer.BatchCommand as NpgsqlBatchCommand);
+                    if (!readAgain) delivery.Failure = answer;
+                }
+                // The error names nobody: an event, or a constraint that is checked at the commit.
+                else if (alone)
+                {
+                    FailOnly(group, answer);
+                }
+                else
+                {
+                    return;
+                }
+            }
+            // Npgsql gave the recording up. With one message there is no other to suspect.
+            else if (_batch.Count == 0)
+            {
+                if (alone) FailOnly(group, error);
+                return;
+            }
+            // Committed, or not: the markers know.
+            else
+            {
+                GoBack(error, outage: true);
+            }
+
+            if (!_returned && _batch.Count > 0 && IsOverTime) GoBack(null, outage: false);
+        }
+    }
+
+    private void FailOnly(List<Delivery> group, Exception error)
+    {
+        Find(group, _ids[0]).Failure = error;
+        _batch.Clear();
+    }
+
+    private static Delivery Find(List<Delivery> group, Guid id)
+    {
+        foreach (var delivery in group)
+            if (delivery.MessageId == id) return delivery;
+        throw new UnreachableException();
+    }
+
+    private async Task RemoveStoredAsync(List<Delivery> group, CancellationToken ct)
+    {
+        _ids.Clear();
+        await _batch.RemoveStoredAsync(_source, _ids, ct);
+        foreach (var id in _ids) SetDone(Find(group, id));
+    }
+
+    private static void SetDone(Delivery delivery)
+    {
+        delivery.Settlement = Settlement.Acknowledge;
+        delivery.Duplicate = true;
+        delivery.Failure = null;
+    }
+
+    // A failed message with a marker is a repeated delivery of a finished one.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask SettleFailedAsync(List<Delivery> group, CancellationToken ct)
+    {
+        _ids.Clear();
+        foreach (var delivery in group)
+            if (delivery.Failure is not null) _ids.Add(delivery.MessageId);
+        if (_ids.Count == 0) return;
+        Guid[] failed = [.. _ids];
+        _ids.Clear();
+        await _batch.FindStoredAsync(_source, failed, _ids, ct);
+        foreach (var id in _ids) SetDone(Find(group, id));
+        foreach (var delivery in group)
+        {
+            if (delivery.Failure is not { } failure) continue;
+            delivery.Settlement = failure is UnreadableMessageException ? Settlement.DeadLetter : Settlement.Reject;
+            Log(delivery, failure);
+        }
+    }
+
+    // Class 53 is a server without connections, memory or disk; class 08 is what PgBouncer answers for a server that it lost.
+    // A statement with the wrong number of values is 08P01 as well, but that error names the statement.
+    private bool IsAway(Exception error) => NpgsqlOutage.IsDatabaseAway(error)
+        || (error is PostgresException answer && (answer.SqlState.StartsWith("53", StringComparison.Ordinal)
+            || (answer.SqlState.StartsWith("08", StringComparison.Ordinal) && _batch.OwnerOf(answer) < 0)));
+
+    private static bool IsConflict(PostgresException error) =>
+        error.SqlState is PostgresErrorCodes.DeadlockDetected or PostgresErrorCodes.SerializationFailure;
+
+    private void GoBack(Exception? reason, bool outage)
+    {
+        (_returned, _outage) = (true, outage);
+        Log(reason);
+    }
+
+    private void EndRecording()
+    {
+        _batch.Clear();
+        _pool.Return(reusable: true);
+    }
+
+    private static void Finish(List<Delivery> group, DateTimeOffset startedAt, long started)
+    {
+        Span<Guid> newIds = group.Count <= 16 ? stackalloc Guid[16] : new Guid[group.Count];
+        var (count, duplicates) = (0, 0);
+        foreach (var delivery in group)
+        {
+            if (delivery.Original is { } original)
+                (delivery.Settlement, delivery.Duplicate) = (original.Settlement, original.Settlement == Settlement.Acknowledge);
+            else if (delivery.Settlement == Settlement.Pending) delivery.Settlement = Settlement.Return;
+            delivery.Failure = null;
+            if (delivery.Duplicate) duplicates++;
+            else if (delivery.Settlement != Settlement.Return && delivery.Original is null) newIds[count++] = delivery.MessageId;
+        }
+        InboxProcessor.CountRecordedGroup(newIds[..count], duplicates, startedAt, started);
+    }
+
+    private async Task PauseAsync(CancellationToken ct)
+    {
+        try { await Task.Delay(_limits.Outage, _time, ct); }
+        catch (OperationCanceledException) { /* The group goes back at once. */ }
+    }
+
+    // A logger that throws must not decide what happens to a committed message.
+    private void Log(Delivery delivery, Exception failure)
+    {
+        try { LogFailed(_logger, failure, delivery.MessageId, delivery.Route.HandlerType, delivery.Settlement); }
+        catch (Exception) { /* See above. */ }
+    }
+
+    private void Log(Exception? reason)
+    {
+        try { LogReturned(_logger, reason); }
+        catch (Exception) { /* See above. */ }
+    }
+
+    [LoggerMessage(1, LogLevel.Warning, "Message {MessageId} failed in {Handler}: {Settlement}.")]
+    private static partial void LogFailed(ILogger logger, Exception exception, Guid messageId, Type handler, Settlement settlement);
+
+    [LoggerMessage(2, LogLevel.Warning, "The messages of a group that are not committed go back to the broker, which does not count the attempt.")]
+    private static partial void LogReturned(ILogger logger, Exception? exception);
+
+    public void Dispose() => _batch.Dispose();
+}

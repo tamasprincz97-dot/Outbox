@@ -11,6 +11,7 @@ using System.Runtime.CompilerServices;
 [assembly: InternalsVisibleTo("Princz.Outbox.Transport.KafkaDekaf")]
 [assembly: InternalsVisibleTo("Princz.Outbox.Transport.Nats")]
 [assembly: InternalsVisibleTo("Princz.Outbox.Transport.RabbitMqAmqp10")]
+[assembly: InternalsVisibleTo("Princz.Messaging")]
 [assembly: InternalsVisibleTo("Princz.Outbox.Test")]
 [assembly: InternalsVisibleTo("Outbox.Tuning")]
 [assembly: InternalsVisibleTo("Outbox.EndToEnd")]
