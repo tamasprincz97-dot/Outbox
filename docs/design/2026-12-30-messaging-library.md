@@ -1,8 +1,8 @@
 # The messaging library
 
-State on 2026-12-30: **decided by the owner: a full messaging library, as convenient as MassTransit, as fast and with as few
+State on 2026-12-31: **decided by the owner: a full messaging library, as convenient as MassTransit, as fast and with as few
 allocations
-as possible.** Of the library itself only the groundwork, M1a, is built. Its hot path exists as a
+as possible.** Of the library itself M1a and, of M1b, group processing, the RabbitMQ receiver and the registration are built; nothing is published. Its hot path exists as a
 [prototype](../../benchmarks/Experiments/e27-messaging-prototype/README.md)
 with measurements. Written against `main` at `1bd2ade6`, which contains steps 5.7, 6 (RabbitMQ over AMQP 0.9.1) and 7 (tools).
 
@@ -112,7 +112,7 @@ runtime tells it from every error of the statement itself, such as a division by
 | Message scheduler, Quartz, Hangfire | `context.Schedule(message, dueTime)`, a cancel call, and recurring messages, all in PostgreSQL | M3 |
 | Saga state machines | `Saga<TState>`: one method for each message, state as `jsonb` | M4 |
 | `IRequestClient<T>` | `IRequestClient.RequestAsync<TReply>(request)`, `context.Respond` | M5 |
-| OpenTelemetry, health checks | The present metrics, activities and health package | M1 |
+| OpenTelemetry, health checks | The present metrics, activities and health package, and a check for the receivers (built) | M1 |
 | Kafka rider, other brokers | Kafka and NATS receivers on the same handlers | M7 |
 | Published base types and interfaces | Exchange-to-exchange bindings for contracts that name a base contract | M7 |
 | Routing slips | A saga does the same work | none |
@@ -191,10 +191,10 @@ server connection (read).
 | SQL | `Execute` finds its statement by the text parts of the interpolated string and reuses the command and its `NpgsqlParameter<T>` |
 | Events | Serialized into one buffer for each worker; the insert gets slices of it |
 | Waiting | `ValueTask` with pooled state machines |
-| Handler | One instance for the process, unless it asks for scoped services; then one scope for each group |
+| Handler | One instance for the process when its constructor asks only for singletons; otherwise one scope for each group, and a new one when it runs again (built) |
 | Acknowledgements | One for all tags of a group below the lowest tag that is still open, on the channel the delivery came from (built, see [section 5](#5-when-something-fails)) |
 | A group of one message | Its marker and its one event go as plain values, because Npgsql allocates about 90 B for each array that it writes: about 0.5 KB less for each message (built) |
-| Pooled statements | Parameter values are cleared when the group ends (proposed; the prototype keeps them). The pools live in generation 2, and a value left there keeps the user's message alive beyond generation 0 and adds an old-to-young reference that each generation-0 collection must scan (read: Kokosa, rules 12 and 18; Stephens, `MarkOldGen`) |
+| Pooled statements | Parameter values that are or hold a reference are cleared when the group ends (built). The pools live in generation 2, and a value left there keeps the user's message alive beyond generation 0 and adds an old-to-young reference that each generation-0 collection must scan (read: Kokosa, rules 12 and 18; Stephens, `MarkOldGen`) |
 
 **Tried and left out:** a connection that each worker keeps saved 180 B at groups of 1 and 50 B at 16 (run), and would hold
 connections of an idle
@@ -215,7 +215,8 @@ service. Sending from memory after the commit stays retired
 | The database is away | Wait 1 s, return the group with a nack. Never one by one. | no |
 | The answer of the commit was lost | As above. The next attempt finds the markers. | no |
 | Content or message id cannot be read | Dead letter | at once |
-| Unknown message name, or none | Reject with requeue; the broker delays it and dead-letters it at the limit. Old instances see new messages during a deployment. | yes |
+| Unknown message name, and the event is less than a day old | Nack; the broker delays it, and an instance that knows the name gets it (built). Old instances see new messages during a deployment. One log line a minute for each name. The age comes from the AMQP timestamp, the time of the outbox row, and from the id only without one, because an id from outside says nothing about the age (FIX-1, built). | no |
+| Unknown message name on an older event or one with a wrong timestamp, without a timestamp on an id that is not time-ordered, or no name at all | Reject with requeue; the broker delays it and dead-letters it at the limit (built). Not a dead letter at once: after a long backlog a healthy message can be a day old when it arrives. | yes |
 | Clean stop | Cancel, wait for the last callback, finish the running groups, nack the last received tag with `multiple: true, requeue: true`, close. Closing alone counts, and a nack of tag 0 does nothing (run). | no |
 | Lost connection or killed process | The broker delivers again. Tags of a channel that was replaced are never acknowledged on its successor. | yes |
 | A marker waits longer than its limit | Nack the group; it comes again. A message whose handler threw is still rejected and counted (built). | no |
@@ -224,6 +225,7 @@ service. Sending from memory after the commit stays retired
 | An error that names no recorded statement: the outbox insert refuses a value, a constraint checked at the commit, or an unknown server error | Run the handlers again, one message at a time, as after a local error (built). Only that way does each message get a recording of its own. | Only a message that then fails alone |
 | A group takes longer than 1 min | Send nothing again, also not after its duplicates left, and try no further message alone, but always the first; return the rest (built). It ends no running step: a handler and the command timeout have their own limits. | What failed: yes. The rest: no |
 | A value in braces where PostgreSQL reads no parameter: in a string (`'…'`, `E'…'`, `$tag$…$tag$`), a quoted name or a comment, or directly beside a name, a number or another value | The message fails with an explanation (built). PostgreSQL would take most such texts and store `$1`. | yes |
+| A handler does not return | **Open (FIX-6, not built).** Nothing ends it today: the limit of 1 min is looked at only between two steps. The broker does not count it either: from RabbitMQ 4.3 a consumer timeout returns the message without raising `delivery-count` (read), so such a message never becomes a dead letter and holds one worker after another. Proposed: a time limit for each handler, whose end counts like an exception. | proposed: yes, that one only |
 | `ExecuteOne` found no row or several | What the handler read is out of date. Run that handler again, alone, up to three times; then reject. | Only after the third try |
 
 `NpgsqlOutage.IsDatabaseAway` answers only for a lost connection and a server that stops or starts. Behind PgBouncer a lost server comes
@@ -246,7 +248,7 @@ partly random wait.
   another message: it is still in that session's list.
 - **A stop whose time is over** cancels the handlers, waits 5 s more, and returns what is not settled, uncounted. A handler that ignores its
   token is left behind, and what it recorded is not sent.
-- **Not in it yet:** registration and conventions, activities and the trace context, compressed content, one connection for several queues.
+- **Not in it yet:** activities and the trace context, compressed content, one connection for several queues.
 
 **Needs from the outside:** Npgsql names the failing command only with `Include Failed Batched Command=true` (read, run). The
 runtime sets it on its own
@@ -260,6 +262,14 @@ delivery limit 5,
 delayed retry from 1 s to 30 s, dead letters `at-least-once` together with `reject-publish`, and **no** length limit, because a full
 queue would cost healthy events their attempts. The dead-letter queue is a quorum queue without a delivery limit, because a tool that looks at a
 dead letter and closes counts as a delivery, and the default limit of 20 would delete the message (built). A queue that exists with other arguments fails the start.
+
+**A deployment with a new message name** (run). The new instance binds its exchange to the queue that the old ones still receive from, so
+they get messages that they do not know. When those attempts counted, 1,000 messages with a delivery limit of 5 made 0 dead letters with one
+old instance for three new ones, 16 and 17 with one for one, and 173 and 180 with three for one; returned uncounted, none. That is what chance
+gives: a message is lost when all six deliveries reach an old instance, so 1,000 × 0.5⁶ = 16 and 1,000 × 0.75⁶ = 178 (calculated). A name
+that nobody handles costs one delivery for each delay, at most one a second, until its message is a day old. An instance whose
+queue has other arguments fails its start and changes nothing for the old one (built). So changed arguments need a new queue. Nothing removes
+the binding of a name that no handler takes any more: remove it by hand, or its messages end as dead letters.
 
 **What is promised:** each effect in PostgreSQL happens once while its marker is kept. Delivery stays at least once. A call to
 another system from a handler
@@ -293,6 +303,8 @@ public sealed class OrderSaga : Saga<OrderState>, IStartedBy<OrderPlaced>, ICont
 - A group costs two batches: claim, create and lock the rows (`FOR UPDATE`, in the order of their keys), read the state; then
   write state and events and commit.
   Several messages for one saga in a group become one update.
+- **Keep the state small.** Once the row passes about 2 KB, PostgreSQL moves the compressed `state` to TOAST, and each step then writes it
+  whole again, also when the update of the row itself stays HOT (read). M4 measures it with states up to 8 KB ([PG-5](../performance/messaging-performance-guide-2026-12-31.md#pg-5-the-tables-of-sagas-m4)).
 - A message whose saga does not exist is tried again, not dropped: the transaction that creates it may still be open. A type can
   opt out.
 - A completed saga keeps its row as long as the inbox keeps markers, so a late message cannot create it again.
@@ -314,14 +326,18 @@ and the setting `RabbitMQ.Client` stays available.
 **Missing in it:** heartbeats, TLS, SASL `EXTERNAL`, `connection.blocked`, a close from the broker, a consumer cancelled by the broker,
 `update-secret` for OAuth 2 tokens, reconnect and its new channel. What it saves is short-lived; the effect on CPU is not measured.
 
+**It pays only for small messages.** Of what the prototype allocates in groups of 16, the client is 38% at 512 B but 4% at 8 KiB (757 of
+17,358 B), where decoding is 95% (calculated from [section 9](#9-evidence-and-limits)). The outbox is tuned for 4 to 8 KiB. So M6 waits until a quiet
+host shows a gain in rate or p99 at that size, or the owner names small messages as a goal (proposed).
+
 **Kafka and NATS (M7).** The batch stays the same. Only the settlement differs (proposed):
 
 | | RabbitMQ | NATS JetStream | Kafka |
 |---|---|---|---|
 | Group | What waits, up to 16 | One pull fetch | One poll for one partition, in order |
 | Success | Acknowledge after the commit | `Ack` after the commit | Commit the offset after the database commit |
-| Bad message | Reject with requeue; the broker counts | `Nak` with a delay; `MaxDeliver` counts | No return for one message: a row for a retry or dead-letter topic goes into the same batch as an outbox event, then the offset moves on. A key that needs order blocks its partition instead. |
-| Database away | Nack; the broker delays | `Nak` with a delay | Pause the partition and seek back |
+| Bad message | Reject with requeue; the broker counts | `Nak` with a delay; the receiver reads the delivery number and writes the dead letter as for Kafka, then `Term`. The server has no dead-letter queue: at `MaxDeliver` it only stops | No return for one message. A **transaction of its own** writes the marker of the failed message and one outbox row for the retry or dead-letter topic; if the marker exists, no row. Not in the batch of the group, which that message has left. Then the offset moves on. A key that needs order blocks its partition instead. |
+| Database away | Nack; the broker delays | Keep the group, send `InProgress`, fetch nothing: a `Nak` would use up `MaxDeliver` | Pause the partition and seek back |
 | Long handlers | Consumer timeout of the broker | `AckWait` longer than a group, or `InProgress` | `max.poll.interval.ms` longer than a group |
 | Duplicates | Marker | Marker; the stream's `Msg-Id` window covers only the sending side | Marker; offsets alone miss a second send of the outbox |
 
@@ -336,7 +352,7 @@ complete the packages are previews.
 | Step | Content | Changes in the present code | Done when |
 |---|---|---|---|
 | **M1a**, built | The parts of the present packages, internal until M1b uses them | **Persistence.Npgsql:** `NpgsqlRecordedBatch` sends markers without `ON CONFLICT`, recorded statements and events in one round trip, and takes a failed or processed message out; the public `NpgsqlOutage.IsDatabaseAway` replaces the copies in the guide, the README and the samples. **Core:** `OutboxWireFormats.Named` takes the message name, the exchange and the type id from `[Message]`. **Inbox metrics:** `InboxProcessor.CountRecordedGroup`. | Their own tests; `OutboxDispatcherAllocationTests` unchanged |
-| **M1b**, begun: group processing (`Princz.Messaging`) and the receiver with explicitly given routes (`Princz.Messaging.RabbitMq`) are built, not published yet | Handlers, conventions, recorded batch, `IHandleInTransaction<T>`, failure rules, clean stop, reconnect, `HandlerTest` | `InternalsVisibleTo` for the new packages, `[Message]` public, and `Directory.Build.targets` and `ci/pack-release.sh` also for `Princz.Messaging*` | The tests and gates of section 8 for M1 (M1a and M1b). |
+| **M1b**, begun: group processing and `AddMessaging` (`Princz.Messaging`), the receiver and `UseRabbitMq` (`Princz.Messaging.RabbitMq`) are built, not published yet | Handlers, conventions, recorded batch, `IHandleInTransaction<T>`, failure rules, clean stop, reconnect, `HandlerTest`. Still missing: `IHandleInTransaction<T>`, EF Core, `HandlerTest`, activities, compressed content, packages. | `InternalsVisibleTo` for the new packages, `[Message]` public, and `Directory.Build.targets` and `ci/pack-release.sh` also for `Princz.Messaging*` | The tests and gates of section 8 for M1 (M1a and M1b). |
 | **M0**, later | Repair the guide's clean stop as in [section 5](#5-when-something-fails) | `docs/guide.md`, `ConsumerOutageTests.cs` | More clean stops than the delivery limit, and no dead letter |
 | **M2** | Send, `Faulted<T>`, filters, order by key, group handlers, harness in memory, MassTransit guide | `OutboxMetadata` version 3, `OutboxDispatcher`, the isolating publisher | Both directions of a move under load without a lost or doubled effect |
 | **M3** | Schedule, recurring messages | One table in `outbox.sql` and a migration | 100,000 messages due in one second do not break the latency limits of normal traffic |
@@ -361,17 +377,58 @@ Nothing between the commit and the acknowledgement may throw because of a metric
 
 **Names and numbers are permanent.** The type id is stored in every outbox row. All processes that write to or dispatch from one outbox
 register the same contracts with the same ids, the dispatcher first when a contract is new. An id or a name that was used once is
-never given to another message. M1b tests a producer and a dispatcher that register in a different order.
+never given to another message. A test registers them in two orders with a registry each and gets the same ids (built).
+
+**The registration** (built). `AddMessaging` collects the calls and registers at its end, so their order does not matter.
+
+- **Queue:** `<service>.<handler class>`, both in kebab case. The service is `ForService(…)` or else the application name of the host. A
+  renamed class keeps its queue and its number with `[Handler(Queue = "…", ConsumerId = …)]`.
+- **What fails the start:** no database or broker, a message without `[Message]`, two handlers with one number or one queue, a service that a
+  handler needs and the host lacks, a data source that does not name failed commands, a refused password, a broker before 4.3, a queue with
+  other arguments, a queue name that is too long, begins with `amq.` or is that of another handler's dead letters. A broker that is only away
+  does not: the receivers connect later, as the publisher does.
+- **Two steps (built):** every queue is connected and declared before the first is received from, so a refused queue is found before a handler
+  runs. A start that still fails cancels the running handlers, waits up to 5 s for them, gives their messages back uncounted and throws the
+  first error. While the broker is away the host runs and all its queues wait together. A broker that refuses later, by a login, a permission or
+  other arguments, is one error in the log and an unhealthy check, and that is not tried again until the host is started again. A limit of
+  connections is no refusal, because a deployment reaches it for a moment.
+- **Pool (built):** that of a connection string ends with the host. One that the application passed, or registered itself, stays its own.
+- **Keys (built):** a registration of a handler with a key is for whoever asks with that key. The receivers use the one without, and add it
+  when it is missing.
+- **Scope:** a handler is one instance only when each constructor argument is registered as a singleton. A transient service counts as
+  one that needs a scope, because it can hold a `DbContext`. The new scope for a second run matters for `ExecuteOne`: EF Core would answer
+  the new read from the rows that it already tracks.
+- **Included:** the dispatcher, the cleanup of outbox and inbox, and the exchanges of all messages that the host can send. An event
+  without any queue is tried again and then a dead letter of the outbox, not dropped as in MassTransit; `AllowNoSubscribers` changes that.
+- **Connections:** one for each handler and one for the dispatcher. Sharing one between queues is open.
+
+### Performance work in each step
+
+The [performance guide](../performance/messaging-performance-guide-2026-12-31.md) has the findings, the changes, the measurements and the
+rule that decides each item. Built from this table are MSG-1 and FIX-1 to FIX-4. The faults FIX-5 and FIX-6 come first.
+
+| Step | Performance work | Decision of the owner |
+|---|---|---|
+| **M1b**, before the registration is merged | The age of an unknown name from the AMQP timestamp and not from the id (FIX-1); a failed start that ends (FIX-2); one database for handlers and dispatcher (FIX-3); ownership of the pool and the check of handlers (FIX-4). All built | |
+| **M1b**, before the packages are published | Old messages leave memory at a reconnect (FIX-5). A handler that does not return is ended and counted (FIX-6). A scope ends when a handler throws (MSG-1, built). Short consumer tag (RMQ-1), a bound for the pool of statements (GC-2), tight allocation limits and counted round trips in CI (MEA-3, MEA-4), prepared statements by default (DB-1), wake one worker (RMQ-2), a bound for the bytes that a receiver holds (GC-1), the pool against the handlers (DB-2). With the open features: a pooled `DbContext` (DB-3), the last insert with the commit (DB-4), one activity for each group (MSG-5) | FIX-6, DB-1, DB-2, DB-3, GC-1, MSG-5; the leaders of the queues (RMQ-3) and one bad queue (OUT-3) |
+| **M2** | The destination from the row and not from the type (OUT-2), before the API is fixed; a key at most once in a group (MSG-3); filters and group handlers without a cost when unused (MSG-10) | Order after a failure and over instances (RMQ-9); its queue argument is needed before the first release |
+| **M3** | A paced move of due rows, or 100,000 of them hold up normal traffic for seconds (OUT-1); the table and its ids (PG-4) | |
+| **M4** | HOT updates, the state outside the row and one lock order (PG-5) | |
+| **M6** | The own receiver in five stages (RMQ-4), only after a gain at 4 to 8 KiB is shown | Whether to carry an implementation of AMQP |
+| **M7** | A failed Kafka message moves on together with its marker, which corrects the table in section 6 (KFK-1); one lane for each partition (KFK-2); NATS spends no delivery on an outage (NAT-1) | What happens to the key of a failed Kafka message |
+| **The harness**, beside the steps | Server GC and a failing control in the comparison (MEA-1, MEA-9), then the arms of this library (MEA-2) | |
 
 ### Open points of the later steps
 
 | Step | To decide before it is built |
 |---|---|
+| M2 | The id of a `Faulted<T>` is derived from the original one, and must keep its time, because the inbox reads the age from it. Proposed: a version 7 layout with the 48 time bits of the original and 74 bits of a hash over original id, consumer and purpose. A version 5 id has no time |
 | M2 | `Faulted<T>` is published when the broker makes the dead letter, so a process that ends in between loses it or sends it twice |
 | M3 | A cancel that meets the move of a due row; the id of one occurrence of a recurring message, so that two hosts create it once |
+| M3, M4 | LZ4 for a new table is set as for the outbox's `content` (`OutboxSchema`): not at all on a server built without it, instead of a `CREATE TABLE` that fails there |
 | M4 | One lock order for markers and saga rows; a purge must not remove the row of a completed saga before its last marker |
 | M5 | A reply that is lost after the commit |
-| M7 | NATS: `MaxDeliver` counts on while the database is away. Kafka: the message id of a retry, so that its marker is the same one |
+| M7 | NATS: whether `MaxDeliver` is without a limit. Kafka: the id of a retry has the layout of `Faulted<T>` above, with the attempt in the hash; the offset is committed explicitly at first (KFK-2) |
 
 ### Moving a service
 
@@ -405,14 +462,14 @@ does not end; an error that names no statement; recovery after a 60 s database o
 
 | Gate | Limit |
 |---|---|
-| Allocated by the runtime for each message, without the decoded message, 512 B, one insert and one event | RabbitMQ.Client: 1,300 B in groups of 16, 2,400 B alone. Own receiver: 500 B and 1,600 B. An allocation test in CI. **Met with RabbitMQ.Client** (run, medians of three): Npgsql 10.0.3 849 B and 2,028 B, Npgsql 11.0.0 875 B and 1,988 B. One target serves both versions. |
+| Allocated by the runtime for each message, without the decoded message, 512 B, one insert and one event | RabbitMQ.Client: 1,300 B in groups of 16, 2,400 B alone. Own receiver: 500 B and 1,600 B. An allocation test in CI. **Met with RabbitMQ.Client** (run, medians of three): Npgsql 10.0.3 849 B and 2,028 B, Npgsql 11.0.0 875 B and 1,988 B. One target serves both versions. Measured with a singleton handler and **without a listener** for activities; proposed: the gate stays defined that way, a listener's cost is reported beside it, and without one tracing may add at most 16 B. A scoped handler alone comes to about 2,364 B (calculated), so measure it before more is added. |
 | Rate against the guide's loop with the same group size | Not lower than 95%, and with 1 ms more to the database higher at groups of 1 |
 | Rate and CPU against MassTransit and Wolverine, tuned, one message at a time and at full load | C20 and C21, in the harness of step 7 with one more arm |
 | Sparse and steady traffic, 10 and 500 per second, sent at a fixed rate and measured from sending to the business commit, so that a slow consumer cannot hide its worst waits | Both limits of 100 ms at p99 in every run |
 | 1% bad messages | At least 80% of the healthy rate |
 | 10 minutes of overload | Memory inside a limit set before; recovery measured to the last business commit |
 | A service without the new packages | No change: `OutboxDispatcherAllocationTests` |
-| Round trips for each message, counted as `ReadyForQuery` messages of the protocol, not timed | `IHandle<T>`: 1 for each group. `IHandleInTransaction<T>`: 3, and those of the handler. Counts are results on any host. |
+| Round trips for each message, counted as `Sync` messages of the client, not timed (proposed; the text said `ReadyForQuery`, of which a warm group gets two, because the session reset of the pool answers too) | `IHandle<T>`: 1 for each group. `IHandleInTransaction<T>`: 3, and those of the handler. Counts are results on any host. |
 | GC at full load, Server GC with its default adaptation and Workstation GC, reported beside the bytes | Below 3 % of the time in GC pauses; bytes promoted from generation 0 do not grow over 10 minutes |
 
 A missed rule proves no absence of a gain. A new attempt needs a new rule, written down before its run, and the owner decides
@@ -440,7 +497,8 @@ the rows of the own receiver and the 8 KiB rows are two rounds.
 **How to read it:**
 
 - **The rates are leads, not results.** Single rounds fell to less than half, for example 409 for the loop at 1 ms. The machine
-  had no preflight file.
+  had no preflight file. The distance shows it too: with 8 workers, 1 ms more should add about 3 ms to a group of the loop, MassTransit alike, and
+  1 ms to one of the prototype. At groups of 1 the rates give 5.6, 2.1 and 0.5 ms (calculated).
 - With a database on the same machine the sync of the commit decides, so all arms with groups of 1 are equally fast. One round
   trip shows with distance.
 - The MassTransit row uses this library's inbox and one message at a time. MassTransit's own inbox, outbox and batch consumers
@@ -464,4 +522,5 @@ the rows of the own receiver and the 8 KiB rows are two rounds.
 | Saga classes with plain methods | A state machine language | Less to learn, nothing to interpret at run time |
 | `Princz.Messaging` | `Princz.Outbox.Inbox.RabbitMq` of the last draft | It is a messaging library now |
 | Replay the recording after a failure | Run the handlers again | A failure that names its message, and a duplicate, make no other handler run again, and nothing is decoded twice. The three exceptions are in [section 4](#4-the-hot-path): an error that names no statement, a recording that Npgsql cannot use again, and a failed `ExecuteOne`. |
+| An unknown name goes back uncounted for a day | Count each attempt; or never count | Counting loses healthy messages in every deployment with more old instances than new ones. Never counting keeps a mistyped name in the queue for ever. |
 | `InboxConsumerId.Of(handlerType)` | The names of handler and message | A move from the guide's loop or the Wolverine handler inbox keeps its markers |

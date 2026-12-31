@@ -99,6 +99,75 @@ internal sealed record OutboxRegistration(string Name, object Key,
         }
     }
 
+    /// <summary>
+    /// For a host whose own code commits to one target and dispatches another, which would lose what it commits: unlike
+    /// <see cref="CheckAsync"/> this also connects when the addresses are equal, and tells an outage from a difference.
+    /// </summary>
+    /// <param name="services">The services of the host.</param>
+    /// <param name="key">The <see cref="Key"/> of the registration whose target must be the one that the store reads.</param>
+    /// <param name="ct">Ends the questions.</param>
+    /// <returns>The result, with an explanation unless it is <see cref="OutboxTarget.Verified"/>.</returns>
+    /// <exception cref="PostgresException">The server refused the login or the question, and will do so again.</exception>
+    internal static async Task<(OutboxTarget Result, string? Because, Exception? Error)> VerifyAsync(IServiceProvider services, object key, CancellationToken ct)
+    {
+        if (services.GetService<IOutboxStore>() is not NpgsqlOutboxStore store)
+            return (OutboxTarget.Mismatch, $"The outbox store of this host is {services.GetService<IOutboxStore>()?.GetType().ToString() ?? "missing"}, so nothing can tell whether it reads what this host commits.", null);
+        await using var scope = services.CreateAsyncScope();
+        var written = new List<(string Name, NpgsqlConnection Connection, OutboxLayoutSql Sql)>();
+        await using var read = store.CreateUnopenedConnection();
+        try
+        {
+            foreach (var registration in services.GetServices<OutboxRegistration>())
+                if (registration.Key.Equals(key) && registration.Target(scope.ServiceProvider) is { } target) written.Add((registration.Name, target.Connection, target.Sql));
+            if (written.Count == 0) throw new InvalidOperationException($"There is no outbox registration {key}.");
+            // A registration that came too late to be used names a target too, and whoever wrote it expects its events to be sent.
+            foreach (var requested in services.GetServices<RequestedOutboxSource>())
+                written.Add((nameof(NpgsqlOutboxServiceCollectionExtensions.AddNpgsqlOutboxServices), requested.Source.CreateConnection(), written[0].Sql));
+
+            var reading = Address(read);
+            foreach (var (name, connection, sql) in written)
+                if (sql.Layout != store.Layout || sql.Schema != store.Schema) return (OutboxTarget.Mismatch, Difference(name, connection, sql), null);
+            var before = await AskAsync(read, ct);
+            for (var i = 0; i < written.Count; i++)
+            {
+                var (name, connection, sql) = written[i];
+                // The first is what this host commits to, and must answer. The others need no question when their address is known.
+                if (i > 0 && Address(connection) is var address && (address == reading || address == Address(written[0].Connection))) continue;
+                var answer = await AskAsync(connection, ct);
+                switch (Compare(before, answer, await AskAsync(read, ct)))
+                {
+                    case OutboxTarget.Mismatch: return (OutboxTarget.Mismatch, Difference(name, connection, sql), null);
+                    case OutboxTarget.Unavailable: return (OutboxTarget.Unavailable, "The server of the outbox changed during the check.", null);
+                }
+            }
+            return (OutboxTarget.Verified, null, null);
+
+            string Difference(string name, NpgsqlConnection connection, OutboxLayoutSql sql) =>
+                $"{name} commits to {Address(connection)} ({sql.Layout}, schema {sql.Schema}), but this host dispatches the outbox of {reading} ({store.Layout}, schema {store.Schema}).";
+        }
+        catch (Exception e) when (!ct.IsCancellationRequested && IsOutage(e))
+        {
+            return (OutboxTarget.Unavailable, "The database cannot be reached.", e);
+        }
+        finally
+        {
+            foreach (var (_, connection, _) in written) await connection.DisposeAsync();
+        }
+    }
+
+    /// <summary>What two answers of the dispatched server, one before and one after that of the other server, say about the other.</summary>
+    internal static OutboxTarget Compare(string before, string written, string after) =>
+        before != after ? OutboxTarget.Unavailable : before == written ? OutboxTarget.Verified : OutboxTarget.Mismatch;
+
+    // A refused login and a missing right (classes 28 and 42) stay as they are. A database that is missing may still be created, as
+    // OutboxSchemaCheck allows.
+    private static bool IsOutage(Exception error) => error switch
+    {
+        PostgresException { SqlState: var state } => !state.StartsWith("28", StringComparison.Ordinal) && !state.StartsWith("42", StringComparison.Ordinal),
+        NpgsqlException or TimeoutException or System.Net.Sockets.SocketException or IOException => true,
+        _ => false,
+    };
+
     // Host, port and database only, also for the log: never the user name, password or connection string. DataSource is
     // tcp://host:port or a socket path, and the same for Host=h:p as for Host=h;Port=p. Several hosts leave it empty, so
     // their text is read from the connection string; hosts that each carry a port get no default port added. Database falls
@@ -140,3 +209,19 @@ internal sealed record OutboxRegistration(string Name, object Key,
         return (string)(await command.ExecuteScalarAsync(ct))!;
     }
 }
+
+/// <summary>What <see cref="OutboxRegistration.VerifyAsync"/> found.</summary>
+internal enum OutboxTarget
+{
+    /// <summary>One database, layout and schema.</summary>
+    Verified,
+
+    /// <summary>A server did not answer, or another one answered later: ask again.</summary>
+    Unavailable,
+
+    /// <summary>What is committed is not what is dispatched.</summary>
+    Mismatch,
+}
+
+/// <summary>The data source of each <c>AddNpgsqlOutboxServices</c> call, also of one whose services were registered already.</summary>
+internal sealed record RequestedOutboxSource(NpgsqlDataSource Source);

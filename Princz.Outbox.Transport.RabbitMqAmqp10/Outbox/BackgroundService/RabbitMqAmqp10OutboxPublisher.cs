@@ -315,6 +315,7 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
     }
 
     private const string LinkReplaced = "The AMQP link was replaced before it was clear whether the exchange still exists.";
+    private const string ReleasedByClose = "The AMQP link was closed over another message before the broker answered.";
     private const string OrderingProbeQueue = "princz-outbox-link-check";
 
     /// <summary>For tests: the connection the publisher uses now.</summary>
@@ -546,6 +547,11 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
                     else if (Volatile.Read(ref link.Current) != sender)
                         outcome = alone ? OutboxPublishResult.Unavailable(LinkReplaced) : OutboxPublishResult.Interrupted(LinkReplaced);
                 }
+                // Another message's error dropped the link, and the close released this message too. That looks like a message
+                // no queue is bound for, which it may be: sent alone, it gets an answer of its own.
+                else if (result.Outcome.State == OutcomeState.Released && outcome.Status != OutboxPublishStatus.Outage
+                    && Volatile.Read(ref link.Current) != sender)
+                    outcome = alone ? OutboxPublishResult.Unavailable(ReleasedByClose) : OutboxPublishResult.Interrupted(ReleasedByClose);
                 // Every message that was in flight on the dead link gets here; the first one drops the link, and the next send
                 // opens another.
                 if (linkDead) Drop(link, sender);

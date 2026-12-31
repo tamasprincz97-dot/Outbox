@@ -148,3 +148,5 @@ The library has one test project, and it needs Docker (Testcontainers). Run from
 - Repeat with `OUTBOX_TEST_LAYOUT=Split` to run the layout-dependent tests against the split tables.
 - `OUTBOX_TEST_POSTGRES_IMAGE` chooses the PostgreSQL image (default `postgres:17.11-alpine`). CI also runs the partition
   and schema tests on `postgres:18-alpine`. [.github/workflows/tests.yml:postgres-18]
+- `OUTBOX_TEST_RABBITMQ_IMAGE` chooses the RabbitMQ image of the tests on `RabbitMqPublisherFixture` (default `rabbitmq:4.4-alpine`). `Princz.Messaging` accepts 4.3 and later;
+  CI does not run 4.3. [Princz.Outbox.Test/TestUtils/RabbitMqPublisherFixture.cs]

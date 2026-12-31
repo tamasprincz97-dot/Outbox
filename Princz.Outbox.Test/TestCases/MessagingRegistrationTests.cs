@@ -1,0 +1,278 @@
+using System.Reflection;
+using System.Runtime.Loader;
+using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
+using Npgsql;
+using Princz.Messaging;
+using Princz.Messaging.RabbitMq;
+using Princz.Outbox.Persistence.Npgsql;
+using Xunit;
+
+namespace Princz.Outbox.Test.TestCases;
+
+[Message("registration.first.v1")]
+public sealed record FirstRegistered(int Number);
+
+[Message("registration.second.v1")]
+public sealed record SecondRegistered(int Number);
+
+public sealed record NamelessMessage(int Number);
+
+/// <summary>What <c>AddMessaging</c> refuses, and the names and numbers that it derives. The whole path is in <see cref="MessagingHostTests"/>.</summary>
+public sealed class MessagingRegistrationTests
+{
+    private const string Database = "Host=nowhere;Database=none;Username=none";
+
+    public class Handles<T> : IHandle<T>
+    {
+        public ValueTask HandleAsync(T message, MessageContext context, CancellationToken ct) => ValueTask.CompletedTask;
+    }
+
+    public sealed class ShipOrder : Handles<FirstRegistered>, IHandle<SecondRegistered>
+    {
+        public ValueTask HandleAsync(SecondRegistered message, MessageContext context, CancellationToken ct) => ValueTask.CompletedTask;
+    }
+
+    public static class Elsewhere
+    {
+        public sealed class ShipOrder : Handles<FirstRegistered>;
+
+        [Handler(Queue = "elsewhere.ship-order")]
+        public sealed class RenamedQueue : Handles<FirstRegistered>;
+    }
+
+    [Handler(ConsumerId = 101, Queue = "old.queue", GroupSize = 1, Concurrency = 2)]
+    public sealed class Configured : Handles<FirstRegistered>;
+
+    [Handler(ConsumerId = 101)]
+    public sealed class SameNumber : Handles<SecondRegistered>;
+
+    public sealed class HandlesNameless : Handles<NamelessMessage>;
+
+    [Handler(GroupSize = 0)]
+    public sealed class EmptyGroups : Handles<FirstRegistered>;
+
+    [Handler(Queue = "")]
+    public sealed class NoQueue : Handles<FirstRegistered>;
+
+    private static MessagingBuilder Complete(MessagingBuilder builder) => builder.ForService("Shipping.Service").UseNpgsql(Database).UseRabbitMq("amqp://nowhere");
+
+    private static ServiceProvider Build(Action<MessagingBuilder> configure)
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddMessaging(configure);
+        return services.BuildServiceProvider(validateScopes: true);
+    }
+
+    private static HandlerEndpoint[] Endpoints(IServiceProvider services) => [.. services.GetRequiredService<HandlerEndpoints>().All];
+
+    [Fact]
+    public async Task Handler_GetsAQueueANumberAndARouteForEachMessage()
+    {
+        await using var services = Build(m => Complete(m).AddHandler<ShipOrder>().AddHandler<Configured>());
+
+        var endpoints = Endpoints(services);
+
+        Assert.Equal(["shipping-service.ship-order", "old.queue"], endpoints.Select(e => e.Queue));
+        Assert.Equal([InboxConsumerId.Of(typeof(ShipOrder)), 101], endpoints.Select(e => e.ConsumerId));
+        Assert.Equal(["registration.first.v1", "registration.second.v1"], endpoints[0].Routes.Keys.Order());
+        Assert.Equal((16, 8), (endpoints[0].GroupSize, endpoints[0].Concurrency));
+        Assert.Equal((1, 2), (endpoints[1].GroupSize, endpoints[1].Concurrency));
+    }
+
+    [Theory]
+    [InlineData("ShipOrder", "ship-order")]
+    [InlineData("Shipping.Service", "shipping-service")]
+    [InlineData("shipping", "shipping")]
+    [InlineData("SendSMSMessage", "send-sms-message")]
+    [InlineData("OrderV2Handler", "order-v2-handler")]
+    [InlineData("Order_Api worker", "order-api-worker")]
+    [InlineData("ÁruházRendelés", "áruház-rendelés")]
+    public void Names_AreInKebabCase(string name, string expected) => Assert.Equal(expected, MessagingNames.Kebab(name));
+
+    [Fact]
+    public void Assembly_GivesItsHandlersAndItsNamedMessages_OnceEach()
+    {
+        MessagingBuilder? builder = null;
+        var assembly = new TypesOnly(typeof(ShipOrder), typeof(Elsewhere.RenamedQueue), typeof(Handles<>), typeof(SecondRegistered), typeof(NamelessMessage));
+        using var services = Build(m => builder = Complete(m).AddHandlers(assembly).AddHandlers(assembly).AddHandler<ShipOrder>().AddMessages(assembly));
+        Assert.Equal([typeof(ShipOrder), typeof(Elsewhere.RenamedQueue)], builder!.Handlers);
+        Assert.Equal([typeof(FirstRegistered), typeof(SecondRegistered)], builder.Messages.OrderBy(type => type.Name));
+    }
+
+    private sealed class TypesOnly(params Type[] types) : Assembly
+    {
+        public override Type[] GetTypes() => types;
+    }
+
+    [Fact]
+    public void Service_IsNamedByTheHost_OrMustBeNamed()
+    {
+        var builder = Microsoft.Extensions.Hosting.Host.CreateEmptyApplicationBuilder(new() { ApplicationName = "Billing.Api" });
+        builder.Services.AddMessaging(m => m.UseNpgsql(Database).UseRabbitMq("amqp://nowhere").AddHandler<ShipOrder>());
+        using var host = builder.Build();
+        Assert.Equal("billing-api.ship-order", Assert.Single(Endpoints(host.Services)).Queue);
+
+        using var services = Build(m => m.UseNpgsql(Database).UseRabbitMq("amqp://nowhere").AddHandler<ShipOrder>());
+        Assert.Contains("ForService", Assert.Throws<InvalidOperationException>(() => Endpoints(services)).Message, StringComparison.Ordinal);
+    }
+
+    // One would skip what the other processed, or take its messages.
+    [Fact]
+    public void HandlersThatShareANumberOrAQueue_FailTheRegistration()
+    {
+        var number = Assert.Throws<InvalidOperationException>(() => Build(m => Complete(m).AddHandler<Configured>().AddHandler<SameNumber>()));
+        Assert.Contains(nameof(Configured), number.Message, StringComparison.Ordinal);
+        Assert.Contains(nameof(SameNumber), number.Message, StringComparison.Ordinal);
+        Assert.Contains("101", number.Message, StringComparison.Ordinal);
+
+        using (Build(m => Complete(m).AddHandler<ShipOrder>().AddHandler<Elsewhere.RenamedQueue>())) { }
+        using var services = Build(m => Complete(m).AddHandler<ShipOrder>().AddHandler<Elsewhere.ShipOrder>());
+        var queue = Assert.Throws<InvalidOperationException>(() => Endpoints(services));
+        Assert.Contains("shipping-service.ship-order", queue.Message, StringComparison.Ordinal);
+        Assert.Contains("[Handler(Queue", queue.Message, StringComparison.Ordinal);
+    }
+
+    // 242 bytes with ".dead-letters" are the 255 of AMQP.
+    private const string Bytes242 = "ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé";
+
+    [Handler(Queue = Bytes242)]
+    public sealed class LongestQueue : Handles<FirstRegistered>;
+
+    [Handler(Queue = Bytes242 + "x")]
+    public sealed class TooLongQueue : Handles<FirstRegistered>;
+
+    [Handler(Queue = "amq.orders")]
+    public sealed class ReservedQueue : Handles<FirstRegistered>;
+
+    [Handler(Queue = "old.queue.dead-letters")]
+    public sealed class DeadLettersOfAnother : Handles<SecondRegistered>;
+
+    // The broker would refuse the first two, and the last would take the dead letters of the other as its messages.
+    [Fact]
+    public void QueueNamesThatTheBrokerRefuses_OrThatMeetADeadLetterQueue_FailTheStart()
+    {
+        using (var longest = Build(m => Complete(m).AddHandler<LongestQueue>())) Assert.Equal(242, System.Text.Encoding.UTF8.GetByteCount(Assert.Single(Endpoints(longest)).Queue));
+        Assert.Contains("242", Refused(m => m.AddHandler<TooLongQueue>()), StringComparison.Ordinal);
+        Assert.Contains("amq.", Refused(m => m.AddHandler<ReservedQueue>()), StringComparison.Ordinal);
+        foreach (var message in new[] { Refused(m => m.AddHandler<Configured>().AddHandler<DeadLettersOfAnother>()), Refused(m => m.AddHandler<DeadLettersOfAnother>().AddHandler<Configured>()) })
+        {
+            Assert.Contains("old.queue.dead-letters", message, StringComparison.Ordinal);
+            Assert.Contains(nameof(Configured), message, StringComparison.Ordinal);
+            Assert.Contains(nameof(DeadLettersOfAnother), message, StringComparison.Ordinal);
+        }
+
+        static string Refused(Action<MessagingBuilder> handlers)
+        {
+            using var services = Build(m => handlers(Complete(m)));
+            return Assert.Throws<InvalidOperationException>(() => Endpoints(services)).Message;
+        }
+    }
+
+    [Fact]
+    public void WhatIsMissingOrWrong_FailsTheRegistration_WithTheRemedy()
+    {
+        Assert.Contains("[Message(", Refused(m => Complete(m).AddHandler<HandlesNameless>()), StringComparison.Ordinal);
+        Assert.Contains("GroupSize", Refused(m => Complete(m).AddHandler<EmptyGroups>()), StringComparison.Ordinal);
+        Assert.Contains("Queue", Refused(m => Complete(m).AddHandler<NoQueue>()), StringComparison.Ordinal);
+        Assert.Contains("IHandle<T>", Refused(m => Complete(m).AddHandler<NamelessMessage>()), StringComparison.Ordinal);
+        Assert.Contains("UseNpgsql", Refused(m => m.UseRabbitMq("amqp://nowhere")), StringComparison.Ordinal);
+        Assert.Contains("UseRabbitMq", Refused(m => m.UseNpgsql(Database)), StringComparison.Ordinal);
+        Assert.Contains("UseNpgsql", Refused(m => Complete(m).UseNpgsql(Database)), StringComparison.Ordinal);
+        Assert.Contains("Host", Refused(m => m.UseNpgsql("Database=none").UseRabbitMq("amqp://nowhere")), StringComparison.Ordinal);
+        using var plain = NpgsqlDataSource.Create(Database);
+        Assert.Contains("Include Failed Batched Command", Refused(m => m.UseNpgsql(plain).UseRabbitMq("amqp://nowhere")), StringComparison.Ordinal);
+
+        var services = new ServiceCollection().AddMessaging(m => Complete(m));
+        Assert.Contains("AddMessaging", Assert.Throws<InvalidOperationException>(() => services.AddMessaging(m => Complete(m))).Message, StringComparison.Ordinal);
+
+        static string Refused(Action<MessagingBuilder> configure) => Assert.ThrowsAny<Exception>(() => Build(configure)).Message;
+    }
+
+    // A number, a queue and a JSON shape come from the registration and not from its order.
+    [Fact]
+    public async Task OrderOfTheCalls_ChangesNothing()
+    {
+        await using var one = Build(m => m.ForService("s").UseNpgsql(Database).UseRabbitMq("amqp://nowhere").AddHandler<ShipOrder>());
+        await using var other = Build(m => m.AddHandler<ShipOrder>().UseRabbitMq("amqp://nowhere").UseNpgsql(Database).ForService("s"));
+        Assert.Equal(Endpoints(one).Select(e => (e.Queue, e.ConsumerId)), Endpoints(other).Select(e => (e.Queue, e.ConsumerId)));
+        var connection = new NpgsqlConnectionStringBuilder(other.GetRequiredService<NpgsqlDataSource>().ConnectionString);
+        Assert.True(connection.IncludeFailedBatchedCommand);
+    }
+
+    // A container that ends must not take the pool of another one with it.
+    [Fact]
+    public async Task EachContainer_HasAPoolOfItsOwn_ThatAllItsServicesShare()
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddMessaging(m => Complete(m).AddHandler<ShipOrder>());
+        await using var one = services.BuildServiceProvider();
+        await using var other = services.BuildServiceProvider();
+
+        var source = one.GetRequiredService<MessagingDataSource>().Source;
+
+        Assert.NotSame(source, other.GetRequiredService<MessagingDataSource>().Source);
+        Assert.Same(source, one.GetRequiredService<NpgsqlDataSource>());
+        Assert.Same(source, Assert.IsType<NpgsqlOutboxUnitOfWorkProvider>(one.GetRequiredService<IOutboxUnitOfWorkProvider>()).DataSource);
+        // The store does not show its source, but a source that has ended opens nothing, not even toward a host that does not exist.
+        var store = Assert.IsAssignableFrom<NpgsqlOutboxStore>(one.GetRequiredService<IOutboxStore>());
+        await source.DisposeAsync();
+        await using var connection = store.CreateUnopenedConnection();
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => connection.OpenAsync());
+    }
+
+    // The id is in every outbox row, so a producer and a dispatcher that register in opposite orders must agree. The registry
+    // is static; each load context has one of its own, as each process does.
+    [Fact]
+    public void TwoProcessesThatRegisterInOppositeOrders_GiveTheSameIds()
+    {
+        var producer = IdsInAnotherProcess(reverse: false);
+        var dispatcher = IdsInAnotherProcess(reverse: true);
+        Assert.Equal(producer, dispatcher);
+        Assert.Equal([InboxConsumerId.Of("registration.first.v1"), InboxConsumerId.Of("registration.second.v1")], producer);
+    }
+
+    private static int[] IdsInAnotherProcess(bool reverse)
+    {
+        var context = new AssemblyLoadContext("process", isCollectible: true);
+        try
+        {
+            var folder = AppContext.BaseDirectory;
+            // Only this library is loaded again. Everything else comes from the default context.
+            context.Resolving += (own, name) => name.Name!.StartsWith("Princz.", StringComparison.Ordinal)
+                ? own.LoadFromAssemblyPath(Path.Combine(folder, name.Name + ".dll")) : null;
+            foreach (var file in Directory.GetFiles(folder, "Princz.*.dll")) context.LoadFromAssemblyPath(file);
+            var type = context.Assemblies.Single(a => a.GetName().Name == typeof(MessagingRegistrationTests).Assembly.GetName().Name)
+                .GetType(typeof(MessagingRegistrationTests).FullName!)!;
+            Assert.NotSame(typeof(MessagingRegistrationTests), type);
+            return (int[])type.GetMethod(nameof(RegisterAndRead), BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [reverse])!;
+        }
+        finally
+        {
+            context.Unload();
+        }
+    }
+
+    private static int[] RegisterAndRead(bool reverse)
+    {
+        Assert.False(MessageTypeHelper.TryGetTypeFromId(InboxConsumerId.Of("registration.first.v1"), out _));
+        Type[] types = reverse ? [typeof(SecondRegistered), typeof(FirstRegistered)] : [typeof(FirstRegistered), typeof(SecondRegistered)];
+        using (Build(m => Complete(m).AddMessages(new TypesOnly(types)))) { }
+        return [MessageTypeHelper.GetIdFromType<FirstRegistered>(), MessageTypeHelper.GetIdFromType<SecondRegistered>()];
+    }
+
+    [Fact]
+    public void Json_IsThatOfTheWeb_UnlessTheApplicationHasASerializer()
+    {
+        using var services = Build(m => Complete(m));
+        Assert.Equal(JsonNamingPolicy.CamelCase, Assert.IsType<SystemTextJsonOutboxSerializer>(services.GetRequiredService<IOutboxSerializer>()).Options.PropertyNamingPolicy);
+
+        var own = new ServiceCollection();
+        own.AddSystemTextJsonSerializer(new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower });
+        own.AddMessaging(m => Complete(m));
+        using var other = own.BuildServiceProvider();
+        Assert.Equal(JsonNamingPolicy.SnakeCaseLower, Assert.IsType<SystemTextJsonOutboxSerializer>(other.GetRequiredService<IOutboxSerializer>()).Options.PropertyNamingPolicy);
+    }
+}

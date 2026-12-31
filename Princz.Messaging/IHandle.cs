@@ -7,6 +7,9 @@ namespace Princz.Messaging;
 /// <remarks>
 /// <para>Nothing is written while the handler runs. It may read, for example through an injected <c>NpgsqlDataSource</c>, but it
 /// holds no locks; a write that depends on what was read belongs in <see cref="MessageContext.ExecuteOne"/>.</para>
+/// <para>A handler whose constructor asks only for singletons is one instance for the process, called for several messages at the
+/// same time. Any other handler comes from a scope of its own for each group, with its scoped services, such as a <c>DbContext</c>. It gets a
+/// new scope when it runs again.</para>
 /// <para>What is recorded takes effect once for each message. A call to another system can repeat.</para>
 /// </remarks>
 /// <typeparam name="T">The message, with a <see cref="Princz.Outbox.MessageAttribute"/>.</typeparam>

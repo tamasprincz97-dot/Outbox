@@ -19,6 +19,8 @@ internal sealed class PausableTcpProxy : IAsyncDisposable
     private readonly List<TcpClient> _sockets = [];
     private volatile TaskCompletionSource? _paused, _held;
     private volatile bool _atOnce;
+    private volatile byte[]? _holdAt;
+    private readonly TaskCompletionSource _reached = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private long _serverBytesLeft = long.MaxValue;
     private long _refuseUntil;
 
@@ -46,6 +48,14 @@ internal sealed class PausableTcpProxy : IAsyncDisposable
     {
         _atOnce = true;
         Pause();
+    }
+
+    /// <summary>Holds the client's bytes from the first read on that has this pattern: a request that is known to be sent and not to have
+    /// reached the server. The task ends when that happens. <see cref="Resume"/> lets it go. Once for each proxy.</summary>
+    public Task HoldAt(params byte[] pattern)
+    {
+        _holdAt = pattern;
+        return _reached.Task;
     }
 
     public void Resume()
@@ -142,6 +152,12 @@ internal sealed class PausableTcpProxy : IAsyncDisposable
                 if (pausable && _paused is { } paused) await paused.Task.WaitAsync(_stop.Token);
                 var read = await from.ReadAsync(buffer, _stop.Token);
                 if (read == 0) return;
+                if (pausable && _holdAt is { } pattern && buffer.AsSpan(0, read).IndexOf(pattern) >= 0)
+                {
+                    _holdAt = null;
+                    PauseAtOnce();
+                    _reached.TrySetResult();
+                }
                 if (pausable && _atOnce && _paused is { } later) await later.Task.WaitAsync(_stop.Token);
                 if (!pausable && _held is { } held) await held.Task.WaitAsync(_stop.Token);
                 if (!pausable && Interlocked.Read(ref _serverBytesLeft) is var left and not long.MaxValue)

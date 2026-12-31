@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace Princz.Messaging;
 
@@ -12,22 +13,33 @@ internal abstract class HandlerRoute
     /// <summary>Decodes <paramref name="body"/> before it returns; the handler never sees the buffer.</summary>
     /// <exception cref="UnreadableMessageException">The body is not the JSON of the message.</exception>
     internal abstract ValueTask HandleAsync(ReadOnlySpan<byte> body, MessageContext context, CancellationToken ct);
-}
 
-internal sealed class HandlerRoute<T>(IHandle<T> handler, JsonTypeInfo<T> json) : HandlerRoute
-{
-    internal override Type HandlerType => handler.GetType();
-
-    internal override ValueTask HandleAsync(ReadOnlySpan<byte> body, MessageContext context, CancellationToken ct)
+    protected static T Decode<T>(ReadOnlySpan<byte> body, JsonTypeInfo<T> json)
     {
         T? message;
         // Only this: a converter or a constructor that fails can work after a correction, so its message is tried again.
         try { message = JsonSerializer.Deserialize(body, json); }
         catch (JsonException e) { throw new UnreadableMessageException($"The body is not a {typeof(T)}.", e); }
-        return message is null
-            ? throw new UnreadableMessageException($"The body is null and not a {typeof(T)}.", null)
-            : handler.HandleAsync(message, context, ct);
+        return message is null ? throw new UnreadableMessageException($"The body is null and not a {typeof(T)}.", null) : message;
     }
+}
+
+/// <summary>For a handler that is one instance for the process.</summary>
+internal sealed class HandlerRoute<T>(IHandle<T> handler, JsonTypeInfo<T> json) : HandlerRoute
+{
+    internal override Type HandlerType => handler.GetType();
+
+    internal override ValueTask HandleAsync(ReadOnlySpan<byte> body, MessageContext context, CancellationToken ct) =>
+        handler.HandleAsync(Decode(body, json), context, ct);
+}
+
+/// <summary>For a handler that comes from the scope of its group.</summary>
+internal sealed class ScopedHandlerRoute<T>(Type handlerType, JsonTypeInfo<T> json) : HandlerRoute
+{
+    internal override Type HandlerType => handlerType;
+
+    internal override ValueTask HandleAsync(ReadOnlySpan<byte> body, MessageContext context, CancellationToken ct) =>
+        ((IHandle<T>)context.Services!.GetRequiredService(handlerType)).HandleAsync(Decode(body, json), context, ct);
 }
 
 /// <summary>No attempt can read the message. Its own type, because a handler can throw a <see cref="JsonException"/> as well.</summary>

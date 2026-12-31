@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Npgsql;
 using Princz.Outbox;
@@ -45,6 +46,8 @@ internal sealed partial class GroupProcessor : IDisposable
     private readonly RecordedSqlPool _pool = new();
     private readonly MessageContext _context;
     private readonly List<Guid> _ids = new(16);
+    private readonly IServiceScopeFactory? _scopes;
+    private AsyncServiceScope? _scope;
     // Why the group goes back to the broker, once that is decided, and whether to wait before it does.
     private bool _returned, _outage;
     private long _started;
@@ -56,16 +59,25 @@ internal sealed partial class GroupProcessor : IDisposable
     /// <param name="limits">Null for the defaults.</param>
     /// <param name="time">The clock.</param>
     /// <param name="logger">Gets each failed message and each returned group.</param>
-    internal GroupProcessor(NpgsqlDataSource source, NpgsqlOutboxWriter writer, int consumerId, GroupLimits? limits, TimeProvider time, ILogger logger)
+    /// <param name="scopes">For handlers that need a scope: one for each group, and a new one when a message is tried alone.</param>
+    internal GroupProcessor(NpgsqlDataSource source, NpgsqlOutboxWriter writer, int consumerId, GroupLimits? limits, TimeProvider time, ILogger logger,
+        IServiceScopeFactory? scopes = null)
     {
-        if (!new NpgsqlConnectionStringBuilder(source.ConnectionString).IncludeFailedBatchedCommand)
-            throw new ArgumentException("The data source needs Include Failed Batched Command=true: without it a failed statement does not name its message.", nameof(source));
+        EnsureNamesFailedCommands(source, nameof(source));
+        _scopes = scopes;
         _source = source;
         _limits = limits ?? new();
         _time = time;
         _logger = logger;
         _batch = new(writer, consumerId, checked((int)_limits.MarkerWait.TotalMilliseconds));
         _context = new(_batch, _pool);
+    }
+
+    /// <exception cref="ArgumentException">An error of this data source does not name the command that failed.</exception>
+    internal static void EnsureNamesFailedCommands(NpgsqlDataSource source, string parameter)
+    {
+        if (!new NpgsqlConnectionStringBuilder(source.ConnectionString).IncludeFailedBatchedCommand)
+            throw new ArgumentException("The data source needs Include Failed Batched Command=true: without it a failed statement does not name its message.", parameter);
     }
 
     /// <summary>Decides the <see cref="Delivery.Settlement"/> of each delivery. Never throws.</summary>
@@ -91,6 +103,7 @@ internal sealed partial class GroupProcessor : IDisposable
             GoBack(e, outage: !ct.IsCancellationRequested);
         }
         EndRecording();
+        if (_scope is not null) await EndScopeAsync();
         Finish(group, startedAt, started);
         if (_outage && !ct.IsCancellationRequested) await PauseAsync(ct);
     }
@@ -138,6 +151,8 @@ internal sealed partial class GroupProcessor : IDisposable
             while (IsOpen(delivery) && !_returned)
             {
                 EndRecording();
+                // What it read is out of date, and a context of EF Core would answer from its memory.
+                if (_scope is not null) await EndScopeAsync();
                 await RecordAsync(delivery, ct);
                 attempt++;
                 if (!_returned) await SendAsync(group, ct, attempt >= Repeats);
@@ -152,12 +167,20 @@ internal sealed partial class GroupProcessor : IDisposable
         _context.Open(delivery.MessageId);
         try
         {
+            if (_scopes is not null && _scope is null)
+            {
+                var scope = _scopes.CreateAsyncScope();
+                _scope = scope;
+                _context.Services = scope.ServiceProvider;
+            }
             await delivery.Route.HandleAsync(delivery.Body.Span, _context, ct);
             _batch.Keep(delivery.MessageId);
         }
         catch (Exception e)
         {
             _batch.Forget();
+            // What the failure left in a scoped service must not fail the next message.
+            if (_scope is not null) await EndScopeAsync();
             // A handler that reads finds an outage first. That is no fault of its message.
             if (ct.IsCancellationRequested) GoBack(e, outage: false);
             else if (NpgsqlOutage.IsDatabaseAway(e)) GoBack(e, outage: true);
@@ -167,6 +190,21 @@ internal sealed partial class GroupProcessor : IDisposable
         {
             _context.Close();
         }
+    }
+
+    // A service that cannot be disposed changes nothing for the messages.
+    private async Task EndScopeAsync()
+    {
+        var scope = _scope!.Value;
+        (_scope, _context.Services) = (null, null);
+        try { await scope.DisposeAsync(); }
+        catch (Exception e) { LogScope(e); }
+    }
+
+    private void LogScope(Exception reason)
+    {
+        try { LogNotDisposed(_logger, reason); }
+        catch (Exception) { /* As for the other lines. */ }
     }
 
     /// <summary>Sends the recording until what is left of it is committed. A message stays open when it must be tried alone.</summary>
@@ -381,6 +419,9 @@ internal sealed partial class GroupProcessor : IDisposable
 
     [LoggerMessage(2, LogLevel.Warning, "The messages of a group that are not committed go back to the broker, which does not count the attempt.")]
     private static partial void LogReturned(ILogger logger, Exception? exception);
+
+    [LoggerMessage(3, LogLevel.Warning, "A service of the scope of a group cannot be disposed. Its messages are not affected.")]
+    private static partial void LogNotDisposed(ILogger logger, Exception exception);
 
     public void Dispose() => _batch.Dispose();
 }

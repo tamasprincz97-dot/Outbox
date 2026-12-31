@@ -8,7 +8,7 @@ using Amqp10 = RabbitMQ.AMQP.Client;
 namespace Princz.Outbox.Test.TestUtils;
 
 /// <summary>
-/// One RabbitMQ 4.4 broker for a test class. It speaks both protocols on the same port: AMQP 0.9.1 for the direct
+/// One RabbitMQ broker for a test class. It speaks both protocols on the same port: AMQP 0.9.1 for the direct
 /// publisher, for topology and for reading back, and AMQP 1.0 for the AMQP 1.0 publisher.
 /// </summary>
 public sealed class RabbitMqPublisherFixture : IAsyncLifetime
@@ -16,7 +16,11 @@ public sealed class RabbitMqPublisherFixture : IAsyncLifetime
     /// <summary>Above the broker's default 16 MiB max_message_size.</summary>
     public const int OversizedBytes = 17 * 1024 * 1024;
 
-    private readonly RabbitMqContainer _container = new RabbitMqBuilder("rabbitmq:4.4-alpine").Build();
+    /// <summary>The RabbitMQ image; OUTBOX_TEST_RABBITMQ_IMAGE chooses another one, for example rabbitmq:4.3-alpine, the oldest that <c>Princz.Messaging</c> accepts.</summary>
+    private static string Image { get; } = Environment.GetEnvironmentVariable("OUTBOX_TEST_RABBITMQ_IMAGE") is { Length: > 0 } image
+        ? image : "rabbitmq:4.4-alpine";
+
+    private readonly RabbitMqContainer _container = new RabbitMqBuilder(Image).Build();
 
     /// <summary><c>amqp://user:password@host:port/</c>; both protocols use the same port.</summary>
     public string ConnectionString => _container.GetConnectionString();

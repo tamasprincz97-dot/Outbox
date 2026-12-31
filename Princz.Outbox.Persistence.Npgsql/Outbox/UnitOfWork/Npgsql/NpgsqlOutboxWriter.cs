@@ -39,6 +39,9 @@ public sealed partial class NpgsqlOutboxWriter(
 {
     // OutboxLayoutSql.For throws for an undefined layout or a refused schema, so a wrong value fails when the writer is built.
     private readonly OutboxLayoutSql _sql = OutboxLayoutSql.For(layout, schema);
+
+    internal OutboxLayoutSql Sql => _sql;
+
     private readonly ObjectPool<NpgsqlArrayWriteBuffer> _buffers = NpgsqlOutboxUnitOfWorkProvider.ArrayBufferPool(OutboxLayoutSql.For(layout, schema));
     private readonly TimeSpan _maxIdClockSkew = maxIdClockSkew ?? OutboxOptions.DefaultMaxIdClockSkew;
 
