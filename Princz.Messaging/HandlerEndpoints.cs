@@ -18,7 +18,9 @@ internal sealed record HandlerEndpoint(Type Handler, string Queue, int ConsumerI
 /// <summary>Builds the endpoints when the host starts, by reflection, so that a delivery needs none. Owns the handlers that are one instance.</summary>
 internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvider services) : IAsyncDisposable, IDisposable
 {
-    // The limit of AMQP 0.9.1 for a name, less that of ".dead-letters".
+    private const string DeadLetters = ".dead-letters";
+
+    // The limit of AMQP 0.9.1 for a name, less that of the dead-letter queue.
     private const int MaxQueueBytes = 255 - 13;
 
     private readonly List<object> _instances = [];
@@ -43,7 +45,18 @@ internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvi
         foreach (var queue in endpoints.GroupBy(endpoint => endpoint.Queue, StringComparer.Ordinal))
             if (queue.Count() > 1)
                 ThrowHelper.ThrowInvalidOperationException($"{string.Join(" and ", queue.Select(endpoint => endpoint.Handler))} have the same queue '{queue.Key}', so each would get messages of the other. Give one of them [Handler(Queue = \"…\")].");
+        var queues = endpoints.ToDictionary(endpoint => endpoint.Queue, StringComparer.Ordinal);
+        foreach (var endpoint in endpoints)
+            if (queues.TryGetValue(endpoint.Queue + DeadLetters, out var other))
+                ThrowHelper.ThrowInvalidOperationException($"{other.Handler} has the queue '{other.Queue}', which is where the dead letters of {endpoint.Handler} go. Give one of them another [Handler(Queue = \"…\")].");
         return endpoints;
+    }
+
+    private static string Checked(Type handler, string queue)
+    {
+        if (Encoding.UTF8.GetByteCount(queue) > MaxQueueBytes) ThrowHelper.ThrowInvalidOperationException($"The queue name '{queue}' has more than {MaxQueueBytes} bytes. Give {handler} a shorter [Handler(Queue = \"…\")].");
+        if (queue.StartsWith("amq.", StringComparison.Ordinal)) ThrowHelper.ThrowInvalidOperationException($"The queue name '{queue}' begins with 'amq.', which the broker keeps for itself. Give {handler} another [Handler(Queue = \"…\")].");
+        return queue;
     }
 
     private HandlerEndpoint Create(Type handler)
@@ -58,7 +71,7 @@ internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvi
         var logger = services.GetRequiredService<ILoggerFactory>().CreateLogger(handler);
         var scopes = instance is null ? services.GetRequiredService<IServiceScopeFactory>() : null;
         var time = services.GetRequiredService<TimeProvider>();
-        return new(handler, settings.Queue ?? QueueOf(handler), consumerId, settings.GroupSize, settings.Concurrency, routes,
+        return new(handler, Checked(handler, settings.Queue ?? QueueOf(handler)), consumerId, settings.GroupSize, settings.Concurrency, routes,
             () => new GroupProcessor(source, writer, consumerId, null, time, logger, scopes));
     }
 
@@ -67,9 +80,7 @@ internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvi
         if (handler.IsGenericType) ThrowHelper.ThrowInvalidOperationException($"{handler} is generic, so its class name is no name for a queue. Add [Handler(Queue = \"…\")].");
         var service = messaging.Service ?? services.GetService<IHostEnvironment>()?.ApplicationName;
         if (string.IsNullOrWhiteSpace(service)) ThrowHelper.ThrowInvalidOperationException("The service has no name for its queues. Call ForService(\"shipping\").");
-        var queue = $"{MessagingNames.Kebab(service)}.{MessagingNames.Kebab(handler.Name)}";
-        if (Encoding.UTF8.GetByteCount(queue) > MaxQueueBytes) ThrowHelper.ThrowInvalidOperationException($"The queue name '{queue}' has more than {MaxQueueBytes} bytes. Add [Handler(Queue = \"…\")] to {handler}.");
-        return queue;
+        return $"{MessagingNames.Kebab(service)}.{MessagingNames.Kebab(handler.Name)}";
     }
 
     private HandlerRoute Route(Type handler, Type message, object? instance)

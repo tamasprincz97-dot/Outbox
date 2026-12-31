@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Frozen;
+using System.Runtime.ExceptionServices;
 using System.Threading.Channels;
 using Microsoft.Extensions.Logging;
 using Princz.Outbox;
@@ -36,6 +37,21 @@ internal sealed record RabbitMqReceiverOptions
     internal ushort Prefetch => checked((ushort)(Workers * Math.Max(2, GroupSize)));
 }
 
+/// <summary>What a health check tells of a receiver.</summary>
+internal enum RabbitMqReceiverState
+{
+    /// <summary>It has not begun to receive.</summary>
+    Waiting,
+    Receiving,
+
+    /// <summary>It has received, lost its connection, and tries again.</summary>
+    Reconnecting,
+
+    /// <summary>The broker refused it. It does not try again.</summary>
+    Refused,
+    Stopped,
+}
+
 /// <summary>
 /// Receives the messages of one queue, runs them in groups through a <see cref="GroupProcessor"/> for each worker, and tells the broker
 /// how each ended. Keeps itself connected.
@@ -56,12 +72,18 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
     private readonly ConcurrentQueue<RabbitMqDelivery> _free = new();
     private readonly CancellationTokenSource _stopping = new(), _abort = new();
     private readonly List<Task> _endings = [];
-    private Task _workers = Task.CompletedTask, _running = Task.CompletedTask;
+    // One step at a time: a stop waits for the preparation or activation that it canceled.
+    private readonly SemaphoreSlim _step = new(1, 1);
+    private readonly List<GroupProcessor> _processors = [];
+    private Task? _workers, _running;
+    private volatile RabbitMqReceiverState _state;
+    private volatile Exception? _refused;
     private volatile RabbitMqSession? _session;
     private readonly UnknownNameLog _unknownLog = new();
+    private readonly ushort _prefetch;
     private long _returnedUnknown;
 
-    /// <summary>Creates a receiver, which connects in <see cref="StartAsync"/>.</summary>
+    /// <summary>Creates a receiver, which connects in <see cref="PrepareAsync"/>.</summary>
     /// <param name="factory">For a connection of its own. Its automatic recovery is turned off.</param>
     /// <param name="options">The queue and the limits.</param>
     /// <param name="routes">The handler for each message name. The names are the exchanges too.</param>
@@ -74,6 +96,7 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
         factory.AutomaticRecoveryEnabled = factory.TopologyRecoveryEnabled = false;
         _factory = factory;
         _options = options;
+        _prefetch = options.Prefetch;
         _routes = routes.ToFrozenDictionary(StringComparer.Ordinal);
         _createProcessor = createProcessor;
         _time = time;
@@ -86,39 +109,95 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
     /// <summary>How many deliveries went back because their name is unknown here.</summary>
     internal long ReturnedUnknown => Volatile.Read(ref _returnedUnknown);
 
-    /// <summary>Connects, creates what is missing on the broker, and begins to receive.</summary>
-    /// <param name="ct">Ends the start.</param>
-    /// <param name="waitForBroker">False returns also when the broker cannot be reached, and connects later.</param>
+    internal string Queue => _options.Queue.Name;
+
+    internal RabbitMqReceiverState State => _refused is not null ? RabbitMqReceiverState.Refused
+        : _stopping.IsCancellationRequested ? RabbitMqReceiverState.Stopped : _state;
+
+    /// <summary>Connects, and creates what is missing on the broker, without receiving anything. Can be called again after a connection that
+    /// did not come about.</summary>
+    /// <returns>Null when the receiver is ready, or why the broker is away.</returns>
     /// <exception cref="InvalidOperationException">The broker is too old.</exception>
-    /// <exception cref="RabbitMQ.Client.Exceptions.RabbitMQClientException">The broker cannot be reached, or the queue exists with other arguments.</exception>
-    internal async Task StartAsync(CancellationToken ct, bool waitForBroker = true)
+    /// <exception cref="RabbitMQ.Client.Exceptions.RabbitMQClientException">The broker refuses the login, or the queue exists with other arguments.</exception>
+    internal async Task<Exception?> PrepareAsync(CancellationToken ct)
     {
-        // First, because a processor refuses a data source that it cannot use.
-        var processors = new List<GroupProcessor>(_options.Workers);
+        using var either = CancellationTokenSource.CreateLinkedTokenSource(ct, _stopping.Token);
+        await _step.WaitAsync(either.Token);
         try
         {
-            while (processors.Count < _options.Workers) processors.Add(_createProcessor());
-            _session = await OpenAsync(ct);
+            // First, because a processor refuses a data source that it cannot use.
+            while (_processors.Count < _options.Workers) _processors.Add(_createProcessor());
+            _session ??= await OpenAsync(either.Token);
+            return null;
         }
-        catch (BrokerUnreachableException e) when (!waitForBroker && !IsRefusal(e))
+        catch (Exception e) when (e is not OperationCanceledException && RabbitMqRefusal.Is(e))
         {
-            LogNotConnected(_logger, e, _options.Queue.Name);
+            _refused = e;
+            throw;
+        }
+        catch (Exception e) when (_processors.Count == _options.Workers && !either.IsCancellationRequested)
+        {
+            LogNotConnected(_logger, e, Queue);
+            return e;
+        }
+        finally
+        {
+            _step.Release();
+        }
+    }
+
+    /// <summary>As <see cref="PrepareAsync"/>, again and again while the broker is away.</summary>
+    internal async Task PrepareUntilReadyAsync(CancellationToken ct)
+    {
+        for (var wait = _options.ReconnectMinimum; await PrepareAsync(ct) is not null; wait = Longer(wait)) await DelayAsync(wait, ct);
+    }
+
+    /// <summary>Begins to receive. A connection that was lost since the preparation is opened again in the background.</summary>
+    internal async Task ActivateAsync(CancellationToken ct)
+    {
+        using var either = CancellationTokenSource.CreateLinkedTokenSource(ct, _stopping.Token);
+        await _step.WaitAsync(either.Token);
+        try
+        {
+            var session = _session ?? throw new InvalidOperationException("The receiver is not prepared.");
+            _workers = Task.WhenAll(_processors.Select(processor => Task.Run(() => WorkAsync(processor), CancellationToken.None)));
+            try
+            {
+                await session.ConsumeAsync(Queue, _prefetch, either.Token);
+            }
+            catch (Exception e) when (!either.IsCancellationRequested && !RabbitMqRefusal.Is(e))
+            {
+                session.Lose(e);
+            }
+            _state = RabbitMqReceiverState.Receiving;
+            _running = Task.Run(StayConnectedAsync, CancellationToken.None);
+        }
+        catch (Exception e) when (!either.IsCancellationRequested)
+        {
+            _refused = e;
+            throw;
+        }
+        finally
+        {
+            _step.Release();
+        }
+    }
+
+    /// <summary>Prepares and activates. After a failure the receiver has ended.</summary>
+    /// <exception cref="InvalidOperationException">The broker is too old.</exception>
+    /// <exception cref="RabbitMQ.Client.Exceptions.RabbitMQClientException">The broker cannot be reached, or the queue exists with other arguments.</exception>
+    internal async Task StartAsync(CancellationToken ct)
+    {
+        try
+        {
+            if (await PrepareAsync(ct) is { } away) ExceptionDispatchInfo.Throw(away);
+            await ActivateAsync(ct);
         }
         catch
         {
-            foreach (var processor in processors) processor.Dispose();
+            await StopAsync(new CancellationToken(canceled: true));
             throw;
         }
-        _workers = Task.WhenAll(processors.Select(processor => Task.Run(() => WorkAsync(processor), CancellationToken.None)));
-        _running = Task.Run(StayConnectedAsync, CancellationToken.None);
-    }
-
-    // The broker answered, and will answer the same the next time.
-    private static bool IsRefusal(BrokerUnreachableException error)
-    {
-        for (var inner = error.InnerException; inner is not null; inner = inner.InnerException)
-            if (inner is PossibleAuthenticationFailureException or AuthenticationFailureException) return true;
-        return false;
     }
 
     /// <summary>Finishes the running groups and gives everything else back uncounted. Can be called more than once.</summary>
@@ -127,6 +206,16 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
     {
         await using var _ = ct.UnsafeRegister(static abort => ((CancellationTokenSource)abort!).Cancel(), _abort);
         await _stopping.CancelAsync();
+        await _step.WaitAsync(CancellationToken.None);
+        try
+        {
+            // Without the loop nobody else ends what a preparation has opened.
+            _running ??= EndAsync();
+        }
+        finally
+        {
+            _step.Release();
+        }
         await _running;
     }
 
@@ -135,19 +224,19 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
     private async Task<RabbitMqSession> OpenAsync(CancellationToken ct)
     {
         var connection = await _factory.CreateConnectionAsync(ct);
+        IChannel? channel = null;
         try
         {
             RabbitMqQueue.EnsureVersion(connection.ServerProperties);
             // One callback at a time: the tags reach the session in their order, and the answer to a cancel after the last delivery.
-            var channel = await connection.CreateChannelAsync(new CreateChannelOptions(false, false, consumerDispatchConcurrency: 1), ct);
-            await _options.Queue.DeclareAsync(channel, _routes.Keys, ct);
-            var session = new RabbitMqSession(connection, channel, this);
-            await session.ConsumeAsync(_options.Queue.Name, _options.Prefetch, ct);
-            return session;
+            // The client looks at the token only before it sends, and then waits up to 20 s for the answer.
+            channel = await connection.CreateChannelAsync(new CreateChannelOptions(false, false, consumerDispatchConcurrency: 1), ct).WaitAsync(ct);
+            await _options.Queue.DeclareAsync(channel, _routes.Keys, ct).WaitAsync(ct);
+            return new RabbitMqSession(connection, channel, this);
         }
         catch
         {
-            await connection.DisposeAsync();
+            await RabbitMqSession.AbortAsync(connection, channel);
             throw;
         }
     }
@@ -155,23 +244,28 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
     private async Task StayConnectedAsync()
     {
         var stop = Task.Delay(Timeout.Infinite, _stopping.Token);
-        // Null when the broker was away at the start.
-        _session ??= await OpenAgainAsync();
         while (_session is { } session)
         {
             await Task.WhenAny(session.Ended, stop);
             if (_stopping.IsCancellationRequested) break;
-            LogLost(_logger, session.LostBecause, _options.Queue.Name);
+            LogLost(_logger, session.LostBecause, Queue);
+            _state = RabbitMqReceiverState.Reconnecting;
             _session = null;
             // Beside the new one: a group that runs may still finish, and its answers need this channel if it lives.
             _endings.RemoveAll(ending => ending.IsCompleted);
             _endings.Add(session.EndAsync(_options.AbortWait, _abort.Token));
             _session = await OpenAgainAsync();
         }
+        await EndAsync();
+    }
+
+    private async Task EndAsync()
+    {
         if (_session is { } last) _endings.Add(last.EndAsync(_options.AbortWait, _abort.Token));
         await Task.WhenAll(_endings);
         _buffer.Writer.TryComplete();
-        if (await Task.WhenAny(_workers, AfterAbortAsync()) != _workers) LogAbandoned(_logger, _options.Queue.Name);
+        if (_workers is null) foreach (var processor in _processors) processor.Dispose();
+        else if (await Task.WhenAny(_workers, AfterAbortAsync()) != _workers) LogAbandoned(_logger, Queue);
     }
 
     private async Task AfterAbortAsync()
@@ -181,28 +275,49 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
         await Task.Delay(TimeSpan.FromSeconds(1), CancellationToken.None);
     }
 
-    // Null when the receiver stops.
+    // Null when the receiver stops, or when the broker refuses it.
     private async Task<RabbitMqSession?> OpenAgainAsync()
     {
-        var wait = _options.ReconnectMinimum;
-        while (true)
+        for (var wait = _options.ReconnectMinimum; ; wait = Longer(wait))
         {
             try
             {
-                await Task.Delay(wait * (0.5 + (Random.Shared.NextDouble() / 2)), _time, _stopping.Token);
-                return await OpenAsync(_stopping.Token);
+                await DelayAsync(wait, _stopping.Token);
+                var session = await OpenAsync(_stopping.Token);
+                try
+                {
+                    await session.ConsumeAsync(Queue, _prefetch, _stopping.Token);
+                }
+                catch
+                {
+                    // The broker can have begun to deliver.
+                    _endings.Add(session.EndAsync(_options.AbortWait, _abort.Token));
+                    throw;
+                }
+                _state = RabbitMqReceiverState.Receiving;
+                return session;
             }
             catch (Exception) when (_stopping.IsCancellationRequested)
             {
                 return null;
             }
+            catch (Exception e) when (RabbitMqRefusal.Is(e))
+            {
+                _refused = e;
+                LogRefused(_logger, e, Queue);
+                return null;
+            }
             catch (Exception e)
             {
-                LogNotConnected(_logger, e, _options.Queue.Name);
+                LogNotConnected(_logger, e, Queue);
             }
-            wait = wait * 2 < _options.ReconnectMaximum ? wait * 2 : _options.ReconnectMaximum;
         }
     }
+
+    // Half of the wait is random.
+    private Task DelayAsync(TimeSpan wait, CancellationToken ct) => Task.Delay(wait * (0.5 + (Random.Shared.NextDouble() / 2)), _time, ct);
+
+    private TimeSpan Longer(TimeSpan wait) => wait * 2 < _options.ReconnectMaximum ? wait * 2 : _options.ReconnectMaximum;
 
     /// <summary>Copies a message, whose body is valid only during the callback. Null when no handler can see it.</summary>
     /// <param name="properties">The id and the name are read, and for an unknown name the time.</param>
@@ -213,7 +328,7 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
         settlement = Settlement.DeadLetter;
         if (!Guid.TryParse(properties.MessageId, out var id) || id == Guid.Empty)
         {
-            LogUnreadable(_logger, _options.Queue.Name);
+            LogUnreadable(_logger, Queue);
             return null;
         }
         if (properties.Type is not { } name || !_routes.TryGetValue(name, out var route))
@@ -239,8 +354,8 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
         // It comes again after each delay, so a line for each time would fill the log.
         if (_unknownLog.Allows(name, counted, now))
         {
-            if (counted) LogUnknown(_logger, id, name, _options.Queue.Name);
-            else LogReturnedUnknown(_logger, id, name!, _options.Queue.Name, _options.UnknownNameWait);
+            if (counted) LogUnknown(_logger, id, name, Queue);
+            else LogReturnedUnknown(_logger, id, name!, Queue, _options.UnknownNameWait);
         }
         return counted ? Settlement.Reject : Settlement.Return;
     }
@@ -334,6 +449,9 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
 
     [LoggerMessage(2, LogLevel.Warning, "Queue {Queue} cannot be received from. The next try follows.")]
     private static partial void LogNotConnected(ILogger logger, Exception exception, string queue);
+
+    [LoggerMessage(7, LogLevel.Error, "The broker refuses queue {Queue}. This host does not receive from it until it is started again.")]
+    private static partial void LogRefused(ILogger logger, Exception exception, string queue);
 
     [LoggerMessage(3, LogLevel.Warning, "A message in queue {Queue} has no id that is a GUID, so it is a dead letter.")]
     private static partial void LogUnreadable(ILogger logger, string queue);

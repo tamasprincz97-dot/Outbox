@@ -112,7 +112,7 @@ runtime tells it from every error of the statement itself, such as a division by
 | Message scheduler, Quartz, Hangfire | `context.Schedule(message, dueTime)`, a cancel call, and recurring messages, all in PostgreSQL | M3 |
 | Saga state machines | `Saga<TState>`: one method for each message, state as `jsonb` | M4 |
 | `IRequestClient<T>` | `IRequestClient.RequestAsync<TReply>(request)`, `context.Respond` | M5 |
-| OpenTelemetry, health checks | The present metrics, activities and health package | M1 |
+| OpenTelemetry, health checks | The present metrics, activities and health package, and a check for the receivers (built) | M1 |
 | Kafka rider, other brokers | Kafka and NATS receivers on the same handlers | M7 |
 | Published base types and interfaces | Exchange-to-exchange bindings for contracts that name a base contract | M7 |
 | Routing slips | A saga does the same work | none |
@@ -385,7 +385,13 @@ never given to another message. A test registers them in two orders with a regis
   renamed class keeps its queue and its number with `[Handler(Queue = "…", ConsumerId = …)]`.
 - **What fails the start:** no database or broker, a message without `[Message]`, two handlers with one number or one queue, a service that a
   handler needs and the host lacks, a data source that does not name failed commands, a refused password, a broker before 4.3, a queue with
-  other arguments. A broker that is only away does not: the receivers connect later, as the publisher does.
+  other arguments, a queue name that is too long, begins with `amq.` or is that of another handler's dead letters. A broker that is only away
+  does not: the receivers connect later, as the publisher does.
+- **Two steps (built):** every queue is connected and declared before the first is received from, so a refused queue is found before a handler
+  runs. A start that still fails cancels the running handlers, waits up to 5 s for them, gives their messages back uncounted and throws the
+  first error. While the broker is away the host runs and all its queues wait together. A broker that refuses later, by a login, a permission or
+  other arguments, is one error in the log and an unhealthy check, and that is not tried again until the host is started again. A limit of
+  connections is no refusal, because a deployment reaches it for a moment.
 - **Scope:** a handler is one instance only when each constructor argument is registered as a singleton. A transient service counts as
   one that needs a scope, because it can hold a `DbContext`. The new scope for a second run matters for `ExecuteOne`: EF Core would answer
   the new read from the rows that it already tracks.

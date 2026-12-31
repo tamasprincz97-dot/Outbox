@@ -39,14 +39,14 @@ internal sealed record RabbitMqQueue(string Name)
     };
 
     /// <summary>Before 4.3 a returned message counts towards the delivery limit, so an outage of the database would make dead letters.</summary>
-    /// <exception cref="InvalidOperationException">The broker is older, or does not tell a version.</exception>
+    /// <exception cref="RabbitMqVersionException">The broker is older, or does not tell a version.</exception>
     internal static void EnsureVersion(IDictionary<string, object?>? serverProperties)
     {
         var text = serverProperties?.TryGetValue("version", out var value) == true && value is byte[] bytes ? Encoding.UTF8.GetString(bytes) : "";
         var parts = text.Split('.', '-', '+');
         if (parts.Length < 2 || !int.TryParse(parts[0], NumberStyles.None, CultureInfo.InvariantCulture, out var major)
             || !int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var minor) || new Version(major, minor) < Oldest)
-            throw new InvalidOperationException($"RabbitMQ {Oldest} or later is needed, and this broker says '{text}'. Before {Oldest} a message that is only given back uses up its delivery limit.");
+            throw new RabbitMqVersionException($"RabbitMQ {Oldest} or later is needed, and this broker says '{text}'. Before {Oldest} a message that is only given back uses up its delivery limit.");
     }
 
     /// <summary>The exchange of a message name, for its sender and for each of its queues.</summary>

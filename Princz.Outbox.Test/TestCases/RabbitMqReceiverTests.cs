@@ -562,7 +562,7 @@ public sealed class RabbitMqReceiverTests(TestDbInDockerFixture fixture, RabbitM
     {
         var properties = new Dictionary<string, object?> { ["version"] = System.Text.Encoding.UTF8.GetBytes(version) };
         if (taken) RabbitMqQueue.EnsureVersion(properties);
-        else Assert.Contains(version, Assert.Throws<InvalidOperationException>(() => RabbitMqQueue.EnsureVersion(properties)).Message, StringComparison.Ordinal);
+        else Assert.Contains(version, Assert.Throws<RabbitMqVersionException>(() => RabbitMqQueue.EnsureVersion(properties)).Message, StringComparison.Ordinal);
     }
 
     // The gates of the design with RabbitMQ.Client: the whole path without the decoded message, 512 B of JSON, one insert and one event.

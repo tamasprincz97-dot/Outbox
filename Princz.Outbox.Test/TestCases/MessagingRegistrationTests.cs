@@ -133,6 +133,42 @@ public sealed class MessagingRegistrationTests
         Assert.Contains("[Handler(Queue", queue.Message, StringComparison.Ordinal);
     }
 
+    // 242 bytes with ".dead-letters" are the 255 of AMQP.
+    private const string Bytes242 = "ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé";
+
+    [Handler(Queue = Bytes242)]
+    public sealed class LongestQueue : Handles<FirstRegistered>;
+
+    [Handler(Queue = Bytes242 + "x")]
+    public sealed class TooLongQueue : Handles<FirstRegistered>;
+
+    [Handler(Queue = "amq.orders")]
+    public sealed class ReservedQueue : Handles<FirstRegistered>;
+
+    [Handler(Queue = "old.queue.dead-letters")]
+    public sealed class DeadLettersOfAnother : Handles<SecondRegistered>;
+
+    // The broker would refuse the first two, and the last would take the dead letters of the other as its messages.
+    [Fact]
+    public void QueueNamesThatTheBrokerRefuses_OrThatMeetADeadLetterQueue_FailTheStart()
+    {
+        using (var longest = Build(m => Complete(m).AddHandler<LongestQueue>())) Assert.Equal(242, System.Text.Encoding.UTF8.GetByteCount(Assert.Single(Endpoints(longest)).Queue));
+        Assert.Contains("242", Refused(m => m.AddHandler<TooLongQueue>()), StringComparison.Ordinal);
+        Assert.Contains("amq.", Refused(m => m.AddHandler<ReservedQueue>()), StringComparison.Ordinal);
+        foreach (var message in new[] { Refused(m => m.AddHandler<Configured>().AddHandler<DeadLettersOfAnother>()), Refused(m => m.AddHandler<DeadLettersOfAnother>().AddHandler<Configured>()) })
+        {
+            Assert.Contains("old.queue.dead-letters", message, StringComparison.Ordinal);
+            Assert.Contains(nameof(Configured), message, StringComparison.Ordinal);
+            Assert.Contains(nameof(DeadLettersOfAnother), message, StringComparison.Ordinal);
+        }
+
+        static string Refused(Action<MessagingBuilder> handlers)
+        {
+            using var services = Build(m => handlers(Complete(m)));
+            return Assert.Throws<InvalidOperationException>(() => Endpoints(services)).Message;
+        }
+    }
+
     [Fact]
     public void WhatIsMissingOrWrong_FailsTheRegistration_WithTheRemedy()
     {

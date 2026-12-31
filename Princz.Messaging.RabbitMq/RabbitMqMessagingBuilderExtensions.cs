@@ -22,7 +22,8 @@ public static class RabbitMqMessagingBuilderExtensions
     /// handler its queue, its dead-letter queue and the bindings. It removes nothing.
     /// </summary>
     /// <remarks>A broker that cannot be reached does not stop the host: it connects when it can. A wrong password, an older broker and a
-    /// queue with other arguments do.</remarks>
+    /// queue with other arguments do, before any handler of the host receives a message. When the broker refuses the host only after it was
+    /// away, that is an error in the log and in the health check, and the host does not receive until it is started again.</remarks>
     /// <param name="messaging">The builder of <c>AddMessaging</c>.</param>
     /// <param name="uri">For example <c>amqp://user:password@rabbit/vhost</c>. Each handler has a connection of its own, and the dispatcher has one.</param>
     /// <param name="configure">Changes the settings.</param>
@@ -38,8 +39,9 @@ public static class RabbitMqMessagingBuilderExtensions
         {
             string[] names = [.. messaging.Messages.Select(type => type.GetCustomAttribute<MessageAttribute>(inherit: false)!.Name)];
             messaging.Services.AddRabbitMqOutboxPublisher((_, ct) => ConnectPublisherAsync(uri, options, names, ct), publisher => publisher.WireFormats = messaging.Formats);
-            messaging.Services.AddSingleton<IHostedService>(sp => new RabbitMqReceivers(sp.GetRequiredService<MessagingStorage>(), sp.GetRequiredService<HandlerEndpoints>(), queue => Factory(uri, options, queue), options,
+            messaging.Services.AddSingleton(sp => new RabbitMqReceivers(sp.GetRequiredService<MessagingStorage>(), sp.GetRequiredService<HandlerEndpoints>(), queue => Factory(uri, options, queue), options,
                 sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<ILoggerFactory>()));
+            messaging.Services.AddSingleton<IHostedService>(sp => sp.GetRequiredService<RabbitMqReceivers>());
         });
     }
 

@@ -33,7 +33,8 @@ internal sealed class RabbitMqDelivery : Delivery
 /// </remarks>
 internal sealed class RabbitMqSession : IAsyncBasicConsumer
 {
-    private static readonly TimeSpan CloseTimeout = TimeSpan.FromSeconds(5);
+    // The first is that of the client for an answer. The second applies once nobody waits for the handlers any more.
+    private static readonly TimeSpan CancelTimeout = TimeSpan.FromSeconds(20), CloseTimeout = TimeSpan.FromSeconds(5), AbortTimeout = TimeSpan.FromSeconds(1);
 
     private readonly IConnection _connection;
     private readonly RabbitMqReceiver _receiver;
@@ -49,6 +50,8 @@ internal sealed class RabbitMqSession : IAsyncBasicConsumer
     // Ending: workers take nothing more. Closed: no answer is sent any more.
     private bool _ending, _closed;
     private string _consumerTag = "";
+    // Null while the channel is only prepared.
+    private Task? _consuming;
 
     internal RabbitMqSession(IConnection connection, IChannel channel, RabbitMqReceiver receiver)
     {
@@ -78,10 +81,15 @@ internal sealed class RabbitMqSession : IAsyncBasicConsumer
         get { lock (_lock) return _outstanding; }
     }
 
-    internal async Task ConsumeAsync(string queue, ushort prefetch, CancellationToken ct)
+    /// <summary>Begins to receive.</summary>
+    /// <remarks>The request itself is not canceled: the broker may have it, and then deliveries come, which <see cref="EndAsync"/> has to
+    /// give back.</remarks>
+    internal Task ConsumeAsync(string queue, ushort prefetch, CancellationToken ct) => (_consuming = ConsumeAsync(queue, prefetch)).WaitAsync(ct);
+
+    private async Task ConsumeAsync(string queue, ushort prefetch)
     {
-        await Channel.BasicQosAsync(0, prefetch, global: false, ct);
-        _consumerTag = await Channel.BasicConsumeAsync(queue, autoAck: false, this, ct);
+        await Channel.BasicQosAsync(0, prefetch, global: false, CancellationToken.None);
+        _consumerTag = await Channel.BasicConsumeAsync(queue, autoAck: false, this, CancellationToken.None);
     }
 
     // The callbacks come one after another, in the order of their tags.
@@ -236,11 +244,7 @@ internal sealed class RabbitMqSession : IAsyncBasicConsumer
     {
         try
         {
-            if (!_lastCallback.Task.IsCompleted && !_lost.Task.IsCompleted)
-            {
-                await Channel.BasicCancelAsync(_consumerTag, noWait: false, CancellationToken.None);
-                await Task.WhenAny(_lastCallback.Task, _lost.Task);
-            }
+            if (_consuming is not null && !_lastCallback.Task.IsCompleted && !_lost.Task.IsCompleted) await CancelConsumerAsync(_consuming, abort);
             using (var waiting = CancellationTokenSource.CreateLinkedTokenSource(abort))
             {
                 await Task.WhenAny(RunningGroupsAsync(), _lost.Task, AfterAsync(abortWait, waiting.Token));
@@ -268,8 +272,20 @@ internal sealed class RabbitMqSession : IAsyncBasicConsumer
         catch (Exception e)
         {
             Lose(e);
+            await AbortAsync(_connection, Channel);
+            return;
         }
         await CloseAsync();
+    }
+
+    // A broker that does not answer must not hold the end up. The client itself would wait for 20 s, whatever its token says.
+    private async Task CancelConsumerAsync(Task consuming, CancellationToken abort)
+    {
+        using var timeout = new CancellationTokenSource(CancelTimeout);
+        await using var _ = abort.UnsafeRegister(static timeout => ((CancellationTokenSource)timeout!).CancelAfter(CloseTimeout), timeout);
+        await consuming.WaitAsync(timeout.Token);
+        await Channel.BasicCancelAsync(_consumerTag, noWait: false, CancellationToken.None).WaitAsync(timeout.Token);
+        await Task.WhenAny(_lastCallback.Task, _lost.Task).WaitAsync(timeout.Token);
     }
 
     private Task RunningGroupsAsync()
@@ -289,28 +305,38 @@ internal sealed class RabbitMqSession : IAsyncBasicConsumer
         await Task.Delay(wait, CancellationToken.None);
     }
 
-    /// <summary>Closes the connection. Never throws.</summary>
-    internal async Task CloseAsync()
+    // The channel first and with an answer, so the broker has read every settlement.
+    private async Task CloseAsync()
     {
         try
         {
-            using var timeout = new CancellationTokenSource(CloseTimeout);
-            // The channel first and with an answer, so the broker has read every settlement.
-            if (Channel.IsOpen) await Channel.CloseAsync(timeout.Token);
-            await _connection.CloseAsync(timeout.Token);
+            if (Channel.IsOpen) await Channel.CloseAsync(CancellationToken.None).WaitAsync(CloseTimeout);
         }
         catch (Exception)
         {
             // It is gone already, or the broker does not answer.
         }
+        await AbortAsync(_connection, Channel);
+    }
+
+    /// <summary>Closes the connection without waiting for an answer of the broker. Never throws.</summary>
+    internal static async Task AbortAsync(IConnection connection, IChannel? channel)
+    {
         try
         {
-            await Channel.DisposeAsync();
-            await _connection.DisposeAsync();
+            await AbortAndDisposeAsync(connection, channel).WaitAsync(CloseTimeout);
         }
         catch (Exception)
         {
-            // As above.
+            // It is gone already.
         }
+    }
+
+    private static async Task AbortAndDisposeAsync(IConnection connection, IChannel? channel)
+    {
+        // Disposing an open channel would ask the broker first.
+        await connection.CloseAsync(Constants.ReplySuccess, "Goodbye", AbortTimeout, abort: true);
+        if (channel is not null) await channel.DisposeAsync();
+        await connection.DisposeAsync();
     }
 }

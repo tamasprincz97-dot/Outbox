@@ -1,3 +1,5 @@
+using System.Runtime.ExceptionServices;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using RabbitMQ.Client;
@@ -12,32 +14,36 @@ internal sealed partial class RabbitMqReceivers(MessagingStorage storage, Handle
     private readonly CancellationTokenSource _stopping = new();
     private RabbitMqReceiver[] _receivers = [];
     private Task _late = Task.CompletedTask;
+    private volatile bool _began;
+    private volatile Exception? _failed;
 
     internal IReadOnlyList<RabbitMqReceiver> All => _receivers;
 
     /// <summary>Before any other service of the host starts, so that no dispatcher runs on a storage that is refused.</summary>
     public Task StartingAsync(CancellationToken cancellationToken) => storage.CheckAsync(cancellationToken);
 
+    /// <summary>Prepares every queue and only then receives from any, so a queue that is refused is found before a handler runs. While the
+    /// database or the broker is away, both go on in the background.</summary>
     public async Task StartAsync(CancellationToken cancellationToken)
     {
         await storage.CheckAsync(cancellationToken);
         await endpoints.CheckHandlersAsync();
         _receivers = [.. endpoints.All.Select(Create)];
-        if (!storage.Verified.IsCompletedSuccessfully)
-        {
-            _late = StartLateAsync();
-            return;
-        }
         try
         {
-            await StartReceiversAsync(cancellationToken);
+            if (storage.Verified.IsCompletedSuccessfully && await TryPrepareAsync(cancellationToken))
+            {
+                await ActivateAsync(cancellationToken);
+                return;
+            }
         }
-        catch
+        catch (Exception e)
         {
             // The host does not stop a service whose start failed, and the others must not go on.
-            await StopAsync(CancellationToken.None);
+            await FailAsync(e);
             throw;
         }
+        _late = StartLateAsync();
     }
 
     // The host runs already.
@@ -46,28 +52,86 @@ internal sealed partial class RabbitMqReceivers(MessagingStorage storage, Handle
         try
         {
             await storage.Verified.WaitAsync(_stopping.Token);
-            await StartReceiversAsync(_stopping.Token);
+            await EachAsync(static (receiver, ct) => receiver.PrepareUntilReadyAsync(ct), _stopping.Token);
+            await ActivateAsync(_stopping.Token);
         }
         catch (Exception) when (_stopping.IsCancellationRequested) { }
         catch (Exception e)
         {
             LogRefused(_logger, e);
-            await Task.WhenAll(_receivers.Select(receiver => receiver.StopAsync(CancellationToken.None)));
+            await FailAsync(e);
         }
     }
 
-    private async Task StartReceiversAsync(CancellationToken ct)
+    // False when the broker is away for one of them.
+    private async Task<bool> TryPrepareAsync(CancellationToken ct)
     {
-        await Task.WhenAll(_receivers.Select(receiver => receiver.StartAsync(ct, waitForBroker: false)));
+        var away = 0;
+        await EachAsync(async (receiver, ct) =>
+        {
+            if (await receiver.PrepareAsync(ct) is not null) Interlocked.Increment(ref away);
+        }, ct);
+        return away == 0;
+    }
+
+    private async Task ActivateAsync(CancellationToken ct)
+    {
+        await EachAsync(static (receiver, ct) => receiver.ActivateAsync(ct), ct);
+        _began = true;
         foreach (var endpoint in endpoints.All) LogEndpoint(_logger, endpoint.Handler, endpoint.Queue, endpoint.ConsumerId, string.Join(", ", endpoint.Routes.Keys));
     }
+
+    // The first failure cancels the others, and is the one that is thrown.
+    private async Task EachAsync(Func<RabbitMqReceiver, CancellationToken, Task> step, CancellationToken ct)
+    {
+        using var all = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        Exception? first = null;
+        await Task.WhenAll(_receivers.Select(async receiver =>
+        {
+            try
+            {
+                await step(receiver, all.Token);
+            }
+            catch (Exception e)
+            {
+                if (Interlocked.CompareExchange(ref first, e, null) is null) await all.CancelAsync();
+            }
+        }));
+        if (first is null) return;
+        // A client can wrap the cancellation in an exception of its own.
+        if (!RabbitMqRefusal.Is(first)) ct.ThrowIfCancellationRequested();
+        ExceptionDispatchInfo.Throw(first);
+    }
+
+    // The handlers are canceled at once: a start that fails must end also when one of them waits for its token.
+    private Task FailAsync(Exception error)
+    {
+        _failed = error;
+        return StopReceiversAsync(new CancellationToken(canceled: true));
+    }
+
+    private Task StopReceiversAsync(CancellationToken ct) => Task.WhenAll(_receivers.Select(receiver => receiver.StopAsync(ct)));
 
     public async Task StopAsync(CancellationToken cancellationToken)
     {
         await _stopping.CancelAsync();
         await _late;
-        await Task.WhenAll(_receivers.Select(receiver => receiver.StopAsync(cancellationToken)));
+        await StopReceiversAsync(cancellationToken);
     }
+
+    /// <summary>From memory, without a question to the broker or the database.</summary>
+    internal HealthCheckResult Health()
+    {
+        var refused = Queues(RabbitMqReceiverState.Refused);
+        if (refused.Length > 0) return HealthCheckResult.Unhealthy($"Refused by the broker, and not tried again until the host is started again: {refused}.", _failed);
+        if (_failed is { } error) return HealthCheckResult.Unhealthy("The receivers failed to start, and do not try again until the host is started again.", error);
+        if (_stopping.IsCancellationRequested) return HealthCheckResult.Unhealthy("The receivers have stopped.");
+        if (!_began) return HealthCheckResult.Unhealthy("The receivers have not begun. They wait for the database or the broker.");
+        var away = Queues(RabbitMqReceiverState.Reconnecting);
+        return away.Length > 0 ? HealthCheckResult.Degraded($"The connection is lost and is tried again: {away}.") : HealthCheckResult.Healthy();
+    }
+
+    private string Queues(RabbitMqReceiverState state) => string.Join(", ", _receivers.Where(receiver => receiver.State == state).Select(receiver => receiver.Queue));
 
     public Task StartedAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 
@@ -89,6 +153,6 @@ internal sealed partial class RabbitMqReceivers(MessagingStorage storage, Handle
     [LoggerMessage(10, LogLevel.Information, "{Handler} receives from queue {Queue} as consumer {ConsumerId}: {MessageNames}.")]
     private static partial void LogEndpoint(ILogger logger, Type handler, string queue, int consumerId, string messageNames);
 
-    [LoggerMessage(11, LogLevel.Error, "This host does not receive until it is started again: its handlers cannot run here.")]
+    [LoggerMessage(11, LogLevel.Error, "This host does not receive until it is started again: the database or the broker refuses it.")]
     private static partial void LogRefused(ILogger logger, Exception exception);
 }
