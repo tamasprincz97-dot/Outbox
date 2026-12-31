@@ -36,7 +36,8 @@ public sealed class MessageContext
     /// <remarks>Rows that the statement returns are dropped, and it may change any number
     /// of rows, also none; see <see cref="ExecuteOne"/>.</remarks>
     /// <param name="sql">One statement that begins with INSERT, UPDATE, DELETE, MERGE, SELECT or WITH.</param>
-    /// <exception cref="ArgumentException">The text begins with something else, or has a value between quotes.</exception>
+    /// <exception cref="ArgumentException">The text begins with something else, or has a value in a string, a quoted name or a
+    /// comment, or directly beside a name, a number or another value.</exception>
     public void Execute([InterpolatedStringHandlerArgument("")] ref RecordedSql sql) => _batch.Execute(sql.Record(one: false));
 
     /// <summary>
@@ -53,7 +54,7 @@ public sealed class MessageContext
     public Guid Publish<T>(T message, OutboxPublishOptions? options = null) where T : notnull
     {
         EnsureOpen();
-        return _batch.Publish(message, options: options);
+        return _batch.Publish(message, options?.EventId, options);
     }
 
     internal RecordedSqlPool Pool

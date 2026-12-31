@@ -90,8 +90,8 @@ public sealed class ReserveLocked : IHandleInTransaction<OrderPlaced>
 | Cost of a bad message for its group | None if the handler throws; one more batch if its SQL fails | The group is repeated one by one |
 
 **A rule for a single update.** `context.ExecuteOne($"UPDATE …")` demands exactly one changed row. The answer comes after the commit,
-so the check runs in PostgreSQL: `1 / CASE WHEN count(*) = 1 THEN 1 ELSE 0 END`, as the outbox guards its own updates (read). The
-runtime knows which command failed, so it can tell this from a data error.
+so the check runs in PostgreSQL: for any other count it casts a fixed text to a number, and the error quotes that text (built). So the
+runtime tells it from every error of the statement itself, such as a division by zero in the `UPDATE`, which counts at once.
 
 ## 3. MassTransit's conveniences, one by one
 
@@ -154,11 +154,17 @@ Result: 3,000 effects, 3,000 events, 3,000 markers (run).
 
 **One loop for every failure** (run). The handlers run once and the batch is sent. If a statement failed, its message leaves the
 recording; if a marker exists, one `SELECT` finds the existing ones and their messages leave it. The rest is sent again. The runtime
-never claims first and does not look at the broker's redelivered mark. A handler runs once for each delivery, so its logs, metrics and
-calls to other systems do not repeat because a neighbour failed. Only a lost connection or a database outage returns the whole group
-to the broker.
+never claims first and does not look at the broker's redelivered mark. A handler that threw, a statement that failed and a duplicate
+do not make their neighbours' handlers run again. A lost connection, a database outage or a problem with the inbox or outbox table
+returns the group to the broker.
 
-**The exception is `ExecuteOne`.** When it finds no row, what the handler read is out of date, and sending the recording again cannot help.
+**When handlers do run again** (built). Three cases, and then each message has a recording of its own: an error that names no
+statement, such as a constraint checked at the commit; an error after which Npgsql cannot use the recording again, such as a timeout
+or a value that it cannot send; and a failed `ExecuteOne`, for its own handler. In the first two the handlers of the healthy neighbours
+run again too, so their logs, metrics and calls to other systems can repeat within one delivery. A handler that calls other systems
+must allow for that, or use groups of 1; also then a new delivery can repeat the call.
+
+**`ExecuteOne` needs a new read.** When it finds no row, what the handler read is out of date, and sending the recording again cannot help.
 That handler runs again, alone, with a fresh read. With 200 healthy messages that update one row by its version and a delivery limit
 of 5, counting the conflict at once made 128 dead letters in groups of 16 and 21 alone; running the handler again up to three times
 made none (run). For a row that many messages fight for, `IHandleInTransaction<T>` with a lock stays the better way.
@@ -213,15 +219,14 @@ service. Sending from memory after the commit stays retired
 | Lost connection or killed process | The broker delivers again. Tags of a channel that was replaced are never acknowledged on its successor. | yes |
 | A marker waits longer than its limit | Nack the group; it comes again. A message whose handler threw is still rejected and counted (built). | no |
 | The marker insert fails for another reason | It holds only ids, so the inbox table is the problem and no message. Wait 1 s, return the group (built). | no |
-| An error that names no recorded statement: the outbox insert, a constraint checked at the commit, or an unknown server error | Run the handlers again, one message at a time, as after a local error (built). Only that way does each message get a recording of its own. | Only a message that then fails alone |
-| A group takes longer than 1 min | Send nothing again and try no further message alone, but always the first; return the rest (built). It ends no running step: a handler and the command timeout have their own limits. | What failed: yes. The rest: no |
-| A value in braces between quotes, as in `'{name}'` | The message fails with an explanation (built). PostgreSQL would take the text and store `$1`. | yes |
+| The outbox insert fails for a reason that no event can cause: a missing right, table, column or partition, a lock, a read-only server | Every message that publishes meets it. Wait 1 s, return the group (built). | no |
+| An error that names no recorded statement: the outbox insert refuses a value, a constraint checked at the commit, or an unknown server error | Run the handlers again, one message at a time, as after a local error (built). Only that way does each message get a recording of its own. | Only a message that then fails alone |
+| A group takes longer than 1 min | Send nothing again, also not after its duplicates left, and try no further message alone, but always the first; return the rest (built). It ends no running step: a handler and the command timeout have their own limits. | What failed: yes. The rest: no |
+| A value in braces where PostgreSQL reads no parameter: in a string (`'…'`, `E'…'`, `$tag$…$tag$`), a quoted name or a comment, or directly beside a name, a number or another value | The message fails with an explanation (built). PostgreSQL would take most such texts and store `$1`. | yes |
 | `ExecuteOne` found no row or several | What the handler read is out of date. Run that handler again, alone, up to three times; then reject. | Only after the third try |
 
 `NpgsqlOutage.IsDatabaseAway` answers only for a lost connection and a server that stops or starts. Behind PgBouncer a lost server comes
-as 08P01, and a network that swallows packets as a timeout; both, and 53300, are decided by the runtime and not by that method. The
-guard of `ExecuteOne` ends in SQLSTATE 22012, which a handler's own division by zero does too, so the runtime tells them apart by the
-command that failed.
+as 08P01, and a network that swallows packets as a timeout; both, and 53300, are decided by the runtime and not by that method.
 
 With 1% of handlers throwing, 1% of statements failing and 5% repeated messages, 6,300 deliveries gave exactly the 5,880 expected
 effects and 126 dead
@@ -441,5 +446,5 @@ the rows of the own receiver and the 8 KiB rows are two rounds.
 | Handlers are found by reflection at the start | A source generator | The cost for each message is the same. A generator can follow for native AOT. |
 | Saga classes with plain methods | A state machine language | Less to learn, nothing to interpret at run time |
 | `Princz.Messaging` | `Princz.Outbox.Inbox.RabbitMq` of the last draft | It is a messaging library now |
-| Replay the recording after a failure | Run the handlers again | A handler runs once for each delivery, and nothing is decoded twice. A failed `ExecuteOne` is the exception: its handler must read again. |
+| Replay the recording after a failure | Run the handlers again | A failure that names its message, and a duplicate, make no other handler run again, and nothing is decoded twice. The three exceptions are in [section 4](#4-the-hot-path): an error that names no statement, a recording that Npgsql cannot use again, and a failed `ExecuteOne`. |
 | `InboxConsumerId.Of(handlerType)` | The names of handler and message | A move from the guide's loop or the Wolverine handler inbox keeps its markers |

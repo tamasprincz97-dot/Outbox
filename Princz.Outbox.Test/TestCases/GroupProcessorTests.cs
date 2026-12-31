@@ -349,6 +349,151 @@ public sealed class GroupProcessorTests(TestDbInDockerFixture fixture, ITestOutp
         AssertSettled(group, Settlement.Return, Settlement.Return);
     }
 
+    // The grant is no fault of the messages, and it names no message. A constraint that is checked at the commit names none either,
+    // and is the fault of one: ErrorThatNamesNoMessage_IsFoundByTryingEachAlone_AndTheNextGroupsAreHealthy.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public async Task OutboxThatCannotBeWritten_ReturnsTheGroup_AndNothingIsLostOrRepeatedOnceItCan(int size)
+    {
+        var role = "group_consumer_" + Guid.NewGuid().ToString("N");
+        var schema = TestSchema.Current;
+        await ExecuteAsync($"""
+            CREATE ROLE {role} LOGIN PASSWORD 'consumer';
+            GRANT USAGE ON SCHEMA {schema}, public TO {role};
+            GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA {schema}, public TO {role};
+            REVOKE INSERT ON {TestLayout.Tables.FirstInsert} FROM {role};
+            """);
+        await using (var source = Source(user: role))
+        {
+            var time = new CountingTime();
+            using var processor = Processor(source, Record, new() { Outage = TimeSpan.FromMilliseconds(1) }, time: time);
+            var group = Group(size);
+            var all = Enumerable.Range(0, size).ToArray();
+            // More often than the delivery limit.
+            for (var delivery = 1; delivery <= 6; delivery++)
+            {
+                await processor.ProcessAsync(group, default);
+                Assert.All(group, message => Assert.Equal(Settlement.Return, message.Settlement));
+                Assert.Equal(delivery, time.Waits);
+                Assert.Equal(delivery * size, _calls.Count);
+            }
+            await AssertStoredAsync(group);
+
+            await ExecuteAsync($"GRANT INSERT ON {TestLayout.Tables.FirstInsert} TO {role}");
+            await processor.ProcessAsync(group, default);
+            Assert.All(group, message => Assert.Equal((Settlement.Acknowledge, false), (message.Settlement, message.Duplicate)));
+            await AssertStoredAsync(group, all);
+        }
+        await ExecuteAsync($"DROP OWNED BY {role}; DROP ROLE {role};");
+    }
+
+    // The outbox insert fails here as well, but because of what one message publishes.
+    [Fact]
+    public async Task EventThatTheOutboxRefuses_CountsForItsMessageOnly()
+    {
+        await using var source = Source();
+        var used = OutboxMessageIds.New();
+        using var processor = Processor(source, (work, context) =>
+        {
+            Record(work, context);
+            if (work.Number != 1) return;
+            context.Publish(new WorkDone(Guid.Empty, 1), new() { EventId = used });
+            context.Publish(new WorkDone(Guid.Empty, 1), new() { EventId = used });
+        });
+        var group = Group(3);
+        await processor.ProcessAsync(group, default);
+        AssertSettled(group, Settlement.Acknowledge, Settlement.Reject, Settlement.Acknowledge);
+        await AssertStoredAsync(group, 0, 2);
+    }
+
+    // The commit is seen from another connection while its answer is held back, so the connection is cut after it.
+    [Theory]
+    [InlineData(0)]
+    [InlineData(20)]
+    public async Task AnswerOfTheCommitLost_ReturnsTheGroup_AndTheNextDeliveryFindsTheMarkers(int maxAutoPrepare)
+    {
+        await using var proxy = Proxy();
+        proxy.RefuseNewConnections(TimeSpan.Zero);
+        await using var source = Source(maxAutoPrepare, port: proxy.Port);
+        var hold = false;
+        using var processor = Processor(source, (work, context) =>
+        {
+            Record(work, context);
+            if (hold && work.Number == 12) proxy.HoldAnswers();
+        }, new() { Outage = TimeSpan.Zero });
+        await processor.ProcessAsync(Group(3), default);
+        var group = Group(3, 10);
+
+        hold = true;
+        var processing = processor.ProcessAsync(group, default).AsTask();
+        for (var wait = 0; await StoredMarkersAsync(group) < 3; wait++)
+        {
+            Assert.True(wait < 400, "The commit is not seen.");
+            await Task.Delay(25);
+        }
+        Assert.False(processing.IsCompleted);
+        hold = false;
+        proxy.Cut();
+        proxy.ReleaseAnswers();
+        await processing.WaitAsync(TimeSpan.FromSeconds(20));
+        AssertSettled(group, Settlement.Return, Settlement.Return, Settlement.Return);
+        await AssertStoredAsync(group, 10, 11, 12);
+
+        await processor.ProcessAsync(group, default);
+        Assert.All(group, delivery => Assert.Equal((Settlement.Acknowledge, true), (delivery.Settlement, delivery.Duplicate)));
+        await AssertStoredAsync(group, 10, 11, 12);
+    }
+
+    [Fact]
+    public async Task GroupOverItsTime_IsNotSentAgain_AfterItsDuplicatesLeft()
+    {
+        await using var source = Source();
+        using var processor = Processor(source, Record, new() { Group = TimeSpan.Zero });
+        var group = Group(2);
+        await processor.ProcessAsync(group[..1], default);
+
+        await processor.ProcessAsync(group, default);
+
+        AssertSettled(group, Settlement.Acknowledge, Settlement.Return);
+        Assert.True(group[0].Duplicate);
+        await AssertStoredAsync(group, 0);
+    }
+
+    // The guard of ExecuteOne and the statement in it are one command, and only the guard means that the handler must read again.
+    [Fact]
+    public async Task ExecuteOneWhoseStatementItselfFails_IsRejected_WithoutAnotherRead()
+    {
+        await using var source = Source();
+        var row = await NewVersionAsync();
+        using var processor = Processor(source, (work, context) =>
+        {
+            Record(work, context);
+            if (work.Number == 1) context.ExecuteOne($"UPDATE group_versions SET version = 1 / {0} WHERE id = {row}");
+            if (work.Number == 2) context.ExecuteOne($"UPDATE group_versions SET version = {"x"}::text::int WHERE id = {row}");
+        });
+        var group = Group(4);
+
+        await processor.ProcessAsync(group, default);
+
+        AssertSettled(group, Settlement.Acknowledge, Settlement.Reject, Settlement.Reject, Settlement.Acknowledge);
+        Assert.Equal([0, 1, 2, 3], _calls);
+        await AssertStoredAsync(group, 0, 3);
+    }
+
+    [Fact]
+    public async Task ExecuteOneThatChangesSeveralRows_RunsItsHandlerAgain_AndIsRejected()
+    {
+        await using var source = Source();
+        Guid[] rows = [await NewVersionAsync(), await NewVersionAsync()];
+        using var processor = Processor(source, (_, context) => context.ExecuteOne($"UPDATE group_versions SET version = 9 WHERE id = ANY({rows})"));
+        var group = Group(1);
+        await processor.ProcessAsync(group, default);
+        AssertSettled(group, Settlement.Reject);
+        Assert.Equal(4, _calls.Count);
+        Assert.Equal(0, await ScalarAsync($"SELECT max(version) FROM group_versions WHERE id IN ('{rows[0]}', '{rows[1]}')"));
+    }
+
     [Fact]
     public async Task StopThatNoLongerWaits_ReturnsWhatIsNotCommitted()
     {
@@ -538,6 +683,9 @@ public sealed class GroupProcessorTests(TestDbInDockerFixture fixture, ITestOutp
             .Select(done => $"{done.Message} {done.Number}").Order());
     }
 
+    private async Task<int> StoredMarkersAsync(List<Delivery> group) => (await RowsAsync(TestSchema.In(
+        $"SELECT message_id::text FROM outbox.inbox_messages WHERE consumer_id = {ConsumerId} AND message_id = ANY($1)"), group)).Count;
+
     private static int? Number(Delivery delivery)
     {
         try { return JsonSerializer.Deserialize<Work>(delivery.Body.Span)?.Number; }
@@ -562,12 +710,13 @@ public sealed class GroupProcessorTests(TestDbInDockerFixture fixture, ITestOutp
         return id;
     }
 
-    private NpgsqlDataSource Source(int maxAutoPrepare = 0, int commandTimeout = 30, int? port = null)
+    private NpgsqlDataSource Source(int maxAutoPrepare = 0, int commandTimeout = 30, int? port = null, string? user = null)
     {
         var builder = new NpgsqlConnectionStringBuilder(TestDbContextFactory.ConnectionString)
         {
             IncludeFailedBatchedCommand = true, MaxAutoPrepare = maxAutoPrepare, AutoPrepareMinUsages = 1, CommandTimeout = commandTimeout,
         };
+        if (user is not null) (builder.Username, builder.Password) = (user, "consumer");
         if (port is { } other) (builder.Host, builder.Port) = ("127.0.0.1", other);
         return NpgsqlDataSource.Create(builder.ConnectionString);
     }

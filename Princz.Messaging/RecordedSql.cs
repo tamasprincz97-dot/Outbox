@@ -1,6 +1,5 @@
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
-using System.Text;
 using CommunityToolkit.Diagnostics;
 using Npgsql;
 
@@ -54,18 +53,19 @@ public ref struct RecordedSql
     // Null stands for a value.
     private void Next(string? part)
     {
-        if (_text is not null && _text.Parts[_part] != part) Diverge(part);
+        if (_text is not null && !_text.HasPart(_part, part)) Diverge(part);
         _parts?.Add(part);
         _part++;
     }
 
-    // Another call has the same first part, length and number of values. Its commands fit this one as well; only the text differs.
+    // Another call has the same first part, length and number of values. Its commands fit this one as well; only the text differs, and
+    // with it the number of parts: two values can stand side by side with a text around them or between them.
     private void Diverge(string? part)
     {
         var known = _text!.Parts.AsSpan(0, _part);
         foreach (var text in _shape!.Texts)
         {
-            if (text.Parts[_part] != part || !known.SequenceEqual(text.Parts.AsSpan(0, _part))) continue;
+            if (!text.HasPart(_part, part) || !known.SequenceEqual(text.Parts.AsSpan(0, _part))) continue;
             _text = text;
             return;
         }
@@ -102,11 +102,13 @@ internal sealed class RecordedSqlPool
         return shape;
     }
 
-    /// <summary>Whether <paramref name="command"/> came from <see cref="MessageContext.ExecuteOne"/>.</summary>
-    internal bool IsOne(NpgsqlBatchCommand? command)
+    /// <summary>Whether <paramref name="error"/> says that an <see cref="MessageContext.ExecuteOne"/> changed no row or several.</summary>
+    internal bool IsNotOneRow(PostgresException error)
     {
+        // A translated message quotes the text as well.
+        if (error.SqlState != PostgresErrorCodes.InvalidTextRepresentation || !error.MessageText.Contains(NotOneRow, StringComparison.Ordinal)) return false;
         foreach (var used in Used)
-            if (ReferenceEquals(used.Command, command)) return used.One;
+            if (ReferenceEquals(used.Command, error.BatchCommand)) return used.One;
         return false;
     }
 
@@ -135,52 +137,16 @@ internal sealed class RecordedSqlPool
     {
         internal string?[] Parts { get; } = parts;
 
-        internal string Sql { get; } = Build(parts);
+        internal string Sql { get; } = RecordedSqlText.Build(parts);
 
-        // The affected rows are known only after the commit, so PostgreSQL checks them: 22012 ends the transaction.
-        internal string OneSql => field ??= $"WITH changed AS ({Sql}\nRETURNING 1) SELECT 1 / CASE WHEN count(*) = 1 THEN 1 ELSE 0 END FROM changed";
+        internal bool HasPart(int index, string? part) => index < Parts.Length && Parts[index] == part;
 
-        private static string Build(string?[] parts)
-        {
-            var sql = new StringBuilder();
-            var (hole, inside) = (0, '\0');
-            foreach (var part in parts)
-            {
-                if (part is null)
-                {
-                    // PostgreSQL would take it, and store the text $1.
-                    if (inside == '\'') ThrowHelper.ThrowArgumentException("A value in braces is a parameter, so it cannot stand between quotes. Leave the quotes out, or join texts with ||.");
-                    sql.Append('$').Append(++hole);
-                }
-                else
-                {
-                    inside = Scan(part, inside);
-                    sql.Append(part);
-                }
-            }
-            return sql.ToString();
-        }
-
-        // What the text ends in: ' a string, " a name, - a comment to the end of the line, * a comment, or 0. A doubled quote closes and
-        // opens again.
-        private static char Scan(string text, char inside)
-        {
-            for (var i = 0; i < text.Length; i++)
-            {
-                var next = i + 1 < text.Length ? text[i + 1] : '\0';
-                inside = (inside, text[i]) switch
-                {
-                    ('\0', '\'' or '"') => text[i],
-                    ('\0', '-') when next == '-' => '-',
-                    ('\0', '/') when next == '*' => '*',
-                    ('-', '\n') or ('\'', '\'') or ('"', '"') => '\0',
-                    ('*', '*') when next == '/' => '\0',
-                    _ => inside,
-                };
-            }
-            return inside;
-        }
+        // The affected rows are known only after the commit, so PostgreSQL checks them: a text that is no number ends the transaction.
+        // Its error quotes the text, so no error of the statement itself is taken for it, as one of a division would be.
+        internal string OneSql => field ??= $"WITH changed AS ({Sql}\nRETURNING 1) SELECT CASE WHEN count(*) = 1 THEN 1 ELSE ('{NotOneRow}' || count(*))::int END FROM changed";
     }
+
+    private const string NotOneRow = "ExecuteOne must change one row, but changed ";
 
     internal sealed class Pooled(Shape shape)
     {

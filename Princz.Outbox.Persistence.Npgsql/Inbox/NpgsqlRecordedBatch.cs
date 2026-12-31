@@ -47,7 +47,7 @@ internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consume
     private readonly NpgsqlBatch _batch = new();
     private NpgsqlArrayWriteBuffer _events = writer.CreateBuffer();
     private NpgsqlBatchCommand? _markers;
-    private NpgsqlBatchCommand? _limit, _restore;
+    private NpgsqlBatchCommand? _limit, _restore, _outbox;
 
     /// <summary>The messages that were kept and have not left.</summary>
     internal int Count => _messages.Count;
@@ -168,7 +168,7 @@ internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consume
         _markers.Parameters.MeasureListsAgain();
         if (_limit is not null) commands.Add(_restore ??= new(NpgsqlLockLimitedInsert<Guid>.RestoreSql));
         foreach (var command in _commands) commands.Add(command);
-        if (_events.Count > 0) commands.Add(_events.BindRecorded());
+        if (_events.Count > 0) commands.Add(_outbox = _events.BindRecorded());
         NpgsqlOutboxWriter.Unprepare(commands);
         _batch.Connection = connection;
         try
@@ -192,7 +192,7 @@ internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consume
         Clear();
         _events.Dispose();
         _events = writer.CreateBuffer();
-        _markers = _limit = _restore = null;
+        _markers = _limit = _restore = _outbox = null;
         if (connection.State != System.Data.ConnectionState.Open) return;
         try
         {
@@ -213,6 +213,9 @@ internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consume
 
     /// <summary>Whether the marker insert failed, for any reason. Only its ids come from the messages.</summary>
     internal bool IsMarkerError(PostgresException error) => error.BatchCommand is { } failed && ReferenceEquals(failed, _markers);
+
+    /// <summary>Whether the insert of the events failed. It holds those of the whole group, so the error names no message.</summary>
+    internal bool IsOutboxError(PostgresException error) => error.BatchCommand is { } failed && ReferenceEquals(failed, _outbox);
 
     /// <summary>The position of the message whose statement failed, or -1 when the error names none.</summary>
     internal int OwnerOf(PostgresException error)

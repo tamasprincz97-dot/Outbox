@@ -6,7 +6,7 @@ namespace Princz.Outbox.Test.TestUtils;
 /// <summary>
 /// A TCP proxy on a loopback port that can stop forwarding what the client sends, so the client's socket buffer fills
 /// and its writes stand still: a broker that has stopped reading, made certain instead of raced for. What the server
-/// sends is forwarded unless a cut was set.
+/// sends is forwarded unless a cut was set or the answers are held.
 /// </summary>
 internal sealed class PausableTcpProxy : IAsyncDisposable
 {
@@ -17,7 +17,7 @@ internal sealed class PausableTcpProxy : IAsyncDisposable
     private readonly Lock _gate = new();
     private readonly List<Task> _running = [];
     private readonly List<TcpClient> _clients = [];
-    private volatile TaskCompletionSource? _paused;
+    private volatile TaskCompletionSource? _paused, _held;
     private long _serverBytesLeft = long.MaxValue;
     private long _refuseUntil;
 
@@ -45,6 +45,17 @@ internal sealed class PausableTcpProxy : IAsyncDisposable
         var paused = _paused;
         _paused = null;
         paused?.TrySetResult();
+    }
+
+    /// <summary>Holds what the server sends, while the client's bytes still reach it: an answer that is known to exist and never arrives.</summary>
+    public void HoldAnswers() => _held ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>Forwards answers again. After a <see cref="Cut"/> the held ones are lost.</summary>
+    public void ReleaseAnswers()
+    {
+        var held = _held;
+        _held = null;
+        held?.TrySetResult();
     }
 
     /// <summary>Forwards only this many more bytes of what the server sends, then closes the connection: an answer lost at a
@@ -120,6 +131,7 @@ internal sealed class PausableTcpProxy : IAsyncDisposable
                 if (pausable && _paused is { } paused) await paused.Task.WaitAsync(_stop.Token);
                 var read = await from.ReadAsync(buffer, _stop.Token);
                 if (read == 0) return;
+                if (!pausable && _held is { } held) await held.Task.WaitAsync(_stop.Token);
                 if (!pausable && Interlocked.Read(ref _serverBytesLeft) is var left and not long.MaxValue)
                 {
                     if (read >= left)

@@ -192,6 +192,7 @@ internal sealed partial class GroupProcessor : IDisposable
                 await RemoveStoredAsync(group, ct);
                 // None found: it was removed in between.
                 if (_ids.Count == 0 && ++repeats > Repeats) GoBack(e, outage: false);
+                ReturnIfOverTime();
                 continue;
             }
             catch (Exception e)
@@ -220,15 +221,19 @@ internal sealed partial class GroupProcessor : IDisposable
                 {
                     GoBack(answer, outage: answer.SqlState != PostgresErrorCodes.LockNotAvailable);
                 }
+                // Every message that publishes meets it, so trying each alone would count it for all of them.
+                else if (_batch.IsOutboxError(answer) && IsDeploymentFault(answer))
+                {
+                    GoBack(answer, outage: true);
+                }
                 else if (_batch.OwnerOf(answer) is var owner and >= 0)
                 {
                     var delivery = Find(group, _batch.RemoveAt(owner));
                     // Out of date is what it read, so its handler must read again.
-                    var readAgain = last != true && answer.SqlState == PostgresErrorCodes.DivisionByZero
-                        && _pool.IsOne(answer.BatchCommand as NpgsqlBatchCommand);
+                    var readAgain = last != true && _pool.IsNotOneRow(answer);
                     if (!readAgain) delivery.Failure = answer;
                 }
-                // The error names nobody: an event, or a constraint that is checked at the commit.
+                // The error names nobody: what an event holds, or a constraint that is checked at the commit.
                 else if (alone)
                 {
                     FailOnly(group, answer);
@@ -250,8 +255,14 @@ internal sealed partial class GroupProcessor : IDisposable
                 GoBack(error, outage: true);
             }
 
-            if (!_returned && _batch.Count > 0 && IsOverTime) GoBack(null, outage: false);
+            ReturnIfOverTime();
         }
+    }
+
+    // Before each new send of the recording.
+    private void ReturnIfOverTime()
+    {
+        if (!_returned && _batch.Count > 0 && IsOverTime) GoBack(null, outage: false);
     }
 
     private void FailOnly(List<Delivery> group, Exception error)
@@ -306,6 +317,14 @@ internal sealed partial class GroupProcessor : IDisposable
     private bool IsAway(Exception error) => NpgsqlOutage.IsDatabaseAway(error)
         || (error is PostgresException answer && (answer.SqlState.StartsWith("53", StringComparison.Ordinal)
             || (answer.SqlState.StartsWith("08", StringComparison.Ordinal) && _batch.OwnerOf(answer) < 0)));
+
+    // The text of the outbox insert is fixed, so these cannot come from what a message published: a missing right, table, column or
+    // partition, a lock, a read-only or stopped server, a prepared statement that a pooler lost, a full or broken disk. What is left,
+    // such as a value that is refused, can be the fault of one message.
+    private static bool IsDeploymentFault(PostgresException error) =>
+        error.SqlState[..2] is "25" or "26" or "28" or "3D" or "3F" or "42" or "55" or "57" or "58"
+        // "No partition of relation found for row" is a check violation without a constraint.
+        || (error.SqlState == PostgresErrorCodes.CheckViolation && error.ConstraintName is null);
 
     private static bool IsConflict(PostgresException error) =>
         error.SqlState is PostgresErrorCodes.DeadlockDetected or PostgresErrorCodes.SerializationFailure;
