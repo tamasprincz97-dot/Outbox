@@ -13,7 +13,7 @@ namespace Princz.Messaging;
 
 /// <summary>One handler class with everything that a receiver needs.</summary>
 internal sealed record HandlerEndpoint(Type Handler, string Queue, int ConsumerId, int GroupSize, int Concurrency,
-    IReadOnlyDictionary<string, HandlerRoute> Routes, Func<GroupProcessor> CreateProcessor);
+    IReadOnlyDictionary<string, HandlerRoute> Routes, TimeSpan? Timeout, Func<GroupLimits, GroupProcessor> CreateProcessor);
 
 /// <summary>Builds the endpoints when the host starts, by reflection, so that a delivery needs none. Owns the handlers that are one instance.</summary>
 internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvider services) : IAsyncDisposable, IDisposable
@@ -76,8 +76,8 @@ internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvi
         var logger = services.GetRequiredService<ILoggerFactory>().CreateLogger(handler);
         var scopes = instance is null ? services.GetRequiredService<IServiceScopeFactory>() : null;
         var time = services.GetRequiredService<TimeProvider>();
-        return new(handler, Checked(handler, settings.Queue ?? QueueOf(handler)), consumerId, settings.GroupSize, settings.Concurrency, routes,
-            () => new GroupProcessor(source, writer, consumerId, null, time, logger, scopes));
+        return new(handler, Checked(handler, settings.Queue ?? QueueOf(handler)), consumerId, settings.GroupSize, settings.Concurrency, routes, settings.OwnTimeout,
+            limits => new GroupProcessor(source, writer, consumerId, limits, time, logger, scopes));
     }
 
     private string QueueOf(Type handler)

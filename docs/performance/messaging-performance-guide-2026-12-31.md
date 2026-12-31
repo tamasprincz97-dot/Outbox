@@ -24,7 +24,7 @@ garbage collection, and the measuring itself.
 
 ## 1. The short version
 
-**Correct the faults first.** [FIX-1 to FIX-6](#faults-to-correct-first) come before any performance work. FIX-1 to FIX-5 are corrected; FIX-6 is open.
+**Correct the faults first.** [FIX-1 to FIX-6](#faults-to-correct-first) come before any performance work. All six are corrected.
 
 1. **The runtime itself is nearly free of allocations.** Of the 849 B for each message in groups of 16, about 760 B are RabbitMQ.Client. Our own
    processor takes 53 to 160 B in groups. More pooling in our code gains nothing that a user could see.
@@ -168,7 +168,7 @@ Effort: S is up to a day, M some days, L more than a week for one engineer.
 |---|---|---|
 | **0. Built** | MSG-1 | A correctness fault |
 | **0b. Before the registration is merged** | FIX-3, FIX-1, FIX-2, FIX-4, in this order | FIX-3: events are never sent. FIX-1: dead letters of healthy messages. FIX-2: a start that hangs |
-| **1. Before M1b is published, any host** | FIX-5 (built), GC-1, FIX-6, then RMQ-1, GC-2, MEA-3 with MSG-6, MEA-4 with DB-6, DB-1, RMQ-2, DB-2 | Small, or they set defaults and public names that are hard to change later |
+| **1. Before M1b is published, any host** | FIX-5 (built), FIX-6 (built), GC-1, then RMQ-1, GC-2, MEA-3 with MSG-6, MEA-4 with DB-6, DB-1, RMQ-2, DB-2 | Small, or they set defaults and public names that are hard to change later |
 | **1. Decide before M1b is published** | RMQ-3, the queue argument of RMQ-9, OUT-3 | The arguments of a queue cannot change afterwards |
 | **2. With the open parts of M1b** | DB-3 (EF Core), DB-4 (`IHandleInTransaction<T>`), MSG-5 (activities), the rules for compressed bodies in MSG-10, MSG-7, GC-4 | Part of those features |
 | **3. The harness** | MEA-1 and MEA-9 first, then MEA-2, MEA-6, MEA-8, MEA-10, GC-5 | Nothing about time can be decided before |
@@ -182,15 +182,16 @@ Effort: S is up to a day, M some days, L more than a week for one engineer.
 
 ### Faults to correct first
 
-Two later reviews of the registration and the receiver named FIX-1 to FIX-5, and a third led to FIX-6. FIX-1 to FIX-4 were reproduced with throw-away tests on 2026-12-31 at `88481248`, and FIX-5 at `87c24e4a` with the test that stayed; FIX-6 rests on reading. Each starts with the test that fails today.
+Two later reviews of the registration and the receiver named FIX-1 to FIX-5, and a third led to FIX-6. FIX-1 to FIX-4 were reproduced with throw-away tests on 2026-12-31 at `88481248`, and FIX-5 at `87c24e4a` with the test that stayed; FIX-6 rested on reading until its tests failed at `75966ab1`. Each starts with the test that fails today.
 
-**FIX-1 to FIX-5 are built**, each with tests that failed before. The findings below describe the code before that. What came out differently from the text:
+**FIX-1 to FIX-6 are built**, each with tests that failed before. The findings below describe the code before that. What came out differently from the text:
 
 - **FIX-1:** the counters are `inbox.unknown_names_returned` and `inbox.unknown_names_counted` ([monitoring](../monitoring.md)).
 - **FIX-2:** RabbitMQ.Client looks at a token only before it sends a request, and then waits 20 s for the answer (measured with 7.3.1), so each of these waits has a limit of its own. While the broker is away all queues of a host wait together.
 - **FIX-3:** the servers are asked also when both addresses are equal, because the handlers need a database that answers. The store of the application, which nothing can compare, stops the start too.
 - **FIX-4:** the faults found after an outage are part of FIX-2. The pool is made with the container, so two containers from one registration do not share it. A connection string without a host still fails in `UseNpgsql`.
 - **FIX-5:** with 2 workers and a prefetch of 4 the receiver held 8 arrays after the first lost connection and 44 after the tenth; now 6 after each (MEASURED). The limit is one prefetch and the running groups, also those that began before the loss. A session puts a delivery into the buffer under its lock, so none can arrive after the buffer was emptied. A consumer that the broker canceled frees its bodies too, but its messages go back only when its running groups end: that is part of FIX-6. After a loss in the middle of the answers nothing more is written to the channel.
+- **FIX-6:** a handler has 30 s for one message (`HandlerTimeout` of the host, `[Handler(TimeoutSeconds = …)]` for one handler, no limit on request). Then its token is canceled and the attempt counts, also when the handler returns normally afterwards, because it can have stopped in the middle. One that still runs 5 s later is left behind: another processor settles its group, only its own message counts, and its body goes back to the pool when it ends. At 8 of them the queue is no longer received from, its messages go back to the broker, and the health check is `Unhealthy` until one ends; this limit is provisional. The timer is not set for each message, so a healthy one costs two short locks and no memory. Not covered: a scoped service whose disposal never returns. A consumer timeout set on the broker was not tried in a test.
 
 #### FIX-1. The age of an unknown name must not come from the message id
 
@@ -748,7 +749,7 @@ Sorted by when they are needed.
 
 | Step of the flow | Options | Recommendation |
 |---|---|---|
-| **Before the first release:** a handler does not return | End it after 30 s and count it: a slow but healthy handler must set a longer time. No limit by default: one such message can stop a queue, and never becomes a dead letter | A limit by default (FIX-6) |
+| **Before the first release:** a handler does not return | End it after 30 s and count it: a slow but healthy handler must set a longer time. No limit by default: one such message can stop a queue, and never becomes a dead letter | A limit by default (FIX-6). Decided: 30 s, built |
 | An instance gets a message whose name it does not know | Uncounted for a day: a mistyped name reaches the dead letters only after it. Counted at once: 173 and 180 of 1,000 healthy messages became dead letters in two runs with three old instances and one new (MEASURED) | Keep the day, with its age from the AMQP timestamp (FIX-1) |
 | **Before the first release:** a host creates its queues | Leaders by a broker policy: no code, operators must set it. By a queue argument: automatic, never changeable. Nothing: all leaders can gather on one node | The policy (RMQ-3) |
 | **Before the first release:** order over several instances | Offer it when the queue is created: one instance works at a time. Leave it out: a new queue is needed later | Leave it out of the default and name it in the design (RMQ-9) |
@@ -768,7 +769,7 @@ Sorted by when they are needed.
 ## 11. What was not checked
 
 - **No time was decided.** Every time and CPU figure here is a lead or recorded elsewhere.
-- **The three reviews** of section 12 read and calculated; none ran anything. FIX-6 was not reproduced. Read again in the code for this page: MSG-1, DB-1, GC-2, RMQ-1 to RMQ-3, OUT-2, OUT-4, MEA-1, MEA-3, MEA-9 and the throw of GC-3. The other items rest on one reading.
+- **The three reviews** of section 12 read and calculated; none ran anything. Read again in the code for this page: MSG-1, DB-1, GC-2, RMQ-1 to RMQ-3, OUT-2, OUT-4, MEA-1, MEA-3, MEA-9 and the throw of GC-3. The other items rest on one reading.
 - The whole path with a scoped handler, with our publisher's headers, or on Npgsql 11 with these changes. The figures by part come from Npgsql 10.0.3.
 - The fix of RMQ-2, the live heap of the real receiver (GC-1), the stall of DB-2 and the endless claim of GC-3. All four are findings from a part or from reading.
 - DB-4 with 1 and 5 events; the SQL of GC-3, PG-4 and PG-5; PG-3 with autovacuum on; PG-6 with several sessions.

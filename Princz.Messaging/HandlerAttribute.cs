@@ -27,4 +27,26 @@ public sealed class HandlerAttribute : Attribute
 
     /// <summary>How many groups run at the same time in this process, 8 by default. Each needs a database connection while it commits.</summary>
     public int Concurrency { get; set; } = 8;
+
+    /// <summary>
+    /// How many seconds the handler may take for one message, instead of the time of the host, which is 30 s by default. -1 for no limit.
+    /// After it the token of the handler is canceled, nothing of the message is committed, and the attempt counts.
+    /// </summary>
+    /// <remarks>Pass the token on to everything that waits. A handler that ignores it is left behind after a few seconds: it may run on beside a
+    /// repeated delivery of its message, and the receiver stops when too many do. A handler without a limit can hold up its queue.</remarks>
+    public int TimeoutSeconds
+    {
+        get => OwnTimeoutSeconds ?? 0;
+        set => OwnTimeoutSeconds = value;
+    }
+
+    internal int? OwnTimeoutSeconds { get; private set; }
+
+    /// <summary>Null for the time of the host.</summary>
+    internal TimeSpan? OwnTimeout => OwnTimeoutSeconds switch
+    {
+        null => null,
+        -1 => Timeout.InfiniteTimeSpan,
+        { } seconds => TimeSpan.FromSeconds(seconds),
+    };
 }

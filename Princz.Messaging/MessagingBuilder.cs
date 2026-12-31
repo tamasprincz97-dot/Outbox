@@ -149,6 +149,8 @@ public sealed class MessagingBuilder
         if (settings.GroupSize is < 1 or > 1_000) ThrowHelper.ThrowInvalidOperationException($"{handler}: [Handler(GroupSize = {settings.GroupSize})] must be from 1 to 1000.");
         if (settings.Concurrency is < 1 or > 1_000 || settings.Concurrency * settings.GroupSize > ushort.MaxValue)
             ThrowHelper.ThrowInvalidOperationException($"{handler}: [Handler(Concurrency = {settings.Concurrency})] must be from 1 to 1000, and with GroupSize {settings.GroupSize} at most {ushort.MaxValue} messages.");
+        if (settings.OwnTimeoutSeconds is < -1 or 0 or > int.MaxValue / 1_000)
+            ThrowHelper.ThrowInvalidOperationException($"{handler}: [Handler(TimeoutSeconds = {settings.TimeoutSeconds})] must be from 1 to {int.MaxValue / 1_000}, or -1 for no limit.");
         var id = settings.OwnConsumerId ?? InboxConsumerId.Of(handler);
         if (!_consumers.TryAdd(id, handler))
             ThrowHelper.ThrowInvalidOperationException($"{handler} and {_consumers[id]} have the same consumer number {id}, so one would skip what the other processed. Give one of them another [Handler(ConsumerId = …)].");

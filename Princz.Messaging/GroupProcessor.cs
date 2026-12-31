@@ -20,6 +20,13 @@ internal sealed record GroupLimits
 
     /// <summary>The wait before a group goes back because the database is away.</summary>
     internal TimeSpan Outage { get; init; } = TimeSpan.FromSeconds(1);
+
+    /// <summary>How long a handler may take for one message. Then its token is canceled, and the attempt counts. Without a limit for
+    /// <see cref="Timeout.InfiniteTimeSpan"/>.</summary>
+    internal TimeSpan HandlerTimeout { get; init; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>How long a canceled handler may still take before it is left behind.</summary>
+    internal TimeSpan HandlerAbort { get; init; } = TimeSpan.FromSeconds(5);
 }
 
 /// <summary>
@@ -32,6 +39,8 @@ internal sealed record GroupLimits
 /// which Npgsql cannot use the recording again, and a failed <see cref="MessageContext.ExecuteOne"/>.</para>
 /// <para>A failed message counts only when it has no marker: a repeated delivery of a finished message can fail, for example
 /// because it finds the row that it inserted.</para>
+/// <para>A handler that is over its time is canceled, and counts as failed also when it then returns. One that ignores this is left behind:
+/// <see cref="LeftBehind"/> ends, this processor is lost, and another one settles the group.</para>
 /// </remarks>
 internal sealed partial class GroupProcessor : IDisposable
 {
@@ -47,10 +56,13 @@ internal sealed partial class GroupProcessor : IDisposable
     private readonly MessageContext _context;
     private readonly List<Guid> _ids = new(16);
     private readonly IServiceScopeFactory? _scopes;
+    private readonly HandlerWatch _watch;
     private AsyncServiceScope? _scope;
     // Why the group goes back to the broker, once that is decided, and whether to wait before it does.
     private bool _returned, _outage;
+    private DateTimeOffset _startedAt;
     private long _started;
+    private Delivery? _current;
 
     /// <summary>Creates the processor of one worker.</summary>
     /// <param name="source">Needs <c>Include Failed Batched Command=true</c>: without it no error names its message.</param>
@@ -71,7 +83,15 @@ internal sealed partial class GroupProcessor : IDisposable
         _logger = logger;
         _batch = new(writer, consumerId, checked((int)_limits.MarkerWait.TotalMilliseconds));
         _context = new(_batch, _pool);
+        _watch = new(_limits.HandlerTimeout, _limits.HandlerAbort, time);
     }
+
+    /// <summary>Ends when a handler ignores that it was canceled. Nobody else may then use this processor except
+    /// <see cref="SettleLeftBehindAsync"/> of another one.</summary>
+    internal Task LeftBehind => _watch.LeftBehind;
+
+    /// <summary>The delivery whose handler was left behind. The handler can still read its body.</summary>
+    internal Delivery Current => _current!;
 
     /// <exception cref="ArgumentException">An error of this data source does not name the command that failed.</exception>
     internal static void EnsureNamesFailedCommands(NpgsqlDataSource source, string parameter)
@@ -83,11 +103,12 @@ internal sealed partial class GroupProcessor : IDisposable
     /// <summary>Decides the <see cref="Delivery.Settlement"/> of each delivery. Never throws.</summary>
     /// <param name="group">At least one delivery, all of this consumer.</param>
     /// <param name="ct">Canceled when the service no longer waits for its handlers; what is not committed then goes back.</param>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    internal async ValueTask ProcessAsync(List<Delivery> group, CancellationToken ct)
+    /// <returns>False when a handler was left behind and has ended now. The group belongs to somebody else since.</returns>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    internal async ValueTask<bool> ProcessAsync(List<Delivery> group, CancellationToken ct)
     {
-        var startedAt = _time.GetUtcNow();
-        var started = _started = Stopwatch.GetTimestamp();
+        _startedAt = _time.GetUtcNow();
+        _started = Stopwatch.GetTimestamp();
         (_returned, _outage) = (false, false);
         for (var i = 0; i < group.Count; i++) group[i].Begin(FirstCopy(group, i));
         try
@@ -95,7 +116,7 @@ internal sealed partial class GroupProcessor : IDisposable
             await TryTogetherAsync(group, ct);
             if (!_returned) await TryAloneAsync(group, ct);
             // Also when the rest goes back: what failed is known, and a message that uses up the time must be counted.
-            if (!_outage && !ct.IsCancellationRequested) await SettleFailedAsync(group, ct);
+            if (!LeftBehind.IsCompleted && !_outage && !ct.IsCancellationRequested) await SettleFailedAsync(group, ct);
         }
         catch (Exception e)
         {
@@ -104,9 +125,36 @@ internal sealed partial class GroupProcessor : IDisposable
         }
         EndRecording();
         if (_scope is not null) await EndScopeAsync();
-        Finish(group, startedAt, started);
+        if (LeftBehind.IsCompleted) return false;
+        Finish(group, _startedAt, _started);
+        if (_outage && !ct.IsCancellationRequested) await PauseAsync(ct);
+        return true;
+    }
+
+    /// <summary>Decides the settlements of a group whose handler was left behind with its processor: the message of the handler counts, what is
+    /// committed stays, and the others go back. Never throws.</summary>
+    /// <param name="lost">The processor of the handler. Its recording is never sent.</param>
+    /// <param name="group">The group.</param>
+    /// <param name="ct">As for <see cref="ProcessAsync"/>.</param>
+    internal async Task SettleLeftBehindAsync(GroupProcessor lost, List<Delivery> group, CancellationToken ct)
+    {
+        (_returned, _outage) = (false, false);
+        // From now on the handler gets an error when it uses its context, which may end it.
+        lost._context.Close();
+        lost.Current.Failure = OverTime(null);
+        try
+        {
+            if (!ct.IsCancellationRequested) await SettleFailedAsync(group, ct);
+        }
+        catch (Exception e)
+        {
+            GoBack(e, outage: !ct.IsCancellationRequested);
+        }
+        Finish(group, lost._startedAt, lost._started);
         if (_outage && !ct.IsCancellationRequested) await PauseAsync(ct);
     }
+
+    private TimeoutException OverTime(Exception? end) => new($"The handler was not done after {_limits.HandlerTimeout}.", end);
 
     private static Delivery? FirstCopy(List<Delivery> group, int index)
     {
@@ -164,7 +212,10 @@ internal sealed partial class GroupProcessor : IDisposable
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask RecordAsync(Delivery delivery, CancellationToken ct)
     {
+        _current = delivery;
         _context.Open(delivery.MessageId);
+        var handling = _watch.Begin(ct);
+        Exception? error = null;
         try
         {
             if (_scopes is not null && _scope is null)
@@ -173,23 +224,40 @@ internal sealed partial class GroupProcessor : IDisposable
                 _scope = scope;
                 _context.Services = scope.ServiceProvider;
             }
-            await delivery.Route.HandleAsync(delivery.Body.Span, _context, ct);
-            _batch.Keep(delivery.MessageId);
+            await delivery.Route.HandleAsync(delivery.Body.Span, _context, handling);
         }
         catch (Exception e)
         {
-            _batch.Forget();
-            // What the failure left in a scoped service must not fail the next message.
-            if (_scope is not null) await EndScopeAsync();
-            // A handler that reads finds an outage first. That is no fault of its message.
-            if (ct.IsCancellationRequested) GoBack(e, outage: false);
-            else if (NpgsqlOutage.IsDatabaseAway(e)) GoBack(e, outage: true);
-            else delivery.Failure = e;
+            error = e;
         }
-        finally
+        _context.Close();
+        if (!_watch.End(out var canceled))
         {
-            _context.Close();
+            // The delivery is settled, and may serve another message.
+            _returned = true;
+            return;
         }
+        // Also when it returned: it can have stopped in the middle because of its token.
+        if (canceled && !NpgsqlOutage.IsDatabaseAway(error)) error = OverTime(error);
+        if (error is null)
+        {
+            try
+            {
+                _batch.Keep(delivery.MessageId);
+                return;
+            }
+            catch (Exception e)
+            {
+                error = e;
+            }
+        }
+        _batch.Forget();
+        // What the failure left in a scoped service must not fail the next message.
+        if (_scope is not null) await EndScopeAsync();
+        // A handler that reads finds an outage first. That is no fault of its message.
+        if (ct.IsCancellationRequested) GoBack(error, outage: false);
+        else if (NpgsqlOutage.IsDatabaseAway(error)) GoBack(error, outage: true);
+        else delivery.Failure = error;
     }
 
     // A service that cannot be disposed changes nothing for the messages.
@@ -423,5 +491,9 @@ internal sealed partial class GroupProcessor : IDisposable
     [LoggerMessage(3, LogLevel.Warning, "A service of the scope of a group cannot be disposed. Its messages are not affected.")]
     private static partial void LogNotDisposed(ILogger logger, Exception exception);
 
-    public void Dispose() => _batch.Dispose();
+    public void Dispose()
+    {
+        _watch.Dispose();
+        _batch.Dispose();
+    }
 }

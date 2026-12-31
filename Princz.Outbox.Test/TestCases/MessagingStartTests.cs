@@ -35,6 +35,9 @@ public sealed class MessagingStartTests(TestDbInDockerFixture fixture, RabbitMqP
     [Message("start.second.v1")]
     public sealed record Second(int Number);
 
+    [Message("start.third.v1")]
+    public sealed record Third(int Number);
+
     public enum Behaviour { Commit, WaitForToken, IgnoreToken }
 
     public sealed class Seen
@@ -81,6 +84,12 @@ public sealed class MessagingStartTests(TestDbInDockerFixture fixture, RabbitMqP
         public ValueTask HandleAsync(Second message, MessageContext context, CancellationToken ct) => seen.HandleAsync("second", context, ct);
     }
 
+    [Handler(GroupSize = 1)]
+    public sealed class Hanging(Seen seen) : IHandle<Third>
+    {
+        public ValueTask HandleAsync(Third message, MessageContext context, CancellationToken ct) => seen.HandleAsync("third", context, ct);
+    }
+
     private readonly struct ReleaseAtTheEnd(Seen seen) : IDisposable
     {
         public void Dispose() => seen.Release.TrySetResult();
@@ -95,6 +104,8 @@ public sealed class MessagingStartTests(TestDbInDockerFixture fixture, RabbitMqP
 
     private string RefusedQueue => _service + ".refused";
 
+    private string HangingQueue => _service + ".hanging";
+
     public async Task InitializeAsync()
     {
         await ScalarAsync("CREATE TABLE IF NOT EXISTS start_effects (message_id uuid NOT NULL, what text NOT NULL)");
@@ -106,7 +117,7 @@ public sealed class MessagingStartTests(TestDbInDockerFixture fixture, RabbitMqP
     {
         await using (var channel = await _connection.CreateChannelAsync())
         {
-            foreach (var queue in new[] { ReadyQueue, RefusedQueue })
+            foreach (var queue in new[] { ReadyQueue, RefusedQueue, HangingQueue })
             {
                 await channel.QueueDeleteAsync(queue);
                 await channel.QueueDeleteAsync(queue + ".dead-letters");
@@ -116,17 +127,18 @@ public sealed class MessagingStartTests(TestDbInDockerFixture fixture, RabbitMqP
     }
 
     // Each queue can have its own way to the broker.
-    private IHost Host(PausableTcpProxy? forRefused = null, PausableTcpProxy? forReady = null)
+    private IHost Host(PausableTcpProxy? forRefused = null, PausableTcpProxy? forReady = null, TimeSpan? timeoutOfHanging = null)
     {
         var builder = Microsoft.Extensions.Hosting.Host.CreateEmptyApplicationBuilder(new() { EnvironmentName = Environments.Development });
         builder.Services.AddLogging(logging => logging.AddProvider(_log));
         builder.Services.AddSingleton(_seen);
         builder.Services.AddTestSchema().AddOutboxStorageLayout(TestLayout.Current);
         builder.Services.AddHealthChecks().AddMessagingChecks();
-        builder.Services.AddMessaging(m => m.AddHandler<Ready>().AddHandler<Refused>().ForService(_service).UseNpgsql(TestDbContextFactory.ConnectionString)
+        builder.Services.AddMessaging(m => (timeoutOfHanging is null ? m : m.AddHandler<Hanging>()).AddHandler<Ready>().AddHandler<Refused>().ForService(_service).UseNpgsql(TestDbContextFactory.ConnectionString)
             .UseRabbitMq(new Uri(broker.ConnectionString), options =>
             {
                 options.ReconnectMinimum = TimeSpan.FromMilliseconds(50);
+                if (timeoutOfHanging is { } timeout) options.HandlerTimeout = timeout;
                 options.ConfigureConnection = factory =>
                 {
                     var proxy = factory.ClientProvidedName == RefusedQueue ? forRefused : factory.ClientProvidedName == ReadyQueue ? forReady : null;
@@ -334,6 +346,34 @@ public sealed class MessagingStartTests(TestDbInDockerFixture fixture, RabbitMqP
         Assert.Equal(refusal, RabbitMqRefusal.Is(error));
         Assert.Equal(refusal, RabbitMqRefusal.Is(new BrokerUnreachableException(new AggregateException(new IOException(), error))));
     }
+
+    [Fact]
+    public async Task HandlersThatIgnoreTheirTimeout_MakeTheHostUnhealthy_UntilTheyEnd()
+    {
+        _seen.Behaviour = Behaviour.IgnoreToken;
+        using var host = Host(timeoutOfHanging: TimeSpan.FromMilliseconds(200));
+        using var release = new ReleaseAtTheEnd(_seen);
+        await host.StartAsync();
+        var ids = new List<Guid>();
+        for (var i = 0; i < RabbitMqReceiver.MostLeftBehind; i++) ids.Add(await PublishAsync(HangingQueue, "start.third.v1"));
+
+        await HealthBecomesAsync(host, HealthStatus.Unhealthy);
+        var description = (await HealthAsync(host)).Description!;
+        Assert.Contains(HangingQueue, description, StringComparison.Ordinal);
+        Assert.DoesNotContain(ReadyQueue, description, StringComparison.Ordinal);
+        Assert.Contains(Errors, error => error.Message.Contains(ids[0].ToString(), StringComparison.Ordinal) && error.Message.Contains(nameof(Hanging), StringComparison.Ordinal));
+
+        _seen.Behaviour = Behaviour.Commit;
+        _seen.Release.SetResult();
+        await HealthBecomesAsync(host, HealthStatus.Healthy);
+        await host.StopAsync();
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-5)]
+    public void HandlerTimeoutThatIsNoTime_IsRefused(int seconds) =>
+        Assert.Throws<ArgumentOutOfRangeException>(() => new RabbitMqMessagingOptions { HandlerTimeout = TimeSpan.FromSeconds(seconds) }.Validate());
 
     private (LogLevel Level, string Message)[] Errors => [.. _log.Entries.Where(entry => entry.Level >= LogLevel.Error && !IsOfHealthService(entry.Message))];
 

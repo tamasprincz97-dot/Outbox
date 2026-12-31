@@ -334,6 +334,160 @@ public sealed class RabbitMqReceiverTests(TestDbInDockerFixture fixture, RabbitM
         Assert.Empty(await MarkersAsync(ids));
     }
 
+    // Three ways not to return: until the token is canceled, for ever, and for ever on the thread of the worker.
+    [Theory]
+    [InlineData("listens")]
+    [InlineData("ignores")]
+    [InlineData("blocks")]
+    public async Task HandlerThatDoesNotReturn_EndsAsADeadLetter_AndItsNeighboursAreDoneOnce(string how)
+    {
+        await using var source = Source();
+        using var release = new ManualResetEventSlim();
+        var released = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var attempts = 0;
+        await using var receiver = Receiver(source, async (job, context, ct) =>
+        {
+            await Record(job, context);
+            if (job.Number != 3) return;
+            Interlocked.Increment(ref attempts);
+            if (how == "listens") await Task.Delay(Timeout.Infinite, ct);
+            else if (how == "ignores") await released.Task;
+            else release.Wait(CancellationToken.None);
+        }, workers: 2, group: 8, abortWait: TimeSpan.FromMilliseconds(200), timeout: TimeSpan.FromMilliseconds(300));
+        try
+        {
+            await DeclareAsync();
+            var ids = await PublishAsync(Enumerable.Range(0, 8));
+            await receiver.StartAsync(default);
+
+            var dead = await GetAsync(Queue.DeadLetterName);
+            Assert.Equal((ids[3].ToString(), "delivery_limit"), (dead.BasicProperties.MessageId, ReasonOf(dead)));
+            Assert.Equal(Queue.DeliveryLimit + 1, Volatile.Read(ref attempts));
+            Guid[] others = [.. ids.Where((_, i) => i != 3)];
+            await CommittedAsync(others);
+
+            // More than one worker could do alone in groups that are all full.
+            var more = await PublishAsync(Enumerable.Range(10, 40));
+            await CommittedAsync(more);
+            await receiver.StopAsync(default).WaitAsync(Patience);
+            await AssertStoredOnceAsync([.. others, .. more]);
+            release.Set();
+            released.SetResult();
+            // The handlers that were left behind end now, and what they recorded must not be sent.
+            await Task.Delay(300);
+            Assert.Empty(await MarkersAsync([ids[3]]));
+            await AssertQueuesAsync(waiting: 0, dead: 0);
+        }
+        finally
+        {
+            release.Set();
+            released.TrySetResult();
+        }
+    }
+
+    [Fact]
+    public async Task HandlerThatIsLeftBehind_CountsItsMessage_AndNotTheNeighbour()
+    {
+        await using var source = Source();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var log = new ListLogger();
+        // Long enough to stop before they come again.
+        var queue = Queue with { RetryMinimum = TimeSpan.FromSeconds(5), RetryMaximum = TimeSpan.FromSeconds(5) };
+        await queue.DeclareAsync(_channel, [_name], default);
+        var bodies = new CountingArrayPool();
+        await using var receiver = Receiver(source, async (job, context, _) =>
+        {
+            await Record(job, context);
+            if (job.Number == 1) await release.Task;
+        }, workers: 1, group: 2, abortWait: TimeSpan.FromMilliseconds(200), timeout: TimeSpan.FromMilliseconds(300), logger: log, queue: queue, bodies: bodies);
+        try
+        {
+            var ids = await PublishAsync([0, 1]);
+            await receiver.StartAsync(default);
+            await Polling.WaitUntil(() => log.Lines.Any(line => line.Contains("left behind", StringComparison.Ordinal)));
+            // Waits for the settlement, and not for the handler.
+            await receiver.StopAsync(default).WaitAsync(Patience);
+            // Only the message that the handler still has.
+            Assert.Equal(1, bodies.Held);
+
+            var counts = new Dictionary<string, long>();
+            while (counts.Count < 2)
+            {
+                var message = await GetAsync(queue.Name);
+                counts[message.BasicProperties.MessageId!] = DeliveryCount(message);
+            }
+            Assert.Equal((0L, 1L), (counts[ids[0].ToString()], counts[ids[1].ToString()]));
+
+            release.SetResult();
+            await Polling.WaitUntil(() => bodies.Held == 0);
+            Assert.Empty(await MarkersAsync(ids));
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+    }
+
+    // Each keeps memory and perhaps a thread. Another instance gets the messages, and this one goes on when enough of them have ended.
+    [Fact]
+    public async Task TooManyHandlersLeftBehind_StopTheReceiver_UntilTheyEnd()
+    {
+        await using var source = Source();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var queue = Queue with { DeliveryLimit = 100 };
+        await queue.DeclareAsync(_channel, [_name], default);
+        await using var receiver = Receiver(source, async (job, context, _) =>
+        {
+            if (job.Number < 0) await release.Task;
+            await Record(job, context);
+        }, workers: 4, group: 1, abortWait: TimeSpan.FromMilliseconds(100), timeout: TimeSpan.FromMilliseconds(200), queue: queue);
+        try
+        {
+            await receiver.StartAsync(default);
+            var ids = await PublishAsync(Enumerable.Range(1, 20).Select(number => -number));
+            await Polling.WaitUntil(() => receiver.State == RabbitMqReceiverState.Stuck);
+            // The rest is with the broker, for others.
+            var calls = -1;
+            await Polling.WaitUntil(() => receiver.Session is null && calls == (calls = _calls.Count));
+            await Task.Delay(1_000);
+            Assert.InRange(_calls.Count, RabbitMqReceiver.MostLeftBehind, RabbitMqReceiver.MostLeftBehind + 4);
+            Assert.Equal(RabbitMqReceiverState.Stuck, receiver.State);
+            var other = await GetAsync(queue.Name, autoAck: false);
+            await _channel.BasicNackAsync(other.DeliveryTag, multiple: false, requeue: true);
+
+            release.SetResult();
+            await CommittedAsync(ids);
+            Assert.Equal(RabbitMqReceiverState.Receiving, receiver.State);
+            await receiver.StopAsync(default).WaitAsync(Patience);
+            await AssertStoredOnceAsync(ids);
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+    }
+
+    [Fact]
+    public async Task StopWhileTheReceiverIsStuck_Ends()
+    {
+        await using var source = Source();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var receiver = Receiver(source, (_, _, _) => new(release.Task), workers: 4, group: 1,
+            abortWait: TimeSpan.FromMilliseconds(100), timeout: TimeSpan.FromMilliseconds(200));
+        try
+        {
+            await receiver.StartAsync(default);
+            await PublishAsync(Enumerable.Range(0, 20));
+            await Polling.WaitUntil(() => receiver.State == RabbitMqReceiverState.Stuck);
+            await receiver.StopAsync(default).WaitAsync(Patience);
+            Assert.Equal(RabbitMqReceiverState.Stopped, receiver.State);
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+    }
+
     // The channel dies while two messages run. Tag 1 of the new channel is another message, which an acknowledgement of the old tag 1 would lose.
     [Fact]
     public async Task ChannelReplacedWhileAMessageRuns_ItsOldTagSettlesNothingOnTheNewChannel()
@@ -683,15 +837,15 @@ public sealed class RabbitMqReceiverTests(TestDbInDockerFixture fixture, RabbitM
 
     private RabbitMqReceiver Receiver(NpgsqlDataSource source, Func<Job, MessageContext, CancellationToken, ValueTask> handle, int workers = 4,
         int group = 16, string? schema = null, int? port = null, TimeSpan? abortWait = null, ILogger? logger = null,
-        TimeProvider? time = null, string[]? names = null, RabbitMqQueue? queue = null, ArrayPool<byte>? bodies = null) =>
+        TimeProvider? time = null, string[]? names = null, RabbitMqQueue? queue = null, ArrayPool<byte>? bodies = null, TimeSpan? timeout = null) =>
         Create(source, new HandlerRoute<Job>(new Handler<Job>((job, context, ct) =>
         {
             _calls.Enqueue(job.Number);
             return handle(job, context, ct);
-        }), Json), workers, group, schema, port, abortWait, logger, time, names, queue, bodies);
+        }), Json), workers, group, schema, port, abortWait, logger, time, names, queue, bodies, timeout);
 
     private RabbitMqReceiver Create(NpgsqlDataSource source, HandlerRoute route, int workers, int group, string? schema = null, int? port = null, TimeSpan? abortWait = null, ILogger? logger = null,
-        TimeProvider? time = null, string[]? names = null, RabbitMqQueue? queue = null, ArrayPool<byte>? bodies = null)
+        TimeProvider? time = null, string[]? names = null, RabbitMqQueue? queue = null, ArrayPool<byte>? bodies = null, TimeSpan? timeout = null)
     {
         var uri = new UriBuilder(broker.ConnectionString);
         if (port is { } other) (uri.Host, uri.Port) = ("127.0.0.1", other);
@@ -701,7 +855,10 @@ public sealed class RabbitMqReceiverTests(TestDbInDockerFixture fixture, RabbitM
             Queue = queue ?? Queue, Workers = workers, GroupSize = group, ReconnectMinimum = TimeSpan.FromMilliseconds(50),
             AbortWait = abortWait ?? TimeSpan.FromSeconds(5),
         }, (names ?? [_name]).ToDictionary(name => name, _ => route),
-            () => new GroupProcessor(source, writer, ConsumerId, new() { Outage = TimeSpan.FromMilliseconds(1) }, TimeProvider.System, logger ?? NullLogger.Instance),
+            () => new GroupProcessor(source, writer, ConsumerId, new()
+            {
+                Outage = TimeSpan.FromMilliseconds(1), HandlerTimeout = timeout ?? TimeSpan.FromSeconds(30), HandlerAbort = abortWait ?? TimeSpan.FromSeconds(5),
+            }, TimeProvider.System, logger ?? NullLogger.Instance),
             time ?? TimeProvider.System, logger ?? NullLogger.Instance, bodies);
     }
 

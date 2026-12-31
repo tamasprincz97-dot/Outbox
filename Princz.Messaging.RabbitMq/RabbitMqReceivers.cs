@@ -127,6 +127,8 @@ internal sealed partial class RabbitMqReceivers(MessagingStorage storage, Handle
         if (_failed is { } error) return HealthCheckResult.Unhealthy("The receivers failed to start, and do not try again until the host is started again.", error);
         if (_stopping.IsCancellationRequested) return HealthCheckResult.Unhealthy("The receivers have stopped.");
         if (!_began) return HealthCheckResult.Unhealthy("The receivers have not begun. They wait for the database or the broker.");
+        var stuck = Queues(RabbitMqReceiverState.Stuck);
+        if (stuck.Length > 0) return HealthCheckResult.Unhealthy($"Too many handlers ignore that they were canceled: {stuck}. If they do not end, start the host again.");
         var away = Queues(RabbitMqReceiverState.Reconnecting);
         return away.Length > 0 ? HealthCheckResult.Degraded($"The connection is lost and is tried again: {away}.") : HealthCheckResult.Healthy();
     }
@@ -148,7 +150,7 @@ internal sealed partial class RabbitMqReceivers(MessagingStorage storage, Handle
         GroupSize = endpoint.GroupSize,
         ReconnectMinimum = options.ReconnectMinimum,
         UnknownNameWait = options.UnknownNameWait,
-    }, endpoint.Routes, endpoint.CreateProcessor, time, _logger);
+    }, endpoint.Routes, () => endpoint.CreateProcessor(new() { HandlerTimeout = endpoint.Timeout ?? options.HandlerTimeout }), time, _logger);
 
     [LoggerMessage(10, LogLevel.Information, "{Handler} receives from queue {Queue} as consumer {ConsumerId}: {MessageNames}.")]
     private static partial void LogEndpoint(ILogger logger, Type handler, string queue, int consumerId, string messageNames);

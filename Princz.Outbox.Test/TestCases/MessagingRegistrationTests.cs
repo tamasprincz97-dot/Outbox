@@ -41,7 +41,7 @@ public sealed class MessagingRegistrationTests
         public sealed class RenamedQueue : Handles<FirstRegistered>;
     }
 
-    [Handler(ConsumerId = 101, Queue = "old.queue", GroupSize = 1, Concurrency = 2)]
+    [Handler(ConsumerId = 101, Queue = "old.queue", GroupSize = 1, Concurrency = 2, TimeoutSeconds = 90)]
     public sealed class Configured : Handles<FirstRegistered>;
 
     [Handler(ConsumerId = 101)]
@@ -51,6 +51,12 @@ public sealed class MessagingRegistrationTests
 
     [Handler(GroupSize = 0)]
     public sealed class EmptyGroups : Handles<FirstRegistered>;
+
+    [Handler(TimeoutSeconds = -1)]
+    public sealed class Unlimited : Handles<FirstRegistered>;
+
+    [Handler(TimeoutSeconds = 0)]
+    public sealed class NoTime : Handles<FirstRegistered>;
 
     [Handler(Queue = "")]
     public sealed class NoQueue : Handles<FirstRegistered>;
@@ -79,6 +85,14 @@ public sealed class MessagingRegistrationTests
         Assert.Equal(["registration.first.v1", "registration.second.v1"], endpoints[0].Routes.Keys.Order());
         Assert.Equal((16, 8), (endpoints[0].GroupSize, endpoints[0].Concurrency));
         Assert.Equal((1, 2), (endpoints[1].GroupSize, endpoints[1].Concurrency));
+        Assert.Equal([null, TimeSpan.FromSeconds(90)], endpoints.Select(e => e.Timeout));
+    }
+
+    [Fact]
+    public async Task HandlerWithoutALimit_HasNone()
+    {
+        await using var services = Build(m => Complete(m).AddHandler<Unlimited>());
+        Assert.Equal(Timeout.InfiniteTimeSpan, Assert.Single(Endpoints(services)).Timeout);
     }
 
     [Theory]
@@ -175,6 +189,7 @@ public sealed class MessagingRegistrationTests
     {
         Assert.Contains("[Message(", Refused(m => Complete(m).AddHandler<HandlesNameless>()), StringComparison.Ordinal);
         Assert.Contains("GroupSize", Refused(m => Complete(m).AddHandler<EmptyGroups>()), StringComparison.Ordinal);
+        Assert.Contains("TimeoutSeconds", Refused(m => Complete(m).AddHandler<NoTime>()), StringComparison.Ordinal);
         Assert.Contains("Queue", Refused(m => Complete(m).AddHandler<NoQueue>()), StringComparison.Ordinal);
         Assert.Contains("IHandle<T>", Refused(m => Complete(m).AddHandler<NamelessMessage>()), StringComparison.Ordinal);
         Assert.Contains("UseNpgsql", Refused(m => m.UseRabbitMq("amqp://nowhere")), StringComparison.Ordinal);

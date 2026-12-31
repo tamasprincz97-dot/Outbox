@@ -31,8 +31,18 @@ public sealed class RabbitMqMessagingOptions
     /// <summary>The wait before a lost connection is opened again. It doubles up to 30 s, and half of it is random. 1 s by default.</summary>
     public TimeSpan ReconnectMinimum { get; set; } = TimeSpan.FromSeconds(1);
 
+    /// <summary>How long a handler may take for one message; then it is canceled and the attempt counts. 30 s by default, and
+    /// <see cref="Timeout.InfiniteTimeSpan"/> for no limit. <see cref="HandlerAttribute.TimeoutSeconds"/> sets it for one handler.</summary>
+    /// <remarks>A consumer timeout of the broker must be longer than a whole group may take: up to <see cref="HandlerAttribute.GroupSize"/> times this.</remarks>
+    public TimeSpan HandlerTimeout { get; set; } = TimeSpan.FromSeconds(30);
+
     internal void Validate()
     {
+        if (HandlerTimeout != Timeout.InfiniteTimeSpan)
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThan(HandlerTimeout, TimeSpan.FromMilliseconds(1));
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(HandlerTimeout, TimeSpan.FromMilliseconds(int.MaxValue));
+        }
         ArgumentOutOfRangeException.ThrowIfLessThan(DeliveryLimit, 1);
         ArgumentOutOfRangeException.ThrowIfLessThan(RetryMinimum, TimeSpan.FromMilliseconds(1));
         ArgumentOutOfRangeException.ThrowIfLessThan(RetryMaximum, RetryMinimum);
