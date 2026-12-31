@@ -24,7 +24,7 @@ garbage collection, and the measuring itself.
 
 ## 1. The short version
 
-**Correct the faults first:** [FIX-1 to FIX-5](#faults-to-correct-first) come before any performance work.
+**Correct the faults first.** [FIX-1 to FIX-5](#faults-to-correct-first) come before any performance work. The worst: handlers and dispatcher can use different databases, and then events are never sent.
 
 1. **The runtime itself is nearly free of allocations.** Of the 849 B for each message in groups of 16, about 760 B are RabbitMQ.Client. Our own
    processor takes 53 to 160 B in groups. More pooling in our code gains nothing that a user could see.
@@ -670,13 +670,19 @@ The rule in an item wins over this table. The pair is the sample, not the messag
 | **DB-5** The session reset between groups | It costs no round trip but server CPU (table in 3.2, LEAD) | A second data source with `No Reset On Close` for groups and dispatcher. Then a `SET` in recorded SQL reaches other groups. **Advice: wait** | M, quiet host |
 | **DB-7** The insert command of `ExecuteBatchAsync` | It is built for each call; at most 2 KB for each commit (RECORDED) | Take it from the pool. Adopt at 1 KB less | S |
 | **DB-8** `CommitWithInsert` | Named parameters are parsed again on another connection, about 770 B (ESTIMATE) | Two positional commands. Adopt at 500 B less | S |
-| **RMQ-5** Acknowledgements out of order | A group that ends before an older one sends up to 16 single frames | Count first. Work on it only above 0.20 frames for a message | S to count |
+| **RMQ-5** Acknowledgements out of order | A group that ends before an older one sends up to 16 single frames | Count first. Work on it only above 0.20 frames for a message. Then a watermark: a worker leaves its acknowledgements to the one that finishes the oldest group. A held acknowledgement is an open message, which a lost connection counts, so hold at most one group for each worker | S to count, M to change |
 | **RMQ-6** A larger prefetch | A full group for each worker and no reserve while an acknowledgement travels | Twice the prefetch, only if the rate at 2 ms distance rises by 5% in 4 of 5 pairs. From RabbitMQ 4.3 a lost connection counts for **every** open message, so repeated crashes can make dead letters of healthy ones, and a larger prefetch makes that worse | S, quiet host |
 | **RMQ-7** Confirms for many messages | 16 messages in one confirm make 16 work items | One item for the range. Adopt at half the items and less time in 4 of 5 pairs | M, quiet host |
 | **RMQ-8** One connection for several handlers | 20 handlers open 21 connections | Measure first. An option only if an idle connection holds more than 10 times the memory of a channel. Never share with the publisher | M |
 | **RMQ-10** Larger reads from the socket | 2.1 reads for a message of 8 KiB (MEASURED) | Leave it to M6 | |
-| **GC-7** A body that comes after the end of a session | `RabbitMqSession.cs:103` leaves the rented array to the collector. No leak and no lost message | Give it back outside the lock, together with other work there. A double return would be much worse | S |
+| **GC-7** A body that comes after the end of a session | `RabbitMqSession.cs:103` leaves the rented array to the collector. No leak and no lost message | Give it back outside the lock, together with FIX-5. A double return would be much worse | S |
 | **GC-8** Buffers kept by each thread | At most about 4 MiB for each thread that saw large bodies (ESTIMATE) | Only if the soak shows more than 10% of the live heap | S |
+| **OUT-9** The first batch of a drain | At one lane it does not claim the next batch with its save (`RunWaveAsync`). Matters only with `ClaimWithSave`, which is off by default | Count round trips. Adopt if a drain of two full batches needs one fewer and a single batch no more | S |
+| **OUT-10** `NOTIFY` under load | One round trip follows another | Wait 2 to 5 ms between two, never before the first. The whole way takes 4.5 ms at p50 today (RECORDED), so: at least 50% fewer at 1,000/s, and p99 at most 1 ms higher | S, quiet host |
+| **OUT-11** Metadata is read several times for a message | From the audit; not checked here | Read it once, together with version 3 of the metadata in M2 | S |
+| **NET-1** A shared pool of boxes for `ValueTask` without a result | `SharedPoolValueTaskMethodBuilder` exists only with a result. The audit expects up to 752 B, which cannot come from the messaging path: that takes 53 to 160 B in groups | Measure one method of the dispatcher or a transport. Adopt at 50 B less for a message | S to M |
+| **DB-9** The purge returns its keys | Up to 1,000 for each batch, in a job that runs every five minutes | Let SQL return one row, together with other work there. A plan that is 4 to 6 times slower on old statistics needs a reproduction first | S |
+| **DB-10** One event in a unit of work | The array insert is used for one event too. The group path has a form for one already | A plain insert for one. Adopt at 1 KB less for each commit | S |
 
 ## 9. Do not do
 
@@ -703,6 +709,15 @@ The rule in an item wins over this table. The pair is the sample, not the messag
 | An atomic batch of JetStream | One doubled id rejects the whole batch |
 | Kafka transactions, or Kafka's share groups first | The first leave out PostgreSQL; the second give up the order in a partition |
 | Changes to the MassTransit and Wolverine bridges | What they allocate is the price of the other API |
+| Twice the prefetch without a measurement | More open messages lose an attempt with each lost connection. The rule of RMQ-6 stands |
+| Fewer awaits and comparisons in a healthy group | 256 comparisons of ids for 16 messages, beside a commit. The path allocates 53 B. Open again only if a profile shows 5% |
+| `ConfigureAwait(false)` everywhere | The workers start with `Task.Run`, so there is no context to leave |
+| A stricter check of the trace parent (hyphens) | The parser of the runtime accepts the same text (MEASURED), and ours follows it on purpose |
+| A special path for an acknowledgement on a closed channel | It fails, `SettleAsync` catches it, and the message comes again and meets its marker. A check for 0 is a tidy-up |
+| `AllowSynchronousContinuations = false`, or a copy of the `ConnectionFactory` | The first is the default of the channel; each receiver has a factory of its own already |
+| No lock limit for the markers | A marker in another open transaction could then hold a worker. For its cost see PG-8 |
+| A version 5 UUID for `Faulted<T>` | The inbox reads a time from the id. Derive it as in KFK-1, which keeps the time bits |
+| Skip the checked commit on Npgsql 11 | The library supports 10.0.3 as well, and the check shares the round trip of the commit |
 | Time gates on hosted runners | They measure the runner |
 
 ## 10. Decisions for the owner
@@ -711,6 +726,7 @@ Sorted by when they are needed.
 
 | Step of the flow | Options | Recommendation |
 |---|---|---|
+| An instance gets a message whose name it does not know | Uncounted for a day: a mistyped name reaches the dead letters only after it. Counted at once: 173 and 180 of 1,000 healthy messages became dead letters in two runs with three old instances and one new (MEASURED) | Keep the day, with its age from the AMQP timestamp (FIX-1) |
 | **Before the first release:** a host creates its queues | Leaders by a broker policy: no code, operators must set it. By a queue argument: automatic, never changeable. Nothing: all leaders can gather on one node | The policy (RMQ-3) |
 | **Before the first release:** order over several instances | Offer it when the queue is created: one instance works at a time. Leave it out: a new queue is needed later | Leave it out of the default and name it in the design (RMQ-9) |
 | A group is sent to PostgreSQL | Prepare by default: 0 instead of 5 to 20 Parse messages, but an old PgBouncer in transaction mode needs a setting. Leave it: works everywhere, more CPU on the server | Prepare by default (DB-1) |
@@ -766,29 +782,4 @@ On 2026-12-31 a review of the registration work and a performance audit with 32 
 | M6-01 | RMQ-4 | Adds a real fault of the prototype: a message with an empty body is never delivered. Test it in stage 1 |
 | M7-01, M7-02 | KFK-1 to KFK-4, NAT-1 | Agrees |
 
-**New from the audit, with a condition:**
-
-| Item | Rule |
-|---|---|
-| **RMQ-5 as a watermark:** a worker leaves its acknowledgements to the one that finishes the oldest group | Only if RMQ-5 counts more than 0.20 frames for a message. A held acknowledgement is an open message, and from RabbitMQ 4.3 a lost connection counts for each of them. So bound it to one group for each worker |
-| **CORE-02:** at one lane the first batch of a drain does not claim the next one with its save | Real, only with `ClaimWithSave`, which is off by default. Count round trips; adopt if a drain of two full batches needs one fewer and a single batch no more |
-| **CORE-03:** wait 2 to 5 ms between two `NOTIFY` | Real: one round trip after another under load. But the whole way takes 4.5 ms at p50 today. Quiet host: at least 50% fewer at 1,000/s, and p99 at most 1 ms higher |
-| **M1b-11:** a shared pool of boxes for `ValueTask` without a result | The type is missing. The saving of up to 752 B cannot come from the messaging path, which takes 53 to 160 B in groups. Measure one method; adopt at 50 B less for a message |
-| **DB-02:** the purge returns 1,000 keys for each batch | Real, in a job that runs every five minutes. Do it only together with other work there. The claim of a plan 4 to 6 times slower needs a reproduction first |
-| **M2-01:** one event without arrays | The group path does that already. For a unit of work: adopt at 1 KB less for each commit |
-| **M2-03:** read the metadata once | Take it with version 3 of the metadata in M2 |
-
-**Not taken:**
-
-| Audit | Why |
-|---|---|
-| M1b-02, acknowledging on a closed channel | It happens only when the channel is lost at that moment. The call fails, `SettleAsync` catches it, and the message comes again and meets its marker. A check for 0 is a tidy-up |
-| M1b-02, `AllowSynchronousContinuations = false` | That is the default of the channel |
-| M1b-02, the changed `ConnectionFactory` | Each receiver gets one of its own |
-| M1b-02, twice the prefetch | Against RMQ-6: more open messages lose an attempt with each lost connection. Its rule stands |
-| M1b-07, fewer awaits and comparisons in a healthy group | 256 comparisons of ids for 16 messages, beside a commit. The path allocates 53 B. Open again only if a profile shows 5% |
-| M1b-07, `ConfigureAwait(false)` everywhere | The workers start with `Task.Run`, so there is no context to leave |
-| M1b-10, hyphens in the trace parent | MEASURED: the parser of the runtime accepts the same text, and ours follows it on purpose. A wrong text costs a wrong link at most |
-| Kafka with `linger.ms` 1 to 5 and `lz4` | Settled by the owner |
-| `Faulted<T>` with a version 5 UUID | The inbox and FIX-1's fallback read a time from the id. Derive it as in KFK-1, which keeps the time bits |
-| Skipping the checked commit on Npgsql 11 | The library supports 10.0.3 as well, and the check shares the round trip of the commit |
+**Where the rest went:** seven items of the audit are new and stand in [section 8](#8-small-or-conditional-items), each with a rule: the watermark in RMQ-5, OUT-9, OUT-10, NET-1, DB-9, DB-10 and OUT-11. What was not taken stands in [section 9](#9-do-not-do) with the reason.
