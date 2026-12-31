@@ -147,6 +147,7 @@ public sealed class MessagingBuilder
         var settings = HandlerEndpoints.SettingsOf(handler);
         if (settings.Queue is not null && string.IsNullOrWhiteSpace(settings.Queue)) ThrowHelper.ThrowInvalidOperationException($"{handler}: [Handler(Queue = …)] needs a name.");
         if (settings.GroupSize is < 1 or > 1_000) ThrowHelper.ThrowInvalidOperationException($"{handler}: [Handler(GroupSize = {settings.GroupSize})] must be from 1 to 1000.");
+        if (settings.OwnPrefetch is < 1 or > ushort.MaxValue) ThrowHelper.ThrowInvalidOperationException($"{handler}: [Handler(Prefetch = {settings.Prefetch})] must be from 1 to {ushort.MaxValue}.");
         if (settings.Concurrency is < 1 or > 1_000 || settings.Concurrency * settings.GroupSize > ushort.MaxValue)
             ThrowHelper.ThrowInvalidOperationException($"{handler}: [Handler(Concurrency = {settings.Concurrency})] must be from 1 to 1000, and with GroupSize {settings.GroupSize} at most {ushort.MaxValue} messages.");
         if (settings.OwnTimeoutSeconds is < -1 or 0 or > int.MaxValue / 1_000)

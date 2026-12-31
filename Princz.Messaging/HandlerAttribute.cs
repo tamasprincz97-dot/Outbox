@@ -28,6 +28,17 @@ public sealed class HandlerAttribute : Attribute
     /// <summary>How many groups run at the same time in this process, 8 by default. Each needs a database connection while it commits.</summary>
     public int Concurrency { get; set; } = 8;
 
+    /// <summary>How many messages the broker sends ahead and waits for, from 1 to 65535. By default <see cref="Concurrency"/> times
+    /// <see cref="GroupSize"/>, or times 2 for groups of one. All of them are in memory: a smaller one saves memory with large messages and
+    /// makes smaller groups, a larger one helps when the broker is far away.</summary>
+    public int Prefetch
+    {
+        get => OwnPrefetch ?? 0;
+        set => OwnPrefetch = value;
+    }
+
+    internal int? OwnPrefetch { get; private set; }
+
     /// <summary>
     /// How many seconds the handler may take for one message, instead of the time of the host, which is 30 s by default. -1 for no limit.
     /// After it the token of the handler is canceled, nothing of the message is committed, and the attempt counts.

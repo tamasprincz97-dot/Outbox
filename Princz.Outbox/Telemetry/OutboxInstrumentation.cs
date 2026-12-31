@@ -441,5 +441,20 @@ public static class OutboxInstrumentation
     public static readonly Counter<long> InboxUnknownNamesCounted =
         Meter.CreateCounter<long>("inbox.unknown_names_counted", unit: MessagesUnit,
             description: "Deliveries with an unknown message name whose attempt counts towards the delivery limit.");
-}
 
+    /// <summary>
+    /// Deliveries above the largest message that the receiver takes. They are dead letters. Tagged with the queue as
+    /// <c>messaging.destination.name</c>. Only the receivers of Princz.Messaging record this. Instrument name: <c>inbox.messages_too_large</c>.
+    /// </summary>
+    public static readonly Counter<long> InboxMessagesTooLarge =
+        Meter.CreateCounter<long>("inbox.messages_too_large", unit: MessagesUnit,
+            description: "Deliveries that were dead-lettered because of their size.");
+
+    /// <summary>
+    /// Handlers that ignored their cancellation and still run. Tagged with the queue as <c>messaging.destination.name</c>. At eight the queue is no
+    /// longer received from. Only the receivers of Princz.Messaging record this. Instrument name: <c>inbox.handlers_left_behind</c>.
+    /// </summary>
+    public static readonly UpDownCounter<long> InboxHandlersLeftBehind =
+        Meter.CreateUpDownCounter<long>("inbox.handlers_left_behind", unit: "{handler}",
+            description: "Handlers that ignored their cancellation and still run.");
+}

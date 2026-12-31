@@ -11,8 +11,8 @@ using Princz.Outbox.Persistence.Npgsql;
 
 namespace Princz.Messaging;
 
-/// <summary>One handler class with everything that a receiver needs.</summary>
-internal sealed record HandlerEndpoint(Type Handler, string Queue, int ConsumerId, int GroupSize, int Concurrency,
+/// <summary>One handler class with everything that a receiver needs. A prefetch of 0 leaves it to the receiver.</summary>
+internal sealed record HandlerEndpoint(Type Handler, string Queue, int ConsumerId, int GroupSize, int Concurrency, ushort Prefetch,
     IReadOnlyDictionary<string, HandlerRoute> Routes, TimeSpan? Timeout, Func<GroupLimits, GroupProcessor> CreateProcessor);
 
 /// <summary>Builds the endpoints when the host starts, by reflection, so that a delivery needs none. Owns the handlers that are one instance.</summary>
@@ -76,7 +76,7 @@ internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvi
         var logger = services.GetRequiredService<ILoggerFactory>().CreateLogger(handler);
         var scopes = instance is null ? services.GetRequiredService<IServiceScopeFactory>() : null;
         var time = services.GetRequiredService<TimeProvider>();
-        return new(handler, Checked(handler, settings.Queue ?? QueueOf(handler)), consumerId, settings.GroupSize, settings.Concurrency, routes, settings.OwnTimeout,
+        return new(handler, Checked(handler, settings.Queue ?? QueueOf(handler)), consumerId, settings.GroupSize, settings.Concurrency, (ushort)settings.Prefetch, routes, settings.OwnTimeout,
             limits => new GroupProcessor(source, writer, consumerId, limits, time, logger, scopes));
     }
 

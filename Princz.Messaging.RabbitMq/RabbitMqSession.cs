@@ -11,8 +11,11 @@ internal sealed class RabbitMqDelivery : Delivery
 
     internal ulong Tag { get; set; }
 
-    /// <summary>The pooled array under <see cref="Delivery.Body"/>.</summary>
-    internal byte[] Rented { get; set; } = [];
+    /// <summary>The pooled array under <see cref="Delivery.Body"/>, or null when it is given back or there was no room for one.</summary>
+    internal byte[]? Rented { get; set; }
+
+    /// <summary>For the <see cref="BodyBudget"/>: the message has its answer, and its handler still reads the array.</summary>
+    internal bool IsLeftBehind { get; set; }
 
     // The neighbours in the list of the session.
     internal RabbitMqDelivery? Previous { get; set; }
@@ -21,7 +24,7 @@ internal sealed class RabbitMqDelivery : Delivery
 }
 
 /// <summary>
-/// One connection with one channel and one consumer: the generation of its delivery tags. A tag means something only on the channel it
+/// One connection with one channel and its consumers: the generation of its delivery tags. A tag means something only on the channel it
 /// came from, so a delivery is settled through the session it belongs to and never through the present one. A lost session is not
 /// repaired: the receiver opens another.
 /// </summary>
@@ -42,6 +45,8 @@ internal sealed class RabbitMqSession : IAsyncBasicConsumer
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly TaskCompletionSource _lost = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource _lastCallback = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    // A consumer was canceled, or there is no room for a message.
+    private readonly TaskCompletionSource _over = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private RabbitMqDelivery? _first, _last;
     private int _outstanding;
     // Deliveries that a worker has taken and not settled.
@@ -49,7 +54,9 @@ internal sealed class RabbitMqSession : IAsyncBasicConsumer
     private TaskCompletionSource? _idle;
     // Ending: workers take nothing more. Closed: no answer is sent any more.
     private bool _ending, _closed;
-    private string _consumerTag = "";
+    // One, and another one for each time that the receiver has more room.
+    private readonly List<string> _consumerTags = [];
+    private int _consumers, _canceled;
     // Null while the channel is only prepared.
     private Task? _consuming;
 
@@ -67,13 +74,17 @@ internal sealed class RabbitMqSession : IAsyncBasicConsumer
 
     public IChannel Channel { get; }
 
-    /// <summary>Ends when the channel is lost, or when the broker cancelled the consumer.</summary>
-    internal Task Ended => _ended ??= Task.WhenAny(_lost.Task, _lastCallback.Task);
+    /// <summary>Ends when the channel is lost, when the broker cancelled a consumer, or when there was no room for a message.</summary>
+    internal Task Ended => _ended ??= Task.WhenAny(_lost.Task, _over.Task);
 
     private Task? _ended;
 
     /// <summary>Why the channel was lost, if it was.</summary>
     internal Exception? LostBecause { get; private set; }
+
+    /// <summary>There was no room for a message. It waits here without its body, so that the broker sends no other for it, until the end
+    /// gives it back uncounted.</summary>
+    internal bool IsFull { get; private set; }
 
     /// <summary>What was received and has no answer yet.</summary>
     internal int OutstandingCount
@@ -81,15 +92,17 @@ internal sealed class RabbitMqSession : IAsyncBasicConsumer
         get { lock (_lock) return _outstanding; }
     }
 
-    /// <summary>Begins to receive.</summary>
+    /// <summary>Begins to receive, or receives so many more. One call after the other.</summary>
     /// <remarks>The request itself is not canceled: the broker may have it, and then deliveries come, which <see cref="EndAsync"/> has to
     /// give back.</remarks>
     internal Task ConsumeAsync(string queue, ushort prefetch, CancellationToken ct) => (_consuming = ConsumeAsync(queue, prefetch)).WaitAsync(ct);
 
     private async Task ConsumeAsync(string queue, ushort prefetch)
     {
+        // For the consumers that follow; one that is there keeps its own.
         await Channel.BasicQosAsync(0, prefetch, global: false, CancellationToken.None);
-        _consumerTag = await Channel.BasicConsumeAsync(queue, autoAck: false, this, CancellationToken.None);
+        Interlocked.Increment(ref _consumers);
+        _consumerTags.Add(await Channel.BasicConsumeAsync(queue, autoAck: false, this, CancellationToken.None));
     }
 
     // The callbacks come one after another, in the order of their tags.
@@ -98,13 +111,16 @@ internal sealed class RabbitMqSession : IAsyncBasicConsumer
     {
         try
         {
-            if (_receiver.Read(properties, body, out var settlement) is not { } delivery)
+            var settlement = Settlement.Return;
+            // At the end it goes back with the others, so it needs no room here.
+            var delivery = Volatile.Read(ref _ending) ? new() { Session = this } : _receiver.Read(properties, body, this, out settlement);
+            if (delivery is null)
             {
                 // Without the gate: every tag that an acknowledgement can cover is lower, and the next callback waits for this one.
                 await GiveBackAsync(deliveryTag, settlement);
                 return;
             }
-            (delivery.Session, delivery.Tag) = (this, deliveryTag);
+            delivery.Tag = deliveryTag;
             bool listed, queued = false;
             lock (_lock)
             {
@@ -118,9 +134,11 @@ internal sealed class RabbitMqSession : IAsyncBasicConsumer
                     _last = delivery;
                     _outstanding++;
                     // Under the lock: once the session hands nothing out, none of its deliveries can come into the buffer any more.
-                    queued = !_ending && _receiver.Enqueue(delivery);
+                    if (!_ending && delivery.Rented is null) IsFull = true;
+                    else queued = !_ending && _receiver.Enqueue(delivery);
                 }
             }
+            if (IsFull) _over.TrySetResult();
             // A queued one belongs to its reader already. The end gives a listed one back to the broker and needs only its tag.
             if (!listed) _receiver.Release(delivery);
             else if (!queued) _receiver.ReturnBody(delivery);
@@ -133,12 +151,13 @@ internal sealed class RabbitMqSession : IAsyncBasicConsumer
 
     public Task HandleBasicConsumeOkAsync(string consumerTag, CancellationToken cancellationToken = default) => Task.CompletedTask;
 
-    // Both come after the last delivery.
+    // Both come after the last delivery of their consumer.
     public Task HandleBasicCancelOkAsync(string consumerTag, CancellationToken cancellationToken = default) => HandleBasicCancelAsync(consumerTag, cancellationToken);
 
     public Task HandleBasicCancelAsync(string consumerTag, CancellationToken cancellationToken = default)
     {
-        _lastCallback.TrySetResult();
+        if (Interlocked.Increment(ref _canceled) == Volatile.Read(ref _consumers)) _lastCallback.TrySetResult();
+        _over.TrySetResult();
         return Task.CompletedTask;
     }
 
@@ -261,7 +280,7 @@ internal sealed class RabbitMqSession : IAsyncBasicConsumer
     {
         try
         {
-            if (_consuming is not null && !_lastCallback.Task.IsCompleted && !_lost.Task.IsCompleted) await CancelConsumerAsync(_consuming, abort);
+            if (_consuming is not null && !_lastCallback.Task.IsCompleted && !_lost.Task.IsCompleted) await CancelConsumersAsync(_consuming, abort);
             using (var waiting = CancellationTokenSource.CreateLinkedTokenSource(abort))
             {
                 await Task.WhenAny(RunningGroupsAsync(), _lost.Task, AfterAsync(abortWait, waiting.Token));
@@ -296,12 +315,12 @@ internal sealed class RabbitMqSession : IAsyncBasicConsumer
     }
 
     // A broker that does not answer must not hold the end up. The client itself would wait for 20 s, whatever its token says.
-    private async Task CancelConsumerAsync(Task consuming, CancellationToken abort)
+    private async Task CancelConsumersAsync(Task consuming, CancellationToken abort)
     {
         using var timeout = new CancellationTokenSource(CancelTimeout);
         await using var _ = abort.UnsafeRegister(static timeout => ((CancellationTokenSource)timeout!).CancelAfter(CloseTimeout), timeout);
         await consuming.WaitAsync(timeout.Token);
-        await Channel.BasicCancelAsync(_consumerTag, noWait: false, CancellationToken.None).WaitAsync(timeout.Token);
+        foreach (var tag in _consumerTags) await Channel.BasicCancelAsync(tag, noWait: false, CancellationToken.None).WaitAsync(timeout.Token);
         await Task.WhenAny(_lastCallback.Task, _lost.Task).WaitAsync(timeout.Token);
     }
 

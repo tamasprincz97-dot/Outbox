@@ -78,7 +78,7 @@ internal sealed partial class RabbitMqReceivers(MessagingStorage storage, Handle
     {
         await EachAsync(static (receiver, ct) => receiver.ActivateAsync(ct), ct);
         _began = true;
-        foreach (var endpoint in endpoints.All) LogEndpoint(_logger, endpoint.Handler, endpoint.Queue, endpoint.ConsumerId, string.Join(", ", endpoint.Routes.Keys));
+        foreach (var (endpoint, receiver) in endpoints.All.Zip(_receivers)) LogEndpoint(_logger, endpoint.Handler, endpoint.Queue, endpoint.ConsumerId, receiver.Prefetch, string.Join(", ", endpoint.Routes.Keys));
     }
 
     // The first failure cancels the others, and is the one that is thrown.
@@ -148,12 +148,15 @@ internal sealed partial class RabbitMqReceivers(MessagingStorage storage, Handle
         Queue = new(endpoint.Queue) { DeliveryLimit = options.DeliveryLimit, RetryMinimum = options.RetryMinimum, RetryMaximum = options.RetryMaximum },
         Workers = endpoint.Concurrency,
         GroupSize = endpoint.GroupSize,
+        Prefetch = endpoint.Prefetch,
+        MaxMessageBytes = options.MaxMessageBytes,
+        MaxBufferedBytes = options.MaxBufferedBytes,
         ReconnectMinimum = options.ReconnectMinimum,
         UnknownNameWait = options.UnknownNameWait,
     }, endpoint.Routes, () => endpoint.CreateProcessor(new() { HandlerTimeout = endpoint.Timeout ?? options.HandlerTimeout }), time, _logger);
 
-    [LoggerMessage(10, LogLevel.Information, "{Handler} receives from queue {Queue} as consumer {ConsumerId}: {MessageNames}.")]
-    private static partial void LogEndpoint(ILogger logger, Type handler, string queue, int consumerId, string messageNames);
+    [LoggerMessage(10, LogLevel.Information, "{Handler} receives from queue {Queue} as consumer {ConsumerId} with a prefetch of {Prefetch}: {MessageNames}.")]
+    private static partial void LogEndpoint(ILogger logger, Type handler, string queue, int consumerId, ushort prefetch, string messageNames);
 
     [LoggerMessage(11, LogLevel.Error, "This host does not receive until it is started again: the database or the broker refuses it.")]
     private static partial void LogRefused(ILogger logger, Exception exception);

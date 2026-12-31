@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.Json;
@@ -374,6 +375,34 @@ public sealed class MessagingStartTests(TestDbInDockerFixture fixture, RabbitMqP
     [InlineData(-5)]
     public void HandlerTimeoutThatIsNoTime_IsRefused(int seconds) =>
         Assert.Throws<ArgumentOutOfRangeException>(() => new RabbitMqMessagingOptions { HandlerTimeout = TimeSpan.FromSeconds(seconds) }.Validate());
+
+    [Theory]
+    [InlineData(null, 1_000_000L, "MaxMessageBytes")]
+    [InlineData(0, null, "MaxMessageBytes")]
+    [InlineData(1_048_577, 2_097_151L, "2097152")]
+    public void MemoryLimitThatFitsNoMessage_IsRefused(int? message, long? buffered, string named) =>
+        Assert.Contains(named, Assert.ThrowsAny<ArgumentException>(() => new RabbitMqMessagingOptions { MaxMessageBytes = message, MaxBufferedBytes = buffered }.Validate()).Message, StringComparison.Ordinal);
+
+    [Theory]
+    [InlineData(1, 16L)]
+    [InlineData(1_048_577, 2_097_152L)]
+    [InlineData(5_000, null)]
+    public void MemoryLimitThatFitsAMessage_IsTaken(int message, long? buffered) =>
+        new RabbitMqMessagingOptions { MaxMessageBytes = message, MaxBufferedBytes = buffered }.Validate();
+
+    // The calculation of the prefetch rests on it.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(16)]
+    [InlineData(17)]
+    [InlineData(1_048_576)]
+    [InlineData(1_048_577)]
+    public void SharedPool_LendsWhatTheLimitAssumes(int bytes)
+    {
+        var lent = ArrayPool<byte>.Shared.Rent(bytes);
+        ArrayPool<byte>.Shared.Return(lent);
+        Assert.Equal(RabbitMqMessagingOptions.ArrayFor(bytes), lent.Length);
+    }
 
     private (LogLevel Level, string Message)[] Errors => [.. _log.Entries.Where(entry => entry.Level >= LogLevel.Error && !IsOfHealthService(entry.Message))];
 
