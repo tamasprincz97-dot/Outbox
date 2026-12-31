@@ -21,8 +21,11 @@ public sealed class RabbitMqMessagingOptions
 
     /// <summary>
     /// How old a message with a name that this host does not know may be and still go back without a count, for a newer instance on the
-    /// same queue. Make it longer than a deployment takes. 1 day by default.
+    /// same queue. Make it longer than a deployment takes. 1 day by default, and zero counts at once.
     /// </summary>
+    /// <remarks>The age is that of the event: the AMQP timestamp, which the outbox sets to the time of its row. An event that was replayed, or
+    /// that waited in the outbox or the queue for longer than this, is counted. Raise this for a long deployment or before a large replay. A
+    /// message without a timestamp has the age in its id if that is a version 7 UUID or a ULID, and a random id is counted.</remarks>
     public TimeSpan UnknownNameWait { get; set; } = TimeSpan.FromDays(1);
 
     /// <summary>The wait before a lost connection is opened again. It doubles up to 30 s, and half of it is random. 1 s by default.</summary>

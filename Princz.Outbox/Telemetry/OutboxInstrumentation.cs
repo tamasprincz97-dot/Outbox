@@ -424,5 +424,22 @@ public static class OutboxInstrumentation
             "inbox.message_age_unknown",
             unit: MessagesUnit,
             description: "New inbox messages without a known time, so without a value in inbox.message_age_at_handler.");
+
+    /// <summary>
+    /// Deliveries with a message name that has no handler here, given back for an instance that has one, without a count towards the
+    /// delivery limit. One message counts again each time it comes back. The name is no label, because it comes from outside. Only the
+    /// receivers of Princz.Messaging record this. Instrument name: <c>inbox.unknown_names_returned</c>.
+    /// </summary>
+    public static readonly Counter<long> InboxUnknownNamesReturned =
+        Meter.CreateCounter<long>("inbox.unknown_names_returned", unit: MessagesUnit,
+            description: "Deliveries with an unknown message name that went back uncounted.");
+
+    /// <summary>
+    /// As <see cref="InboxUnknownNamesReturned"/>, for those whose attempt counts, because the event is too old or has no name. At the
+    /// delivery limit they are dead letters. Instrument name: <c>inbox.unknown_names_counted</c>.
+    /// </summary>
+    public static readonly Counter<long> InboxUnknownNamesCounted =
+        Meter.CreateCounter<long>("inbox.unknown_names_counted", unit: MessagesUnit,
+            description: "Deliveries with an unknown message name whose attempt counts towards the delivery limit.");
 }
 

@@ -44,7 +44,7 @@ internal sealed record RabbitMqReceiverOptions
 /// its own. See <see cref="RabbitMqSession"/>.</remarks>
 internal sealed partial class RabbitMqReceiver : IAsyncDisposable
 {
-    private static readonly TimeSpan UnknownLogPause = TimeSpan.FromMinutes(1);
+    private static readonly long LastSecond = DateTimeOffset.MaxValue.ToUnixTimeSeconds();
 
     private readonly ConnectionFactory _factory;
     private readonly RabbitMqReceiverOptions _options;
@@ -58,9 +58,8 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
     private readonly List<Task> _endings = [];
     private Task _workers = Task.CompletedTask, _running = Task.CompletedTask;
     private volatile RabbitMqSession? _session;
+    private readonly UnknownNameLog _unknownLog = new();
     private long _returnedUnknown;
-    // The time of the last line about a returned message, or null before the first.
-    private DateTimeOffset? _unknownLogged;
 
     /// <summary>Creates a receiver, which connects in <see cref="StartAsync"/>.</summary>
     /// <param name="factory">For a connection of its own. Its automatic recovery is turned off.</param>
@@ -206,7 +205,7 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
     }
 
     /// <summary>Copies a message, whose body is valid only during the callback. Null when no handler can see it.</summary>
-    /// <param name="properties">The id and the name are read.</param>
+    /// <param name="properties">The id and the name are read, and for an unknown name the time.</param>
     /// <param name="body">The body.</param>
     /// <param name="settlement">For null: what to tell the broker.</param>
     internal RabbitMqDelivery? Read(IReadOnlyBasicProperties properties, ReadOnlyMemory<byte> body, out Settlement settlement)
@@ -219,7 +218,7 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
         }
         if (properties.Type is not { } name || !_routes.TryGetValue(name, out var route))
         {
-            settlement = ForUnknownName(id, properties.Type);
+            settlement = ForUnknownName(id, properties);
             return null;
         }
         if (!_free.TryDequeue(out var delivery)) delivery = new();
@@ -229,25 +228,41 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
         return delivery;
     }
 
-    // A newer instance may know the name. The broker's count cannot tell a deployment from a mistake, but the age of the message can.
-    private Settlement ForUnknownName(Guid id, string? name)
+    // A newer instance may know the name. The broker's count cannot tell a deployment from a mistake, but the age of the event can.
+    private Settlement ForUnknownName(Guid id, IReadOnlyBasicProperties properties)
     {
         var now = _time.GetUtcNow();
-        // Both ways, because the time of an id that is not time-ordered can be far in the future.
-        var age = Math.Abs(now.ToUnixTimeMilliseconds() - OutboxMessageIds.GetUnixMilliseconds(id));
-        if (name is null || age >= _options.UnknownNameWait.TotalMilliseconds)
-        {
-            LogUnknown(_logger, id, name, _options.Queue.Name);
-            return Settlement.Reject;
-        }
-        Interlocked.Increment(ref _returnedUnknown);
+        var name = properties.IsTypePresent() ? properties.Type : null;
+        var counted = name is null || !IsYoung(id, properties, now);
+        (counted ? OutboxInstrumentation.InboxUnknownNamesCounted : OutboxInstrumentation.InboxUnknownNamesReturned).Add(1);
+        if (!counted) Interlocked.Increment(ref _returnedUnknown);
         // It comes again after each delay, so a line for each time would fill the log.
-        if (_unknownLogged is not { } logged || now - logged >= UnknownLogPause)
+        if (_unknownLog.Allows(name, counted, now))
         {
-            _unknownLogged = now;
-            LogReturnedUnknown(_logger, id, name, _options.Queue.Name, _options.UnknownNameWait);
+            if (counted) LogUnknown(_logger, id, name, _options.Queue.Name);
+            else LogReturnedUnknown(_logger, id, name!, _options.Queue.Name, _options.UnknownNameWait);
         }
-        return Settlement.Return;
+        return counted ? Settlement.Reject : Settlement.Return;
+    }
+
+    // The timestamp is the time of the outbox row, in whole seconds. The id may come from outside and says something only when there is no
+    // timestamp: a random one has a time that is almost never near now (about 1 in 1.6 million for a day).
+    private bool IsYoung(Guid id, IReadOnlyBasicProperties properties, DateTimeOffset now)
+    {
+        long time;
+        if (properties.IsTimestampPresent())
+        {
+            var seconds = properties.Timestamp.UnixTime;
+            // Wrong, and no reason to believe the id. Also before the multiplication.
+            if (seconds < 0 || seconds > LastSecond) return false;
+            time = seconds * TimeSpan.MillisecondsPerSecond;
+        }
+        else
+        {
+            time = OutboxMessageIds.GetUnixMilliseconds(id);
+        }
+        // In both directions: a time far ahead would keep the message for ever.
+        return Math.Abs(now.ToUnixTimeMilliseconds() - time) < _options.UnknownNameWait.TotalMilliseconds;
     }
 
     internal void Enqueue(RabbitMqDelivery delivery) => _buffer.Writer.TryWrite(delivery);
@@ -323,10 +338,10 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
     [LoggerMessage(3, LogLevel.Warning, "A message in queue {Queue} has no id that is a GUID, so it is a dead letter.")]
     private static partial void LogUnreadable(ILogger logger, string queue);
 
-    [LoggerMessage(4, LogLevel.Warning, "Message {MessageId} is a {MessageName}, which has no handler here. It goes back to queue {Queue}, and the attempt counts.")]
+    [LoggerMessage(4, LogLevel.Warning, "Message {MessageId} is a {MessageName}, which has no handler here. It goes back to queue {Queue}, and the attempt counts. Others of this name are not logged for a minute.")]
     private static partial void LogUnknown(ILogger logger, Guid messageId, string? messageName, string queue);
 
-    [LoggerMessage(6, LogLevel.Warning, "Message {MessageId} is a {MessageName}, which has no handler here. It goes back to queue {Queue} for an instance that has one, and the attempts count once it is {Wait} old. Others like it are not logged for a minute.")]
+    [LoggerMessage(6, LogLevel.Warning, "Message {MessageId} is a {MessageName}, which has no handler here. It goes back to queue {Queue} for an instance that has one, and the attempts count once it is {Wait} old. Others of this name are not logged for a minute.")]
     private static partial void LogReturnedUnknown(ILogger logger, Guid messageId, string messageName, string queue, TimeSpan wait);
 
     [LoggerMessage(5, LogLevel.Error, "A handler of queue {Queue} ignores its cancellation and is left behind. Its messages have gone back to the broker.")]

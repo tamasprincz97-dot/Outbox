@@ -13,6 +13,8 @@ internal sealed partial class RabbitMqReceivers(MessagingStorage storage, Handle
     private RabbitMqReceiver[] _receivers = [];
     private Task _late = Task.CompletedTask;
 
+    internal IReadOnlyList<RabbitMqReceiver> All => _receivers;
+
     /// <summary>Before any other service of the host starts, so that no dispatcher runs on a storage that is refused.</summary>
     public Task StartingAsync(CancellationToken cancellationToken) => storage.CheckAsync(cancellationToken);
 
