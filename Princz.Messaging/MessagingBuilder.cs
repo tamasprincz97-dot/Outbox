@@ -87,6 +87,10 @@ public sealed class MessagingBuilder
         Services.AddOutboxProcessorBackgroundService();
         Services.AddOutboxCleanupService();
         Services.AddSingleton(new MessagingDataSource(source));
+        // What the handlers really use. The outbox services keep the store that was registered first.
+        OutboxRegistration.Add(Services, new(nameof(MessagingServiceCollectionExtensions.AddMessaging), typeof(MessagingDataSource),
+            static sp => (sp.GetRequiredService<MessagingDataSource>().Source.CreateConnection(), sp.GetRequiredService<NpgsqlOutboxWriter>().Sql)));
+        Services.AddSingleton<MessagingStorage>();
     }
 
     /// <summary>For a transport package: how it registers its publisher and its receivers. Called when everything else is known.</summary>

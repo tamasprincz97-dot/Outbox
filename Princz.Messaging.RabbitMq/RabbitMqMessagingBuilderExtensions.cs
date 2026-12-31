@@ -38,7 +38,7 @@ public static class RabbitMqMessagingBuilderExtensions
         {
             string[] names = [.. messaging.Messages.Select(type => type.GetCustomAttribute<MessageAttribute>(inherit: false)!.Name)];
             messaging.Services.AddRabbitMqOutboxPublisher((_, ct) => ConnectPublisherAsync(uri, options, names, ct), publisher => publisher.WireFormats = messaging.Formats);
-            messaging.Services.AddSingleton<IHostedService>(sp => new RabbitMqReceivers(sp.GetRequiredService<HandlerEndpoints>(), queue => Factory(uri, options, queue), options,
+            messaging.Services.AddSingleton<IHostedService>(sp => new RabbitMqReceivers(sp.GetRequiredService<MessagingStorage>(), sp.GetRequiredService<HandlerEndpoints>(), queue => Factory(uri, options, queue), options,
                 sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<ILoggerFactory>()));
         });
     }

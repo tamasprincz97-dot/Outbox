@@ -94,6 +94,7 @@ public static class NpgsqlOutboxServiceCollectionExtensions
             sp.GetService<IOutboxSerializer>() is not null && sp.GetService<IOutboxUnitOfWorkProvider>() is NpgsqlOutboxUnitOfWorkProvider writer
                 ? (writer.DataSource.CreateConnection(), writer.Sql)
                 : null));
+        services.AddSingleton(new RequestedOutboxSource(dataSource));
         services.TryAddSingleton(TimeProvider.System);
         services.TryAddSingleton<IOutbox>(static sp => new OutboxService(sp));
 #pragma warning disable CS0618 // Keep existing Lanes configurations working during deprecation.
