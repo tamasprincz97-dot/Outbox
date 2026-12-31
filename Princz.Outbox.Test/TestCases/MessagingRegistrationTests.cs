@@ -1,3 +1,4 @@
+using System.Data;
 using System.Reflection;
 using System.Runtime.Loader;
 using System.Text.Json;
@@ -48,6 +49,33 @@ public sealed class MessagingRegistrationTests
     public sealed class SameNumber : Handles<SecondRegistered>;
 
     public sealed class HandlesNameless : Handles<NamelessMessage>;
+
+    public class HandlesInTransaction<T> : IHandleInTransaction<T>
+    {
+        public ValueTask HandleAsync(T message, TransactionContext context, CancellationToken ct) => ValueTask.CompletedTask;
+    }
+
+    public sealed class Transactional : HandlesInTransaction<FirstRegistered>;
+
+    [Handler(IsolationLevel = IsolationLevel.Serializable, GroupSize = 1)]
+    public sealed class Strict(IServiceProvider services) : HandlesInTransaction<FirstRegistered>
+    {
+        public IServiceProvider Services => services;
+    }
+
+    [Handler(GroupSize = 4)]
+    public sealed class TransactionalGroup : HandlesInTransaction<FirstRegistered>;
+
+    [Handler(IsolationLevel = IsolationLevel.Chaos)]
+    public sealed class UnknownLevel : HandlesInTransaction<FirstRegistered>;
+
+    [Handler(IsolationLevel = IsolationLevel.Serializable)]
+    public sealed class LevelWithoutTransaction : Handles<FirstRegistered>;
+
+    public sealed class Both : HandlesInTransaction<FirstRegistered>, IHandle<SecondRegistered>
+    {
+        public ValueTask HandleAsync(SecondRegistered message, MessageContext context, CancellationToken ct) => ValueTask.CompletedTask;
+    }
 
     [Handler(GroupSize = 0)]
     public sealed class EmptyGroups : Handles<FirstRegistered>;
@@ -192,8 +220,26 @@ public sealed class MessagingRegistrationTests
     }
 
     [Fact]
+    public async Task TransactionalHandler_GetsGroupsOfOne_AndItsIsolationLevel()
+    {
+        await using var services = Build(m => Complete(m).AddHandler<Transactional>().AddHandler<Strict>());
+
+        var endpoints = Endpoints(services);
+
+        Assert.Equal([1, 1], endpoints.Select(e => e.GroupSize));
+        var routes = endpoints.Select(e => e.Routes["registration.first.v1"]).ToArray();
+        Assert.IsType<TransactionRoute<FirstRegistered>>(routes[0]);
+        Assert.IsType<ScopedTransactionRoute<FirstRegistered>>(routes[1]);
+        Assert.Equal([IsolationLevel.ReadCommitted, IsolationLevel.Serializable], routes.Select(route => ((TransactionRoute)route).IsolationLevel));
+    }
+
+    [Fact]
     public void WhatIsMissingOrWrong_FailsTheRegistration_WithTheRemedy()
     {
+        Assert.Contains("GroupSize", Refused(m => Complete(m).AddHandler<TransactionalGroup>()), StringComparison.Ordinal);
+        Assert.Contains("IsolationLevel", Refused(m => Complete(m).AddHandler<UnknownLevel>()), StringComparison.Ordinal);
+        Assert.Contains("IHandleInTransaction<T>", Refused(m => Complete(m).AddHandler<LevelWithoutTransaction>()), StringComparison.Ordinal);
+        Assert.Contains("two classes", Refused(m => Complete(m).AddHandler<Both>()), StringComparison.Ordinal);
         Assert.Contains("[Message(", Refused(m => Complete(m).AddHandler<HandlesNameless>()), StringComparison.Ordinal);
         Assert.Contains("GroupSize", Refused(m => Complete(m).AddHandler<EmptyGroups>()), StringComparison.Ordinal);
         Assert.Contains("TimeoutSeconds", Refused(m => Complete(m).AddHandler<NoTime>()), StringComparison.Ordinal);

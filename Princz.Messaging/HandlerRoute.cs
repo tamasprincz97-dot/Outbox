@@ -1,3 +1,5 @@
+using System.Data;
+using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 using Microsoft.Extensions.DependencyInjection;
@@ -40,6 +42,34 @@ internal sealed class ScopedHandlerRoute<T>(Type handlerType, JsonTypeInfo<T> js
 
     internal override ValueTask HandleAsync(ReadOnlySpan<byte> body, MessageContext context, CancellationToken ct) =>
         ((IHandle<T>)context.Services!.GetRequiredService(handlerType)).HandleAsync(Decode(body, json), context, ct);
+}
+
+/// <summary>For <see cref="IHandleInTransaction{T}"/>.</summary>
+internal abstract class TransactionRoute(IsolationLevel isolationLevel) : HandlerRoute
+{
+    internal IsolationLevel IsolationLevel => isolationLevel;
+
+    internal abstract ValueTask HandleAsync(ReadOnlySpan<byte> body, TransactionContext context, CancellationToken ct);
+
+    internal sealed override ValueTask HandleAsync(ReadOnlySpan<byte> body, MessageContext context, CancellationToken ct) => throw new UnreachableException();
+}
+
+/// <summary>For a handler that is one instance for the process.</summary>
+internal sealed class TransactionRoute<T>(IHandleInTransaction<T> handler, JsonTypeInfo<T> json, IsolationLevel isolationLevel) : TransactionRoute(isolationLevel)
+{
+    internal override Type HandlerType => handler.GetType();
+
+    internal override ValueTask HandleAsync(ReadOnlySpan<byte> body, TransactionContext context, CancellationToken ct) =>
+        handler.HandleAsync(Decode(body, json), context, ct);
+}
+
+/// <summary>For a handler that comes from the scope of its message.</summary>
+internal sealed class ScopedTransactionRoute<T>(Type handlerType, JsonTypeInfo<T> json, IsolationLevel isolationLevel) : TransactionRoute(isolationLevel)
+{
+    internal override Type HandlerType => handlerType;
+
+    internal override ValueTask HandleAsync(ReadOnlySpan<byte> body, TransactionContext context, CancellationToken ct) =>
+        ((IHandleInTransaction<T>)context.Services!.GetRequiredService(handlerType)).HandleAsync(Decode(body, json), context, ct);
 }
 
 /// <summary>No attempt can read the message. Its own type, because a handler can throw a <see cref="JsonException"/> as well.</summary>

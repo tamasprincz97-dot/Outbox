@@ -48,6 +48,7 @@ internal sealed partial class GroupProcessor : IDisposable
     private const int Repeats = 3;
 
     private readonly NpgsqlDataSource _source;
+    private readonly NpgsqlOutboxWriter _writer;
     private readonly GroupLimits _limits;
     private readonly TimeProvider _time;
     private readonly ILogger _logger;
@@ -78,11 +79,17 @@ internal sealed partial class GroupProcessor : IDisposable
         EnsureNamesFailedCommands(source, nameof(source));
         _scopes = scopes;
         _source = source;
+        _writer = writer;
         _limits = limits ?? new();
         _time = time;
         _logger = logger;
-        _batch = new(writer, consumerId, checked((int)_limits.MarkerWait.TotalMilliseconds));
+        var markerWait = checked((int)_limits.MarkerWait.TotalMilliseconds);
+        _batch = new(writer, consumerId, markerWait);
         _context = new(_batch, _pool);
+        _transactional = new(writer);
+        // PostgreSQL ends the transaction of a handler that was left behind.
+        _claim = new(writer.Schema, consumerId, markerWait, _limits.HandlerTimeout == Timeout.InfiniteTimeSpan ? null
+            : (int)Math.Min(int.MaxValue, (_limits.HandlerTimeout + _limits.HandlerAbort).TotalMilliseconds));
         _watch = new(_limits.HandlerTimeout, _limits.HandlerAbort, time);
     }
 
@@ -113,8 +120,15 @@ internal sealed partial class GroupProcessor : IDisposable
         for (var i = 0; i < group.Count; i++) group[i].Begin(FirstCopy(group, i));
         try
         {
-            await TryTogetherAsync(group, ct);
-            if (!_returned) await TryAloneAsync(group, ct);
+            if (group[0].Route is TransactionRoute)
+            {
+                await TryInTransactionsAsync(group, ct);
+            }
+            else
+            {
+                await TryTogetherAsync(group, ct);
+                if (!_returned) await TryAloneAsync(group, ct);
+            }
             // Also when the rest goes back: what failed is known, and a message that uses up the time must be counted.
             if (!LeftBehind.IsCompleted && !_outage && !ct.IsCancellationRequested) await SettleFailedAsync(group, ct);
         }
@@ -141,6 +155,7 @@ internal sealed partial class GroupProcessor : IDisposable
         (_returned, _outage) = (false, false);
         // From now on the handler gets an error when it uses its context, which may end it.
         lost._context.Close();
+        lost._transactional.Close();
         lost.Current.Failure = OverTime(null);
         try
         {
@@ -264,7 +279,7 @@ internal sealed partial class GroupProcessor : IDisposable
     private async Task EndScopeAsync()
     {
         var scope = _scope!.Value;
-        (_scope, _context.Services) = (null, null);
+        (_scope, _context.Services, _transactional.Services) = (null, null, null);
         try { await scope.DisposeAsync(); }
         catch (Exception e) { LogScope(e); }
     }
@@ -404,16 +419,19 @@ internal sealed partial class GroupProcessor : IDisposable
     {
         _ids.Clear();
         foreach (var delivery in group)
-            if (delivery.Failure is not null) _ids.Add(delivery.MessageId);
-        if (_ids.Count == 0) return;
-        Guid[] failed = [.. _ids];
-        _ids.Clear();
-        await _batch.FindStoredAsync(_source, failed, _ids, ct);
-        foreach (var id in _ids) SetDone(Find(group, id));
+            // The marker of a handler that ended its transaction does not say that the message is done.
+            if (delivery.Failure is not (null or TransactionEndedException)) _ids.Add(delivery.MessageId);
+        if (_ids.Count > 0)
+        {
+            Guid[] failed = [.. _ids];
+            _ids.Clear();
+            await _batch.FindStoredAsync(_source, failed, _ids, ct);
+            foreach (var id in _ids) SetDone(Find(group, id));
+        }
         foreach (var delivery in group)
         {
             if (delivery.Failure is not { } failure) continue;
-            delivery.Settlement = failure is UnreadableMessageException ? Settlement.DeadLetter : Settlement.Reject;
+            delivery.Settlement = failure is UnreadableMessageException or TransactionEndedException ? Settlement.DeadLetter : Settlement.Reject;
             Log(delivery, failure);
         }
     }
@@ -495,5 +513,6 @@ internal sealed partial class GroupProcessor : IDisposable
     {
         _watch.Dispose();
         _batch.Dispose();
+        _claim.Dispose();
     }
 }

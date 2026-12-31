@@ -1,3 +1,5 @@
+using System.Data;
+
 namespace Princz.Messaging;
 
 /// <summary>Sets for one handler class what the conventions would choose. Every property is optional.</summary>
@@ -22,8 +24,24 @@ public sealed class HandlerAttribute : Attribute
     internal int? OwnConsumerId { get; private set; }
 
     /// <summary>The most messages of one commit, 16 by default. Set 1 for a handler that calls other systems: a message that fails can
-    /// make the handlers of its group run again.</summary>
-    public int GroupSize { get; set; } = 16;
+    /// make the handlers of its group run again. An <see cref="IHandleInTransaction{T}"/> class has one transaction for each message, so it is always 1.</summary>
+    public int GroupSize
+    {
+        get => OwnGroupSize ?? 16;
+        set => OwnGroupSize = value;
+    }
+
+    internal int? OwnGroupSize { get; private set; }
+
+    /// <summary>The isolation level of an <see cref="IHandleInTransaction{T}"/> class, <see cref="IsolationLevel.ReadCommitted"/> by default. With
+    /// a stricter one the handler runs again after a serialization failure.</summary>
+    public IsolationLevel IsolationLevel
+    {
+        get => OwnIsolationLevel ?? IsolationLevel.ReadCommitted;
+        set => OwnIsolationLevel = value;
+    }
+
+    internal IsolationLevel? OwnIsolationLevel { get; private set; }
 
     /// <summary>How many groups run at the same time in this process, 8 by default. Each needs a database connection while it commits.</summary>
     public int Concurrency { get; set; } = 8;
