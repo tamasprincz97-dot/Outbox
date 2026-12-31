@@ -58,7 +58,9 @@ public class InboxMetricsTests(ITestOutputHelper output)
 
         await metrics.RecordAsync(() =>
         {
-            InboxProcessor.CountRecordedGroup([MadeSecondsAgo(5), MadeSecondsAgo(5), Guid.NewGuid()], duplicates: 2, started);
+            // The last id is a random one, whose first bits read as a time far in the future.
+            InboxProcessor.CountRecordedGroup([MadeSecondsAgo(5), MadeSecondsAgo(5), new("11111111-1111-4111-8111-111111111111")], duplicates: 2,
+                DateTimeOffset.UtcNow.AddSeconds(-2), started);
             return Task.CompletedTask;
         });
 
@@ -77,12 +79,30 @@ public class InboxMetricsTests(ITestOutputHelper output)
         using var metrics = new InboxMeasurements(Processed, Age, Duration, Unknown, "inbox.duplicates_detected");
         await metrics.RecordAsync(() =>
         {
-            InboxProcessor.CountRecordedGroup([], duplicates: 2, Stopwatch.GetTimestamp());
+            InboxProcessor.CountRecordedGroup([], duplicates: 2, DateTimeOffset.UtcNow, Stopwatch.GetTimestamp());
             return Task.CompletedTask;
         });
         Assert.Equal(new double[] { 2 }, metrics.Values("inbox.duplicates_detected"));
         Assert.Empty(metrics.Values(Processed));
         Assert.Empty(metrics.Values(Duration));
+    }
+
+    [Fact]
+    public void RecordedGroup_IsCommitted_SoAListenerThatThrowsIsIgnored()
+    {
+        var thread = Environment.CurrentManagedThreadId;
+        var called = false;
+        using var listener = new MeterListener();
+        listener.InstrumentPublished = static (instrument, l) => { if (instrument.Name == Processed) l.EnableMeasurementEvents(instrument); };
+        listener.SetMeasurementEventCallback<long>((_, _, _, _) =>
+        {
+            if (Environment.CurrentManagedThreadId != thread) return;
+            called = true;
+            throw new InvalidOperationException("listener");
+        });
+        listener.Start();
+        InboxProcessor.CountRecordedGroup([MadeSecondsAgo(1)], duplicates: 0, DateTimeOffset.UtcNow, Stopwatch.GetTimestamp());
+        Assert.True(called);
     }
 
     [Fact]

@@ -163,6 +163,11 @@ That handler runs again, alone, with a fresh read. With 200 healthy messages tha
 of 5, counting the conflict at once made 128 dead letters in groups of 16 and 21 alone; running the handler again up to three times
 made none (run). For a row that many messages fight for, `IHandleInTransaction<T>` with a lock stays the better way.
 
+**What may be recorded** (built). A statement begins with `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `SELECT` or `WITH`; anything else, a
+second statement in one command, an error barrier and one command object used twice are refused, because each of them could commit a part
+of the group. The batch opens and closes the connection itself, so no other transaction can be open on it. A function that changes the
+session (`set_config`), a sequence or another system is outside the promise, as in every transaction.
+
 **Duplicates inside one group** are removed before the handlers run; the copy is acknowledged with the original (run).
 
 **A marker that waits** for an open transaction of another host is ended by Npgsql's command timeout, 30 s by default (run). For a
@@ -197,6 +202,9 @@ service. Sending from memory after the commit stays retired
 | A handler throws while recording | Forget what it recorded. The group goes on without it. Reject it with requeue. | yes |
 | A statement fails | Npgsql names the failing command, the runtime knows its message. Take it out and send the rest again. | yes, that one only |
 | Deadlock or serialization failure | Repeat the group, at most three times | no |
+| A local error of the batch: a timeout, a cancellation, a value that Npgsql cannot send | The recording is empty and the connection has ended (built), because Npgsql 10.0.3 leaves its commands and statements half prepared. Run the handlers again, one message at a time. | Only a message that then fails alone |
+| A handler throws, and its message was processed before | Look for its marker before the attempt is counted or the message becomes a dead letter. If there is one, acknowledge. | no |
+| No connection can be opened, also with too many connections (53300) | As for a database that is away. The recording stays complete (built). | no |
 | The database is away | Wait 1 s, return the group with a nack. Never one by one. | no |
 | The answer of the commit was lost | As above. The next attempt finds the markers. | no |
 | Content or message id cannot be read | Dead letter | at once |
@@ -207,13 +215,18 @@ service. Sending from memory after the commit stays retired
 | An error that names no recorded statement: the marker or outbox insert, or an unknown server error | Send the messages one by one, each in a batch of its own (proposed; the prototype stops the worker) | Only a message that then fails alone |
 | `ExecuteOne` found no row or several | What the handler read is out of date. Run that handler again, alone, up to three times; then reject. | Only after the third try |
 
+`NpgsqlOutage.IsDatabaseAway` answers only for a lost connection and a server that stops or starts. Behind PgBouncer a lost server comes
+as 08P01, and a network that swallows packets as a timeout; both, and 53300, are decided by the runtime and not by that method. The
+guard of `ExecuteOne` ends in SQLSTATE 22012, which a handler's own division by zero does too, so the runtime tells them apart by the
+command that failed.
+
 With 1% of handlers throwing, 1% of statements failing and 5% repeated messages, 6,300 deliveries gave exactly the 5,880 expected
 effects and 126 dead
 letters, all of them bad messages or their repeats. 966 groups needed 1,436 batches, although 504 deliveries were bad ones (run).
 
 **Needs from the outside:** Npgsql names the failing command only with `Include Failed Batched Command=true` (read, run). The
 runtime sets it on its own
-data source and refuses one without it. The exception text did not hold the parameter value (run, with
+data source and refuses one without it at the start. The exception text did not hold the parameter value (run, with
 Npgsql's default `Include Error Detail=false`); dead-letter reasons and logs must not carry it. RabbitMQ must be 4.3 or later, because before that a nack counts towards the delivery limit.
 From 4.3 `basic.reject` with requeue counts and `basic.nack` with requeue does not (read, RabbitMQ 4.3 documentation): the runtime
 rejects a bad message and nacks everything else.
@@ -298,7 +311,7 @@ complete the packages are previews.
 | Step | Content | Changes in the present code | Done when |
 |---|---|---|---|
 | **M1a**, built | The parts of the present packages, internal until M1b uses them | **Persistence.Npgsql:** `NpgsqlRecordedBatch` sends markers without `ON CONFLICT`, recorded statements and events in one round trip, and takes a failed or processed message out; the public `NpgsqlOutage.IsDatabaseAway` replaces the copies in the guide, the README and the samples. **Core:** `OutboxWireFormats.Named` takes the message name, the exchange and the type id from `[Message]`. **Inbox metrics:** `InboxProcessor.CountRecordedGroup`. | Their own tests; `OutboxDispatcherAllocationTests` unchanged |
-| **M1b** | Handlers, conventions, recorded batch, `IHandleInTransaction<T>`, failure rules, clean stop, reconnect, `HandlerTest` | none beyond M1a | The tests and gates of section 8 for M1 (M1a and M1b). |
+| **M1b** | Handlers, conventions, recorded batch, `IHandleInTransaction<T>`, failure rules, clean stop, reconnect, `HandlerTest` | `InternalsVisibleTo` for the new packages, `[Message]` public, and `Directory.Build.targets` and `ci/pack-release.sh` also for `Princz.Messaging*` | The tests and gates of section 8 for M1 (M1a and M1b). |
 | **M0**, later | Repair the guide's clean stop as in [section 5](#5-when-something-fails) | `docs/guide.md`, `ConsumerOutageTests.cs` | More clean stops than the delivery limit, and no dead letter |
 | **M2** | Send, `Faulted<T>`, filters, order by key, group handlers, harness in memory, MassTransit guide | `OutboxMetadata` version 3, `OutboxDispatcher`, the isolating publisher | Both directions of a move under load without a lost or doubled effect |
 | **M3** | Schedule, recurring messages | One table in `outbox.sql` and a migration | 100,000 messages due in one second do not break the latency limits of normal traffic |
@@ -313,8 +326,27 @@ outbox, step 8 and release 0.3.0 do not wait for this work, and it does not wait
 
 **What needs care in the present code:** the new packages use internals of the outbox packages. That is safe only because sibling
 packages depend on each other's exact version
-(`Directory.Build.targets`). A recorded batch must read the schema of step 5.7, wake the dispatcher only after success and keep
+(`Directory.Build.targets`, which today knows only names that begin with `Princz.Outbox`). A recorded batch must read the schema of step 5.7, wake the dispatcher only after success and keep
 the check that ids are time-ordered.
+
+**What M1b must respect in M1a.** Each recorded statement is its own command object until the group ends, so the pool of statements
+gives out a free object and not the one that waits in the group. A command that moved to another connection drops its prepared statement
+and has its lists measured again; the batch does both. An acknowledgement carries the generation of its channel beside the delivery tag.
+Nothing between the commit and the acknowledgement may throw because of a metric or a log.
+
+**Names and numbers are permanent.** The type id is stored in every outbox row. All processes that write to or dispatch from one outbox
+register the same contracts with the same ids, the dispatcher first when a contract is new. An id or a name that was used once is
+never given to another message. M1b tests a producer and a dispatcher that register in a different order.
+
+### Open points of the later steps
+
+| Step | To decide before it is built |
+|---|---|
+| M2 | `Faulted<T>` is published when the broker makes the dead letter, so a process that ends in between loses it or sends it twice |
+| M3 | A cancel that meets the move of a due row; the id of one occurrence of a recurring message, so that two hosts create it once |
+| M4 | One lock order for markers and saga rows; a purge must not remove the row of a completed saga before its last marker |
+| M5 | A reply that is lost after the commit |
+| M7 | NATS: `MaxDeliver` counts on while the database is away. Kafka: the message id of a retry, so that its marker is the same one |
 
 ### Moving a service
 
@@ -402,7 +434,7 @@ the rows of the own receiver and the 8 KiB rows are two rounds.
 | Explicit interfaces for handlers | One interface with a transaction that opens when needed | The start knows which path a queue takes, and a duplicate never has to interrupt a running handler |
 | Groups of 16 by default for `IHandle<T>` | 1, as in the guide | A bad message no longer makes its neighbours repeat one by one. Set 1 for a handler that calls other systems. |
 | `[Message("name")]` is required | The name of the class, as MassTransit does | Renaming a class would lose messages. A missing name fails at the start. |
-| The type id in the outbox row is a hash of the message name, unless the type has an id already | A number for each type, as the outbox asks for | Nothing to number by hand, and every process computes the same id. Two names with one hash fail at the start. |
+| The type id in the outbox row is a hash of the message name, unless the type has an id already | A number for each type, as the outbox asks for | Nothing to number by hand, and every process computes the same id. Two names with one hash, and one name on two types, fail at the start. |
 | Handlers are found by reflection at the start | A source generator | The cost for each message is the same. A generator can follow for native AOT. |
 | Saga classes with plain methods | A state machine language | Less to learn, nothing to interpret at run time |
 | `Princz.Messaging` | `Princz.Outbox.Inbox.RabbitMq` of the last draft | It is a messaging library now |

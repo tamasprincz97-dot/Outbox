@@ -35,6 +35,23 @@ internal static class NpgsqlPreparation
         return batch;
     }
 
+    /// <summary>
+    /// Makes Npgsql measure the lists of a pooled command again. It measures every parameter before it sends the first, and forgets
+    /// the size of each one it has sent: after a connection that was lost in between, the rest would send the next caller's lists
+    /// with the old sizes, so a healthy command would fail or lose rows (Npgsql 10.0.3, NpgsqlPooledListParameterTests).
+    /// </summary>
+    internal static void MeasureListsAgain(this NpgsqlParameterCollection parameters)
+    {
+        for (var i = 0; i < parameters.Count; i++)
+        {
+            // Assigning a value drops its size. A scalar is assigned for every use anyway, and reading it here would box it.
+            var parameter = parameters[i];
+#pragma warning disable S1656 // Deliberate: the setter is what drops the size.
+            if (parameter is not (NpgsqlParameter<int> or NpgsqlParameter<short> or NpgsqlParameter<Guid>)) parameter.Value = parameter.Value;
+#pragma warning restore S1656
+        }
+    }
+
     /// <summary>Detaches a pooled command so it holds no connection while it waits in the pool.</summary>
     internal static void Unbind(this NpgsqlCommand command)
     {

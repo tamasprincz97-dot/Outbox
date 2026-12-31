@@ -36,7 +36,7 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
     // The one-line call's insert, which commits by itself and leaves a stored id alone.
     private NpgsqlCommand? _insertIfAbsent;
     private NpgsqlCommand? _bound;
-    // The insert of a recorded batch, which is never prepared explicitly and so can be kept (NpgsqlRecordedBatch).
+    // The insert of a recorded batch, which drops its prepared statement before every send (NpgsqlRecordedBatch).
     private NpgsqlBatchCommand? _recorded, _recordedFormats;
 
     internal int Count => _ids.Count;
@@ -57,7 +57,7 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
         parameters.Add(new NpgsqlParameter<List<Guid>>(named ? "ids" : "", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { TypedValue = _ids });
         parameters.Add(new NpgsqlParameter<List<int>>(named ? "types" : "", NpgsqlDbType.Array | NpgsqlDbType.Integer) { TypedValue = _types });
         parameters.Add(new NpgsqlParameter<List<short>>(named ? "encodings" : "", NpgsqlDbType.Array | NpgsqlDbType.Smallint) { TypedValue = _encodings });
-        // One value for the whole statement, set by SetFormat, unless the rows differ in format.
+        // One value for the whole statement, set by Renew, unless the rows differ in format.
         parameters.Add(perRowFormat
             ? new NpgsqlParameter<List<short>>(named ? "formats" : "", NpgsqlDbType.Array | NpgsqlDbType.Smallint) { TypedValue = _formats }
             : new NpgsqlParameter<short>(named ? "format" : "", NpgsqlDbType.Smallint));
@@ -91,7 +91,6 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
             _bound = end
                 ? _insertAndEnd ??= Create($"{sql.InsertUnnest};\nCOMMIT", named: true, perRowFormat: false)
                 : _insert ??= Create(sql.InsertUnnestPositional, named: false, perRowFormat: false);
-            SetFormat(_bound.Parameters);
         }
         else
         {
@@ -99,6 +98,7 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
                 ? _insertFormatsAndEnd ??= Create($"{sql.InsertUnnestFormats};\nCOMMIT", named: true, perRowFormat: true)
                 : _insertFormats ??= Create(sql.InsertUnnestFormatsPositional, named: false, perRowFormat: true);
         }
+        Renew(_bound.Parameters);
         return _bound.Bind(connection, transaction);
     }
 
@@ -110,7 +110,7 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
     {
         Fill(Payload.WrittenMemory);
         _bound = _insertIfAbsent ??= Create(sql.InsertIfAbsent, named: false, perRowFormat: false);
-        SetFormat(_bound.Parameters);
+        Renew(_bound.Parameters);
         return _bound.Bind(connection, null);
     }
 
@@ -127,7 +127,7 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
     {
         var perRowFormat = Fill(content);
         var command = CreateBatchCommand(perRowFormat);
-        if (!perRowFormat) SetFormat(command.Parameters);
+        Renew(command.Parameters);
         return command;
     }
 
@@ -135,10 +135,11 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
     internal NpgsqlBatchCommand BindRecorded()
     {
         _contents.Clear();
-        if (Fill(Payload.WrittenMemory)) return _recordedFormats ??= CreateBatchCommand(perRowFormat: true);
-        _recorded ??= CreateBatchCommand(perRowFormat: false);
-        SetFormat(_recorded.Parameters);
-        return _recorded;
+        var command = Fill(Payload.WrittenMemory)
+            ? _recordedFormats ??= CreateBatchCommand(perRowFormat: true)
+            : _recorded ??= CreateBatchCommand(perRowFormat: false);
+        Renew(command.Parameters);
+        return command;
     }
 
     private NpgsqlBatchCommand CreateBatchCommand(bool perRowFormat)
@@ -170,8 +171,11 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
         return formats.Length > 0 && formats.ContainsAnyExcept(formats[0]);
     }
 
-    private void SetFormat(NpgsqlParameterCollection parameters) =>
-        ((NpgsqlParameter<short>)parameters[FormatParameter]).TypedValue = _formats.Count == 0 ? default : _formats[0];
+    private void Renew(NpgsqlParameterCollection parameters)
+    {
+        parameters.MeasureListsAgain();
+        if (parameters[FormatParameter] is NpgsqlParameter<short> format) format.TypedValue = _formats.Count == 0 ? default : _formats[0];
+    }
 
     public bool TryReset()
     {

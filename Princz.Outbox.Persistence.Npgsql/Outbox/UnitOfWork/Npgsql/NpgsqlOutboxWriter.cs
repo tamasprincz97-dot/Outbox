@@ -305,7 +305,7 @@ public sealed partial class NpgsqlOutboxWriter(
 
     // A command prepared on another physical connection keeps the statement name of that connection, which can name another
     // statement there; assigning its text drops that statement (NpgsqlPreparation).
-    private static void Unprepare(NpgsqlBatchCommandCollection commands)
+    internal static void Unprepare(NpgsqlBatchCommandCollection commands)
     {
 #pragma warning disable S1656 // Deliberate: the setter is what drops the prepared statement.
         for (var i = 0; i < commands.Count; i++)

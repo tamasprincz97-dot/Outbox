@@ -42,7 +42,8 @@ public sealed class NpgsqlRecordedBatchTests(TestDbInDockerFixture fixture) : Te
         events.Add(batch.Publish(new SelectorEvent(OutboxMessageIds.New(), 1)));
         batch.Keep(ids[3]);
 
-        await using var connection = await source.OpenConnectionAsync();
+        await using (await source.OpenConnectionAsync()) { } // a new physical connection would count as one more
+        await using var connection = source.CreateConnection();
         Assert.Equal(1, await NpgsqlOutboxWriterTests.CountCommandsAsync(() => batch.SendAsync(connection, default).AsTask()));
 
         Assert.Equal((4, 3, 4), await StoredAsync(ids, events));
@@ -59,8 +60,8 @@ public sealed class NpgsqlRecordedBatchTests(TestDbInDockerFixture fixture) : Te
         // Several rounds on two connections: a kept command moves between them, also after a failure.
         for (var round = 0; round < 6; round++)
         {
-            await using var first = await source.OpenConnectionAsync();
-            await using var second = await source.OpenConnectionAsync();
+            await using var first = source.CreateConnection();
+            await using var second = source.CreateConnection();
             var connection = round % 2 == 0 ? first : second;
             var ids = NewIds(4);
             var events = new List<Guid>();
@@ -87,7 +88,7 @@ public sealed class NpgsqlRecordedBatchTests(TestDbInDockerFixture fixture) : Te
     public async Task ExistingMarkers_KeepNothing_AndTheRestIsSentWithoutThem()
     {
         await using var source = Source();
-        await using var connection = await source.OpenConnectionAsync();
+        await using var connection = source.CreateConnection();
         using var batch = Batch();
         var ids = NewIds(4);
         Record(batch, ids[3]);
@@ -116,7 +117,7 @@ public sealed class NpgsqlRecordedBatchTests(TestDbInDockerFixture fixture) : Te
     public async Task UniqueViolationOfAHandler_IsNotAMarkerConflict_AndAnotherConsumerHasItsOwnMarkers()
     {
         await using var source = Source();
-        await using var connection = await source.OpenConnectionAsync();
+        await using var connection = source.CreateConnection();
         await ExecuteAsync("CREATE TABLE IF NOT EXISTS recorded_unique (id uuid PRIMARY KEY)");
         using var batch = Batch();
         using var other = Batch(ConsumerId + 1);
@@ -140,7 +141,7 @@ public sealed class NpgsqlRecordedBatchTests(TestDbInDockerFixture fixture) : Te
     public async Task Forget_DropsWhatWasRecordedSinceTheLastMessage()
     {
         await using var source = Source();
-        await using var connection = await source.OpenConnectionAsync();
+        await using var connection = source.CreateConnection();
         using var batch = Batch();
         var ids = NewIds(2);
         var kept = Record(batch, ids[0]);
@@ -161,7 +162,7 @@ public sealed class NpgsqlRecordedBatchTests(TestDbInDockerFixture fixture) : Te
     public async Task CommitThatFails_Throws_KeepsNothing_AndWakesNobody()
     {
         await using var source = Source();
-        await using var connection = await source.OpenConnectionAsync();
+        await using var connection = source.CreateConnection();
         using var batch = Batch();
         var id = OutboxMessageIds.New();
         var published = Record(batch, id);
@@ -180,8 +181,8 @@ public sealed class NpgsqlRecordedBatchTests(TestDbInDockerFixture fixture) : Te
     [Fact]
     public async Task TimeoutAfterAStatementWithRows_Throws_AndKeepsNothing()
     {
-        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Include Failed Batched Command=true;Command Timeout=1");
-        await using var connection = await source.OpenConnectionAsync();
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Include Failed Batched Command=true;Command Timeout=1;Max Auto Prepare=20;Auto Prepare Min Usages=1");
+        await using var connection = source.CreateConnection();
         using var batch = Batch();
         var id = OutboxMessageIds.New();
         batch.Execute(Command("INSERT INTO recorded_effects VALUES ($1, 1) RETURNING number", id));
@@ -192,6 +193,223 @@ public sealed class NpgsqlRecordedBatchTests(TestDbInDockerFixture fixture) : Te
 
         Assert.Equal((0, 0, 0), await StoredAsync([id], [published]));
         Assert.Equal(0, _notifier.Calls);
+
+        // The recording is empty, and works on the next connection.
+        Assert.Equal(0, batch.Count);
+        var next = OutboxMessageIds.New();
+        var last = Record(batch, next);
+        await batch.SendAsync(connection, default);
+        Assert.Equal((1, 1, 1), await StoredAsync([next], [last]));
+    }
+
+    // The server answers with an error before it closes the connection, so the recording stays, and must work on the next one.
+    [Theory]
+    [InlineData(0)]
+    [InlineData(20)]
+    public async Task ServerThatEndsTheConnection_LeavesARecordingThatCanBeSentAgain(int maxAutoPrepare)
+    {
+        await using var source = Source(maxAutoPrepare);
+        await using var connection = source.CreateConnection();
+        await ExecuteAsync("DROP TABLE IF EXISTS recorded_restart; CREATE TABLE recorded_restart (done int)");
+        using var batch = Batch();
+        var ids = NewIds(3);
+        var events = new List<Guid> { Record(batch, ids[0]) };
+        batch.Execute(new NpgsqlBatchCommand("SELECT pg_terminate_backend(pg_backend_pid()) WHERE NOT EXISTS (SELECT FROM recorded_restart)"));
+        events.Add(Record(batch, ids[1]));
+        events.Add(Record(batch, ids[2]));
+
+        Assert.True(NpgsqlOutage.IsDatabaseAway(await Assert.ThrowsAsync<PostgresException>(() => batch.SendAsync(connection, default).AsTask())));
+        Assert.Equal(3, batch.Count);
+        Assert.Equal((0, 0, 0), await StoredAsync(ids, events));
+
+        await ExecuteAsync("INSERT INTO recorded_restart VALUES (1)");
+        await batch.SendAsync(connection, default);
+        Assert.Equal((3, 3, 3), await StoredAsync(ids, events));
+    }
+
+    // Each row keeps its own type, format and content when a neighbour leaves, also when the group changes to the other insert.
+    [Theory]
+    [InlineData(0)]
+    [InlineData(20)]
+    public async Task EventsAfterARemoval_KeepTheirOwnContent(int maxAutoPrepare)
+    {
+        await using var source = Source(maxAutoPrepare);
+        await using var connection = source.CreateConnection();
+        using var batch = Batch();
+        for (var round = 0; round < 6; round++)
+        {
+            var expected = new List<string>();
+            var published = new List<Guid>();
+            for (var i = 0; i < 5; i++)
+            {
+                // Messages 1 and, in every other round, 3 have another serializer format. Message 1 leaves.
+                object message = i == 1 || (i == 3 && round % 2 == 1) ? new SelectorEvent(OutboxMessageIds.New(), i) : new RecordedEvent((int)Math.Pow(10, i) + round);
+                var id = message is SelectorEvent other ? batch.Publish(other) : batch.Publish((RecordedEvent)message);
+                published.Add(id);
+                batch.Keep(OutboxMessageIds.New());
+                var serializer = ((OutboxSerializers)NpgsqlOutboxWriterTests.Serializer).For(message.GetType());
+                if (i != 1) expected.Add($"{id} {MessageTypeHelper.GetIdFromType(message.GetType())} {Convert.ToHexStringLower(serializer.Serialize(message, message.GetType()).Content)} {(short)serializer.Format}");
+            }
+            batch.RemoveAt(1);
+            await batch.SendAsync(connection, default);
+            batch.Clear();
+
+            await using var check = source.CreateCommand($"SELECT id || ' ' || type_id || ' ' || encode(content, 'hex') || ' ' || content_format FROM {TestLayout.Tables.FirstInsert} WHERE id = ANY($1)");
+            check.Parameters.Add(new NpgsqlParameter<Guid[]> { TypedValue = [.. published] });
+            var actual = new List<string>();
+            await using var reader = await check.ExecuteReaderAsync();
+            while (await reader.ReadAsync()) actual.Add(reader.GetString(0));
+            Assert.Equal(expected.Order(), actual.Order());
+        }
+    }
+
+    // Npgsql refuses the parameter after it has measured the marker ids. The next group has another size.
+    [Theory]
+    [InlineData(0, 1, 3)]
+    [InlineData(0, 2, 1)]
+    [InlineData(20, 1, 3)]
+    [InlineData(20, 2, 1)]
+    public async Task GroupAfterAParameterThatCannotBeSent_StoresEachOfItsMarkersAndEvents(int maxAutoPrepare, int refused, int next)
+    {
+        await using var source = Source(maxAutoPrepare);
+        await using var connection = source.CreateConnection();
+        using var batch = Batch();
+        foreach (var id in NewIds(refused)) Record(batch, id);
+        batch.Execute(new NpgsqlBatchCommand("SELECT $1") { Parameters = { new NpgsqlParameter() } });
+        batch.Keep(OutboxMessageIds.New());
+        await Assert.ThrowsAsync<InvalidOperationException>(() => batch.SendAsync(connection, default).AsTask());
+        batch.Clear();
+
+        // Several groups, because a connection that was left half prepared fails at every one.
+        for (var round = 0; round < 3; round++)
+        {
+            var ids = NewIds(next);
+            var events = ids.Select(id => Record(batch, id)).ToArray();
+            await batch.SendAsync(connection, default);
+            Assert.Equal((next, next, next), await StoredAsync(ids, events));
+            batch.Clear();
+        }
+    }
+
+    // Statement names belong to a connection. A command that waited out a group on a new one must not bring its old name along.
+    [Fact]
+    public async Task CommandThatWaitedOutAGroup_DoesNotRunAStatementOfAnotherConnection()
+    {
+        await using var source = Source(maxAutoPrepare: 20, minUsages: 2);
+        await using var elsewhere = Source(maxAutoPrepare: 20, minUsages: 2);
+        await using var first = source.CreateConnection();
+        await using var second = elsewhere.CreateConnection();
+        await ExecuteAsync("CREATE TABLE IF NOT EXISTS recorded_elsewhere (id uuid, number int)");
+        await using (var warm = await elsewhere.OpenConnectionAsync())
+            for (var i = 0; i < 8; i++)
+                await using (var command = new NpgsqlCommand($"INSERT INTO recorded_elsewhere VALUES (NULL, {i / 2})", warm))
+                    await command.ExecuteNonQueryAsync();
+        using var batch = Batch();
+        for (var i = 0; i < 3; i++)
+        {
+            Record(batch, OutboxMessageIds.New());
+            await batch.SendAsync(first, default);
+            batch.Clear();
+        }
+        // Rows of different formats use another insert, so the plain one waits.
+        batch.Publish(new SelectorEvent(OutboxMessageIds.New(), 1));
+        Record(batch, OutboxMessageIds.New());
+        await batch.SendAsync(second, default);
+        batch.Clear();
+
+        var last = OutboxMessageIds.New();
+        var published = Record(batch, last);
+        await batch.SendAsync(second, default);
+        Assert.Equal((1, 1, 1), await StoredAsync([last], [published]));
+    }
+
+    // The batch could not commit by itself there: the caller's rollback would undo what was acknowledged.
+    [Fact]
+    public async Task OpenConnection_OrATransactionScope_IsRefused_AndTheRecordingStays()
+    {
+        await using var source = Source();
+        await using var connection = await source.OpenConnectionAsync();
+        using var batch = Batch();
+        var id = OutboxMessageIds.New();
+        var published = Record(batch, id);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => batch.SendAsync(connection, default).AsTask());
+        await connection.CloseAsync();
+        using (new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled))
+            await Assert.ThrowsAsync<InvalidOperationException>(() => batch.SendAsync(connection, default).AsTask());
+
+        await batch.SendAsync(connection, default);
+        Assert.Equal((1, 1, 1), await StoredAsync([id], [published]));
+        Assert.Equal(System.Data.ConnectionState.Closed, connection.State);
+    }
+
+    [Theory]
+    [InlineData("COMMIT")]
+    [InlineData(" rollback")]
+    [InlineData("BEGIN")]
+    [InlineData("SET lock_timeout = 1")]
+    [InlineData("-- a comment\nCOMMIT")]
+    [InlineData("SELECTED")]
+    [InlineData("")]
+    public void StatementThatCanEndTheTransaction_IsRefused(string sql)
+    {
+        using var batch = Batch();
+        Assert.Throws<ArgumentException>(() => batch.Execute(new NpgsqlBatchCommand(sql)));
+    }
+
+    [Fact]
+    public async Task SecondStatementInOneCommand_KeepsNothing()
+    {
+        await using var source = Source();
+        await using var connection = source.CreateConnection();
+        foreach (var positional in new[] { false, true })
+        {
+            using var batch = Batch();
+            var id = OutboxMessageIds.New();
+            batch.Execute(Effect(id, 1));
+            batch.Execute(positional ? Command("INSERT INTO recorded_effects VALUES ($1, 1); COMMIT", id)
+                : new NpgsqlBatchCommand("INSERT INTO recorded_effects VALUES (gen_random_uuid(), 1); COMMIT"));
+            batch.Keep(id);
+            await Assert.ThrowsAnyAsync<Exception>(() => batch.SendAsync(connection, default).AsTask());
+            Assert.Equal((0, 0, 0), await StoredAsync([id], []));
+        }
+    }
+
+    [Fact]
+    public void CommandThatWouldBreakTheGroup_AndRepeatedMessages_AreRefused()
+    {
+        using var batch = Batch();
+        var id = OutboxMessageIds.New();
+        var command = Effect(id, 1);
+        batch.Execute(command);
+        // One object for two messages could not name the one that failed.
+        Assert.Throws<ArgumentException>(() => batch.Execute(command));
+        var barrier = Effect(id, 1);
+        barrier.AppendErrorBarrier = true;
+        Assert.Throws<ArgumentException>(() => batch.Execute(barrier));
+
+        batch.Keep(id);
+        Assert.Throws<ArgumentException>(() => batch.Keep(id));
+        Assert.Throws<ArgumentException>(() => batch.Keep(Guid.Empty));
+        Assert.Equal(1, batch.Count);
+    }
+
+    // The error belongs to the first message, but it comes after the statement of the second one.
+    [Fact]
+    public async Task CommitThatFails_WithoutEvents_BlamesNoMessage()
+    {
+        await using var source = Source();
+        await using var connection = source.CreateConnection();
+        using var batch = Batch();
+        var ids = NewIds(2);
+        batch.Execute(Command("INSERT INTO recorded_deferred VALUES ($1), ($1)", ids[0]));
+        batch.Keep(ids[0]);
+        batch.Execute(Effect(ids[1], 1));
+        batch.Keep(ids[1]);
+
+        var error = await Assert.ThrowsAsync<PostgresException>(() => batch.SendAsync(connection, default).AsTask());
+
+        Assert.Equal(-1, batch.OwnerOf(error));
+        Assert.Equal((0, 0, 0), await StoredAsync(ids, []));
     }
 
     [Theory]
@@ -200,7 +418,7 @@ public sealed class NpgsqlRecordedBatchTests(TestDbInDockerFixture fixture) : Te
     public async Task MarkerInAnOpenTransaction_MakesTheBatchWait_ForItsOutcome(bool commits)
     {
         await using var source = Source();
-        await using var connection = await source.OpenConnectionAsync();
+        await using var connection = source.CreateConnection();
         await using var holder = await source.OpenConnectionAsync();
         await using var held = await holder.BeginTransactionAsync();
         var id = OutboxMessageIds.New();
@@ -209,7 +427,7 @@ public sealed class NpgsqlRecordedBatchTests(TestDbInDockerFixture fixture) : Te
         var published = Record(batch, id);
 
         var sending = batch.SendAsync(connection, default).AsTask();
-        while (await ScalarAsync($"SELECT count(*) FROM pg_locks WHERE pid = {connection.ProcessID} AND NOT granted") == 0)
+        while (await ScalarAsync("SELECT count(*) FROM pg_locks WHERE NOT granted") == 0)
             Assert.False(sending.IsCompleted);
         if (commits) await held.CommitAsync();
         else await held.RollbackAsync();
@@ -233,7 +451,7 @@ public sealed class NpgsqlRecordedBatchTests(TestDbInDockerFixture fixture) : Te
             foreach (var group in order.Chunk(16))
             {
                 foreach (var id in group) Record(batch, id);
-                await using var connection = await source.OpenConnectionAsync();
+                await using var connection = source.CreateConnection();
                 while (batch.Count > 0)
                 {
                     try { await batch.SendAsync(connection, default); break; }
@@ -251,7 +469,7 @@ public sealed class NpgsqlRecordedBatchTests(TestDbInDockerFixture fixture) : Te
     public async Task EmptyBatch_SendsNothing_AndARefusedEventLeavesTheRecordingUsable()
     {
         await using var source = Source();
-        await using var connection = await source.OpenConnectionAsync();
+        await using var connection = source.CreateConnection();
         using var batch = Batch();
         Assert.Equal(0, await NpgsqlOutboxWriterTests.CountCommandsAsync(() => batch.SendAsync(connection, default).AsTask()));
 
@@ -269,6 +487,9 @@ public sealed class NpgsqlRecordedBatchTests(TestDbInDockerFixture fixture) : Te
         { new NpgsqlException("connect", new SocketException()), true },
         { new NpgsqlException("read", new IOException()), true },
         { new InvalidOperationException("wrapped", new NpgsqlException("read", new IOException())), true },
+        // Several hosts: Npgsql reports the error of each.
+        { new NpgsqlException("hosts", new AggregateException(new NpgsqlException("one", new TimeoutException()), new NpgsqlException("two", new SocketException()))), true },
+        { new NpgsqlException("hosts", new AggregateException(new NpgsqlException("one", new TimeoutException()))), false },
         { Postgres("57P01"), true }, { Postgres("57P02"), true }, { Postgres("57P03"), true },
         // These do not end when the server is back.
         { new NpgsqlException("timeout", new TimeoutException()), false },
@@ -307,10 +528,10 @@ public sealed class NpgsqlRecordedBatchTests(TestDbInDockerFixture fixture) : Te
 
     private static Guid[] NewIds(int count) => [.. Enumerable.Range(0, count).Select(static _ => OutboxMessageIds.New()).Order()];
 
-    private NpgsqlDataSource Source(int maxAutoPrepare = 0) => NpgsqlDataSource.Create(
+    private NpgsqlDataSource Source(int maxAutoPrepare = 0, int minUsages = 1) => NpgsqlDataSource.Create(
         new NpgsqlConnectionStringBuilder(TestDbContextFactory.ConnectionString)
         {
-            IncludeFailedBatchedCommand = true, MaxAutoPrepare = maxAutoPrepare, AutoPrepareMinUsages = 1,
+            IncludeFailedBatchedCommand = true, MaxAutoPrepare = maxAutoPrepare, AutoPrepareMinUsages = minUsages,
         }.ConnectionString);
 
     private async Task<(long Markers, long Effects, long Events)> StoredAsync(IEnumerable<Guid> messages, IEnumerable<Guid> events)

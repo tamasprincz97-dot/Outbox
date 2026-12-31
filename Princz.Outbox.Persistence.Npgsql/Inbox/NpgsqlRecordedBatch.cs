@@ -1,4 +1,6 @@
 using System.Runtime.CompilerServices;
+using System.Transactions;
+using CommunityToolkit.Diagnostics;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -11,14 +13,18 @@ namespace Princz.Outbox.Persistence.Npgsql;
 /// <remarks>
 /// <para>For each message, record with <see cref="Execute"/> and <see cref="Publish{T}"/>, then call <see cref="Keep"/>, or
 /// <see cref="Forget"/> when its handler threw. A message id is kept once; the caller drops a second copy in the group.</para>
-/// <para>There is no BEGIN and no COMMIT: one Sync ends the batch, so PostgreSQL runs it as one implicit transaction. The
-/// markers go first and without ON CONFLICT, so an existing one fails the whole batch. A marker in another open transaction makes
-/// the batch wait for that one's outcome. The ids go in order, so two groups cannot deadlock on their markers.</para>
-/// <para>After a <see cref="PostgresException"/> of a statement the recording is complete: take a message out with
-/// <see cref="RemoveAt"/> or <see cref="RemoveStoredAsync"/> and send again. After a lost connection dispose this object and its
-/// commands, which Npgsql can leave marked as being prepared (<see cref="NpgsqlLockLimitedInsert{TKey}"/>).</para>
-/// <para>The connection needs <c>Include Failed Batched Command=true</c>; without it no error names its message. Nothing is
-/// prepared explicitly, so the commands move between connections; <c>Max Auto Prepare</c> prepares them.</para>
+/// <para>There is no BEGIN and no COMMIT: one Sync ends the batch, so PostgreSQL runs it as one implicit transaction. This class
+/// opens and closes the connection itself, so no other transaction can be open on it, and <see cref="Execute"/> takes only
+/// statements that cannot end one. What a transaction does not undo stays the caller's concern: a function that changes the
+/// session, a sequence, or another system.</para>
+/// <para>The markers go first and without ON CONFLICT, so an existing one fails the whole batch. A marker in another open
+/// transaction makes the batch wait for that one's outcome. The ids go in order, so two groups cannot deadlock on their markers.</para>
+/// <para>After a <see cref="PostgresException"/> the recording is complete: take a message out with <see cref="RemoveAt"/> or
+/// <see cref="RemoveStoredAsync"/> and send again. After any other error of the batch (a lost connection, a timeout, a cancellation,
+/// a parameter that Npgsql cannot send) the recording is empty, because Npgsql can leave its commands marked as being prepared:
+/// record the messages again.</para>
+/// <para>The connection needs <c>Include Failed Batched Command=true</c>; without it no error names its message. Every send drops
+/// the prepared statements of the commands, whose names belong to one connection; <c>Max Auto Prepare</c> finds them again there.</para>
 /// </remarks>
 /// <param name="writer">Serializes the events, and wakes the dispatcher after the commit.</param>
 /// <param name="consumerId">The consumer half of the dedup key.</param>
@@ -43,16 +49,42 @@ internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consume
     /// <summary>The messages that were kept and have not left.</summary>
     internal int Count => _messages.Count;
 
-    /// <summary>Records a statement of the present message. The command is the caller's, unchanged until <see cref="Clear"/>.</summary>
-    internal void Execute(NpgsqlBatchCommand command) => _commands.Add(command);
+    // Anything else can end the transaction, or needs to run outside one. PostgreSQL and Npgsql refuse a second statement in one command.
+    private static readonly string[] Allowed = ["INSERT", "UPDATE", "DELETE", "MERGE", "SELECT", "WITH"];
+
+    /// <summary>Records a statement of the present message. The command belongs to the recording until <see cref="Clear"/>: one
+    /// object for each statement, and its values do not change.</summary>
+    /// <exception cref="ArgumentException">The text does not begin with INSERT, UPDATE, DELETE, MERGE, SELECT or WITH, the command has
+    /// an error barrier, or it is recorded already.</exception>
+    internal void Execute(NpgsqlBatchCommand command)
+    {
+        var text = command.CommandText.AsSpan().TrimStart();
+        var end = text.IndexOfAnyExcept(Letters);
+        var word = end < 0 ? text : text[..end];
+        var allowed = false;
+        foreach (var verb in Allowed) allowed |= word.Equals(verb, StringComparison.OrdinalIgnoreCase);
+        if (!allowed)
+            ThrowHelper.ThrowArgumentException(nameof(command), "A recorded statement begins with INSERT, UPDATE, DELETE, MERGE, SELECT or WITH, without a comment before it. The runtime commits it with the group.");
+        if (command.AppendErrorBarrier == true)
+            ThrowHelper.ThrowArgumentException(nameof(command), "An error barrier would commit a part of the group.");
+        if (_commands.IndexOf(command) >= 0)
+            ThrowHelper.ThrowArgumentException(nameof(command), "This command object is recorded already. Use one object for each statement.");
+        _commands.Add(command);
+    }
+
+    private static readonly System.Buffers.SearchValues<char> Letters =
+        System.Buffers.SearchValues.Create("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_");
 
     /// <summary>Records an event of the present message and returns its id: <paramref name="eventId"/>, its own, or a new one.</summary>
     internal Guid Publish<T>(T message, Guid? eventId = null, OutboxPublishOptions? options = null) where T : notnull =>
         writer.Append(_events, message, eventId, options, nameof(Publish) + " one by one");
 
     /// <summary>The handler of <paramref name="messageId"/> has returned: what was recorded since the last message belongs to it.</summary>
+    /// <exception cref="ArgumentException">The id is empty, or was kept before: its marker would fail every send.</exception>
     internal void Keep(Guid messageId)
     {
+        if (messageId == Guid.Empty || _messages.Contains(messageId))
+            ThrowHelper.ThrowArgumentException(nameof(messageId), $"Message id {messageId} is empty or already in the group.");
         _messages.Add(messageId);
         _ends.Add((_commands.Count, _events.Count));
     }
@@ -69,12 +101,40 @@ internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consume
 
     /// <summary>Commits every kept message. Without one it sends nothing. When it throws, nothing was kept, or the outcome is not
     /// known because the connection was lost; then the markers decide at the next delivery.</summary>
+    /// <param name="connection">A closed connection. It is opened for the batch and closed after it.</param>
+    /// <param name="ct">Cancels the batch.</param>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     internal async ValueTask SendAsync(NpgsqlConnection connection, CancellationToken ct)
     {
         // A statement without a marker would run again at every delivery.
         Forget();
         if (_messages.Count == 0) return;
+        await OpenAsync(connection, ct);
+        try
+        {
+            await ExecuteAsync(connection, ct);
+        }
+        catch (Exception e) when (e is not PostgresException)
+        {
+            await RetireAsync(connection);
+            throw;
+        }
+        finally
+        {
+            await connection.CloseAsync();
+        }
+        if (_events.Count == 0) return;
+        OutboxInstrumentation.CountEnqueued(_events.Count);
+        writer.NotifyCommitted();
+    }
+
+    private static Task OpenAsync(NpgsqlConnection connection, CancellationToken ct) => Transaction.Current is null
+        ? connection.OpenAsync(ct) // throws when it is open, and so could have a transaction
+        : ThrowHelper.ThrowInvalidOperationException<Task>("A recorded batch commits by itself and cannot run in a TransactionScope.");
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask ExecuteAsync(NpgsqlConnection connection, CancellationToken ct)
+    {
         var commands = _batch.BatchCommands;
         commands.Add(_markers ??= new(OutboxSchemaName.In(MarkerSql, writer.Schema))
         {
@@ -84,8 +144,11 @@ internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consume
                 new NpgsqlParameter<int> { TypedValue = consumerId },
             },
         });
+        // Npgsql reads while it still sends, so an error of the server can come before a long list is sent.
+        _markers.Parameters.MeasureListsAgain();
         foreach (var command in _commands) commands.Add(command);
         if (_events.Count > 0) commands.Add(_events.BindRecorded());
+        NpgsqlOutboxWriter.Unprepare(commands);
         _batch.Connection = connection;
         try
         {
@@ -97,9 +160,26 @@ internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consume
             _batch.Connection = null;
             commands.Clear();
         }
-        if (_events.Count == 0) return;
-        OutboxInstrumentation.CountEnqueued(_events.Count);
-        writer.NotifyCommitted();
+    }
+
+    // Npgsql 10.0.3 can leave the commands, and on an open connection also the statement, marked as being prepared; both then fail
+    // for ever. So the commands go, and the server ends that one connection: Npgsql has no call for it but clearing the whole pool.
+    private async Task RetireAsync(NpgsqlConnection connection)
+    {
+        Clear();
+        _events.Dispose();
+        _events = writer.CreateBuffer();
+        _markers = null;
+        if (connection.State != System.Data.ConnectionState.Open) return;
+        try
+        {
+            await using var end = new NpgsqlCommand("SELECT pg_terminate_backend(pg_backend_pid())", connection) { CommandTimeout = 5 };
+            await end.ExecuteNonQueryAsync(CancellationToken.None);
+        }
+        catch (Exception)
+        {
+            // The answer is the end of the connection.
+        }
     }
 
     /// <summary>Whether a message of the group was processed before.</summary>
@@ -131,13 +211,21 @@ internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consume
     /// <summary>After <see cref="IsMarkerConflict"/>: takes out every message that has a marker, and adds its id to <paramref name="stored"/>.</summary>
     internal async Task RemoveStoredAsync(NpgsqlConnection connection, List<Guid> stored, CancellationToken ct)
     {
-        await using var select = new NpgsqlCommand(OutboxSchemaName.In(StoredSql, writer.Schema), connection)
+        await OpenAsync(connection, ct);
+        try
         {
-            Parameters = { new NpgsqlParameter<Guid[]> { TypedValue = [.. _messages] }, new NpgsqlParameter<int> { TypedValue = consumerId } },
-        };
-        await using var reader = await select.ExecuteReaderAsync(ct);
-        while (await reader.ReadAsync(ct))
-            stored.Add(RemoveAt(_messages.IndexOf(reader.GetGuid(0))));
+            await using var select = new NpgsqlCommand(OutboxSchemaName.In(StoredSql, writer.Schema), connection)
+            {
+                Parameters = { new NpgsqlParameter<Guid[]> { TypedValue = [.. _messages] }, new NpgsqlParameter<int> { TypedValue = consumerId } },
+            };
+            await using var reader = await select.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+                stored.Add(RemoveAt(_messages.IndexOf(reader.GetGuid(0))));
+        }
+        finally
+        {
+            await connection.CloseAsync();
+        }
     }
 
     /// <summary>Empties the recording for the next group.</summary>

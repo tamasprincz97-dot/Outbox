@@ -10,16 +10,19 @@ namespace Princz.Outbox;
 [AttributeUsage(AttributeTargets.Class | AttributeTargets.Struct, Inherited = false)]
 internal sealed class MessageAttribute : Attribute
 {
-    // RabbitMQ allows an exchange no longer name.
+    // The limit of the AMQP 0.9.1 specification for the name of an exchange.
     private const int MaxBytes = 127;
+    private static readonly System.Text.UTF8Encoding Strict = new(false, throwOnInvalidBytes: true);
 
     /// <summary>Names a message.</summary>
-    /// <param name="name">Not empty, without whitespace at either end, and at most 127 bytes of UTF-8.</param>
+    /// <param name="name">Not empty, without whitespace at either end or control characters, at most 127 bytes of UTF-8,
+    /// and without the prefix <c>amq.</c>, which RabbitMQ keeps for itself.</param>
     public MessageAttribute(string name)
     {
         ArgumentNullException.ThrowIfNull(name);
-        if (name.Length == 0 || char.IsWhiteSpace(name[0]) || char.IsWhiteSpace(name[^1]) || System.Text.Encoding.UTF8.GetByteCount(name) > MaxBytes)
-            throw new ArgumentException($"'{name}' cannot be a message name: use 1 to {MaxBytes} bytes without whitespace at either end.", nameof(name));
+        if (name.Length == 0 || char.IsWhiteSpace(name[0]) || char.IsWhiteSpace(name[^1]) || name.Any(char.IsControl)
+            || name.StartsWith("amq.", StringComparison.Ordinal) || Strict.GetByteCount(name) > MaxBytes) // throws for half a surrogate pair
+            throw new ArgumentException($"'{name}' cannot be a message name: use 1 to {MaxBytes} bytes, no control characters, no whitespace at either end, and not the prefix amq.", nameof(name));
         Name = name;
     }
 

@@ -444,6 +444,7 @@ Types without a format go to `Exchange` as before. Once `WireFormats` is set, re
 **MassTransit consumer**, deduplicated by the inbox:
 
 ```csharp
+using Npgsql;
 using Princz.Outbox.Persistence.Npgsql;
 
 builder.Services.AddNpgsqlInboxServices(dataSource);

@@ -229,7 +229,11 @@ internal sealed class NpgsqlOutboxSaveCommand : IPooledResettable
         {
             // Setting the text drops the statement prepared on the previous connection (a for loop: foreach would box).
 #pragma warning disable S1656 // Deliberate: the setter is what drops the prepared statement.
-            for (var i = 0; i < commands.Count; i++) commands[i].CommandText = commands[i].CommandText;
+            for (var i = 0; i < commands.Count; i++)
+            {
+                commands[i].CommandText = commands[i].CommandText;
+                commands[i].Parameters.MeasureListsAgain();
+            }
 #pragma warning restore S1656
             _preparedOn[_bound] = null;
         }

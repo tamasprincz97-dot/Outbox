@@ -304,22 +304,28 @@ public static class InboxProcessor
     /// </summary>
     /// <param name="newIds">The messages without a marker before, also those whose handler or statement failed.</param>
     /// <param name="duplicates">The other deliveries of the group.</param>
-    /// <param name="started"><see cref="Stopwatch.GetTimestamp"/> before the first handler ran.</param>
-    internal static void CountRecordedGroup(ReadOnlySpan<Guid> newIds, int duplicates, long started)
+    /// <param name="startedAt">The clock before the first handler ran, for the ages.</param>
+    /// <param name="started"><see cref="Stopwatch.GetTimestamp"/> at the same moment. The duration goes on until this call, so it holds
+    /// the handlers, the commit and every repeat after a failed statement or an existing marker.</param>
+    internal static void CountRecordedGroup(ReadOnlySpan<Guid> newIds, int duplicates, DateTimeOffset startedAt, long started)
     {
-        if (duplicates > 0)
-            OutboxInstrumentation.InboxDuplicatesDetected.Add(duplicates);
-        if (newIds.IsEmpty)
-            return;
-        var elapsed = Stopwatch.GetElapsedTime(started);
-        OutboxInstrumentation.InboxMessagesProcessed.Add(newIds.Length);
-        OutboxInstrumentation.InboxHandlerDuration.Record(elapsed.TotalMilliseconds);
-        if (!AgeEnabled)
-            return;
-        // The age at the start of the handlers, as for the other groups.
-        var startedAt = NowUnixMilliseconds() - (long)elapsed.TotalMilliseconds;
-        foreach (var id in newIds)
-            RecordAgeAtHandler(startedAt, id);
+        try
+        {
+            if (duplicates > 0)
+                OutboxInstrumentation.InboxDuplicatesDetected.Add(duplicates);
+            if (newIds.IsEmpty)
+                return;
+            OutboxInstrumentation.InboxMessagesProcessed.Add(newIds.Length);
+            OutboxInstrumentation.InboxHandlerDuration.Record(Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+            if (!AgeEnabled)
+                return;
+            foreach (var id in newIds)
+                RecordAgeAtHandler(startedAt.ToUnixTimeMilliseconds(), id);
+        }
+        catch (Exception)
+        {
+            // The group is committed: a listener that throws must not keep it from being acknowledged.
+        }
     }
 
     private static readonly long MinIdUnixMilliseconds = OutboxMessageIds.MinTimestamp.ToUnixTimeMilliseconds();

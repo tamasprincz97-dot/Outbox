@@ -19,6 +19,7 @@ namespace Princz.Outbox.Test.RabbitWireContracts
     [Message("tests.named.v1")] public sealed record WireNamed(Guid OrderId);
     [Message("tests.named.v1")] public sealed record WireSameName(Guid OrderId);
     [Message("tests.registered.v1")] public sealed record WireNamedWithId(Guid OrderId);
+    [Message("tests.registered.v1")] public sealed record WireNamedTwice(Guid OrderId);
 }
 
 namespace Princz.Outbox.Test.TestCases
@@ -83,8 +84,25 @@ namespace Princz.Outbox.Test.TestCases
             MessageTypeHelper.Add(NamedWithIdId, typeof(WireNamedWithId));
             new OutboxWireFormats().Named(typeof(WireNamedWithId));
             Assert.Equal(NamedWithIdId, MessageTypeHelper.GetIdFromType<WireNamedWithId>());
-            foreach (var name in new[] { "", " a", "a ", new string('a', 128) })
-                Assert.Throws<ArgumentException>(() => new MessageAttribute(name));
+            foreach (var name in new[] { "", " a", "a ", new string('a', 128), "a\0b", "amq.orders", "a\ud800" })
+                Assert.ThrowsAny<ArgumentException>(() => new MessageAttribute(name));
+        }
+
+        [Fact]
+        public void MessageAttribute_NamesOneType_AlsoWithIds_AndMixesWithNoOtherFormat()
+        {
+            MessageTypeHelper.Add(9729, typeof(WireNamedTwice));
+            MessageTypeHelper.Add(NamedWithIdId, typeof(WireNamedWithId));
+            Assert.Contains("tests.registered.v1", Assert.Throws<InvalidOperationException>(() =>
+                new OutboxWireFormats().Named(typeof(WireNamedWithId)).Named(typeof(WireNamedTwice))).Message);
+
+            foreach (var twice in new Action[]
+            {
+                () => new OutboxWireFormats().Named(typeof(WireNamedWithId)).Named(typeof(WireNamedWithId)),
+                () => new OutboxWireFormats().Named(typeof(WireNamedWithId)).Wolverine<WireNamedWithId>(w => w.SendToQueue("q")),
+                () => new OutboxWireFormats().Wolverine<WireNamedWithId>(w => w.SendToQueue("q")).Named(typeof(WireNamedWithId)),
+            })
+                Assert.Contains("[Message] name", Assert.Throws<ArgumentException>(twice).Message);
         }
 
         [Fact]

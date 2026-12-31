@@ -236,6 +236,10 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   [What an operator sees and does](../monitoring.md#a-destination-that-hangs).
 - Added: `NpgsqlOutage.IsDatabaseAway(exception)` tells a consumer's retry policy that PostgreSQL is away: a lost connection, or a
   server that stops or starts. The guide's consumers use it in place of their own `DatabaseAway` method, which did the same.
+- Fixed: a connection that was lost while a large commit or a dispatcher's save was being sent could make a later, healthy one fail
+  with `ArgumentOutOfRangeException`. The writers and the dispatcher keep their commands in a pool, and Npgsql 10.0.3 used the sizes
+  that it had measured for the lost one. Nothing was stored by the failed commit, so its caller saw the error. Every use now measures
+  the lists again, without an allocation. Tests: `NpgsqlPooledListParameterTests`.
 - Added: one setting for the schema of all library tables, so that several services can share a database. Without EF Core it is
   `AddOutboxSchema("orders")`; with EF Core it is `UseOutboxSchema("orders")` in the options of an `OutboxDbContext`, or the
   second argument of `AddOutboxEntities`. The store, the writers, the inbox, the cleanup, the partition maintenance and both
