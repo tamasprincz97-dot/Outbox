@@ -70,6 +70,7 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
     private readonly ILogger _logger;
     private readonly Channel<RabbitMqDelivery> _buffer = System.Threading.Channels.Channel.CreateUnbounded<RabbitMqDelivery>(); // The prefetch is its bound.
     private readonly ConcurrentQueue<RabbitMqDelivery> _free = new();
+    private readonly ArrayPool<byte> _bodies;
     private readonly CancellationTokenSource _stopping = new(), _abort = new();
     private readonly List<Task> _endings = [];
     // One step at a time: a stop waits for the preparation or activation that it canceled.
@@ -90,8 +91,9 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
     /// <param name="createProcessor">Called once for each worker, which disposes it.</param>
     /// <param name="time">The clock of the waits.</param>
     /// <param name="logger">Gets lost connections, and messages that no handler sees.</param>
+    /// <param name="bodies">Lends the arrays for the bodies; the shared pool when null.</param>
     internal RabbitMqReceiver(ConnectionFactory factory, RabbitMqReceiverOptions options, IReadOnlyDictionary<string, HandlerRoute> routes,
-        Func<GroupProcessor> createProcessor, TimeProvider time, ILogger logger)
+        Func<GroupProcessor> createProcessor, TimeProvider time, ILogger logger, ArrayPool<byte>? bodies = null)
     {
         factory.AutomaticRecoveryEnabled = factory.TopologyRecoveryEnabled = false;
         _factory = factory;
@@ -101,6 +103,7 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
         _createProcessor = createProcessor;
         _time = time;
         _logger = new QuietLogger(logger);
+        _bodies = bodies ?? ArrayPool<byte>.Shared;
     }
 
     /// <summary>The present session, or null while there is no connection.</summary>
@@ -251,9 +254,7 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
             LogLost(_logger, session.LostBecause, Queue);
             _state = RabbitMqReceiverState.Reconnecting;
             _session = null;
-            // Beside the new one: a group that runs may still finish, and its answers need this channel if it lives.
-            _endings.RemoveAll(ending => ending.IsCompleted);
-            _endings.Add(session.EndAsync(_options.AbortWait, _abort.Token));
+            Retire(session);
             _session = await OpenAgainAsync();
         }
         await EndAsync();
@@ -263,9 +264,28 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
     {
         if (_session is { } last) _endings.Add(last.EndAsync(_options.AbortWait, _abort.Token));
         await Task.WhenAll(_endings);
+        // A handler that never returns can keep every worker from doing it.
+        ReturnBuffered();
         _buffer.Writer.TryComplete();
         if (_workers is null) foreach (var processor in _processors) processor.Dispose();
         else if (await Task.WhenAny(_workers, AfterAbortAsync()) != _workers) LogAbandoned(_logger, Queue);
+    }
+
+    /// <summary>Ends a session beside the next one: a group that runs may still finish, and its answers need this channel if it lives. What
+    /// waits for a worker leaves the memory now, or each reconnect with busy workers would add a prefetch.</summary>
+    private void Retire(RabbitMqSession session)
+    {
+        session.StopHandingOut();
+        ReturnBuffered();
+        _endings.RemoveAll(ending => ending.IsCompleted);
+        _endings.Add(session.EndAsync(_options.AbortWait, _abort.Token));
+    }
+
+    // Only while no session hands anything out: everything in the buffer is then refused. A worker can read beside this, and each delivery
+    // reaches one of the two.
+    private void ReturnBuffered()
+    {
+        while (_buffer.Reader.TryRead(out var delivery)) ReturnBody(delivery);
     }
 
     private async Task AfterAbortAsync()
@@ -291,7 +311,7 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
                 catch
                 {
                     // The broker can have begun to deliver.
-                    _endings.Add(session.EndAsync(_options.AbortWait, _abort.Token));
+                    Retire(session);
                     throw;
                 }
                 _state = RabbitMqReceiverState.Receiving;
@@ -337,7 +357,7 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
             return null;
         }
         if (!_free.TryDequeue(out var delivery)) delivery = new();
-        delivery.Rented = ArrayPool<byte>.Shared.Rent(body.Length);
+        delivery.Rented = _bodies.Rent(body.Length);
         body.CopyTo(delivery.Rented);
         (delivery.MessageId, delivery.Route, delivery.Body) = (id, route, delivery.Rented.AsMemory(0, body.Length));
         return delivery;
@@ -380,7 +400,9 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
         return Math.Abs(now.ToUnixTimeMilliseconds() - time) < _options.UnknownNameWait.TotalMilliseconds;
     }
 
-    internal void Enqueue(RabbitMqDelivery delivery) => _buffer.Writer.TryWrite(delivery);
+    /// <summary>Hands a delivery to the workers. From then on the one who reads it from the buffer owns its array.</summary>
+    /// <returns>False after the end of the receiver; the array then stays with the caller.</returns>
+    internal bool Enqueue(RabbitMqDelivery delivery) => _buffer.Writer.TryWrite(delivery);
 
     private async Task WorkAsync(GroupProcessor processor)
     {
@@ -409,17 +431,20 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
         }
     }
 
-    // Only the worker that read it from the buffer gives it back.
-    private void Release(RabbitMqDelivery delivery)
+    /// <summary>Gives the array back and keeps the object for another message. Only for its one owner, and only when no session has it in its
+    /// list any more.</summary>
+    internal void Release(RabbitMqDelivery delivery)
     {
         ReturnBody(delivery);
-        (delivery.Session, delivery.Original) = (null!, null);
+        // The list of a lost session is not taken apart, so the neighbours can still be set.
+        (delivery.Session, delivery.Original, delivery.Failure, delivery.Previous, delivery.Next) = (null!, null, null, null, null);
         _free.Enqueue(delivery);
     }
 
-    private static void ReturnBody(RabbitMqDelivery delivery)
+    /// <summary>Gives only the array back. The object can still stand in the list of its session, which needs its tag.</summary>
+    internal void ReturnBody(RabbitMqDelivery delivery)
     {
-        ArrayPool<byte>.Shared.Return(delivery.Rented);
+        _bodies.Return(delivery.Rented);
         (delivery.Rented, delivery.Body) = ([], default);
     }
 
