@@ -149,6 +149,8 @@ Outcomes:
   `amqp:not-found`, so for such a type each released message costs one management request on the connection, after which
   a detached link shows the missing exchange. When another message dropped the link meanwhile, that can no longer be read, and
   the message is `Interrupted`, alone `Unavailable`. [Amqp10Outcomes.cs:Released] [RabbitMqAmqp10OutboxPublisher.cs:LinkReplaced]
+  The same holds for every other type: closing a link releases what is in flight on it, so a message released on a link that
+  another message dropped is not charged. [RabbitMqAmqp10OutboxPublisher.cs:ReleasedByClose]
   [RabbitMqAmqp10OutboxPublisher.cs:RefusedAfterAttachAsync]
 - `CreateAsync` refuses a type with `AllowNoSubscribers` whose address is a queue (an empty exchange, or a wire format
   that sends to a queue) with `InvalidOperationException`, before it connects. [MessageTypeHelper.cs:RefuseNoSubscribersToAQueue]

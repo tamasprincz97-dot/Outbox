@@ -444,6 +444,9 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   `EFCoreRetryTests.Interceptor_EnlistedTransactionDisposedBeforeTheSaveEnds_SignalsAndTheSaveSucceeds`,
   `OutboxWriterPerformanceContractTests.CommitDuration_AfterANestedSaveThatEndsWithoutWriting_IsTheOuterSaves`.
 
+- Fixed (AMQP 1.0): a message in flight on a link that another message's error made the publisher close was reported as released,
+  as if no queue were bound for it, and charged an attempt; with its last attempt it became a dead letter. It is `Interrupted` now
+  and sent alone. Test: `RabbitMqAmqp10OutboxPublisherTests.AMessageReleasedByTheCloseOfALinkAnotherMessageDropped_IsInterrupted`.
 - Fixed (AMQP 1.0): a message whose link another message closed just before its send could be charged an attempt, and with its
   last attempt become a dead letter, or be reported as an outage, which ends the round. The client throws for such a send. It is
   `Interrupted` now, so the message is sent alone and not charged for the other one's error. Test:

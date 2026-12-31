@@ -515,6 +515,35 @@ public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqPublisherFixture 
         Assert.Equal(healthy.Id.ToString("D"), (await broker.GetAsync(queue)).BasicProperties.MessageId);
     }
 
+    /// <summary>
+    /// A message still in flight when another message's error drops the link: the close makes the client report it as
+    /// released, the same outcome as for a message no queue is bound for. It has no part in the error, so it is published
+    /// alone and not charged.
+    /// </summary>
+    [Fact]
+    public async Task AMessageReleasedByTheCloseOfALinkAnotherMessageDropped_IsInterrupted()
+    {
+        var (broker, queue, options) = await OpenWithQueueAsync();
+        await using var _1 = broker;
+        var first = new TaskCompletionSource<Amqp10.PublishResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var second = new TaskCompletionSource<Amqp10.PublishResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(broker.ConnectAsync, options, (link, message) =>
+            Interlocked.Increment(ref calls) switch { 1 => first.Task, 2 => second.Task, _ => link.PublishAsync(message) });
+        var failing = publisher.PublishAsync(Message()).AsTask();
+        var healthy = Message(content: [5]);
+        var beside = publisher.PublishAsync(healthy).AsTask();
+        await WaitUntil(() => Volatile.Read(ref calls) == 2, "both messages are in flight");
+
+        first.SetResult(RejectedWith("amqp:link:message-size-exceeded"));
+        AssertStatus(OutboxPublishStatus.Interrupted, await failing);
+        second.SetResult(new Amqp10.PublishResult(null!, new Amqp10.PublishOutcome(Amqp10.OutcomeState.Released, null)));
+
+        AssertStatus(OutboxPublishStatus.Interrupted, await beside);
+        AssertStatus(OutboxPublishStatus.Published, await publisher.PublishAloneAsync(healthy));
+        Assert.Equal(healthy.Id.ToString("D"), (await broker.GetAsync(queue)).BasicProperties.MessageId);
+    }
+
     [Fact]
     public async Task ALinkError_InterruptsEveryMessageInFlight_AndTheNextSendOpensANewLink()
     {
