@@ -49,6 +49,12 @@ internal static partial class Program
                 messages and as many inbox markers whose age runs out evenly in the window. The window opens after the lead,
                 by default 60 s and 1 s for every 1,500 rows)
               --result-rows 0|1  (0 leaves the row per message out of --output, for runs of a million messages)
+              --destination-timeout-ms 0  (RabbitMQ 0.9.1 only: enables OutboxOptions.DestinationTimeout via a connection factory;
+                0 is off, 100..15000 is on; incompatible with --batch-publish 1)
+              --hang-share-percent 0  (percentage 1..90 of messages routed to a second 2-member quorum queue on OUTBOX_COMPARISON_HANG_AMQP)
+              --hang-after-seconds 10 --hang-duration-seconds 0 --hang-node name
+                (paced RabbitMQ quorum run with isolation on: kills the named Docker container after N s, holds it down for the
+                 hang duration, snapshots PostgreSQL, and restarts it)
               --output path
             Checks without services: --check-counters, --check-event-ids, --check-allocations
             """;
@@ -67,6 +73,11 @@ internal static partial class Program
         public required int SeedRows { get; init; }
         public required int SeedLeadSeconds { get; init; }
         public required bool ResultRows { get; init; }
+        public required int DestinationTimeoutMilliseconds { get; init; }
+        public required int HangSharePercent { get; init; }
+        public required int HangAfterSeconds { get; init; }
+        public required int HangDurationSeconds { get; init; }
+        public string? HangNode { get; init; }
         public required string OutboxLayout { get; init; }
         public required string OutboxCompletionMode { get; init; }
         public OutboxCompletion Completion => OutboxCompletionMode switch
@@ -168,6 +179,7 @@ internal static partial class Program
             var inboxBatch = Number("--inbox-batch", 1, 1, 1000);
             var writer = Choice("--outbox-writer", "array", "array", "batch", "copy");
             var payloadFile = values.Remove("--payload-file", out var pathToFixture) ? pathToFixture : null;
+            var hangNode = values.Remove("--hang-node", out var node) ? node : null;
             if (values.ContainsKey("--producer-queue") && values.ContainsKey("--producer-queue-ms"))
                 throw new ArgumentException("Choose either --producer-queue or --producer-queue-ms.");
             var producerQueueMs = Number("--producer-queue-ms", 0, 0, 60_000);
@@ -184,6 +196,11 @@ internal static partial class Program
                 SeedRows = seedRows,
                 SeedLeadSeconds = Number("--seed-lead-seconds", 60 + seedRows / 1500, 1, 86_400),
                 ResultRows = Number("--result-rows", 1, 0, 1) == 1,
+                DestinationTimeoutMilliseconds = Number("--destination-timeout-ms", 0, 0, 15_000),
+                HangSharePercent = Number("--hang-share-percent", 0, 0, 90),
+                HangAfterSeconds = Number("--hang-after-seconds", 10, 0, 3_600),
+                HangDurationSeconds = Number("--hang-duration-seconds", 0, 0, 7_200),
+                HangNode = hangNode,
                 Broker = broker,
                 Codec = Choice("--codec", kafka ? "messagepack" : "json", "json", "messagepack"),
                 Inbox = Choice("--inbox", "npgsql", "npgsql", "ef", "ef-pooled", "ef-raw", "ef-pooled-raw", "ef-empty", "ef-pooled-empty"),
@@ -266,8 +283,32 @@ internal static partial class Program
                 throw new ArgumentException("--commit-with-insert 1 requires --outbox-writer array or batch.");
             if (settings.Direct && (settings.Broker != "rabbitmq" || settings.Inbox != "npgsql" || settings.OneInboxWritePerGroup
                 || settings.Cleanup || settings.ProducerDiagnostics || settings.ProbeProducerRollback || settings.ProbeInboxReplay
-                || settings.ProbeBrokerRedelivery))
-                throw new ArgumentException("--path direct requires --broker rabbitmq and --inbox npgsql, and has no cleanup, probes, producer diagnostics or per-group inbox write.");
+                || settings.ProbeBrokerRedelivery || settings.DestinationTimeoutMilliseconds > 0 || settings.HangDurationSeconds > 0
+                || settings.HangSharePercent > 0))
+                throw new ArgumentException("--path direct requires --broker rabbitmq and --inbox npgsql, and has no cleanup, isolation, hang, probes, producer diagnostics or per-group inbox write.");
+            if (settings.DestinationTimeoutMilliseconds > 0)
+            {
+                if (settings.DestinationTimeoutMilliseconds < 100)
+                    throw new ArgumentException("--destination-timeout-ms must be 0 (off) or at least 100.");
+                if (settings.Broker != "rabbitmq")
+                    throw new ArgumentException("--destination-timeout-ms is supported only with --broker rabbitmq (AMQP 0.9.1).");
+                if (settings.BatchPublish)
+                    throw new ArgumentException("--destination-timeout-ms and --batch-publish 1 exclude each other.");
+            }
+            if (settings.HangDurationSeconds > 0 || settings.HangSharePercent > 0 || settings.HangNode is not null)
+            {
+                if (settings.DestinationTimeoutMilliseconds == 0)
+                    throw new ArgumentException("A hang run requires --destination-timeout-ms.");
+                if (settings.Broker != "rabbitmq" || settings.RabbitQueue != "quorum")
+                    throw new ArgumentException("A hang run requires --broker rabbitmq and --rabbit-queue quorum.");
+                if (settings.OfferedRate == 0)
+                    throw new ArgumentException("A hang run requires a paced run (--offered-rate).");
+                if (settings.HangDurationSeconds == 0 || settings.HangSharePercent == 0 || string.IsNullOrWhiteSpace(settings.HangNode))
+                    throw new ArgumentException("A hang run requires --hang-duration-seconds, --hang-share-percent and --hang-node.");
+                var windowSeconds = (double)settings.Messages / settings.OfferedRate;
+                if (windowSeconds < settings.HangAfterSeconds + settings.HangDurationSeconds)
+                    throw new ArgumentException("The paced window must cover --hang-after-seconds plus --hang-duration-seconds.");
+            }
             if (settings.PlantDelayMilliseconds + settings.PlantStallMilliseconds > 0 && settings.OfferedRate == 0)
                 throw new ArgumentException("--plant-delay-ms and --plant-stall-ms require a paced run (--offered-rate).");
             if (settings.SeedRows > 0 && (!settings.Cleanup || settings.OfferedRate == 0 || settings.OutboxLayout != "single"))

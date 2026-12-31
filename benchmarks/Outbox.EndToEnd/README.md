@@ -415,6 +415,25 @@ The reasons to void a pair are fixed before the series:
 
 Nothing else voids a pair, and a checkpoint never does. Containers of others and build processes are noted and listed, not a reason. A void pair is run again at the end of its group, in its own order, at most three times in a group. A series on WSL2 without its `preflight.txt` does not count.
 
+### Long-hang isolation checks (`--hang`)
+
+`bash benchmarks/quiet-run.sh --hang` runs the two step 6.6 RabbitMQ AMQP 0.9.1 isolation checks on both `SingleTable` and
+`Split` layouts: a 10-minute hang (`hang-10m-single`, `hang-10m-split`) and a 16-minute hang (`hang-16m-single`,
+`hang-16m-split`). `--hang --plan` prints the schedule and exits; `--hang --smoke` runs shortened hangs for wiring checks.
+`bash benchmarks/full-benchmark.sh hang` invokes the same phase by name.
+
+- Each run uses `--destination-timeout-ms 1000`, 10% hanging events (`--hang-share-percent 10`), 10 s of load before stopping
+  `qr-r3`, and 30 s of load after restarting `qr-r3`, draining until every hanging event commits and settles in the inbox.
+- The healthy 3-member quorum queue is led on `qr-r1` (`x-queue-leader-locator=client-local`); the hanging 2-member quorum
+  queue is declared through `qr-r3` (`OUTBOX_COMPARISON_HANG_AMQP`, port `26674`, `QR_AMQP_R3_PORT`) so stopping `qr-r3`
+  removes its majority without disturbing healthy queues.
+- Defaults are `QR_HANG_RATE=500` events/s and `QR_WARMUP=10000` (200 in `--smoke`). On a shared host, set `QR_SHARED_HOST=1`
+  (accepted only with `--hang`) to judge correctness counts while leaving the 100 ms healthy p99 limit undecided for a quiet
+  Linux machine.
+- In a full `--hang` session, `quiet_run.py summary` requires all four cases, the `500/s` / `8192 B` / full-duration profile,
+  and `preflight.txt` on WSL2; it exits 4 (mapped to shell exit 8) if any case is missing, any correctness check fails, or (on
+  a quiet host) the 10-minute healthy commit-to-handler p99 verdict is not `pass`.
+
 Wolverine 7.4.3 compiles without a source change but brings Npgsql 11.0.0 (through Weasel 10), while this library is built against Npgsql 10.0.3. This library's rows, `PrinczArray` in the producer lane and `PrinczDispatcher-p16` in the broker lane, run in both builds and are the controls. The broker row runs in a process of its own, so a failure there does not take the other broker rows with it; it counts like every other failure, and MassTransit then stands in as the control. The rows run on Npgsql 11 in the Wolverine 7 build, so every w7 / w6 ratio, the control's too, measures Wolverine 7 together with Npgsql 11. The summary prints both loaded versions and leaves out a process whose loaded Wolverine is not the one it was built for. Other differences at run time, found on 2026-12-28:
 
 - `Wolverine-native-pass` sets `OutboxStaleTime` to zero. Wolverine 7 (GH-6562) derives `InlineSendTimeout` from it as half of that, zero, and refuses to start. The Wolverine 7 build (constant `WOLVERINE7`) sets `InlineSendTimeout` to null, no timeout; the row sends nothing inline, so its work stays as it was.
@@ -461,8 +480,13 @@ dotnet run -c Release --project benchmarks/Outbox.EndToEnd -- --broker rabbitmq 
 | `--seed-rows N`, `--seed-lead-seconds N` | Stores N published messages with the run's payload and N inbox markers of another consumer before the run. Their age runs out evenly in the measured window. The window opens after the lead, by default 60 s and 1 s for every 1,500 rows; when seeding and warm-up take longer, the run fails. |
 | `--result-rows 0` | Leaves the row per message out of the output file, for runs of a million messages. `--messages` accepts up to 5,000,000. |
 | `--probe-producer-rollback 1`, `--probe-inbox-replay 1`, `--probe-broker-redelivery 1` | Deferred PostgreSQL commit failure rolls back both producer writes. Direct inbox probes cover a committed duplicate and a repeated fresh ID in one batch. The transport probe re-delivers completed work before its first settlement. Use probe runs for correctness. |
+| `--destination-timeout-ms N`, `--hang-*` | RabbitMQ 0.9.1 isolation/hang checks (step 6.6); uses `OUTBOX_COMPARISON_HANG_AMQP`. |
 
-The runner requires PostgreSQL `fsync=on` and `synchronous_commit=on`, except for `synchronous_commit` under `--async-commit 1`. A direct single-arm run accepts `OUTBOX_COMPARISON_CONNECTION`, `OUTBOX_COMPARISON_AMQP`, `OUTBOX_COMPARISON_KAFKA`, and `OUTBOX_COMPARISON_NATS` for disposable infrastructure. It creates a unique database and queue, topic, or stream and removes those resources after the run. The matrix instead pins credentials and endpoints to its local Compose services.
+The runner requires PostgreSQL `fsync=on` and `synchronous_commit=on`, except for `synchronous_commit` under `--async-commit 1`.
+A direct single-arm run accepts `OUTBOX_COMPARISON_CONNECTION`, `OUTBOX_COMPARISON_AMQP`, `OUTBOX_COMPARISON_HANG_AMQP`,
+`OUTBOX_COMPARISON_KAFKA`, and `OUTBOX_COMPARISON_NATS` for disposable infrastructure. It creates a unique database and queue,
+topic, or stream and removes those resources after the run. The matrix instead pins credentials and endpoints to its local Compose
+services.
 
 ## Interpret the results
 
