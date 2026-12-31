@@ -215,7 +215,8 @@ service. Sending from memory after the commit stays retired
 | The database is away | Wait 1 s, return the group with a nack. Never one by one. | no |
 | The answer of the commit was lost | As above. The next attempt finds the markers. | no |
 | Content or message id cannot be read | Dead letter | at once |
-| Unknown message name, or none | Reject with requeue; the broker delays it and dead-letters it at the limit. Old instances see new messages during a deployment. | yes |
+| Unknown message name, and the time in the message id is less than a day from now | Nack; the broker delays it, and an instance that knows the name gets it (built). Old instances see new messages during a deployment. One log line a minute. | no |
+| Unknown message name on an older message or one whose id is not time-ordered, or no name at all | Reject with requeue; the broker delays it and dead-letters it at the limit (built). Not a dead letter at once: after a long backlog a healthy message can be a day old when it arrives. | yes |
 | Clean stop | Cancel, wait for the last callback, finish the running groups, nack the last received tag with `multiple: true, requeue: true`, close. Closing alone counts, and a nack of tag 0 does nothing (run). | no |
 | Lost connection or killed process | The broker delivers again. Tags of a channel that was replaced are never acknowledged on its successor. | yes |
 | A marker waits longer than its limit | Nack the group; it comes again. A message whose handler threw is still rejected and counted (built). | no |
@@ -260,6 +261,13 @@ delivery limit 5,
 delayed retry from 1 s to 30 s, dead letters `at-least-once` together with `reject-publish`, and **no** length limit, because a full
 queue would cost healthy events their attempts. The dead-letter queue is a quorum queue without a delivery limit, because a tool that looks at a
 dead letter and closes counts as a delivery, and the default limit of 20 would delete the message (built). A queue that exists with other arguments fails the start.
+
+**A deployment with a new message name** (run). The new instance binds its exchange to the queue that the old ones still receive from, so
+they get messages that they do not know. When those attempts counted, 1,000 messages with a delivery limit of 5 made 0 dead letters with one
+old instance for three new ones, 16 and 17 with one for one, and 173 and 180 with three for one; returned uncounted, none. A name
+that nobody handles costs one delivery for each delay, at most one a second, until its message is a day old. An instance whose
+queue has other arguments fails its start and changes nothing for the old one (built). So changed arguments need a new queue. Nothing removes
+the binding of a name that no handler takes any more: remove it by hand, or its messages end as dead letters.
 
 **What is promised:** each effect in PostgreSQL happens once while its marker is kept. Delivery stays at least once. A call to
 another system from a handler
@@ -464,4 +472,5 @@ the rows of the own receiver and the 8 KiB rows are two rounds.
 | Saga classes with plain methods | A state machine language | Less to learn, nothing to interpret at run time |
 | `Princz.Messaging` | `Princz.Outbox.Inbox.RabbitMq` of the last draft | It is a messaging library now |
 | Replay the recording after a failure | Run the handlers again | A failure that names its message, and a duplicate, make no other handler run again, and nothing is decoded twice. The three exceptions are in [section 4](#4-the-hot-path): an error that names no statement, a recording that Npgsql cannot use again, and a failed `ExecuteOne`. |
+| An unknown name goes back uncounted for a day | Count each attempt; or never count | Counting loses healthy messages in every deployment with more old instances than new ones. Never counting keeps a mistyped name in the queue for ever. |
 | `InboxConsumerId.Of(handlerType)` | The names of handler and message | A move from the guide's loop or the Wolverine handler inbox keeps its markers |

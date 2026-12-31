@@ -90,10 +90,10 @@ internal sealed class RabbitMqSession : IAsyncBasicConsumer
     {
         try
         {
-            if (_receiver.Read(properties, body, out var requeue) is not { } delivery)
+            if (_receiver.Read(properties, body, out var settlement) is not { } delivery)
             {
                 // Without the gate: every tag that an acknowledgement can cover is lower, and the next callback waits for this one.
-                await Channel.BasicRejectAsync(deliveryTag, requeue, CancellationToken.None);
+                await GiveBackAsync(deliveryTag, settlement);
                 return;
             }
             (delivery.Session, delivery.Tag) = (this, deliveryTag);
@@ -172,10 +172,7 @@ internal sealed class RabbitMqSession : IAsyncBasicConsumer
         for (var i = start; i < end; i++)
         {
             var delivery = (RabbitMqDelivery)group[i];
-            // From RabbitMQ 4.3 a reject counts the attempt and a nack does not.
-            if (delivery.Settlement == Settlement.Reject) await Channel.BasicRejectAsync(delivery.Tag, requeue: true, CancellationToken.None);
-            else if (delivery.Settlement == Settlement.DeadLetter) await Channel.BasicRejectAsync(delivery.Tag, requeue: false, CancellationToken.None);
-            else if (delivery.Settlement != Settlement.Acknowledge) await Channel.BasicNackAsync(delivery.Tag, multiple: false, requeue: true, CancellationToken.None);
+            if (delivery.Settlement != Settlement.Acknowledge) await GiveBackAsync(delivery.Tag, delivery.Settlement);
         }
         // Below the lowest tag that is still open, one acknowledgement is enough.
         var open = Remove(group, start, end);
@@ -189,6 +186,14 @@ internal sealed class RabbitMqSession : IAsyncBasicConsumer
         }
         if (together != 0) await Channel.BasicAckAsync(together, multiple: true, CancellationToken.None);
     }
+
+    // From RabbitMQ 4.3 a reject counts the attempt and a nack does not.
+    private ValueTask GiveBackAsync(ulong tag, Settlement settlement) => settlement switch
+    {
+        Settlement.Reject => Channel.BasicRejectAsync(tag, requeue: true, CancellationToken.None),
+        Settlement.DeadLetter => Channel.BasicRejectAsync(tag, requeue: false, CancellationToken.None),
+        _ => Channel.BasicNackAsync(tag, multiple: false, requeue: true, CancellationToken.None),
+    };
 
     private ulong Remove(List<Delivery> group, int start, int end)
     {

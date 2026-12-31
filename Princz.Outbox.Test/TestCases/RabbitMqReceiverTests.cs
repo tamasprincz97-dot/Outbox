@@ -55,6 +55,7 @@ public sealed class RabbitMqReceiverTests(TestDbInDockerFixture fixture, RabbitM
             await _channel.QueueDeleteAsync(Queue.Name);
             await _channel.QueueDeleteAsync(Queue.DeadLetterName);
             await _channel.ExchangeDeleteAsync(_name);
+            await _channel.ExchangeDeleteAsync(_name + ".v2");
         }
         await _connection.DisposeAsync();
     }
@@ -144,7 +145,7 @@ public sealed class RabbitMqReceiverTests(TestDbInDockerFixture fixture, RabbitM
     }
 
     [Fact]
-    public async Task UnreadableMessages_AreDeadLettersAtOnce_AndAnUnknownNameIsCounted()
+    public async Task UnreadableMessages_AreDeadLettersAtOnce_AndAnUnknownNameWithoutAnAgeIsCounted()
     {
         await using var source = Source();
         await using var receiver = Receiver(source, (job, context, _) => Record(job, context));
@@ -155,14 +156,108 @@ public sealed class RabbitMqReceiverTests(TestDbInDockerFixture fixture, RabbitM
         await PublishRawAsync(Guid.NewGuid().ToString(), _name, "{\"Number\":"u8.ToArray());
         for (var i = 0; i < 4; i++) Assert.Equal("rejected", ReasonOf(await GetAsync(Queue.DeadLetterName)));
 
-        await PublishRawAsync(Guid.NewGuid().ToString(), "receiver.unknown", "{}"u8.ToArray());
-        await PublishRawAsync(Guid.NewGuid().ToString(), null, "{}"u8.ToArray());
-        for (var i = 0; i < 2; i++) Assert.Equal("delivery_limit", ReasonOf(await GetAsync(Queue.DeadLetterName)));
+        // The time of a random id says nothing, no instance can know a message without a name, and the third is too old.
+        await PublishRawAsync("ffffffff-ffff-4fff-bfff-ffffffffffff", "receiver.unknown", "{}"u8.ToArray());
+        await PublishRawAsync(OutboxMessageIds.New().ToString(), null, "{}"u8.ToArray());
+        await PublishRawAsync(OutboxMessageIds.New(DateTimeOffset.UtcNow.AddHours(-25)).ToString(), "receiver.unknown", "{}"u8.ToArray());
+        for (var i = 0; i < 3; i++) Assert.Equal("delivery_limit", ReasonOf(await GetAsync(Queue.DeadLetterName)));
         var ids = await PublishAsync([4]);
         await CommittedAsync(ids);
         await receiver.StopAsync(default);
         await AssertStoredOnceAsync(ids);
         await AssertQueuesAsync(waiting: 0, dead: 0);
+    }
+
+    // Another instance may know the name. The delay of the broker limits the repeats, and the log must not grow with them.
+    [Fact]
+    public async Task UnknownName_GoesBackUncounted_UntilItsMessageIsTooOld()
+    {
+        await using var source = Source();
+        var clock = new MovedClock();
+        var log = new ListLogger();
+        await using var receiver = Receiver(source, (job, context, _) => Record(job, context), logger: log, time: clock);
+        await receiver.StartAsync(default);
+        await PublishRawAsync(OutboxMessageIds.New().ToString(), "receiver.unknown", "{}"u8.ToArray());
+        await Polling.WaitUntil(() => receiver.ReturnedUnknown > 2 * Queue.DeliveryLimit);
+        await AssertQueuesAsync(waiting: 1, dead: 0);
+        Assert.Single(log.Lines, line => line.Contains("receiver.unknown", StringComparison.Ordinal));
+
+        clock.Ahead = TimeSpan.FromDays(1);
+        Assert.Equal("delivery_limit", ReasonOf(await GetAsync(Queue.DeadLetterName)));
+        await receiver.StopAsync(default);
+        await AssertQueuesAsync(waiting: 0, dead: 0);
+    }
+
+    // Three old instances for each new one: with the attempts counted, about one in six of the new messages became a dead letter.
+    [Fact]
+    public async Task OldAndNewInstancesOnOneQueue_LoseNoMessageThatOnlyTheNewOneKnows()
+    {
+        await using var source = Source();
+        var added = _name + ".v2";
+        await using var first = Receiver(source, (job, context, _) => Record(job, context), workers: 2, group: 1);
+        await using var second = Receiver(source, (job, context, _) => Record(job, context), workers: 2, group: 1);
+        await using var third = Receiver(source, (job, context, _) => Record(job, context), workers: 2, group: 1);
+        RabbitMqReceiver[] old = [first, second, third];
+        foreach (var receiver in old) await receiver.StartAsync(default);
+        var before = await PublishAsync(Enumerable.Range(0, 50));
+        await using var next = Receiver(source, (job, context, _) => Record(job, context), workers: 2, group: 1, names: [_name, added]);
+        // Its declaration adds a binding to the queue that the old ones receive from.
+        await next.StartAsync(default);
+        var sessions = old.Select(receiver => receiver.Session).ToArray();
+        var known = await PublishAsync(Enumerable.Range(50, 50));
+        var unknown = await PublishAsync(Enumerable.Range(100, 300), added);
+
+        await CommittedAsync([.. before, .. known, .. unknown]);
+        Assert.Equal(sessions, old.Select(receiver => receiver.Session));
+        Assert.True(old.Sum(receiver => receiver.ReturnedUnknown) > 0);
+        foreach (var receiver in old) await receiver.StopAsync(default);
+        await next.StopAsync(default);
+        await AssertStoredOnceAsync([.. before, .. known, .. unknown]);
+        await AssertQueuesAsync(waiting: 0, dead: 0);
+    }
+
+    // The deployment stops at the new instance, and the queue stays as the old one needs it, also when that one has to connect again.
+    [Fact]
+    public async Task NewInstanceWithOtherQueueArguments_FailsItsStart_AndTheOldOneGoesOn()
+    {
+        await using var source = Source();
+        await using var old = Receiver(source, (job, context, _) => Record(job, context));
+        await old.StartAsync(default);
+        var session = old.Session!;
+        await using var next = Receiver(source, (job, context, _) => Record(job, context), queue: Queue with { DeliveryLimit = 9 });
+        await Assert.ThrowsAsync<OperationInterruptedException>(() => next.StartAsync(default));
+        var ids = await PublishAsync([0, 1]);
+        await CommittedAsync(ids);
+        Assert.Same(session, old.Session);
+
+        await session.Channel.BasicAckAsync(999, multiple: false);
+        await Polling.WaitUntil(() => old.Session is { } again && !ReferenceEquals(again, session));
+        var later = await PublishAsync([2]);
+        await CommittedAsync(later);
+        await old.StopAsync(default);
+        await AssertStoredOnceAsync([.. ids, .. later]);
+        await AssertQueuesAsync(waiting: 0, dead: 0);
+    }
+
+    private sealed class MovedClock : TimeProvider
+    {
+        private long _ahead;
+
+        public TimeSpan Ahead { set => Volatile.Write(ref _ahead, value.Ticks); }
+
+        public override DateTimeOffset GetUtcNow() => base.GetUtcNow().AddTicks(Volatile.Read(ref _ahead));
+    }
+
+    private sealed class ListLogger : ILogger
+    {
+        public ConcurrentQueue<string> Lines { get; } = new();
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
+            Lines.Enqueue(formatter(state, exception));
     }
 
     // Closing with messages in the buffer would count an attempt for each of them at every stop.
@@ -521,49 +616,51 @@ public sealed class RabbitMqReceiverTests(TestDbInDockerFixture fixture, RabbitM
     }
 
     private RabbitMqReceiver Receiver(NpgsqlDataSource source, Func<Job, MessageContext, CancellationToken, ValueTask> handle, int workers = 4,
-        int group = 16, string? schema = null, int? port = null, TimeSpan? abortWait = null, ILogger? logger = null) =>
+        int group = 16, string? schema = null, int? port = null, TimeSpan? abortWait = null, ILogger? logger = null,
+        TimeProvider? time = null, string[]? names = null, RabbitMqQueue? queue = null) =>
         Create(source, new HandlerRoute<Job>(new Handler<Job>((job, context, ct) =>
         {
             _calls.Enqueue(job.Number);
             return handle(job, context, ct);
-        }), Json), workers, group, schema, port, abortWait, logger);
+        }), Json), workers, group, schema, port, abortWait, logger, time, names, queue);
 
-    private RabbitMqReceiver Create(NpgsqlDataSource source, HandlerRoute route, int workers, int group, string? schema = null, int? port = null, TimeSpan? abortWait = null, ILogger? logger = null)
+    private RabbitMqReceiver Create(NpgsqlDataSource source, HandlerRoute route, int workers, int group, string? schema = null, int? port = null, TimeSpan? abortWait = null, ILogger? logger = null,
+        TimeProvider? time = null, string[]? names = null, RabbitMqQueue? queue = null)
     {
         var uri = new UriBuilder(broker.ConnectionString);
         if (port is { } other) (uri.Host, uri.Port) = ("127.0.0.1", other);
         var writer = new NpgsqlOutboxWriter(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, null, TestLayout.Current, schema: schema ?? TestSchema.Current);
         return new(new ConnectionFactory { Uri = uri.Uri }, new RabbitMqReceiverOptions
         {
-            Queue = Queue, Workers = workers, GroupSize = group, ReconnectMinimum = TimeSpan.FromMilliseconds(50),
+            Queue = queue ?? Queue, Workers = workers, GroupSize = group, ReconnectMinimum = TimeSpan.FromMilliseconds(50),
             AbortWait = abortWait ?? TimeSpan.FromSeconds(5),
-        }, new Dictionary<string, HandlerRoute> { [_name] = route },
+        }, (names ?? [_name]).ToDictionary(name => name, _ => route),
             () => new GroupProcessor(source, writer, ConsumerId, new() { Outage = TimeSpan.FromMilliseconds(1) }, TimeProvider.System, logger ?? NullLogger.Instance),
-            TimeProvider.System, logger ?? NullLogger.Instance);
+            time ?? TimeProvider.System, logger ?? NullLogger.Instance);
     }
 
     private Task DeclareAsync() => Queue.DeclareAsync(_channel, [_name], default);
 
-    private async Task<Guid[]> PublishAsync(IEnumerable<int> numbers)
+    private async Task<Guid[]> PublishAsync(IEnumerable<int> numbers, string? name = null)
     {
         var ids = new List<Guid>();
         foreach (var number in numbers)
         {
             ids.Add(OutboxMessageIds.New());
-            await PublishRawAsync(ids[^1].ToString("D"), _name, JsonSerializer.SerializeToUtf8Bytes(new Job(number)));
+            await PublishRawAsync(ids[^1].ToString("D"), name ?? _name, JsonSerializer.SerializeToUtf8Bytes(new Job(number)), exchange: name);
         }
         return [.. ids];
     }
 
     private IChannel? _confirming;
 
-    private async Task PublishRawAsync(string? id, string? type, byte[] body, bool confirm = true)
+    private async Task PublishRawAsync(string? id, string? type, byte[] body, bool confirm = true, string? exchange = null)
     {
         _confirming ??= await _connection.CreateChannelAsync(new CreateChannelOptions(true, true));
         var properties = new BasicProperties { DeliveryMode = DeliveryModes.Persistent, ContentType = "application/json" };
         if (id is not null) properties.MessageId = id;
         if (type is not null) properties.Type = type;
-        await (confirm ? _confirming : _channel).BasicPublishAsync(_name, "", mandatory: true, properties, body);
+        await (confirm ? _confirming : _channel).BasicPublishAsync(exchange ?? _name, "", mandatory: true, properties, body);
     }
 
     private async Task<BasicGetResult> GetAsync(string queue, bool autoAck = true)
