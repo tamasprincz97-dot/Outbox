@@ -16,6 +16,10 @@ namespace Princz.Outbox.Test.RabbitWireContracts
     public sealed record WireAllocation(Guid OrderId);
     public sealed record WireAllocationEnveloped(Guid OrderId);
     public sealed record WireProbed(Guid OrderId);
+    [Message("tests.named.v1")] public sealed record WireNamed(Guid OrderId);
+    [Message("tests.named.v1")] public sealed record WireSameName(Guid OrderId);
+    [Message("tests.registered.v1")] public sealed record WireNamedWithId(Guid OrderId);
+    [Message("tests.registered.v1")] public sealed record WireNamedTwice(Guid OrderId);
 }
 
 namespace Princz.Outbox.Test.TestCases
@@ -24,7 +28,7 @@ namespace Princz.Outbox.Test.TestCases
     public sealed class RabbitMqWireFormatTests(RabbitMqPublisherFixture fixture) : IClassFixture<RabbitMqPublisherFixture>
     {
         private const int QueuedId = 9721, RawJsonId = 9722, EnvelopedId = 9723, LateId = 9724, KafkaOnlyId = 9725, PlainId = 9726;
-        private const int ProbedId = 9727;
+        private const int ProbedId = 9727, NamedWithIdId = 9728, NamedId = 2110914852;
         private static readonly TimeSpan Patience = TimeSpan.FromSeconds(10);
 
         static RabbitMqWireFormatTests()
@@ -45,6 +49,61 @@ namespace Princz.Outbox.Test.TestCases
 
         private static async Task<string> QueueAsync(RabbitMQ.Client.IChannel channel) =>
             (await channel.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true)).QueueName;
+
+        // The name decides, so the class can be renamed. The id is stored in every row: this number must never change.
+        [Fact]
+        public async Task MessageAttribute_NamesTheExchangeAndTheType()
+        {
+            await using var connection = await fixture.ConnectAmqp091Async();
+            await using var reader = await connection.CreateChannelAsync();
+            var queue = await QueueAsync(reader);
+            await reader.ExchangeDeclareAsync("tests.named.v1", "fanout", durable: false, autoDelete: true);
+            await reader.QueueBindAsync(queue, "tests.named.v1", "");
+            var formats = new OutboxWireFormats().Named(typeof(WireNamed));
+            Assert.Equal(NamedId, MessageTypeHelper.GetIdFromType<WireNamed>());
+            await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new RabbitMqOutboxPublisherOptions { WireFormats = formats });
+            var message = Json(NamedId, traceParent: "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01");
+
+            Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(message)).Status);
+
+            var got = await RabbitMqPublisherFixture.GetAsync(reader, queue, Patience);
+            Assert.Equal("tests.named.v1", got.BasicProperties.Type);
+            Assert.Equal("tests.named.v1", got.Exchange);
+            Assert.Equal(message.Id.ToString(), got.BasicProperties.MessageId);
+            Assert.Equal("application/json", got.BasicProperties.ContentType);
+            Assert.True(got.BasicProperties.Headers!.ContainsKey("traceparent"));
+            Assert.Equal(message.Content.ToArray(), got.Body.ToArray());
+        }
+
+        [Fact]
+        public void MessageAttribute_IsRequired_IsUsedOnce_AndLeavesARegisteredId()
+        {
+            Assert.Contains("[Message(", Assert.Throws<InvalidOperationException>(() => new OutboxWireFormats().Named(typeof(WireQueued))).Message);
+            new OutboxWireFormats().Named(typeof(WireNamed));
+            Assert.Contains(nameof(WireSameName), Assert.Throws<InvalidOperationException>(() => new OutboxWireFormats().Named(typeof(WireSameName))).Message);
+            MessageTypeHelper.Add(NamedWithIdId, typeof(WireNamedWithId));
+            new OutboxWireFormats().Named(typeof(WireNamedWithId));
+            Assert.Equal(NamedWithIdId, MessageTypeHelper.GetIdFromType<WireNamedWithId>());
+            foreach (var name in new[] { "", " a", "a ", new string('a', 128), "a\0b", "amq.orders", "a\ud800" })
+                Assert.ThrowsAny<ArgumentException>(() => new MessageAttribute(name));
+        }
+
+        [Fact]
+        public void MessageAttribute_NamesOneType_AlsoWithIds_AndMixesWithNoOtherFormat()
+        {
+            MessageTypeHelper.Add(9729, typeof(WireNamedTwice));
+            MessageTypeHelper.Add(NamedWithIdId, typeof(WireNamedWithId));
+            Assert.Contains("tests.registered.v1", Assert.Throws<InvalidOperationException>(() =>
+                new OutboxWireFormats().Named(typeof(WireNamedWithId)).Named(typeof(WireNamedTwice))).Message);
+
+            foreach (var twice in new Action[]
+            {
+                () => new OutboxWireFormats().Named(typeof(WireNamedWithId)).Named(typeof(WireNamedWithId)),
+                () => new OutboxWireFormats().Named(typeof(WireNamedWithId)).Wolverine<WireNamedWithId>(w => w.SendToQueue("q")),
+                () => new OutboxWireFormats().Wolverine<WireNamedWithId>(w => w.SendToQueue("q")).Named(typeof(WireNamedWithId)),
+            })
+                Assert.Contains("[Message] name", Assert.Throws<ArgumentException>(twice).Message);
+        }
 
         [Fact]
         public async Task CreateAsync_RefusesARegistryWithATypeItCannotSend()

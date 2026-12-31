@@ -21,14 +21,14 @@ internal sealed class NpgsqlLockLimitedInsert<TKey> : IPooledResettable
 {
     // Each step takes the result of the one before it, which fixes their order. The setting shows its unit ("3s", "2min"), and
     // interval reads every unit lock_timeout can show. Zero means no limit, so any limit is tighter.
-    private const string LimitSql = """
+    internal const string LimitSql = """
         SELECT set_config('lock_timeout',
             CASE WHEN previous::interval = interval '0' OR previous::interval > $1 * interval '1 millisecond' THEN $1::text ELSE previous END,
             true)
         FROM (SELECT set_config('outbox.claim_previous_lock_timeout', current_setting('lock_timeout'), true) AS previous) AS saved
         """;
 
-    private const string RestoreSql =
+    internal const string RestoreSql =
         "SELECT set_config('lock_timeout', current_setting('outbox.claim_previous_lock_timeout'), true)";
 
     private readonly NpgsqlParameter<int> _limit = new() { NpgsqlDbType = NpgsqlDbType.Integer };

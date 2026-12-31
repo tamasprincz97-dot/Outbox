@@ -36,6 +36,10 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
     // The one-line call's insert, which commits by itself and leaves a stored id alone.
     private NpgsqlCommand? _insertIfAbsent;
     private NpgsqlCommand? _bound;
+    // The insert of a recorded batch, which drops its prepared statement before every send (NpgsqlRecordedBatch).
+    private NpgsqlBatchCommand? _recorded, _recordedFormats;
+    // For one row: Npgsql allocates about 90 B for each array that it writes, 0.6 KB for this insert.
+    private NpgsqlBatchWriteBuffer.Insert? _recordedRow;
 
     internal int Count => _ids.Count;
 
@@ -55,7 +59,7 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
         parameters.Add(new NpgsqlParameter<List<Guid>>(named ? "ids" : "", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { TypedValue = _ids });
         parameters.Add(new NpgsqlParameter<List<int>>(named ? "types" : "", NpgsqlDbType.Array | NpgsqlDbType.Integer) { TypedValue = _types });
         parameters.Add(new NpgsqlParameter<List<short>>(named ? "encodings" : "", NpgsqlDbType.Array | NpgsqlDbType.Smallint) { TypedValue = _encodings });
-        // One value for the whole statement, set by SetFormat, unless the rows differ in format.
+        // One value for the whole statement, set by Renew, unless the rows differ in format.
         parameters.Add(perRowFormat
             ? new NpgsqlParameter<List<short>>(named ? "formats" : "", NpgsqlDbType.Array | NpgsqlDbType.Smallint) { TypedValue = _formats }
             : new NpgsqlParameter<short>(named ? "format" : "", NpgsqlDbType.Smallint));
@@ -89,7 +93,6 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
             _bound = end
                 ? _insertAndEnd ??= Create($"{sql.InsertUnnest};\nCOMMIT", named: true, perRowFormat: false)
                 : _insert ??= Create(sql.InsertUnnestPositional, named: false, perRowFormat: false);
-            SetFormat(_bound.Parameters);
         }
         else
         {
@@ -97,6 +100,7 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
                 ? _insertFormatsAndEnd ??= Create($"{sql.InsertUnnestFormats};\nCOMMIT", named: true, perRowFormat: true)
                 : _insertFormats ??= Create(sql.InsertUnnestFormatsPositional, named: false, perRowFormat: true);
         }
+        Renew(_bound.Parameters);
         return _bound.Bind(connection, transaction);
     }
 
@@ -108,7 +112,7 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
     {
         Fill(Payload.WrittenMemory);
         _bound = _insertIfAbsent ??= Create(sql.InsertIfAbsent, named: false, perRowFormat: false);
-        SetFormat(_bound.Parameters);
+        Renew(_bound.Parameters);
         return _bound.Bind(connection, null);
     }
 
@@ -124,10 +128,56 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
     internal NpgsqlBatchCommand BindBatchCommand(ReadOnlyMemory<byte> content)
     {
         var perRowFormat = Fill(content);
+        var command = CreateBatchCommand(perRowFormat);
+        Renew(command.Parameters);
+        return command;
+    }
+
+    /// <summary>The positional insert of the rows that are left, for a recorded batch. It may be bound again after rows have left.</summary>
+    internal NpgsqlBatchCommand BindRecorded()
+    {
+        if (Count == 1) return BindRecordedRow();
+        _contents.Clear();
+        var command = Fill(Payload.WrittenMemory)
+            ? _recordedFormats ??= CreateBatchCommand(perRowFormat: true)
+            : _recorded ??= CreateBatchCommand(perRowFormat: false);
+        Renew(command.Parameters);
+        return command;
+    }
+
+    private NpgsqlBatchCommand BindRecordedRow()
+    {
+        var row = _recordedRow ??= new(sql.Insert);
+        var (offset, length) = _positions[0];
+        row.Id.TypedValue = _ids[0];
+        row.Type.TypedValue = _types[0];
+        row.Format.TypedValue = _formats[0];
+        row.Encoding.TypedValue = _encodings[0];
+        row.Correlation.TypedValue = _correlations[0];
+        row.TraceParent.TypedValue = _traceParents[0];
+        row.Content.TypedValue = Payload.WrittenMemory.Slice(offset, length);
+        row.Metadata.TypedValue = _metadata[0];
+        return row.Command;
+    }
+
+    private NpgsqlBatchCommand CreateBatchCommand(bool perRowFormat)
+    {
         var command = new NpgsqlBatchCommand(perRowFormat ? sql.InsertUnnestFormatsPositional : sql.InsertUnnestPositional);
         AddParameters(command.Parameters, named: false, perRowFormat);
-        if (!perRowFormat) SetFormat(command.Parameters);
         return command;
+    }
+
+    /// <summary>Takes rows out. Their payload bytes stay until the reset.</summary>
+    internal void RemoveRange(int index, int count)
+    {
+        _ids.RemoveRange(index, count);
+        _types.RemoveRange(index, count);
+        _encodings.RemoveRange(index, count);
+        _formats.RemoveRange(index, count);
+        _traceParents.RemoveRange(index, count);
+        _metadata.RemoveRange(index, count);
+        _correlations.RemoveRange(index, count);
+        _positions.RemoveRange(index, count);
     }
 
     /// <summary>Slices the payloads out of <paramref name="content"/>; true when the rows differ in format.</summary>
@@ -139,8 +189,11 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
         return formats.Length > 0 && formats.ContainsAnyExcept(formats[0]);
     }
 
-    private void SetFormat(NpgsqlParameterCollection parameters) =>
-        ((NpgsqlParameter<short>)parameters[FormatParameter]).TypedValue = _formats.Count == 0 ? default : _formats[0];
+    private void Renew(NpgsqlParameterCollection parameters)
+    {
+        parameters.MeasureListsAgain();
+        if (parameters[FormatParameter] is NpgsqlParameter<short> format) format.TypedValue = _formats.Count == 0 ? default : _formats[0];
+    }
 
     public bool TryReset()
     {
@@ -153,6 +206,7 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
         _correlations.Clear();
         _positions.Clear();
         _contents.Clear(); // List.Clear releases every retained payload slice.
+        _recordedRow?.Clear();
         _bound?.Unbind();
         _bound = null;
         Payload.Clear(); // after the slices and the command let go of it

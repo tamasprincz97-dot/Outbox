@@ -3,6 +3,7 @@ using MassTransit;
 using Microsoft.EntityFrameworkCore;
 using Princz.Outbox;
 using Princz.Outbox.Persistence.EFCore;
+using Princz.Outbox.Persistence.Npgsql;
 using Princz.Outbox.Transport.MassTransit;
 using Samples.Contracts;
 using Samples.Shared;
@@ -104,7 +105,7 @@ builder.Services.AddMassTransit(bus =>
             endpoint.UseMessageRetry(retry =>
             {
                 retry.Interval(10, TimeSpan.FromSeconds(1));
-                retry.Ignore<Exception>(DatabaseOutageRetry.Matches);
+                retry.Ignore<Exception>(NpgsqlOutage.IsDatabaseAway);
             });
             endpoint.ConfigureConsumer<PaymentCapturedConsumer>(context);
         });

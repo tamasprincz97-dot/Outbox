@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.Data.Common;
+using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
@@ -46,6 +47,62 @@ public class InboxMetricsTests(ITestOutputHelper output)
             static (m, _, _) => { Assert.Single(m.Values(Age)); return ValueTask.CompletedTask; }, metrics, NullLogger.Instance));
         await metrics.RecordAsync(() => InboxProcessor.ProcessBatchAsync(repository, [MadeSecondsAgo(5), MadeSecondsAgo(5)], 1,
             static (m, _, _) => { Assert.Equal(3, m.Values(Age).Length); return ValueTask.CompletedTask; }, metrics));
+    }
+
+    // Such a group learns its duplicates after its handlers have run; the numbers are those of an ordinary group.
+    [Fact]
+    public async Task RecordedGroup_CountsAsAGroupThatClaimedFirst()
+    {
+        using var metrics = new InboxMeasurements(Processed, Age, Duration, Unknown, "inbox.duplicates_detected");
+        var started = Stopwatch.GetTimestamp() - 2 * Stopwatch.Frequency;
+
+        await metrics.RecordAsync(() =>
+        {
+            // The last id is a random one, whose first bits read as a time far in the future.
+            InboxProcessor.CountRecordedGroup([MadeSecondsAgo(5), MadeSecondsAgo(5), new("11111111-1111-4111-8111-111111111111")], duplicates: 2,
+                DateTimeOffset.UtcNow.AddSeconds(-2), started);
+            return Task.CompletedTask;
+        });
+
+        Assert.Equal(new double[] { 3 }, metrics.Values(Processed));
+        Assert.Equal(new double[] { 2 }, metrics.Values("inbox.duplicates_detected"));
+        Assert.InRange(Assert.Single(metrics.Values(Duration)), 2_000, 60_000);
+        // Five seconds old now, so about three when the handlers started.
+        Assert.Equal(2, metrics.Values(Age).Length);
+        Assert.All(metrics.Values(Age), static age => Assert.InRange(age, 2.5, 4.9));
+        Assert.Equal(new double[] { 1 }, metrics.Values(Unknown));
+    }
+
+    [Fact]
+    public async Task RecordedGroup_OfDuplicatesOnly_CountsNoHandler()
+    {
+        using var metrics = new InboxMeasurements(Processed, Age, Duration, Unknown, "inbox.duplicates_detected");
+        await metrics.RecordAsync(() =>
+        {
+            InboxProcessor.CountRecordedGroup([], duplicates: 2, DateTimeOffset.UtcNow, Stopwatch.GetTimestamp());
+            return Task.CompletedTask;
+        });
+        Assert.Equal(new double[] { 2 }, metrics.Values("inbox.duplicates_detected"));
+        Assert.Empty(metrics.Values(Processed));
+        Assert.Empty(metrics.Values(Duration));
+    }
+
+    [Fact]
+    public void RecordedGroup_IsCommitted_SoAListenerThatThrowsIsIgnored()
+    {
+        var thread = Environment.CurrentManagedThreadId;
+        var called = false;
+        using var listener = new MeterListener();
+        listener.InstrumentPublished = static (instrument, l) => { if (instrument.Name == Processed) l.EnableMeasurementEvents(instrument); };
+        listener.SetMeasurementEventCallback<long>((_, _, _, _) =>
+        {
+            if (Environment.CurrentManagedThreadId != thread) return;
+            called = true;
+            throw new InvalidOperationException("listener");
+        });
+        listener.Start();
+        InboxProcessor.CountRecordedGroup([MadeSecondsAgo(1)], duplicates: 0, DateTimeOffset.UtcNow, Stopwatch.GetTimestamp());
+        Assert.True(called);
     }
 
     [Fact]

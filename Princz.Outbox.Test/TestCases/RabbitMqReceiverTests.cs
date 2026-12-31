@@ -1,0 +1,649 @@
+using System.Collections.Concurrent;
+using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Npgsql;
+using Princz.Messaging;
+using Princz.Messaging.RabbitMq;
+using Princz.Outbox.Persistence.Npgsql;
+using Princz.Outbox.Test.TestUtils;
+using Princz.Outbox.Test.TestUtils.PostgreSql;
+using RabbitMQ.Client;
+using RabbitMQ.Client.Exceptions;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace Princz.Outbox.Test.TestCases;
+
+/// <summary>
+/// <see cref="RabbitMqReceiver"/> on a real quorum queue of RabbitMQ 4.4: what the broker counts and keeps, beside the rows that are
+/// committed. The rules for a group without a broker are in <see cref="GroupProcessorTests"/>.
+/// </summary>
+public sealed class RabbitMqReceiverTests(TestDbInDockerFixture fixture, RabbitMqPublisherFixture broker, ITestOutputHelper output)
+    : TestDbTestBase(fixture), IClassFixture<RabbitMqPublisherFixture>, IAsyncLifetime
+{
+    public sealed record Job(int Number);
+
+    public sealed record JobDone(Guid Message, int Number);
+
+    private const int ConsumerId = 7_912;
+    private const int JobDoneTypeId = 9876;
+    private static readonly TimeSpan Patience = TimeSpan.FromSeconds(30);
+    private static readonly JsonTypeInfo<Job> Json = (JsonTypeInfo<Job>)JsonSerializerOptions.Default.GetTypeInfo(typeof(Job));
+
+    private readonly string _name = "receiver.job." + Guid.NewGuid().ToString("N");
+    private readonly ConcurrentQueue<int> _calls = new();
+    private IConnection _connection = null!;
+    private IChannel _channel = null!;
+
+    // Short delays; the numbers of the design are the defaults of the record.
+    private RabbitMqQueue Queue => new(_name) { RetryMinimum = TimeSpan.FromMilliseconds(100), RetryMaximum = TimeSpan.FromMilliseconds(300) };
+
+    public async Task InitializeAsync()
+    {
+        MessageTypeHelper.Add(JobDoneTypeId, typeof(JobDone));
+        await ExecuteAsync("CREATE TABLE IF NOT EXISTS receiver_effects (message_id uuid NOT NULL, number int NOT NULL)");
+        _connection = await broker.ConnectAmqp091Async();
+        _channel = await _connection.CreateChannelAsync();
+    }
+
+    public async Task DisposeAsync()
+    {
+        if (_channel.IsOpen)
+        {
+            await _channel.QueueDeleteAsync(Queue.Name);
+            await _channel.QueueDeleteAsync(Queue.DeadLetterName);
+            await _channel.ExchangeDeleteAsync(_name);
+        }
+        await _connection.DisposeAsync();
+    }
+
+    private static ValueTask Record(Job job, MessageContext context)
+    {
+        context.Execute($"INSERT INTO receiver_effects VALUES ({context.MessageId}, {job.Number})");
+        context.Publish(new JobDone(context.MessageId, job.Number));
+        return ValueTask.CompletedTask;
+    }
+
+    [Fact]
+    public async Task Messages_AreCommittedAndAcknowledged_EachOnce()
+    {
+        await using var source = Source();
+        await using var receiver = Receiver(source, (job, context, _) => Record(job, context));
+        await receiver.StartAsync(default);
+        var ids = await PublishAsync(Enumerable.Range(0, 500));
+
+        await CommittedAsync(ids);
+        await receiver.StopAsync(default);
+
+        await AssertStoredOnceAsync(ids);
+        Assert.Equal(500, _calls.Count);
+        await AssertQueuesAsync(waiting: 0, dead: 0);
+    }
+
+    // A reject counts and is delayed longer each time; at the limit the broker makes the dead letter. The neighbours commit once.
+    [Fact]
+    public async Task MessageThatAlwaysFails_IsCounted_Delayed_AndADeadLetterAtTheLimit()
+    {
+        await using var source = Source();
+        var attempts = new ConcurrentQueue<long>();
+        await using var receiver = Receiver(source, (job, context, _) =>
+        {
+            if (job.Number != 3) return Record(job, context);
+            attempts.Enqueue(Environment.TickCount64);
+            throw new InvalidOperationException("It always fails.");
+        });
+        await receiver.StartAsync(default);
+        var ids = await PublishAsync(Enumerable.Range(0, 8));
+
+        var dead = await GetAsync(Queue.DeadLetterName);
+        await CommittedAsync([.. ids.Where((_, i) => i != 3)]);
+        await receiver.StopAsync(default);
+
+        Assert.Equal(ids[3].ToString(), dead.BasicProperties.MessageId);
+        Assert.Equal(_name, dead.BasicProperties.Type);
+        Assert.Equal("delivery_limit", ReasonOf(dead));
+        Assert.Equal(Queue.DeliveryLimit + 1, attempts.Count);
+        var times = attempts.ToArray();
+        var gaps = times.Zip(times.Skip(1), (a, b) => b - a).ToArray();
+        output.WriteLine("Between the attempts: " + string.Join(", ", gaps) + " ms");
+        Assert.All(gaps, gap => Assert.InRange(gap, 90, 5_000));
+        await AssertStoredOnceAsync([.. ids.Where((_, i) => i != 3)]);
+        Assert.Empty(await RowsAsync("SELECT number::text FROM receiver_effects WHERE message_id = ANY($1)", [ids[3]]));
+        await AssertQueuesAsync(waiting: 0, dead: 0);
+    }
+
+    // The database cannot take the group more often than the delivery limit allows. The broker counts none of it.
+    [Fact]
+    public async Task GroupThatIsReturned_IsNotCounted_AndCommitsWhenItCan()
+    {
+        await using var source = Source();
+        Guid[] ids;
+        await using (var receiver = Receiver(source, (job, context, _) => Record(job, context), schema: "nowhere"))
+        {
+            await receiver.StartAsync(default);
+            ids = await PublishAsync([0, 1, 2]);
+            await Polling.WaitUntil(() => _calls.Count >= 3 * (Queue.DeliveryLimit + 3));
+            await receiver.StopAsync(default);
+        }
+
+        await AssertQueuesAsync(waiting: 3, dead: 0);
+        // A get without an acknowledgement, given back uncounted: the header is what the broker has counted so far.
+        var peek = await GetAsync(Queue.Name, autoAck: false);
+        Assert.Equal(0, DeliveryCount(peek));
+        Assert.True(Convert.ToInt64(peek.BasicProperties.Headers!["x-acquired-count"]) > Queue.DeliveryLimit);
+        await _channel.BasicNackAsync(peek.DeliveryTag, multiple: false, requeue: true);
+
+        await using var healthy = Receiver(source, (job, context, _) => Record(job, context));
+        await healthy.StartAsync(default);
+        await CommittedAsync(ids);
+        await healthy.StopAsync(default);
+        await AssertStoredOnceAsync(ids);
+        await AssertQueuesAsync(waiting: 0, dead: 0);
+    }
+
+    [Fact]
+    public async Task UnreadableMessages_AreDeadLettersAtOnce_AndAnUnknownNameIsCounted()
+    {
+        await using var source = Source();
+        await using var receiver = Receiver(source, (job, context, _) => Record(job, context));
+        await receiver.StartAsync(default);
+        await PublishRawAsync("no guid", _name, "{\"Number\":1}"u8.ToArray());
+        await PublishRawAsync(null, _name, "{\"Number\":2}"u8.ToArray());
+        await PublishRawAsync(Guid.Empty.ToString(), _name, "{\"Number\":3}"u8.ToArray());
+        await PublishRawAsync(Guid.NewGuid().ToString(), _name, "{\"Number\":"u8.ToArray());
+        for (var i = 0; i < 4; i++) Assert.Equal("rejected", ReasonOf(await GetAsync(Queue.DeadLetterName)));
+
+        await PublishRawAsync(Guid.NewGuid().ToString(), "receiver.unknown", "{}"u8.ToArray());
+        await PublishRawAsync(Guid.NewGuid().ToString(), null, "{}"u8.ToArray());
+        for (var i = 0; i < 2; i++) Assert.Equal("delivery_limit", ReasonOf(await GetAsync(Queue.DeadLetterName)));
+        var ids = await PublishAsync([4]);
+        await CommittedAsync(ids);
+        await receiver.StopAsync(default);
+        await AssertStoredOnceAsync(ids);
+        await AssertQueuesAsync(waiting: 0, dead: 0);
+    }
+
+    // Closing with messages in the buffer would count an attempt for each of them at every stop.
+    [Fact]
+    public async Task MoreCleanStopsThanTheLimit_CountNothing_AndRepeatNothing()
+    {
+        await using var source = Source();
+        await DeclareAsync();
+        var ids = await PublishAsync(Enumerable.Range(0, 400));
+        var stops = Queue.DeliveryLimit + 3;
+        var returned = 0;
+        for (var stop = 0; stop < stops; stop++)
+        {
+            var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            await using var receiver = Receiver(source, async (job, context, ct) =>
+            {
+                await gate.Task.WaitAsync(TimeSpan.FromSeconds(20), ct);
+                await Record(job, context);
+            }, workers: 2, group: 1);
+            var before = _calls.Count;
+            await receiver.StartAsync(default);
+            var session = receiver.Session!;
+            // Two run and two wait for a worker.
+            await Polling.WaitUntil(() => _calls.Count == before + 2 && session.OutstandingCount == 4);
+            var stopping = receiver.StopAsync(default);
+            // Time for the cancel. The queue counts the consumer until its last message is settled, so nothing tells this from outside.
+            await Task.Delay(200);
+            gate.SetResult();
+            await stopping;
+            Assert.Null(session.LostBecause);
+            returned += session.OutstandingCount;
+        }
+        Assert.InRange(returned, stops, 2 * stops);
+        await AssertQueuesAsync(waiting: 400 - _calls.Count, dead: 0);
+        var left = new List<BasicGetResult>();
+        while (left.Count < 400 - _calls.Count) left.Add(await GetAsync(Queue.Name, autoAck: false));
+        Assert.All(left, message => Assert.Equal(0, DeliveryCount(message)));
+        await _channel.BasicNackAsync(left[^1].DeliveryTag, multiple: true, requeue: true);
+
+        await using var last = Receiver(source, (job, context, _) => Record(job, context));
+        await last.StartAsync(default);
+        await CommittedAsync(ids);
+        await last.StopAsync(default);
+        await AssertStoredOnceAsync(ids);
+        Assert.Equal(400, _calls.Count);
+        await AssertQueuesAsync(waiting: 0, dead: 0);
+    }
+
+    // The stop does not wait for ever. What is not committed goes back, uncounted, also when the handler ignores its token.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task StopWhoseTimeIsOver_ReturnsTheRunningMessage_Uncounted(bool listens)
+    {
+        await using var source = Source();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var receiver = Receiver(source, async (job, context, ct) =>
+        {
+            await Record(job, context);
+            await release.Task.WaitAsync(listens ? ct : default);
+        }, abortWait: TimeSpan.FromMilliseconds(200));
+        await receiver.StartAsync(default);
+        var ids = await PublishAsync([0]);
+        await Polling.WaitUntil(() => !_calls.IsEmpty);
+
+        await receiver.StopAsync(new CancellationToken(canceled: true)).WaitAsync(Patience);
+
+        var peek = await GetAsync(Queue.Name, autoAck: false);
+        Assert.Equal((ids[0].ToString(), 0L), (peek.BasicProperties.MessageId, DeliveryCount(peek)));
+        // The handler that ignored its token ends now, and what it recorded must not be sent.
+        release.SetResult();
+        await Task.Delay(300);
+        Assert.Empty(await MarkersAsync(ids));
+    }
+
+    // The channel dies while two messages run. Tag 1 of the new channel is another message, which an acknowledgement of the old tag 1 would lose.
+    [Fact]
+    public async Task ChannelReplacedWhileAMessageRuns_ItsOldTagSettlesNothingOnTheNewChannel()
+    {
+        await using var source = Source();
+        var gates = Enumerable.Range(0, 2).Select(_ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
+        await using var receiver = Receiver(source, async (job, context, ct) =>
+        {
+            // Only its first run waits.
+            if (_calls.Count(number => number == job.Number) == 1) await gates[job.Number].Task.WaitAsync(ct);
+            await Record(job, context);
+        }, workers: 2, group: 1);
+        await receiver.StartAsync(default);
+        var first = (await PublishAsync([0]))[0];
+        await Polling.WaitUntil(() => _calls.Count == 1);
+        var old = receiver.Session!;
+        // The broker keeps the first message away for its delay, so the second one gets the first tag.
+        await old.Channel.BasicAckAsync(999, multiple: false);
+        await Polling.WaitUntil(() => receiver.Session is { } session && !ReferenceEquals(session, old));
+        var second = (await PublishAsync([1]))[0];
+        await Polling.WaitUntil(() => _calls.Contains(1));
+
+        gates[0].SetResult();
+        await CommittedAsync([first]);
+        // Its delivery on the new channel finds the marker.
+        await Polling.WaitUntil(() => _calls.Count(number => number == 0) == 2 && receiver.Session!.OutstandingCount == 1);
+        await receiver.StopAsync(new CancellationToken(canceled: true));
+
+        await AssertStoredOnceAsync([first]);
+        Assert.Empty(await RowsAsync("SELECT number::text FROM receiver_effects WHERE message_id = ANY($1)", [second]));
+        await AssertQueuesAsync(waiting: 1, dead: 0);
+        Assert.Equal(second.ToString(), (await GetAsync(Queue.Name)).BasicProperties.MessageId);
+    }
+
+    // One acknowledgement can cover all lower tags, but not that of a message that still runs.
+    [Fact]
+    public async Task LaterMessagesAcknowledgedFirst_LeaveTheRunningOneWithTheBroker()
+    {
+        await using var source = Source();
+        await using var receiver = Receiver(source, async (job, context, ct) =>
+        {
+            // Not forever: a failed assertion stops the receiver without canceling its handlers.
+            if (job.Number == 0) await Task.Delay(TimeSpan.FromSeconds(20), ct);
+            await Record(job, context);
+        }, workers: 2, group: 1);
+        await receiver.StartAsync(default);
+        var running = await PublishAsync([0]);
+        var later = await PublishAsync(Enumerable.Range(1, 20));
+        await CommittedAsync(later);
+        await Polling.WaitUntil(() => receiver.Session!.OutstandingCount == 1);
+        var session = receiver.Session;
+        await AssertQueuesAsync(waiting: 1, dead: 0);
+        await receiver.StopAsync(new CancellationToken(canceled: true));
+
+        Assert.Null(session!.LostBecause);
+        await AssertStoredOnceAsync(later);
+        await AssertQueuesAsync(waiting: 1, dead: 0);
+        Assert.Equal(running[0].ToString(), (await GetAsync(Queue.Name)).BasicProperties.MessageId);
+    }
+
+    // The commit is seen while the acknowledgement stands still in the proxy, and then the connection is cut.
+    [Fact]
+    public async Task ConnectionLostBetweenCommitAndAcknowledgement_RepeatsTheDelivery_AndNoEffect()
+    {
+        var uri = new Uri(broker.ConnectionString);
+        await using var proxy = PausableTcpProxy.Start(uri.Host, uri.Port);
+        await using var source = Source();
+        var pause = true;
+        await using var receiver = Receiver(source, (job, context, _) =>
+        {
+            if (Volatile.Read(ref pause)) proxy.PauseAtOnce();
+            return Record(job, context);
+        }, port: proxy.Port);
+        await receiver.StartAsync(default);
+        var ids = await PublishAsync([0, 1, 2, 3]);
+        await CommittedAsync(ids);
+        var calls = _calls.Count;
+        Volatile.Write(ref pause, false);
+        proxy.Cut();
+        proxy.Resume();
+
+        await Polling.WaitUntil(() => _calls.Count >= calls + 4);
+        await Polling.WaitUntil(() => receiver.Session is { OutstandingCount: 0 });
+        await receiver.StopAsync(default);
+        await AssertStoredOnceAsync(ids);
+        await AssertQueuesAsync(waiting: 0, dead: 0);
+    }
+
+    [Fact]
+    public async Task ConsumerCancelledByTheBroker_StartsAgain_WithItsQueue()
+    {
+        await using var source = Source();
+        await using var receiver = Receiver(source, (job, context, _) => Record(job, context));
+        await receiver.StartAsync(default);
+        await CommittedAsync(await PublishAsync([0]));
+        var old = receiver.Session;
+
+        await _channel.QueueDeleteAsync(Queue.Name);
+        await Polling.WaitUntil(() => receiver.Session is { } session && !ReferenceEquals(session, old));
+
+        var ids = await PublishAsync([1, 2]);
+        await CommittedAsync(ids);
+        await receiver.StopAsync(default);
+        await AssertQueuesAsync(waiting: 0, dead: 0);
+    }
+
+    // The first session ends while message 0 runs, and gives back what its workers have not taken. The second session then uses the objects of those
+    // deliveries again, so the late settlement of message 0 must not reach their list.
+    [Fact]
+    public async Task MessageThatOutlivesItsSession_LeavesTheTagsOfTheNextSessionAlone()
+    {
+        await using var source = Source();
+        var gates = new ConcurrentDictionary<int, TaskCompletionSource>();
+        foreach (var number in new[] { 0, 1, 2, 10, 11 }) gates[number] = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var receiver = Receiver(source, async (job, context, ct) =>
+        {
+            if (gates.TryGetValue(job.Number, out var gate)) await gate.Task.WaitAsync(TimeSpan.FromSeconds(20), ct);
+            await Record(job, context);
+        }, workers: 3, group: 1);
+        await receiver.StartAsync(default);
+        await PublishAsync(Enumerable.Range(0, 6));
+        await Polling.WaitUntil(() => _calls.Count == 3 && receiver.Session!.OutstandingCount == 6);
+        var old = receiver.Session!;
+        await _channel.QueueDeleteAsync(Queue.Name);
+        await Polling.WaitUntil(() => receiver.Session is { } session && !ReferenceEquals(session, old));
+        gates[1].SetResult();
+        gates[2].SetResult();
+        await Polling.WaitUntil(() => old.OutstandingCount == 4);
+        var running = await PublishAsync([10, 11]);
+        await Polling.WaitUntil(() => _calls.Contains(10) && _calls.Contains(11));
+        var later = await PublishAsync(Enumerable.Range(12, 4));
+        await Polling.WaitUntil(() => receiver.Session!.OutstandingCount == 6);
+
+        gates[0].SetResult();
+        await CommittedAsync(later);
+        await Polling.WaitUntil(() => receiver.Session!.OutstandingCount == 2);
+        var last = receiver.Session!;
+        // Whichever of them has the object that follows message 0 in the first list, the running message 10 must stay with the broker.
+        gates[11].SetResult();
+        await Polling.WaitUntil(() => last.OutstandingCount == 1);
+        await AssertQueuesAsync(waiting: 1, dead: 0);
+        gates[10].SetResult();
+        await receiver.StopAsync(default);
+
+        Assert.Null(last.LostBecause);
+        await AssertStoredOnceAsync([.. running, .. later]);
+        await AssertQueuesAsync(waiting: 0, dead: 0);
+    }
+
+    [Fact]
+    public async Task LoggerThatThrows_CostsNeitherAWorkerNorTheNextConnection()
+    {
+        await using var source = Source();
+        await using var receiver = Receiver(source, (job, context, _) =>
+            job.Number == 0 && _calls.Count == 1 ? throw new InvalidOperationException("first") : Record(job, context), workers: 1, group: 1, logger: new ThrowingLogger());
+        await receiver.StartAsync(default);
+        await PublishRawAsync("no id", _name, "{}"u8.ToArray());
+        var ids = await PublishAsync([0, 1]);
+        await CommittedAsync(ids);
+        var old = receiver.Session!;
+        await old.Channel.BasicAckAsync(999, multiple: false);
+        await Polling.WaitUntil(() => receiver.Session is { } session && !ReferenceEquals(session, old));
+        var later = await PublishAsync([2]);
+        await CommittedAsync(later);
+        await receiver.StopAsync(default);
+        await AssertStoredOnceAsync([.. ids, .. later]);
+        await AssertQueuesAsync(waiting: 0, dead: 1);
+    }
+
+    private sealed class ThrowingLogger : ILogger
+    {
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
+            throw new IOException("The log is full.");
+    }
+
+    [Fact]
+    public async Task BrokerThatIsAwayForAWhile_IsConnectedAgain()
+    {
+        var uri = new Uri(broker.ConnectionString);
+        await using var proxy = PausableTcpProxy.Start(uri.Host, uri.Port);
+        await using var source = Source();
+        await using var receiver = Receiver(source, (job, context, _) => Record(job, context), port: proxy.Port);
+        await receiver.StartAsync(default);
+        proxy.Cut(refuseFor: TimeSpan.FromSeconds(2));
+        var ids = await PublishAsync(Enumerable.Range(0, 20));
+        await CommittedAsync(ids);
+        await receiver.StopAsync(default);
+        await AssertStoredOnceAsync(ids);
+    }
+
+    [Fact]
+    public async Task StopWhileTheBrokerIsAway_Ends()
+    {
+        var uri = new Uri(broker.ConnectionString);
+        await using var proxy = PausableTcpProxy.Start(uri.Host, uri.Port);
+        await using var source = Source();
+        await using var receiver = Receiver(source, (job, context, _) => Record(job, context), port: proxy.Port);
+        await receiver.StartAsync(default);
+        proxy.Cut(refuseFor: TimeSpan.FromMinutes(5));
+        await Polling.WaitUntil(() => receiver.Session is null);
+        await receiver.StopAsync(default).WaitAsync(Patience);
+    }
+
+    [Fact]
+    public async Task QueueWithOtherArguments_FailsTheStart()
+    {
+        await _channel.QueueDeclareAsync(Queue.Name, durable: true, exclusive: false, autoDelete: false,
+            new Dictionary<string, object?> { ["x-queue-type"] = "quorum", ["x-delivery-limit"] = 7 });
+        await using var source = Source();
+        await using var receiver = Receiver(source, (job, context, _) => Record(job, context));
+        var error = await Assert.ThrowsAsync<OperationInterruptedException>(() => receiver.StartAsync(default));
+        Assert.Contains("PRECONDITION_FAILED", error.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("4.3.0", true)]
+    [InlineData("4.10.1-rc.1", true)]
+    [InlineData("5.0.0", true)]
+    [InlineData("4.2.9", false)]
+    [InlineData("3.13.7", false)]
+    [InlineData("unknown", false)]
+    public void Broker_NeedsVersion43(string version, bool taken)
+    {
+        var properties = new Dictionary<string, object?> { ["version"] = System.Text.Encoding.UTF8.GetBytes(version) };
+        if (taken) RabbitMqQueue.EnsureVersion(properties);
+        else Assert.Contains(version, Assert.Throws<InvalidOperationException>(() => RabbitMqQueue.EnsureVersion(properties)).Message, StringComparison.Ordinal);
+    }
+
+    // The gates of the design with RabbitMQ.Client: the whole path without the decoded message, 512 B of JSON, one insert and one event.
+    [Theory]
+    [InlineData(16, 1_300)]
+    [InlineData(1, 2_400)]
+    public async Task WarmReceiver_StaysInsideItsAllocationGate(int size, int gate)
+    {
+        const int Messages = 4_000, First = 1_000;
+        await using var source = Source(maxAutoPrepare: 20);
+        var body = JsonSerializer.SerializeToUtf8Bytes(new Padded(1, new string('x', 480)), PaddedJson);
+        await DeclareAsync();
+        var committed = 0;
+        var route = new HandlerRoute<Padded>(new Handler<Padded>((message, context, _) =>
+        {
+            context.Execute($"INSERT INTO receiver_effects VALUES ({context.MessageId}, {message.Number})");
+            context.Publish(new JobDone(context.MessageId, message.Number));
+            Interlocked.Increment(ref committed);
+            return ValueTask.CompletedTask;
+        }), PaddedJson);
+        var allocated = await WarmAllocation.MeasureAsync(async () =>
+        {
+            // The messages wait in the queue, so that the publisher of the test allocates outside the measured time.
+            await using var receiver = Create(source, route, workers: size == 1 ? 8 : 4, group: size);
+            committed = 0;
+            for (var i = 0; i < Messages; i++) await PublishRawAsync(OutboxMessageIds.New().ToString("D"), _name, body, confirm: false);
+            var before = GC.GetTotalAllocatedBytes(precise: true);
+            for (var i = 0; i < First; i++) JsonSerializer.Deserialize(body, PaddedJson);
+            var decoded = (GC.GetTotalAllocatedBytes(precise: true) - before) / (double)First;
+            await receiver.StartAsync(default);
+            // Without the connection and the first use of the pools.
+            await Polling.WaitUntil(() => Volatile.Read(ref committed) >= First);
+            var first = Volatile.Read(ref committed);
+            before = GC.GetTotalAllocatedBytes(precise: true);
+            await Polling.WaitUntil(() => Volatile.Read(ref committed) >= Messages && receiver.Session!.OutstandingCount == 0);
+            var used = GC.GetTotalAllocatedBytes(precise: true) - before;
+            await receiver.StopAsync(default);
+            return (used / (double)(Messages - first)) - decoded;
+        }, gate);
+        output.WriteLine($"Npgsql {typeof(NpgsqlConnection).Assembly.GetName().Version}: {allocated:F0} B for each message in groups of up to {size}");
+        Assert.InRange(allocated, 0, gate);
+    }
+
+    public sealed record Padded(int Number, string Text);
+
+    private static readonly JsonTypeInfo<Padded> PaddedJson = (JsonTypeInfo<Padded>)JsonSerializerOptions.Default.GetTypeInfo(typeof(Padded));
+
+    private sealed class Handler<T>(Func<T, MessageContext, CancellationToken, ValueTask> handle) : IHandle<T>
+    {
+        public ValueTask HandleAsync(T message, MessageContext context, CancellationToken ct) => handle(message, context, ct);
+    }
+
+    private RabbitMqReceiver Receiver(NpgsqlDataSource source, Func<Job, MessageContext, CancellationToken, ValueTask> handle, int workers = 4,
+        int group = 16, string? schema = null, int? port = null, TimeSpan? abortWait = null, ILogger? logger = null) =>
+        Create(source, new HandlerRoute<Job>(new Handler<Job>((job, context, ct) =>
+        {
+            _calls.Enqueue(job.Number);
+            return handle(job, context, ct);
+        }), Json), workers, group, schema, port, abortWait, logger);
+
+    private RabbitMqReceiver Create(NpgsqlDataSource source, HandlerRoute route, int workers, int group, string? schema = null, int? port = null, TimeSpan? abortWait = null, ILogger? logger = null)
+    {
+        var uri = new UriBuilder(broker.ConnectionString);
+        if (port is { } other) (uri.Host, uri.Port) = ("127.0.0.1", other);
+        var writer = new NpgsqlOutboxWriter(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, null, TestLayout.Current, schema: schema ?? TestSchema.Current);
+        return new(new ConnectionFactory { Uri = uri.Uri }, new RabbitMqReceiverOptions
+        {
+            Queue = Queue, Workers = workers, GroupSize = group, ReconnectMinimum = TimeSpan.FromMilliseconds(50),
+            AbortWait = abortWait ?? TimeSpan.FromSeconds(5),
+        }, new Dictionary<string, HandlerRoute> { [_name] = route },
+            () => new GroupProcessor(source, writer, ConsumerId, new() { Outage = TimeSpan.FromMilliseconds(1) }, TimeProvider.System, logger ?? NullLogger.Instance),
+            TimeProvider.System, logger ?? NullLogger.Instance);
+    }
+
+    private Task DeclareAsync() => Queue.DeclareAsync(_channel, [_name], default);
+
+    private async Task<Guid[]> PublishAsync(IEnumerable<int> numbers)
+    {
+        var ids = new List<Guid>();
+        foreach (var number in numbers)
+        {
+            ids.Add(OutboxMessageIds.New());
+            await PublishRawAsync(ids[^1].ToString("D"), _name, JsonSerializer.SerializeToUtf8Bytes(new Job(number)));
+        }
+        return [.. ids];
+    }
+
+    private IChannel? _confirming;
+
+    private async Task PublishRawAsync(string? id, string? type, byte[] body, bool confirm = true)
+    {
+        _confirming ??= await _connection.CreateChannelAsync(new CreateChannelOptions(true, true));
+        var properties = new BasicProperties { DeliveryMode = DeliveryModes.Persistent, ContentType = "application/json" };
+        if (id is not null) properties.MessageId = id;
+        if (type is not null) properties.Type = type;
+        await (confirm ? _confirming : _channel).BasicPublishAsync(_name, "", mandatory: true, properties, body);
+    }
+
+    private async Task<BasicGetResult> GetAsync(string queue, bool autoAck = true)
+    {
+        for (var wait = 0; wait < 1_500; wait++)
+        {
+            if (await _channel.BasicGetAsync(queue, autoAck) is { } got) return got;
+            await Task.Delay(20);
+        }
+        throw new Xunit.Sdk.XunitException($"No message arrived in {queue}.");
+    }
+
+    private static long DeliveryCount(BasicGetResult message) =>
+        message.BasicProperties.Headers?.TryGetValue("x-delivery-count", out var count) == true ? Convert.ToInt64(count) : 0;
+
+    private static string ReasonOf(BasicGetResult dead)
+    {
+        var death = (IDictionary<string, object>)((List<object>)dead.BasicProperties.Headers!["x-death"]!)[0];
+        return System.Text.Encoding.UTF8.GetString((byte[])death["reason"]);
+    }
+
+    /// <summary>Messages in every state, so the unacknowledged and the delayed ones too.</summary>
+    private async Task AssertQueuesAsync(int waiting, int dead)
+    {
+        var expected = $"{Queue.Name} {waiting} | {Queue.DeadLetterName} {dead}";
+        var actual = "";
+        for (var wait = 0; wait < 20 && actual != expected; wait++)
+        {
+            var listed = (await broker.ExecAsync("rabbitmqctl", "-q", "list_queues", "name", "messages", "--no-table-headers")).Stdout
+                .Split('\n').Select(line => line.Split('\t')).Where(line => line.Length == 2).ToDictionary(line => line[0], line => line[1].Trim());
+            actual = $"{Queue.Name} {listed.GetValueOrDefault(Queue.Name)} | {Queue.DeadLetterName} {listed.GetValueOrDefault(Queue.DeadLetterName)}";
+        }
+        Assert.Equal(expected, actual);
+    }
+
+    private async Task CommittedAsync(Guid[] ids)
+    {
+        var deadline = DateTime.UtcNow + Patience;
+        while ((await MarkersAsync(ids)).Count < ids.Length)
+        {
+            Assert.True(DateTime.UtcNow < deadline, "Not committed in time.");
+            await Task.Delay(20);
+        }
+    }
+
+    private Task<List<string>> MarkersAsync(Guid[] ids) => RowsAsync(TestSchema.In(
+        $"SELECT message_id::text FROM outbox.inbox_messages WHERE consumer_id = {ConsumerId} AND message_id = ANY($1)"), ids);
+
+    /// <summary>One marker, one row and one event for each message.</summary>
+    private async Task AssertStoredOnceAsync(Guid[] ids)
+    {
+        var expected = ids.Select(id => id.ToString()).Order().ToArray();
+        Assert.Equal(expected, (await MarkersAsync(ids)).Order());
+        Assert.Equal(expected, (await RowsAsync("SELECT message_id::text FROM receiver_effects WHERE message_id = ANY($1)", ids)).Order());
+        Assert.Equal(expected, (await RowsAsync($"""
+            SELECT substring(convert_from(content, 'UTF8') FROM '[0-9a-f-]{"{36}"}') FROM {TestLayout.Tables.FirstInsert}
+            WHERE type_id = {JobDoneTypeId} AND substring(convert_from(content, 'UTF8') FROM '[0-9a-f-]{"{36}"}')::uuid = ANY($1)
+            """, ids)).Order());
+    }
+
+    private async Task<List<string>> RowsAsync(string sql, Guid[] ids)
+    {
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        await using var command = source.CreateCommand(sql);
+        command.Parameters.Add(new NpgsqlParameter<Guid[]> { TypedValue = ids });
+        var rows = new List<string>();
+        await using var reader = await command.ExecuteReaderAsync();
+        while (await reader.ReadAsync()) rows.Add(reader.GetString(0));
+        return rows;
+    }
+
+    private NpgsqlDataSource Source(int maxAutoPrepare = 0) => NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(TestDbContextFactory.ConnectionString)
+    {
+        IncludeFailedBatchedCommand = true, MaxAutoPrepare = maxAutoPrepare, AutoPrepareMinUsages = 1,
+    }.ConnectionString);
+
+    private async Task ExecuteAsync(string sql)
+    {
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        await using var command = source.CreateCommand(sql);
+        await command.ExecuteNonQueryAsync();
+    }
+}

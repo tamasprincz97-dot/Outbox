@@ -1,6 +1,5 @@
-using System.Net.Sockets;
 using MassTransit;
-using Npgsql;
+using Princz.Outbox.Persistence.Npgsql;
 
 namespace Samples.Shared;
 
@@ -10,11 +9,6 @@ internal static class DatabaseOutageRetry
     public static void Configure(IRetryConfigurator retry)
     {
         retry.Interval(30, TimeSpan.FromSeconds(2));
-        retry.Handle<Exception>(Matches);
+        retry.Handle<Exception>(NpgsqlOutage.IsDatabaseAway);
     }
-
-    public static bool Matches(Exception? exception) =>
-        exception is NpgsqlException { InnerException: SocketException or IOException }
-            or PostgresException { SqlState: "57P01" or "57P02" or "57P03" }
-        || exception?.InnerException is { } inner && Matches(inner);
 }

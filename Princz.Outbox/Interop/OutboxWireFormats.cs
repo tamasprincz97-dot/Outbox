@@ -1,5 +1,6 @@
 using CommunityToolkit.Diagnostics;
 using System.Collections.Frozen;
+using System.Reflection;
 
 namespace Princz.Outbox;
 
@@ -37,6 +38,31 @@ public sealed class OutboxWireFormats
         var format = new WolverineWireFormat();
         configure?.Invoke(format);
         return Add(typeof(T), format.Build(typeof(T)));
+    }
+
+    /// <summary>
+    /// Sends <paramref name="type"/> under the name of its <see cref="MessageAttribute"/>: that name is the AMQP <c>type</c> and the
+    /// exchange, with an empty routing key. A type without an id gets one from the name, which every process computes alike; an id
+    /// that was registered before stays.
+    /// </summary>
+    /// <remarks>The id is stored in every outbox row. So every process that writes or dispatches the type must have the same id for it:
+    /// where one registers a number, all do, before this call.</remarks>
+    /// <exception cref="InvalidOperationException">The type has no <see cref="MessageAttribute"/>, or another type has the same
+    /// name, or a name with the same id.</exception>
+    internal OutboxWireFormats Named(Type type)
+    {
+        var name = type.GetCustomAttribute<MessageAttribute>(inherit: false)?.Name
+            ?? ThrowHelper.ThrowInvalidOperationException<string>($"{type} has no name on the wire. Add [Message(\"orders.placed.v1\")] with a name that never changes.");
+        lock (_gate)
+        {
+            // Apart from the ids, which two types with one name can both have already.
+            foreach (var (other, registration) in _registrations)
+                if (other != type && registration.Framework == OutboxWireRegistration.NamedFramework && registration.TypeName == name)
+                    ThrowHelper.ThrowInvalidOperationException($"{type} and {other} both have the message name '{name}'. A name means one message.");
+        }
+        Add(type, new OutboxWireRegistration(OutboxWireRegistration.NamedFramework, null, null, name, [], [], [], null, null, new(Exchange: name), null));
+        if (!MessageTypeHelper.IsRegistered(type)) MessageTypeHelper.Add(InboxConsumerId.Of(name), type);
+        return this;
     }
 
     private OutboxWireFormats Add(Type type, OutboxWireRegistration registration)
@@ -187,9 +213,14 @@ internal sealed record OutboxWireRegistration(
     TimeSpan? RetryMissingDestinationAfter,
     bool NativeContent = false)
 {
+    /// <summary>The <see cref="Framework"/> of a type registered by its <see cref="MessageAttribute"/>.</summary>
+    public const string NamedFramework = "[Message]";
+
     /// <summary>One message for both frameworks: body, content type and destination must agree.</summary>
     public static OutboxWireRegistration Merge(Type type, OutboxWireRegistration first, OutboxWireRegistration second)
     {
+        if (first.Framework == NamedFramework || second.Framework == NamedFramework)
+            ThrowHelper.ThrowArgumentException($"{type} is sent under its [Message] name, so it cannot have another wire format or be registered twice.");
         // A merged pair's Framework names both, so a third registration of either framework is refused here too.
         if (first.Framework.Contains(second.Framework, StringComparison.Ordinal))
             ThrowHelper.ThrowArgumentException($"{type} already has a {second.Framework} wire format.");

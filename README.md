@@ -444,8 +444,8 @@ Types without a format go to `Exchange` as before. Once `WireFormats` is set, re
 **MassTransit consumer**, deduplicated by the inbox:
 
 ```csharp
-using System.Net.Sockets;
 using Npgsql;
+using Princz.Outbox.Persistence.Npgsql;
 
 builder.Services.AddNpgsqlInboxServices(dataSource);
 builder.Services.AddMassTransit(x =>
@@ -458,18 +458,11 @@ builder.Services.AddMassTransit(x =>
             e.UseMessageRetry(r =>
             {
                 r.Interval(30, TimeSpan.FromSeconds(2));
-                r.Handle<Exception>(DatabaseAway);
+                r.Handle<Exception>(NpgsqlOutage.IsDatabaseAway); // a lost connection, or a server that stops or starts
             });
             e.ConfigureConsumer<OrderPlacedConsumer>(context);
         }));
 });
-
-// The database is away: a socket or IO failure of its connection, or the server shutting down or starting (57P01 to
-// 57P03). The walk down InnerException finds it inside EF Core's RetryLimitExceededException and DbUpdateException.
-static bool DatabaseAway(Exception? exception) =>
-    exception is NpgsqlException { InnerException: SocketException or IOException }
-        or PostgresException { SqlState: "57P01" or "57P02" or "57P03" }
-    || exception?.InnerException is { } inner && DatabaseAway(inner);
 
 public sealed class OrderPlacedConsumer(IInboxRepository inbox, ILogger<InboxConsumer<OrderPlaced>> logger)
     : InboxConsumer<OrderPlaced>(inbox, logger)

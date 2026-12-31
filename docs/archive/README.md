@@ -23,3 +23,14 @@ cited by the results of 2026-11-27).
 Not copied: `docs/handover-2026-11-22-review-round3.md` and the other handovers and work logs on
 `origin/feat/health-checks` and `origin/bench/unmeasured-items-workstation-results`. Lead 1 is cited from the first of
 them by path.
+
+## Messaging library, earlier designs
+
+Moved here on 2026-12-30, when the owner decided to build the full library. [The messaging library](../design/2026-12-30-messaging-library.md)
+is the current design. These texts stay for their reasons and for the broker trials in the third one.
+
+| File | What it holds |
+|---|---|
+| [2026-12-30-full-messaging-solution.md](2026-12-30-full-messaging-solution.md) | First draft: seven stages from a receive host to other brokers |
+| [2026-12-30-messaging-runtime.md](2026-12-30-messaging-runtime.md) | Second draft: a receive runtime, five stages, eight gates |
+| [2026-12-30-rabbitmq-inbox-host.md](2026-12-30-rabbitmq-inbox-host.md) | The review of both, with trials of RabbitMQ 4.4: settlement, clean stop, length limit, dead letters, moving a queue |

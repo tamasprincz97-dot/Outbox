@@ -1864,22 +1864,16 @@ cfg.ReceiveEndpoint("order-placed", e =>
     e.UseMessageRetry(r =>
     {
         r.Interval(30, TimeSpan.FromSeconds(2)); // 30 retries, with two seconds between attempts
-        r.Handle<Exception>(DatabaseAway);
+        r.Handle<Exception>(NpgsqlOutage.IsDatabaseAway);
     });
     e.ConfigureConsumer<OrderPlacedConsumer>(context);
 });
-
-// The database is away: a socket or IO failure of its connection, or the server shutting down or starting (57P01 to
-// 57P03). The walk down InnerException finds it inside EF Core's RetryLimitExceededException and DbUpdateException.
-static bool DatabaseAway(Exception? exception) =>
-    exception is NpgsqlException { InnerException: SocketException or IOException }
-        or PostgresException { SqlState: "57P01" or "57P02" or "57P03" }
-    || exception?.InnerException is { } inner && DatabaseAway(inner);
 ```
 
-- **The retry filter** covers connection socket or I/O errors and SQLSTATE 57P01 (admin shutdown), 57P02 (crash shutdown)
-  and 57P03 (cannot connect now). Npgsql also classifies deadlocks (40P01), serialization failures (40001),
-  `lock_not_available` (55P03), disk full (53100), too many connections (53300) and client timeouts as transient.
+- **The retry filter**, `NpgsqlOutage.IsDatabaseAway` of `Princz.Outbox.Persistence.Npgsql`, covers connection socket
+  or I/O errors and SQLSTATE 57P01 (admin shutdown), 57P02 (crash shutdown) and 57P03 (cannot connect now).
+  Npgsql also classifies deadlocks (40P01), serialization failures (40001), `lock_not_available` (55P03), disk full
+  (53100), too many connections (53300) and client timeouts as transient.
   Choose their retry and backoff policies separately from this database restart policy. None of them ends when the
   server is back: a deadlock or a serialization failure ends with the other transaction, so retry it at once, and the
   others last as long as their cause.
@@ -1889,7 +1883,7 @@ static bool DatabaseAway(Exception? exception) =>
   a connection or command timeout. The policy does not retry it, and the delivery goes to the `_error` queue on the
   first one, as deadlocks, a full disk and the other errors above do.
 - **With EF `EnableRetryOnFailure()`** the execution strategy retries first, inside one attempt, and then throws
-  `RetryLimitExceededException` with the last failure as `InnerException`. `DatabaseAway` looks inside it, so the endpoint
+  `RetryLimitExceededException` with the last failure as `InnerException`. `IsDatabaseAway` looks inside it, so the endpoint
   retries after EF gives up. With the default `EnableRetryOnFailure()` one attempt takes about a minute while the server
   refuses connections, so the 31 attempts cover about half an hour. That is longer than RabbitMQ's default
   acknowledgement timeout of 30 minutes. Use fewer retries here, or a smaller `maxRetryCount` and `maxRetryDelay` in EF.
@@ -2334,7 +2328,7 @@ flow of `InboxConsumer<T>` for any client (RabbitMQ.Client, Confluent.Kafka, NAT
   queue argument sets the value too, the lower one applies for the limit and the two delays, the policy's for
   `delayed-retry-type`, and the argument's for `dead-letter-exchange`. [RabbitMQ delayed retry and poison message handling](https://www.rabbitmq.com/docs/quorum-queues#delayed-retry).
 - **Nack only while the database is away.** During a PostgreSQL restart every delivery fails; rejecting
-  those would dead-letter healthy messages once they reach the limit. `DatabaseAway` below accepts only
+  those would dead-letter healthy messages once they reach the limit. `NpgsqlOutage.IsDatabaseAway` accepts only
   a socket or IO failure of the connection and SQLSTATE 57P01, 57P02 or 57P03, and it walks down
   `InnerException`, which unwraps `RetryLimitExceededException`. Keep it that narrow: a timeout, a
   deadlock or a full disk is rejected, so a handler that always times out still reaches the dead-letter
@@ -2350,9 +2344,9 @@ flow of `InboxConsumer<T>` for any client (RabbitMQ.Client, Confluent.Kafka, NAT
 ```csharp
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
-using System.Net.Sockets;
 using Npgsql;
 using Princz.Outbox;
+using Princz.Outbox.Persistence.Npgsql;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
 
@@ -2390,7 +2384,7 @@ public sealed class OrderPlacedHandler(IChannel channel, IServiceScopeFactory sc
                     await insert.ExecuteNonQueryAsync(ct);
                 }, order, logger, delivery.CancellationToken);
         }
-        catch (Exception exception) when (DatabaseAway(exception))
+        catch (Exception exception) when (NpgsqlOutage.IsDatabaseAway(exception))
         {
             // Not the message's failure: from RabbitMQ 4.3 a nack does not count towards the delivery limit.
             logger.LogWarning(exception, "Message {MessageId} waits for the database", messageId);
@@ -2409,12 +2403,6 @@ public sealed class OrderPlacedHandler(IChannel channel, IServiceScopeFactory sc
         await channel.BasicAckAsync(delivery.DeliveryTag, multiple: false);
     }
 
-    // The database is away: a socket or IO failure of its connection, or the server shutting down or starting.
-    internal static bool DatabaseAway(Exception? exception) =>
-        exception is NpgsqlException { InnerException: SocketException or IOException }
-            or PostgresException { SqlState: "57P01" or "57P02" or "57P03" }
-        || exception?.InnerException is { } inner && DatabaseAway(inner);
-
     internal static OrderPlaced? Decode(ReadOnlySpan<byte> body)
     {
         // Read with the options the producer stores with. The default options do not match the camelCase names of the Web
@@ -2428,7 +2416,7 @@ public sealed class OrderPlacedHandler(IChannel channel, IServiceScopeFactory sc
 ### RabbitMQ.Client in groups
 
 The class below processes RabbitMQ.Client deliveries in [groups](#processing-deliveries-in-groups). It reuses
-`OrderPlaced` and the `DatabaseAway` and `Decode` methods of the handler above, and needs that block's `using` lines
+`OrderPlaced` and the `Decode` method of the handler above, and needs that block's `using` lines
 besides its own. The callback only checks and decodes a delivery and queues it. Eight workers each take what is queued,
 up to 16, without waiting for more, and settle the group by these rules:
 
@@ -2504,7 +2492,7 @@ public sealed class OrderPlacedGroups(IChannel channel, IServiceScopeFactory sco
         {
             throw;
         }
-        catch (Exception exception) when (OrderPlacedHandler.DatabaseAway(exception))
+        catch (Exception exception) when (NpgsqlOutage.IsDatabaseAway(exception))
         {
             logger.LogWarning(exception, "A group of {Count} waits for the database", group.Count);
             await Task.Delay(TimeSpan.FromSeconds(1), ct);
