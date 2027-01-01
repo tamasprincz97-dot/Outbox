@@ -9,6 +9,7 @@ This branch completes the small review fixes and initial memory work that follow
 | `main` | `0d754986` | Scheduling/cancellation, EF, tracing, compression and HandlerTest are built. |
 | [PR 126](https://github.com/tamasprincz97-dot/Outbox/pull/126) | `1dc8dc71` | `Send` and `Faulted<T>`, open. Six application CI jobs passed; Npgsql 11 failed one test because it assumed ordering of same-millisecond ULID row IDs. |
 | [PR 127](https://github.com/tamasprincz97-dot/Outbox/pull/127) | `16c29c80` | Documentation only, open, targeted at PR 126. |
+| [PR 128](https://github.com/tamasprincz97-dot/Outbox/pull/128) | Follow-up branch below, targeted at PR 126 | Full seven-job CI matrix on the combined change set. See the [current checks](https://github.com/tamasprincz97-dot/Outbox/pull/128/checks) for the exact revision and result. |
 | `fix/messaging-review-and-memory-2027-01-01` | This branch, based on `1dc8dc71` | Contains the four follow-up commits and this handover. |
 
 Fetch the branch
@@ -53,7 +54,7 @@ Release, WSL Ubuntu 24.04, disposable Docker-backed PostgreSQL and RabbitMQ; no 
 
 The final default Npgsql 10 detailed run recorded 937/938 B per message for group 16, faults off/on, and 2,114/2,099 B for one-message groups, faults off/on. Limits are 1,300 and 2,400 B respectively. The recorded processor alone measured 108 B/grouped message and 816 B/single message. In both SQL layouts the same-connection, A/A control and moving Array writer medians were 2,232 B each, with zero median difference. The GC-2 pool-only target is at most 300,000 B; it was met in all three measured processes, with 45,440 B headroom. These measurements establish the specified allocation and retained-memory contracts for their workloads. No timing or throughput decision was made.
 
-The final build succeeded with warnings. No claim is made about zero new warnings without a baseline comparison. Full post-integration CI remains necessary. The user-facing PR description should remove the old replay-return and zero-warnings claims. The current published library does not yet include Messaging packages.
+The final local build succeeded with warnings. No claim is made about zero new warnings without a baseline comparison. [PR 128 checks](https://github.com/tamasprincz97-dot/Outbox/pull/128/checks) run the full GitHub Actions matrix on the follow-up branch. Recheck the head and CI after integration or subsequent code changes. The user-facing PR 126 description should remove the old replay-return and zero-warnings claims. The current published library does not yet include Messaging packages.
 
 ### Reproduce the checks
 

@@ -1,6 +1,6 @@
 # Princz.Messaging — review disposition and implementation sequence
 
-2027-01-01. Implementation status is recorded in section 10. The four follow-up commits are prepared on `fix/messaging-review-and-memory-2027-01-01`; see the repository handover for integration order. The objective is MassTransit-like usability, maximum performance, low allocations, bounded memory and durable RabbitMQ/PostgreSQL processing. Decisions in this document are recommendations for the owner.
+2027-01-01. Implementation status is recorded in section 10. The four follow-up commits are on `fix/messaging-review-and-memory-2027-01-01`, in [PR 128](https://github.com/tamasprincz97-dot/Outbox/pull/128) against PR 126. See the [handover](../handover-2027-01-01-messaging-review-and-memory.md) for integration order and [current checks](https://github.com/tamasprincz97-dot/Outbox/pull/128/checks) for the exact revision and CI result. The objective is MassTransit-like usability, maximum performance, low allocations, bounded memory and durable RabbitMQ/PostgreSQL processing. Decisions in this document are recommendations for the owner.
 
 ## 1. Decision and evidence baseline
 
