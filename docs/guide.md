@@ -1338,6 +1338,36 @@ if (!await outbox.For(connection, transaction).CancelScheduledAsync(timeout, ct)
   `await context.CancelScheduledAsync(id)` in an `IHandleInTransaction<T>`, which does.
 - **The rest is as for `InsertAsync`**, also in an inbox handler with `outbox.For(session)`. Cleanup does not touch scheduled messages.
 
+### A message that its handler gives up on
+
+Only with `Princz.Messaging` (not published yet). When a handler has failed for the last time, its message goes to the dead-letter queue, and other
+services do not hear of it. With `PublishFaults()` the service that fails also sends a `Faulted<T>`:
+
+```csharp
+builder.Services.AddMessaging(m => m.PublishFaults() /* … */);          // shipping, which fails
+
+public sealed class CancelOrder : IHandle<Faulted<OrderPlaced>>         // ordering, or any other service
+{
+    public ValueTask HandleAsync(Faulted<OrderPlaced> fault, MessageContext context, CancellationToken ct)
+    {
+        if (fault is { Queue: "shipping.ship-order", Message: { } order })
+            context.Execute($"UPDATE orders SET status = 'cancelled' WHERE id = {order.OrderId}");
+        return ValueTask.CompletedTask;
+    }
+}
+```
+
+- **It means "this queue gave up now".** Each queue that gives up sends its own, and somebody can still send the message again from the dead-letter
+  queue. If it fails again, another `Faulted<T>` follows. Use `FaultedMessageId` as the key where you must act once.
+- **`Message` is null** when the body is no `T` (`Reason` is `Unreadable`). `ExceptionType` names the error; its text is never sent.
+- **It can be sent twice with one message id**, which the inbox of the subscriber removes. It is missing, with a line in the log and a count in `inbox.faults_not_stored`,
+  when the database refuses it, and without either when two connections or processes in a row end during the last attempts.
+- **There is none** for a message that is too large, damaged, without an id or with an unknown name, and none when a handler of a `Faulted<T>` fails.
+- **Cost:** nothing for a message that succeeds. A dead letter costs one commit and one row with the message and about 400 bytes, so a
+  subscriber with `MaxMessageBytes` needs room for that. The name of `T` has at most 119 bytes.
+- **Sending a dead letter again:** "Move messages" of the management interface gives it all attempts. A shovel with the protocol `local` gives it one.
+- **A dispatcher in a process of its own** needs `AddMessage<Faulted<T>>()` for each of them.
+
 ### One message without business data
 
 A message that belongs to no business data, for example a request to rebuild a search index, needs no transaction of

@@ -311,6 +311,11 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   `OutboxScheduledMessages` and `OutboxSplitScheduledMessages` and with the scripts; an application with its own `DbContext` runs
   `OutboxSchema.ScheduledMessagesSql(schema)`. Only these calls need it. Handlers of `Princz.Messaging` (not published yet) have the same calls on
   their context. Tests: `ScheduledMessagesTests`, `ScheduledMessagesSchemaTests`, and `GroupProcessorTests` and `TransactionHandlerTests` for handlers.
+- `Princz.Messaging` (not published yet): a handler that gives up on a message sends a `Faulted<T>` when its service calls `PublishFaults()`
+  ([guide](../guide.md#a-message-that-its-handler-gives-up-on)). The library now ends a message itself at its last attempt, so the reason in
+  `x-death` is `rejected` and no longer `delivery_limit`, and the queues have an `x-delivery-limit` that is one above `DeliveryLimit`. **A queue that
+  an earlier build created must be deleted or renamed**, or the host does not start. Added: the counter `inbox.faults_not_stored`. Tests:
+  `GroupProcessorTests`, `RabbitMqReceiverTests` and `MessagingHostTests`, each in its file `Faults`.
 - Added: `OutboxSchema.MetadataColumnSql(layout, schema)`, the statement that adds the column within 5 s or changes nothing.
   The start of a dispatcher checks for the column.
 - Added: `OutboxStoredMessage.Metadata` and `OutboxStoredMessage.WireId`. A publisher of your own sends `WireId` as the message
