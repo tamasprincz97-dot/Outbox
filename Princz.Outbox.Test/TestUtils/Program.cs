@@ -9,6 +9,8 @@ internal static class Program
     public static async Task<int> Main(string[] args) => args switch
     {
         [InboxWarmDeliveryProbe.Mode, var connectionString] => await InboxWarmDeliveryProbe.RunAsync(connectionString),
+        [TestCases.OutboxWriterPerformanceContractTests.ArrayWriterMovementMode, var connectionString, var layout] =>
+            await TestCases.OutboxWriterPerformanceContractTests.MeasureArrayWriterMovementAsync(connectionString, Enum.Parse<Persistence.Npgsql.OutboxStorageLayout>(layout)),
         [RecoveryHost.Mode, var broker, var database, var service, var held] => await RecoveryHost.RunAsync(broker, database, service, held),
         _ => 2,
     };
