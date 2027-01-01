@@ -230,6 +230,16 @@ SELECT count(*) AS dead_letters FROM outbox.outbox_messages WHERE failed_permane
 
 This counts rows, so run it ad hoc, not on a tight schedule against a large backlog. For a continuous signal use `outbox.oldest_pending_age`.
 
+**Scheduled messages** have no metric of their own. Alert on the error that begins with `Moving the due scheduled messages to the outbox failed`, and check how
+late the oldest one is. More than a few seconds means that no process runs `AddOutboxScheduleService`, that its moves fail, or that the outbox is full:
+
+```sql
+SELECT now() - min(due_at) AS late FROM outbox.scheduled_messages WHERE due_at <= now();
+```
+
+A scheduled message keeps the id of the moment it was scheduled, so `inbox.message_age_at_handler` includes the planned wait: a reminder for next week
+records seven days although it is on time. `outbox.message_age_at_publish` counts from the move into the outbox.
+
 Rows sent again after an incident with the statements in the guide's [Sending published events again](guide.md#sending-published-events-again) count as `retries_due`, or as `retries_waiting` after a failed attempt or while they are deferred, until they are published. While they are due, `outbox.oldest_pending_age` reports the age of their creation time, which can be hours or days, and retries that fall due wait behind them. `outbox.message_age_at_publish` and `inbox.message_age_at_handler` record the resent messages with that old age, often above the highest bucket limit (1800 s), so their high percentiles rise although new events are on time.
 
 No table stores the enqueue time: every id is a ULID or UUIDv7 whose first 48 bits are that time, and the migrations create `outbox.message_time(id)` to read it (the same instant as `OutboxMessageIds.GetTimestamp` in C#). Both queries below walk one partial index; under the Split layout read `outbox.outbox_message_state` instead of `outbox.outbox_messages`.

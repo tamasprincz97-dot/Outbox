@@ -532,6 +532,24 @@ public sealed partial class TransactionHandlerTests(TestDbInDockerFixture fixtur
         await ExecuteAsync($"DROP OWNED BY {role}; DROP ROLE {role};");
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ScheduleAfterAnSqlErrorThatTheHandlerCaught_IsAFailureOfTheMessage(bool cancel)
+    {
+        await using var source = Source();
+        using var processor = Processor(source, async (_, context, ct) =>
+        {
+            try { await SqlAsync(context, "SELECT 1 / 0", ct); }
+            catch (PostgresException) { }
+            if (cancel) await context.CancelScheduledAsync(Guid.NewGuid(), ct);
+            else await context.ScheduleAsync(new JobDone(context.MessageId), DateTimeOffset.MaxValue, ct: ct);
+        }, new() { Outage = TimeSpan.FromMilliseconds(1) });
+        var group = Group(1);
+        await processor.ProcessAsync(group, default);
+        AssertSettled(group, Settlement.Reject);
+    }
+
     [Fact]
     public async Task ContextUsedAfterItsHandler_Throws()
     {
