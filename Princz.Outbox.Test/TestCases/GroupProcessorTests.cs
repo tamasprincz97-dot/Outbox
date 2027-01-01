@@ -813,7 +813,7 @@ public sealed partial class GroupProcessorTests(TestDbInDockerFixture fixture, I
         }, limits, schema, time, count);
 
     private GroupProcessor Processor(NpgsqlDataSource source, Func<Work, MessageContext, CancellationToken, ValueTask> handle,
-        GroupLimits? limits = null, string? schema = null, TimeProvider? time = null, bool count = true)
+        GroupLimits? limits = null, string? schema = null, TimeProvider? time = null, bool count = true, Microsoft.Extensions.Logging.ILogger? logger = null)
     {
         _route = new HandlerRoute<Work>(new Handler(!count ? handle : (work, context, ct) =>
         {
@@ -821,7 +821,7 @@ public sealed partial class GroupProcessorTests(TestDbInDockerFixture fixture, I
             return handle(work, context, ct);
         }), Json);
         return new(source, new NpgsqlOutboxWriter(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, null, TestLayout.Current,
-            schema: schema ?? TestSchema.Current), ConsumerId, limits, time ?? TimeProvider.System, NullLogger.Instance);
+            schema: schema ?? TestSchema.Current), ConsumerId, limits, time ?? TimeProvider.System, logger ?? NullLogger.Instance);
     }
 
     private List<Delivery> Group(int count, int first = 0) => [.. Enumerable.Range(first, count).Select(number => new Delivery

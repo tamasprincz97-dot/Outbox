@@ -86,8 +86,8 @@ public ref struct RecordedSql
 }
 
 /// <summary>
-/// The statements of one worker, by the parts of their interpolated strings, and their commands. The parts are constants of the
-/// program, so the pool grows to a fixed size. Not thread-safe.
+/// The statements of one worker, by the parts of their interpolated strings, and their commands. Keeps a bounded number
+/// of idle commands for each shape and drops the oversized list of commands after a large group. Not thread-safe.
 /// </summary>
 internal sealed class RecordedSqlPool
 {
@@ -119,6 +119,7 @@ internal sealed class RecordedSqlPool
         if (reusable)
             foreach (var used in Used) used.Return();
         Used.Clear();
+        if (Used.Capacity > 4_096) Used.Capacity = 16;
     }
 
     /// <summary>The texts that share their first part, length and number of values, and commands that fit each of them.</summary>
@@ -130,7 +131,10 @@ internal sealed class RecordedSqlPool
 
         internal Pooled Rent() => _free.TryPop(out var pooled) ? pooled : new(this);
 
-        internal void Return(Pooled pooled) => _free.Push(pooled);
+        internal void Return(Pooled pooled)
+        {
+            if (_free.Count < 256) _free.Push(pooled);
+        }
     }
 
     internal sealed class Text(string?[] parts)

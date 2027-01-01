@@ -178,6 +178,8 @@ Public types are `OutboxServiceCollectionExtensions`, `OutboxDispatcher`, `Outbo
   [OutboxDispatcher.cs:CanSend]
 - A row that names a queue is treated like one of a newer version unless the publisher declares `SendsToQueues` and
   `OutboxQueues` knows the name. [OutboxDispatcher.cs:CanSend]
+  A process with registered queue names and an unsupported publisher logs a warning on host start, and the dispatcher logs
+  each of the first 256 unsupported queue names once. [OutboxIsolationService.cs:StartAsync] [OutboxDispatcher.cs:QueueNotSent]
   [Princz.Outbox.Test/TestCases/OutboxQueueTests.cs:RowThatCannotReachItsQueue_Waits_AndIsPublishedNowhere]
   [Princz.Outbox.Test/TestCases/OutboxDispatcherDetailTests.cs:MetadataOfANewerVersion_SpendsNoRetry_AndInvalidMetadata_IsADeadLetterAtOnce]
 - An `Interrupted` message is republished alone in the same batch. If it is interrupted again, the failure is charged to

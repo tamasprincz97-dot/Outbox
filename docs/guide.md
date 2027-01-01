@@ -140,7 +140,8 @@ await outbox.For(connection, transaction).InsertAsync(new TakePayment(orderId), 
   missing destination, so it costs an attempt when other messages of its batch were published
   ([Rows that cannot be sent](monitoring.md#rows-that-cannot-be-sent)) and can become a dead letter when the queue never comes.
 - **Transports:** the RabbitMQ publishers over AMQP 0.9.1. With any other publisher the row waits, costs no attempt and is counted in
-  `outbox.unknown_type`. It is never sent to the subscribers. A publisher of your own declares `SendsToQueues` and reads
+  `outbox.unknown_type`. The host warns at startup if queue names are registered in the process but its publisher lacks this capability.
+  Deferrals also warn once for each of the first 256 unsupported queue names. The row is never sent to the subscribers. A publisher of your own declares `SendsToQueues` and reads
   `OutboxStoredMessage.ReadQueue()`.
 - **With `DestinationTimeout`** each queue is a destination of its own. `DestinationForType` is not asked for such a message.
 - **Scheduled messages** and `PublishInNewTransactionAsync` take the option too. A repeated call that names another queue is another message and fails.

@@ -187,8 +187,8 @@ public sealed class MessagingRecoveryTests(TestDbInDockerFixture fixture, Rabbit
 
         using var one = await HostAsync(first);
         using var two = await HostAsync(second);
-        await Polling.WaitUntil(() => first.Calls > 0 && second.Calls > 0, "both hosts have messages");
-        both.SetResult();
+        try { await Polling.WaitUntil(() => first.Calls > 0 && second.Calls > 0, "both hosts have messages"); }
+        finally { both.SetResult(); }
         await AllOnceAsync(one, two);
     }
 

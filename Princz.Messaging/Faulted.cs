@@ -76,9 +76,13 @@ public enum FaultReason
 public sealed class FaultReasonConverter : JsonConverter<FaultReason>
 {
     /// <inheritdoc />
-    public override FaultReason Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
-        reader.TokenType != JsonTokenType.String ? throw new JsonException()
-            : Enum.TryParse<FaultReason>(reader.GetString(), out var reason) && Enum.IsDefined(reason) ? reason : FaultReason.Unknown;
+    public override FaultReason Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType != JsonTokenType.String) throw new JsonException();
+        var text = reader.GetString();
+        return Enum.TryParse<FaultReason>(text, out var reason) && Enum.IsDefined(reason) && reason.ToString() == text
+            ? reason : FaultReason.Unknown;
+    }
 
     /// <inheritdoc />
     public override void Write(Utf8JsonWriter writer, FaultReason value, JsonSerializerOptions options) => writer.WriteStringValue(value.ToString());
