@@ -51,9 +51,10 @@ public sealed class MessagingRecoveryTests(TestDbInDockerFixture fixture, Rabbit
     [InlineData(RecoveryHost.InTransaction)]
     public async Task ProcessKilledInAHandler_AnotherHostFinishes(string kind)
     {
+        // All in the queues already: a message that the outbox still holds would be sent again and hide a lost one.
+        await PublishToQueuesAsync(Messages);
         using (var child = await ChildAsync(broker.ConnectionString, TestDbContextFactory.ConnectionString, held: kind))
         {
-            await PublishAsync(Messages);
             await child.ExpectAsync(RecoveryHost.Holding);
             await child.KillAsync();
         }
