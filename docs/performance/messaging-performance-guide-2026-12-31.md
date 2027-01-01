@@ -31,7 +31,7 @@ garbage collection, and the measuring itself.
 2. **The largest cheap gain was a setting.** `UseNpgsql(string)` left automatic preparation off, so PostgreSQL parsed and planned every
    statement of every group. All gates were measured with it on ([DB-1](#db-1-prepare-the-statements-by-default), built).
 3. **Three things had no limit that need one:** the bytes that a receiver holds ([GC-1](#gc-1-bound-the-bytes-that-a-receiver-holds), built), the
-   statements that a worker keeps ([GC-2](#gc-2-bound-the-pool-of-recorded-statements)) and the bytes of a claimed batch ([GC-3](#gc-3-bound-the-bytes-of-a-claimed-batch)).
+   idle statements that a worker keeps per shape ([GC-2](#gc-2-bound-the-pool-of-recorded-statements), built) and the bytes of a claimed batch ([GC-3](#gc-3-bound-the-bytes-of-a-claimed-batch)).
 4. **Some choices cannot be changed after the first release,** above all the arguments of a queue ([RMQ-3](#rmq-3-decide-where-the-queue-leaders-go)).
 5. **M2 and M3 need rules before they are built:** a key at most once in a group ([MSG-3](#msg-3-a-group-holds-a-key-once-m2)), the destination
    from the row ([OUT-2](#out-2-take-the-destination-from-the-row-m2), built) and a paced scheduler ([OUT-1](#out-1-pace-the-scheduler-m3)).
@@ -168,7 +168,7 @@ Effort: S is up to a day, M some days, L more than a week for one engineer.
 |---|---|---|
 | **0. Built** | MSG-1 | A correctness fault |
 | **0b. Before the registration is merged** | FIX-3, FIX-1, FIX-2, FIX-4, in this order | FIX-3: events are never sent. FIX-1: dead letters of healthy messages. FIX-2: a start that hangs |
-| **1. Before M1b is published, any host** | FIX-5, FIX-6, GC-1, RMQ-1, RMQ-2, DB-1 (all built; the time part of DB-1 is in phase 4), DB-2 (the warning is built), then GC-2, MEA-3 with MSG-6, MEA-4 with DB-6 | Small, or they set defaults and public names that are hard to change later |
+| **1. Before M1b is published, any host** | FIX-5, FIX-6, GC-1, GC-2, RMQ-1, RMQ-2, DB-1 (all built; the time part of DB-1 is in phase 4), DB-2 (the warning is built), then MEA-3 with MSG-6, MEA-4 with DB-6 | Small, or they set defaults and public names that are hard to change later |
 | **1. Decide before M1b is published** | RMQ-3, the queue argument of RMQ-9, OUT-3 | The arguments of a queue cannot change afterwards |
 | **2. With the open parts of M1b** | DB-3 (EF Core), DB-4 (built), MSG-5 (activities), the rules for compressed bodies in MSG-10, MSG-7, GC-4 | Part of those features |
 | **3. The harness** | MEA-1 and MEA-9 first, then MEA-2, MEA-6, MEA-8, MEA-10, GC-5 | Nothing about time can be decided before |
@@ -325,7 +325,8 @@ pool beyond the error of Npgsql.
 
 ### GC-2. Bound the pool of recorded statements
 
-- **Where:** `RecordedSql.cs:88-134`. The comment says that the pool "grows to a fixed size". That is wrong for a handler that calls `Execute` in a loop.
+- **Implemented:** each recorded SQL shape keeps at most 256 idle commands. After a group's `Used` list grows beyond 4,096 entries of capacity, its capacity is reset to 16. The values of reusable commands are cleared and commands affected by provider errors are discarded. `RecordedSqlPoolTests` checks both limits. Three isolated .NET 10 Release pool-only probes on WSL with tiered compilation disabled measured 254,560 B retained after 10,000 three-parameter commands of one shape and again after 1,000 groups of 16. Each passed the 300,000 B rule. The per-shape bound does not bound the number of distinct SQL shapes or the separate recorded batch's memory. Reproduce with `DOTNET_TieredCompilation=0 dotnet exec Princz.Outbox.Test/bin/Release/net10.0/Princz.Outbox.Test.dll recorded-sql-retention` after building the test assembly in Release.
+- **Where before the change:** `RecordedSql.cs`. The pool retained its largest group, including for a handler that calls `Execute` in a loop.
 - **Finding:** a worker keeps one command for each statement of the largest group that it ever saw (MEASURED, three parameters): 100,312 B after 100 statements, 1,008,752 B after 1,000 and 10,233,392 B after 10,000. After 1,000 small groups it was still 10 MB. With 8 workers that is about 82 MB for one handler (ESTIMATE).
 - **Change:** `if (_free.Count < 256) _free.Push(pooled);` in `Shape.Return`. Replace `Used` when its capacity is above 4,096. Correct the comment.
 - **Rule:** at most 300 KB kept after the 10,000 case, and `WarmGroup_AllocatesLittleForEachMessage` keeps its limits. A group above 256 statements of one text then allocates about 1 KB for each further one.
@@ -428,7 +429,7 @@ it took 4. In one run the array insert with a round trip of its own allocated 2,
 A refused commit still counts its message, and a missing grant on the outbox still does not. Events that a handler adds to a context of EF Core are tracked rows as before.
 
 - **Where:** planned. Reuse `NpgsqlInboxInsert`, `NpgsqlCheckedCommit`, `NpgsqlArrayWriteBuffer.BindRecorded` and `EFCoreCheckedSave`.
-- **Finding:** the gate is 3 round trips and those of the handler. As tracked rows of EF Core, one event costs 21.1 KB and five cost 62.0 KB, against 11.6 KB with the array insert; that insert needed one more round trip in the unit of work and was undone (RECORDED, [EF commit](ef-commit-2026-12-24.md)). Here the runtime owns the transaction and the events, so the insert and `COMMIT` can share one batch.
+- **Finding:** `WarmMessage_IsThreeRoundTrips_WithAndWithoutEvents` now asserts three client Syncs for a warm transaction, including one statement of the handler. As tracked rows of EF Core, one event costs 21.1 KB and five cost 62.0 KB, against 11.6 KB with the array insert; that insert needed one more round trip in the unit of work and was undone (RECORDED, [EF commit](ef-commit-2026-12-24.md)). Here the runtime owns the transaction and the events, so the insert and `COMMIT` can share one batch.
 - **Change:** (1) `BEGIN` with the claim; a duplicate ends here. (2) Use that transaction in the context, without EF's savepoints, and run the handler. (3) `SaveChangesAsync` only if there is something to save. (4) One batch with the events and `COMMIT`; without events the checked commit.
 - **Risks and tests:**
   - PostgreSQL answers `COMMIT` of a failed transaction with a rollback and no error. Test: a handler that catches a failed statement must not be acknowledged.

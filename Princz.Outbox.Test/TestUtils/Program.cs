@@ -11,6 +11,7 @@ internal static class Program
         [InboxWarmDeliveryProbe.Mode, var connectionString] => await InboxWarmDeliveryProbe.RunAsync(connectionString),
         [TestCases.OutboxWriterPerformanceContractTests.ArrayWriterMovementMode, var connectionString, var layout] =>
             await TestCases.OutboxWriterPerformanceContractTests.MeasureArrayWriterMovementAsync(connectionString, Enum.Parse<Persistence.Npgsql.OutboxStorageLayout>(layout)),
+        [TestCases.RecordedSqlPoolTests.RetentionMode] => TestCases.RecordedSqlPoolTests.MeasureRetention(),
         [RecoveryHost.Mode, var broker, var database, var service, var held] => await RecoveryHost.RunAsync(broker, database, service, held),
         _ => 2,
     };
