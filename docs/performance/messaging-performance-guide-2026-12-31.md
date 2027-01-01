@@ -31,10 +31,10 @@ garbage collection, and the measuring itself.
 2. **The largest cheap gain was a setting.** `UseNpgsql(string)` left automatic preparation off, so PostgreSQL parsed and planned every
    statement of every group. All gates were measured with it on ([DB-1](#db-1-prepare-the-statements-by-default), built).
 3. **Three things had no limit that need one:** the bytes that a receiver holds ([GC-1](#gc-1-bound-the-bytes-that-a-receiver-holds), built), the
-   statements that a worker keeps ([GC-2](#gc-2-bound-the-pool-of-recorded-statements)) and the bytes of a claimed batch ([GC-3](#gc-3-bound-the-bytes-of-a-claimed-batch)).
+   idle statements that a worker keeps per shape ([GC-2](#gc-2-bound-the-pool-of-recorded-statements), built) and the bytes of a claimed batch ([GC-3](#gc-3-bound-the-bytes-of-a-claimed-batch)).
 4. **Some choices cannot be changed after the first release,** above all the arguments of a queue ([RMQ-3](#rmq-3-decide-where-the-queue-leaders-go)).
 5. **M2 and M3 need rules before they are built:** a key at most once in a group ([MSG-3](#msg-3-a-group-holds-a-key-once-m2)), the destination
-   from the row ([OUT-2](#out-2-take-the-destination-from-the-row-m2)) and a paced scheduler ([OUT-1](#out-1-pace-the-scheduler-m3)).
+   from the row ([OUT-2](#out-2-take-the-destination-from-the-row-m2), built) and a paced scheduler ([OUT-1](#out-1-pace-the-scheduler-m3)).
 6. **Rates and latency of the library are unproven.** It has no end-to-end harness ([MEA-2](#mea-2-the-end-to-end-harness)), and the comparison with other
    frameworks runs with the wrong garbage collector ([MEA-1](#mea-1-the-framework-comparison-needs-server-gc)).
 
@@ -168,12 +168,12 @@ Effort: S is up to a day, M some days, L more than a week for one engineer.
 |---|---|---|
 | **0. Built** | MSG-1 | A correctness fault |
 | **0b. Before the registration is merged** | FIX-3, FIX-1, FIX-2, FIX-4, in this order | FIX-3: events are never sent. FIX-1: dead letters of healthy messages. FIX-2: a start that hangs |
-| **1. Before M1b is published, any host** | FIX-5, FIX-6, GC-1, RMQ-1, RMQ-2, DB-1 (all built; the time part of DB-1 is in phase 4), DB-2 (the warning is built), then GC-2, MEA-3 with MSG-6, MEA-4 with DB-6 | Small, or they set defaults and public names that are hard to change later |
+| **1. Before M1b is published, any host** | FIX-5, FIX-6, GC-1, GC-2, RMQ-1, RMQ-2, DB-1 (all built; the time part of DB-1 is in phase 4), DB-2 (the warning is built), then MEA-3 with MSG-6, MEA-4 with DB-6 | Small, or they set defaults and public names that are hard to change later |
 | **1. Decide before M1b is published** | RMQ-3, the queue argument of RMQ-9, OUT-3 | The arguments of a queue cannot change afterwards |
 | **2. With the open parts of M1b** | DB-3 (EF Core), DB-4 (built), MSG-5 (activities), the rules for compressed bodies in MSG-10, MSG-7, GC-4 | Part of those features |
 | **3. The harness** | MEA-1 and MEA-9 first, then MEA-2, MEA-6, MEA-8, MEA-10, GC-5 | Nothing about time can be decided before |
 | **4. Quiet host** | The time part of DB-1; MSG-4, RMQ-6, OUT-3 (b), GC-6 | Needs the host |
-| **5. M2** | OUT-2, MSG-3, RMQ-9, MSG-10 | Rules of the milestone |
+| **5. M2** | OUT-2 (built), MSG-3, RMQ-9, MSG-10 | Rules of the milestone |
 | **6. M3, M4** | OUT-1 and PG-4; PG-5 | Rules of the milestones |
 | **7. M6, M7** | RMQ-4; KFK-1 to KFK-3 and NAT-1 | Largest work. KFK-1 comes before both new receivers |
 | **Any time** | PG-3 (reproduce), OUT-4, PG-7 and section 8 | Independent |
@@ -325,7 +325,8 @@ pool beyond the error of Npgsql.
 
 ### GC-2. Bound the pool of recorded statements
 
-- **Where:** `RecordedSql.cs:88-134`. The comment says that the pool "grows to a fixed size". That is wrong for a handler that calls `Execute` in a loop.
+- **Implemented:** each recorded SQL shape keeps at most 256 idle commands. After a group's `Used` list grows beyond 4,096 entries of capacity, its capacity is reset to 16. The values of reusable commands are cleared and commands affected by provider errors are discarded. `RecordedSqlPoolTests` checks both limits. Three isolated .NET 10 Release pool-only probes on WSL with tiered compilation disabled measured 254,560 B retained after 10,000 three-parameter commands of one shape and again after 1,000 groups of 16. Each passed the 300,000 B rule. The per-shape bound does not bound the number of distinct SQL shapes or the separate recorded batch's memory. Reproduce with `DOTNET_TieredCompilation=0 dotnet exec Princz.Outbox.Test/bin/Release/net10.0/Princz.Outbox.Test.dll recorded-sql-retention` after building the test assembly in Release.
+- **Where before the change:** `RecordedSql.cs`. The pool retained its largest group, including for a handler that calls `Execute` in a loop.
 - **Finding:** a worker keeps one command for each statement of the largest group that it ever saw (MEASURED, three parameters): 100,312 B after 100 statements, 1,008,752 B after 1,000 and 10,233,392 B after 10,000. After 1,000 small groups it was still 10 MB. With 8 workers that is about 82 MB for one handler (ESTIMATE).
 - **Change:** `if (_free.Count < 256) _free.Push(pooled);` in `Shape.Return`. Replace `Used` when its capacity is above 4,096. Correct the comment.
 - **Rule:** at most 300 KB kept after the 10,000 case, and `WarmGroup_AllocatesLittleForEachMessage` keeps its limits. A group above 256 statements of one text then allocates about 1 KB for each further one.
@@ -428,7 +429,7 @@ it took 4. In one run the array insert with a round trip of its own allocated 2,
 A refused commit still counts its message, and a missing grant on the outbox still does not. Events that a handler adds to a context of EF Core are tracked rows as before.
 
 - **Where:** planned. Reuse `NpgsqlInboxInsert`, `NpgsqlCheckedCommit`, `NpgsqlArrayWriteBuffer.BindRecorded` and `EFCoreCheckedSave`.
-- **Finding:** the gate is 3 round trips and those of the handler. As tracked rows of EF Core, one event costs 21.1 KB and five cost 62.0 KB, against 11.6 KB with the array insert; that insert needed one more round trip in the unit of work and was undone (RECORDED, [EF commit](ef-commit-2026-12-24.md)). Here the runtime owns the transaction and the events, so the insert and `COMMIT` can share one batch.
+- **Finding:** `WarmMessage_IsThreeRoundTrips_WithAndWithoutEvents` now asserts three client Syncs for a warm transaction, including one statement of the handler. As tracked rows of EF Core, one event costs 21.1 KB and five cost 62.0 KB, against 11.6 KB with the array insert; that insert needed one more round trip in the unit of work and was undone (RECORDED, [EF commit](ef-commit-2026-12-24.md)). Here the runtime owns the transaction and the events, so the insert and `COMMIT` can share one batch.
 - **Change:** (1) `BEGIN` with the claim; a duplicate ends here. (2) Use that transaction in the context, without EF's savepoints, and run the handler. (3) `SaveChangesAsync` only if there is something to save. (4) One batch with the events and `COMMIT`; without events the checked commit.
 - **Risks and tests:**
   - PostgreSQL answers `COMMIT` of a failed transaction with a rollback and no error. Test: a handler that catches a failed statement must not be acknowledged.
@@ -469,6 +470,10 @@ The environment values of the heap settings are **hexadecimal**: 75 is `0x4B`. T
 
 ### OUT-2. Take the destination from the row (M2)
 
+- **Built.** `OutboxQueues` holds the allowed names by their UTF-8 bytes, and `OutboxDispatcher.CanSend` reads the metadata once for the check and
+  the destination. The publisher still gets the row and looks the name up again, without an allocation, because the name of its own
+  destination must also hold for a probe and for a message sent alone. Tests: `HangingQueue_PausesItsOwnRows_AndNoOtherRowsOfTheType` and
+  `WarmSequentialDispatch_AllocatesNothing`, where 100 rows with a queue allocate less than 24 B together. The rest of this item is the state before.
 - **Where:** `OutboxIsolation.cs:62-68` keeps the destination for each **type**; callers `OutboxDispatcher.cs:476, 933, 1084`; `RabbitMqIsolatingOutboxPublisher.cs:163`.
 - **Finding:** in M2 the metadata of a row names a queue. One type then goes to several queues, and the pause for a hanging queue would stop healthy ones or be booked to the wrong one.
 - **Change:** resolve one destination object for each message: from the metadata bytes if they name a queue, else from the type id. Keep a frozen table of the allowed queues, made at the start, with UTF-8 bytes as key and no string for a message. Pass the object to the publisher instead of `GetDestination(int)`. Parse the metadata once.
@@ -734,7 +739,7 @@ The rule in an item wins over this table. The pair is the sample, not the messag
 | **GC-8** Buffers kept by each thread | At most about 4 MiB for each thread that saw large bodies (ESTIMATE) | Only if the soak shows more than 10% of the live heap | S |
 | **OUT-9** The first batch of a drain | At one lane it does not claim the next batch with its save (`RunWaveAsync`). Matters only with `ClaimWithSave`, which is off by default | Count round trips. Adopt if a drain of two full batches needs one fewer and a single batch no more | S |
 | **OUT-10** `NOTIFY` under load | One round trip follows another | Wait 2 to 5 ms between two, never before the first. The whole way takes 4.5 ms at p50 today (RECORDED), so: at least 50% fewer at 1,000/s, and p99 at most 1 ms higher | S, quiet host |
-| **OUT-11** Metadata is read several times for a message | From the audit; not checked here | Read it once, together with version 3 of the metadata in M2 | S |
+| **OUT-11** Metadata is read several times for a message | From the audit; not checked here | Partly built with version 3: the dispatcher reads it once to check the row and to find its destination. The publisher still reads it for the id, the headers and the queue, and the bookkeeping of a put-off row once more | S |
 | **NET-1** A shared pool of boxes for `ValueTask` without a result | `SharedPoolValueTaskMethodBuilder` exists only with a result. The audit expects up to 752 B, which cannot come from the messaging path: that takes 53 to 160 B in groups. A review adds that a builder of one's own keeps a method out of runtime async in .NET 11 (not checked) | Not in M1b. Measure one method of the dispatcher or a transport. Adopt at 50 B less for a message | S to M |
 | **DB-9** The purge returns its keys | Up to 1,000 for each batch, in a job that runs every five minutes | Let SQL return one row, together with other work there. A plan that is 4 to 6 times slower on old statistics needs a reproduction first | S |
 | **DB-10** One event in a unit of work | The array insert is used for one event too. The group path has a form for one already | A plain insert for one. Adopt at 1 KB less for each commit | S |
@@ -771,7 +776,7 @@ The rule in an item wins over this table. The pair is the sample, not the messag
 | A special path for an acknowledgement on a closed channel | It fails, `SettleAsync` catches it, and the message comes again and meets its marker. A check for 0 is a tidy-up |
 | `AllowSynchronousContinuations = false`, or a copy of the `ConnectionFactory` | The first is the default of the channel; each receiver has a factory of its own already |
 | No lock limit for the markers | A marker in another open transaction could then hold a worker. For its cost see PG-8 |
-| A version 5 UUID for `Faulted<T>` | The inbox reads a time from the id. Derive it as in KFK-1, which keeps the time bits |
+| A version 5 UUID for `Faulted<T>` | The inbox reads a time from the id. Derive it as in KFK-1, which keeps the time bits (built: `GroupProcessor.FaultId`) |
 | Skip the checked commit, or the savepoint, on Npgsql 11 | **Events and business rows would be lost without an error.** `CommitAsync` after a failed and swallowed statement returned normally on 10.0.3 and on 11.0.0, and no row was kept (MEASURED). Open upstream as [npgsql 6775](https://github.com/npgsql/npgsql/issues/6775). Only a released version that passes this test on every supported version could change it |
 | `return` in `AnswerAsync` when no tag is open | `Remove` gives 0 only after the session was closed. Then each acknowledgement goes alone, fails on a dead channel, and is caught. On a channel that still lives it is right to send it |
 | Time gates on hosted runners | They measure the runner |

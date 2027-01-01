@@ -113,9 +113,28 @@ internal static class RecoveryHost
     /// <summary>Runs until it is killed, or until nobody reads its output any more.</summary>
     internal static async Task<int> RunAsync(string broker, string database, string service, string held)
     {
-        using var host = Create(broker, database, service, new Behaviour { Held = held, OnHold = static () => Console.Out.WriteLine(Holding) });
+        var gate = new Lock();
+        var ready = false;
+        var holding = false;
+        using var host = Create(broker, database, service, new Behaviour
+        {
+            Held = held,
+            OnHold = () =>
+            {
+                lock (gate)
+                {
+                    if (ready) Console.Out.WriteLine(Holding);
+                    else holding = true;
+                }
+            },
+        });
         await host.StartAsync();
-        await Console.Out.WriteLineAsync(Ready);
+        lock (gate)
+        {
+            Console.Out.WriteLine(Ready);
+            if (holding) Console.Out.WriteLine(Holding);
+            ready = true;
+        }
         // The parent's end closes the input, so no child outlives it.
         await Console.In.ReadToEndAsync();
         return 0;

@@ -12,6 +12,8 @@ public sealed class RabbitMqMessagingOptions
     public Action<ConnectionFactory>? ConfigureConnection { get; set; }
 
     /// <summary>How often a message may fail; the next failure makes it a dead letter. 5 by default.</summary>
+    /// <remarks>The <c>x-delivery-limit</c> of the queue is one higher. When the process or its connection ends during the last attempt, the
+    /// message comes once more, and the library ends it without running its handler.</remarks>
     public int DeliveryLimit { get; set; } = 5;
 
     /// <summary>How long the broker holds a message back before it comes again, and by how much that grows with each failure. 1 s by default.</summary>
@@ -72,6 +74,8 @@ public sealed class RabbitMqMessagingOptions
             ArgumentOutOfRangeException.ThrowIfGreaterThan(HandlerTimeout, TimeSpan.FromMilliseconds(int.MaxValue));
         }
         ArgumentOutOfRangeException.ThrowIfLessThan(DeliveryLimit, 1);
+        // The queue gets one more.
+        ArgumentOutOfRangeException.ThrowIfEqual(DeliveryLimit, int.MaxValue);
         ArgumentOutOfRangeException.ThrowIfLessThan(RetryMinimum, TimeSpan.FromMilliseconds(1));
         ArgumentOutOfRangeException.ThrowIfLessThan(RetryMaximum, RetryMinimum);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(RetryMaximum, TimeSpan.FromMilliseconds(int.MaxValue));

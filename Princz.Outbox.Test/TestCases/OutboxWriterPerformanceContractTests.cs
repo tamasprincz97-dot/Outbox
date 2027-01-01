@@ -11,12 +11,13 @@ using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
 using Princz.Outbox.Test.TestUtils;
 using Princz.Outbox.Test.TestUtils.PostgreSql;
 using Xunit;
+using Xunit.Abstractions;
 using Princz.Outbox.Persistence.EFCore;
 using Princz.Outbox.Persistence.Npgsql;
 
 namespace Princz.Outbox.Test.TestCases;
 
-public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases databases, OutboxStorageLayout layout) : LayoutDbTestBase(databases, layout)
+public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases databases, OutboxStorageLayout layout, ITestOutputHelper output) : LayoutDbTestBase(databases, layout)
 {
     private static ProductAddedEvent Message(int index) => new()
     {
@@ -581,13 +582,44 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
     public async Task ArrayWriter_CommitOnAnotherConnection_AllocatesNoMoreThanOnTheSame()
     {
         await ResetAsync();
-        await using var one = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Maximum Pool Size=1");
-        await using var two = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Maximum Pool Size=2");
+        var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            Environment = { ["DOTNET_TieredCompilation"] = "0" },
+        };
+        foreach (var argument in new[] { "exec", typeof(OutboxWriterPerformanceContractTests).Assembly.Location,
+            ArrayWriterMovementMode, TestDbContextFactory.ConnectionString, Layout.ToString() })
+            start.ArgumentList.Add(argument);
+        using var child = Process.Start(start)!;
+        var stdout = child.StandardOutput.ReadToEndAsync();
+        var stderr = child.StandardError.ReadToEndAsync();
+        try { await child.WaitForExitAsync().WaitAsync(TimeSpan.FromMinutes(2)); }
+        catch (TimeoutException)
+        {
+            child.Kill(entireProcessTree: true);
+            await child.WaitForExitAsync();
+            Assert.Fail("The Array writer allocation probe timed out: " + await stderr);
+        }
+        var measured = await stdout;
+        output.WriteLine(measured);
+        Assert.True(child.ExitCode == 0, measured + (await stderr));
+    }
+
+    internal const string ArrayWriterMovementMode = "array-writer-movement";
+
+    internal static async Task<int> MeasureArrayWriterMovementAsync(string connectionString, OutboxStorageLayout layout)
+    {
+        MessageTypeHelper.Add(TestDataFactory.ProductAddedEventTypeId, typeof(ProductAddedEvent));
+        await using var one = NpgsqlDataSource.Create(connectionString + ";Maximum Pool Size=1");
+        await using var two = NpgsqlDataSource.Create(connectionString + ";Maximum Pool Size=2");
         // Two idle connections, which the pool hands out in turn: each unit of `two` gets the other one (asserted below).
         await using (await two.OpenConnectionAsync())
         await using (await two.OpenConnectionAsync()) { }
-        var staying = Provider(one, OutboxWriterMode.Array);
-        var moving = Provider(two, OutboxWriterMode.Array);
+        NpgsqlOutboxUnitOfWorkProvider ProviderFor(NpgsqlDataSource source) => new(source, TestDataFactory.JsonOutboxSerializer,
+            TimeProvider.System, writerMode: OutboxWriterMode.Array, layout: layout, schema: TestSchema.Current);
+        var staying = ProviderFor(one);
+        var moving = ProviderFor(two);
         var next = 0;
 
         async Task<(long Bytes, int Backend)> CommitAsync(NpgsqlOutboxUnitOfWorkProvider provider)
@@ -604,27 +636,43 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
             return (GC.GetTotalAllocatedBytes(precise: true) - before, backend);
         }
 
-        // Warm-up: each connection prepares the insert, and the JIT settles.
-        for (var i = 0; i < 4; i++)
+        // Warm each path and connection in the isolated process. Tiered compilation is disabled before it starts.
+        for (var i = 0; i < 200; i++)
         {
             await CommitAsync(staying);
             await CommitAsync(moving);
         }
-        const int Rounds = 9;
+        const int Rounds = 51;
         var stay = new long[Rounds];
+        var control = new long[Rounds];
         var move = new long[Rounds];
         var backends = new int[Rounds];
         for (var round = 0; round < Rounds; round++)
         {
-            stay[round] = (await CommitAsync(staying)).Bytes;
-            (move[round], backends[round]) = await CommitAsync(moving);
+            if (round % 2 == 0)
+            {
+                stay[round] = (await CommitAsync(staying)).Bytes;
+                (move[round], backends[round]) = await CommitAsync(moving);
+                control[round] = (await CommitAsync(staying)).Bytes;
+            }
+            else
+            {
+                control[round] = (await CommitAsync(staying)).Bytes;
+                (move[round], backends[round]) = await CommitAsync(moving);
+                stay[round] = (await CommitAsync(staying)).Bytes;
+            }
         }
         for (var round = 1; round < Rounds; round++)
             Assert.NotEqual(backends[round - 1], backends[round]);
         Array.Sort(stay);
+        Array.Sort(control);
         Array.Sort(move);
         var extra = move[Rounds / 2] - stay[Rounds / 2];
+        var controlDifference = control[Rounds / 2] - stay[Rounds / 2];
+        Console.WriteLine($"Same connection: {string.Join(',', stay)} B; control: {string.Join(',', control)} B; moving: {string.Join(',', move)} B; median difference {extra} B, control difference {controlDifference} B.");
+        Assert.True(Math.Abs(controlDifference) < 500, $"The same-connection control differed by {controlDifference} B.");
         Assert.True(extra < 500, $"A commit on another connection allocated {extra} B more than one on the same ({stay[Rounds / 2]} B).");
+        return 0;
     }
 
     [Theory]
@@ -1661,13 +1709,13 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
 }
 
 [Collection(Name)]
-public sealed class SingleTableOutboxWriterPerformanceContractTests(LayoutDatabases databases) : OutboxWriterPerformanceContractTests(databases, OutboxStorageLayout.SingleTable)
+public sealed class SingleTableOutboxWriterPerformanceContractTests(LayoutDatabases databases, ITestOutputHelper output) : OutboxWriterPerformanceContractTests(databases, OutboxStorageLayout.SingleTable, output)
 {
     internal const string Name = "OutboxWriterPerformanceContractTests";
 }
 
 [Collection(SingleTableOutboxWriterPerformanceContractTests.Name)]
-public sealed class SplitOutboxWriterPerformanceContractTests(LayoutDatabases databases) : OutboxWriterPerformanceContractTests(databases, OutboxStorageLayout.Split);
+public sealed class SplitOutboxWriterPerformanceContractTests(LayoutDatabases databases, ITestOutputHelper output) : OutboxWriterPerformanceContractTests(databases, OutboxStorageLayout.Split, output);
 
 [CollectionDefinition(SingleTableOutboxWriterPerformanceContractTests.Name)]
 public sealed class OutboxWriterPerformanceContractTestsCollection : ICollectionFixture<LayoutDatabases>;

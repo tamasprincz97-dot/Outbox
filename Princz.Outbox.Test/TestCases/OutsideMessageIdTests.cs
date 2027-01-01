@@ -231,7 +231,7 @@ public sealed class OutsideMessageIdTests(LayoutDatabases databases) : IClassFix
         var ids = Enumerable.Range(0, 6).Select(i => OutboxMessageIds.New(DateTimeOffset.UtcNow.AddMinutes(-1).AddMilliseconds(i))).ToArray();
         await using (var db = databases.Factory(layout).CreateDbContext())
         {
-            string?[] metadata = [null, Stored, """{"v":3,"messageId":7}""", "{", """{"v":1,"later":true}""", """{"v":1,"messageId":"x"}"""];
+            string?[] metadata = [null, Stored, """{"v":4,"messageId":7}""", "{", """{"v":1,"later":true}""", """{"v":1,"messageId":"x"}"""];
             for (var i = 0; i < ids.Length; i++)
             {
                 db.OutboxMessages.Add(new OutboxMessageEntity
@@ -258,7 +258,7 @@ public sealed class OutsideMessageIdTests(LayoutDatabases databases) : IClassFix
         await using var check = databases.Factory(layout).CreateDbContext();
         var newer = await check.OutboxMessages.AsNoTracking().SingleAsync(m => m.Id == ids[2]);
         Assert.Equal((0, null, null), (newer.RetryCount, newer.ProcessedOnUtc, newer.FailedPermanentlyOnUtc));
-        Assert.Equal("""{"v":3,"messageId":7}""", newer.Metadata);
+        Assert.Equal("""{"v":4,"messageId":7}""", newer.Metadata);
     }
 
     // The due lane reads the same column, and a replayed row still has its outside id.

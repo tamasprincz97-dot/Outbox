@@ -17,6 +17,12 @@ public interface IOutboxIsolatingPublisher : IOutboxPublisher
     /// </summary>
     string GetDestination(int typeId) => string.Create(System.Globalization.CultureInfo.InvariantCulture, $"type {typeId}");
 
+    /// <summary>
+    /// The name of the destination of the messages that name <paramref name="queue"/>, whatever their type. Asked once per queue and
+    /// kept. It is that of a type whose messages all go to the same queue, if <see cref="GetDestination(int)"/> says it in this way.
+    /// </summary>
+    string GetDestination(string queue) => "queue " + queue;
+
     /// <summary>Publishes like <see cref="IOutboxPublisher.PublishAsync"/>, but asks the broker when no answer comes in time.</summary>
     /// <remarks>
     /// <para><see cref="OutboxSendLimit.Timeout"/> counts from the moment the client has taken over the message. If the client has

@@ -209,6 +209,76 @@ public sealed class MessageHeadersPathTests(LayoutDatabases databases) : IClassF
             (await Assert.ThrowsAsync<InvalidOperationException>(() => Call(new(Given()) { ["attempt"] = 2L }))).Message);
     }
 
+    /// <summary>A queue is part of the same text: every call above stores it, and a repeated call that names another one is another message.</summary>
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public async Task EveryPublishingCall_StoresTheQueue(OutboxStorageLayout layout)
+    {
+        OutboxQueues.Add("paths.pay", "paths.ship");
+        const string Expected = """{"v":3,"queue":"paths.pay"}""";
+        var options = new OutboxPublishOptions { Queue = "paths.pay" };
+        IOutbox outbox = new OutboxService(new NpgsqlOutboxWriter(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, null, layout, schema: TestSchema.Current));
+        var ids = new List<Guid>();
+        await using (var connection = new NpgsqlConnection(Cs(layout)))
+        {
+            await connection.OpenAsync();
+            await using var transaction = await connection.BeginTransactionAsync();
+            await using var batch = new NpgsqlBatch(connection, transaction) { BatchCommands = { new NpgsqlBatchCommand("SELECT 1") } };
+            ids.Add(await outbox.For(connection, transaction).InsertAsync(new InvoiceIssued("1"), options: options));
+            ids.Add(await outbox.For(batch).ExecuteAndInsertAsync(new InvoiceIssued("2"), options: options));
+            var scheduled = await outbox.For(connection, transaction).ScheduleAsync(new InvoiceIssued("3"), DateTimeOffset.UtcNow.AddHours(1), options);
+            await using (var read = new NpgsqlCommand(TestSchema.In("SELECT metadata FROM outbox.scheduled_messages WHERE id = $1"), connection, transaction) { Parameters = { new() { Value = scheduled } } })
+                Assert.Equal($$"""{"v":3,"messageId":"{{scheduled}}","queue":"paths.pay"}""", await read.ExecuteScalarAsync());
+            await outbox.CommitAsync(connection, transaction);
+        }
+        await using (var db = Context(layout, NpgsqlOutboxWriterTests.Serializer))
+        {
+            ids.Add(outbox.For(db).Stage(new InvoiceIssued("4"), options: options));
+            await db.SaveChangesAsync();
+        }
+        await using var source = NpgsqlDataSource.Create(Cs(layout));
+        await using var services = Standalone(source, NpgsqlOutboxWriterTests.Serializer, layout);
+        var standalone = services.GetRequiredService<IStandaloneOutbox>();
+        var id = OutboxMessageIds.New();
+        Task<OutboxPublishReceipt> Call(string? queue) => standalone.PublishInNewTransactionAsync(new InvoiceIssued("5"), options: new() { EventId = id, Queue = queue });
+        Assert.Equal(OutboxStoreResult.Stored, (await Call("paths.pay")).Result);
+        ids.Add(id);
+
+        foreach (var each in ids) Assert.Equal(Expected, (await RowAsync(layout, each)).Metadata);
+        Assert.Equal(OutboxStoreResult.AlreadyStored, (await Call("paths.pay")).Result);
+        Assert.Contains("the queue differs", (await Assert.ThrowsAsync<InvalidOperationException>(() => Call("paths.ship"))).Message);
+        Assert.Contains("the queue differs", (await Assert.ThrowsAsync<InvalidOperationException>(() => Call(null))).Message);
+    }
+
+    // The call throws before it has a task, so nobody can forget to await the refusal.
+    [Theory]
+    [InlineData("paths.unlisted", "SendsTo(\"paths.unlisted\")")]
+    [InlineData("amq.direct", "amq.")]
+    [InlineData("", "empty")]
+    [InlineData("a\tb", "control character")]
+    public async Task ARefusedQueue_IsAnErrorOfTheCall_AndTheTransactionStaysUsable(string queue, string reason)
+    {
+        const OutboxStorageLayout layout = OutboxStorageLayout.SingleTable;
+        IOutbox outbox = new OutboxService(new NpgsqlOutboxWriter(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, null, layout, schema: TestSchema.Current));
+        await using var connection = new NpgsqlConnection(Cs(layout));
+        await connection.OpenAsync();
+        await using var transaction = await connection.BeginTransactionAsync();
+        await using var db = Context(layout, NpgsqlOutboxWriterTests.Serializer);
+        var options = new OutboxPublishOptions { Queue = queue };
+        Action[] calls =
+        [
+            () => _ = outbox.For(connection, transaction).InsertAsync(new InvoiceIssued("1"), options: options),
+            () => _ = outbox.For(connection, transaction).ScheduleAsync(new InvoiceIssued("1"), DateTimeOffset.UtcNow.AddHours(1), options),
+            () => outbox.For(db).Stage(new InvoiceIssued("1"), options: options),
+        ];
+        foreach (var call in calls) Assert.Contains(reason, Assert.Throws<ArgumentException>(call).Message, StringComparison.Ordinal);
+        Assert.Empty(db.ChangeTracker.Entries<OutboxMessageEntity>());
+
+        var id = await outbox.For(connection, transaction).InsertAsync(new InvoiceIssued("1"));
+        await outbox.CommitAsync(connection, transaction);
+        Assert.Null((await RowAsync(layout, id)).Metadata);
+    }
+
     [Fact]
     public async Task ARefusedHeaderOrCorrelationId_IsAnErrorOfTheCall_AndTheTransactionStaysUsable()
     {

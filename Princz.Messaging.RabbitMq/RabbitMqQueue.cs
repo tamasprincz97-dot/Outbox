@@ -27,7 +27,8 @@ internal sealed record RabbitMqQueue(string Name)
     private Dictionary<string, object?> Arguments => new()
     {
         ["x-queue-type"] = "quorum",
-        ["x-delivery-limit"] = DeliveryLimit,
+        // The library ends a message itself at its last attempt. One more delivery tells it when its process ended there.
+        ["x-delivery-limit"] = DeliveryLimit + 1,
         ["x-delayed-retry-type"] = "all",
         ["x-delayed-retry-min"] = (int)RetryMinimum.TotalMilliseconds,
         ["x-delayed-retry-max"] = (int)RetryMaximum.TotalMilliseconds,

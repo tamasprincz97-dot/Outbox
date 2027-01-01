@@ -17,7 +17,7 @@ namespace Princz.Messaging.Testing;
 /// <para>An exception of the handler, also of a cancellation, leaves <c>RunAsync</c> unchanged, and what was recorded is dropped as in
 /// production.</para>
 /// <para>An event with a <see cref="MessageAttribute"/> needs no registration here. A host must still know it, by
-/// <see cref="MessagingBuilder.AddHandlers"/> or <see cref="MessagingBuilder.AddMessages"/>.</para>
+/// <see cref="MessagingBuilder.AddHandlers"/> or <see cref="MessagingBuilder.AddMessages"/>. The same holds for a queue and <c>SendsTo</c>.</para>
 /// </remarks>
 public sealed class HandlerTest
 {

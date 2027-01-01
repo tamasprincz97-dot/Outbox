@@ -34,6 +34,8 @@ public sealed class MessagingBuilder
 
     internal string? Service { get; private set; }
 
+    internal bool SendsFaults { get; private set; }
+
     /// <summary>
     /// Names the service. Its queues begin with this name in kebab case. Without this call it is the application name of the host, which
     /// is by default the name of the entry assembly: another name later means new queues, and what waits in the old ones stays there.
@@ -43,6 +45,19 @@ public sealed class MessagingBuilder
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         Service = name;
+        return this;
+    }
+
+    /// <summary>
+    /// Sends a <see cref="Faulted{T}"/> for each message on which a handler of this host gives up, so that other services can react, for
+    /// example cancel the order. Without this call a message only becomes a dead letter.
+    /// </summary>
+    /// <remarks>Each one holds the message once more, and is a row of the outbox until it is sent. The broker gets one more exchange for each
+    /// message that is handled here. A message that is too large, damaged or without an id, and one with an unknown name, never causes one.
+    /// A subscriber needs no call. A dispatcher in a process of its own needs <c>AddMessage&lt;Faulted&lt;T&gt;&gt;()</c>.</remarks>
+    public MessagingBuilder PublishFaults()
+    {
+        SendsFaults = true;
         return this;
     }
 
@@ -193,7 +208,15 @@ public sealed class MessagingBuilder
         if (_transport is null) ThrowHelper.ThrowInvalidOperationException("The messaging library needs a broker. Call UseRabbitMq of the package Princz.Messaging.RabbitMq.");
         var known = Services.FirstOrDefault(static service => service.ServiceType == typeof(OutboxWireFormats) && !service.IsKeyedService);
         Formats = known?.ImplementationInstance as OutboxWireFormats ?? new();
-        foreach (var message in _messages) Formats.Named(message);
+        if (SendsFaults)
+            foreach (var message in _handlers.SelectMany(MessagesOf))
+                if (!MessagingNames.IsFault(message)) _messages.Add(typeof(Faulted<>).MakeGenericType(message));
+        foreach (var message in _messages)
+        {
+            Formats.Named(message, MessagingNames.Of(message));
+            // Who sends a fault does not know whether anybody wants it. In each process that can dispatch it.
+            if (MessagingNames.IsFault(message)) MessageTypeHelper.AllowNoSubscribers(message);
+        }
         if (known is null) Services.AddOutboxWireFormats(Formats);
         if (!Services.Any(static service => service.ServiceType == typeof(IOutboxSerializer) && !service.IsKeyedService))
             Services.AddSystemTextJsonSerializer(System.Text.Json.JsonSerializerOptions.Web);

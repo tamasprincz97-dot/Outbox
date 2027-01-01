@@ -46,4 +46,28 @@ public sealed class OutboxPublishOptions
     /// An older one leaves such a row waiting.</para>
     /// </remarks>
     public IEnumerable<KeyValuePair<string, object>>? Headers { get; init; }
+
+    /// <summary>
+    /// The one queue that gets the message, instead of the subscribers of its type; null sends it to them. Only a name that was given to
+    /// <c>OutboxQueues.Add</c>, or to <c>SendsTo</c> of the messaging library; the call throws <see cref="ArgumentException"/> for any other.
+    /// </summary>
+    /// <remarks>
+    /// <para>The RabbitMQ publishers over AMQP 0.9.1 send to a queue. A dispatcher with another publisher leaves the message waiting, and so
+    /// does one that does not know the name.</para>
+    /// <para>Every dispatcher of the database must know metadata of version 3 before the first such message is written. An older one
+    /// leaves the row waiting.</para>
+    /// </remarks>
+    public string? Queue { get; init; }
+
+    /// <summary><paramref name="options"/> with <paramref name="queue"/>.</summary>
+    /// <exception cref="ArgumentException">The options name another queue.</exception>
+    internal static OutboxPublishOptions To(string queue, OutboxPublishOptions? options)
+    {
+        ArgumentNullException.ThrowIfNull(queue);
+        if (options is null) return new() { Queue = queue };
+        if (options.Queue == queue) return options;
+        if (options.Queue is { } other) throw new ArgumentException($"The message goes to the queue '{queue}', but its options name '{other}'.", nameof(options));
+        // Every property above.
+        return new() { EventId = options.EventId, MessageId = options.MessageId, CorrelationId = options.CorrelationId, Headers = options.Headers, Queue = queue };
+    }
 }

@@ -175,7 +175,12 @@ Public types are `OutboxServiceCollectionExtensions`, `OutboxDispatcher`, `Outbo
   [Princz.Outbox.Test/TestCases/OutboxDispatcherDetailTests.cs:UnknownEncoding_IsNeverHandedToAPublisher_AndSpendsNoRetry]
 - A row whose metadata has a higher version is treated in the same way. A row whose metadata is invalid is a dead letter at
   once, without its retries; the rest of the batch goes on. A row without metadata costs one length check.
-  [OutboxDispatcher.cs:MetadataState]
+  [OutboxDispatcher.cs:CanSend]
+- A row that names a queue is treated like one of a newer version unless the publisher declares `SendsToQueues` and
+  `OutboxQueues` knows the name. [OutboxDispatcher.cs:CanSend]
+  A process with registered queue names and an unsupported publisher logs a warning on host start, and the dispatcher logs
+  each of the first 256 unsupported queue names once. [OutboxIsolationService.cs:StartAsync] [OutboxDispatcher.cs:QueueNotSent]
+  [Princz.Outbox.Test/TestCases/OutboxQueueTests.cs:RowThatCannotReachItsQueue_Waits_AndIsPublishedNowhere]
   [Princz.Outbox.Test/TestCases/OutboxDispatcherDetailTests.cs:MetadataOfANewerVersion_SpendsNoRetry_AndInvalidMetadata_IsADeadLetterAtOnce]
 - An `Interrupted` message is republished alone in the same batch. If it is interrupted again, the failure is charged to
   it. When a lone republish finds the broker unavailable or the publish limit passes, the remaining interrupted messages
@@ -234,6 +239,8 @@ Public types are `OutboxServiceCollectionExtensions`, `OutboxDispatcher`, `Outbo
 - Database access goes only through `IOutboxStore` and its batches. Each running batch holds one connection, one
   transaction and the locks of its rows. This directory contains no SQL. [OutboxDispatcher.cs:ReadBatchAsync]
 - Broker access goes only through the registered `IOutboxPublisher`. [OutboxDispatcher.cs:StartPublish]
+- The destination of a row is the queue that it names, or else that of its type, so one type can have several. A row that
+  cannot be sent gets none. [OutboxIsolation.cs:Of] [Princz.Outbox.Test/TestCases/OutboxIsolationTests.cs:HangingQueue_PausesItsOwnRows_AndNoOtherRowsOfTheType]
 - `OutboxIsolationService` starts before the two workers. It does nothing unless `OutboxOptions.DestinationTimeout` is positive;
   then it fails the start when the publisher, the store or `BatchPublish` cannot support it, and then runs one early claim at a
   time (probe, release, sweep). No pause can begin before it runs. [OutboxIsolationService.cs:StartAsync]

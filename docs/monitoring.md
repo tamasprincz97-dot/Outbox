@@ -5,7 +5,7 @@ Everything here is optional. The library never calls an extension, and the queri
 ## 0. What the library reports itself
 
 - `outbox.oldest_pending_age` (seconds): age of the oldest message that could be dispatched now, meaning fresh rows plus retries already due. Rows still waiting for a retry delay do not count. The gauge computes age from the last observed row timestamp, so it can keep growing through a database refresh failure. A successful refresh of an empty backlog reports zero.
-- `outbox.unknown_type` (counter): rows this process could not publish because it does not know their type id, the encoding of their payload, or the version of their metadata (the log names each once). They are released or deferred without spending a retry and stay pending for a process (for example a newer version) that knows the type. See [Rows that cannot be sent](#rows-that-cannot-be-sent).
+- `outbox.unknown_type` (counter): rows this process could not publish because it does not know their type id, the encoding of their payload, the version of their metadata, or the queue that they name (the log names each once). They are released or deferred without spending a retry and stay pending for a process (for example a newer version) that knows the type. See [Rows that cannot be sent](#rows-that-cannot-be-sent).
 - `outbox.messages_deferred` (counter, tagged `outbox.type_id`): rows put off for one to fifteen minutes without spending a retry, because this process cannot send them now (an unknown type id, or a destination the transport reports missing). A retry-lane row without a spent attempt whose send was `Unavailable` (a publish timeout, say) is deferred and counted here too. Counted after the save. A steady rate means such rows are waiting; see [Rows that cannot be sent](#rows-that-cannot-be-sent).
 - `outbox.dead_letters` (gauge): dead-lettered rows still stored, refreshed by the same query as the oldest-pending age (an index-only count over the dead-letter index). No sample is emitted before the worker has a count, after a failed refresh, or when the store does not count dead letters. Alert separately on absent samples if your deployment expects this count.
 - `outbox.messages_enqueued` and `outbox.messages_published` (counters): inflow and outflow. A gap that keeps widening means dispatch is falling behind. The units of work count after their commit. `NpgsqlOutboxWriter` counts at its insert, before the caller commits, and the EF interceptor at `SaveChanges` inside an enclosing transaction, so with those two a rolled-back transaction leaves its messages counted. An event of `outbox.For(db).Stage` can also be counted once too often after a failed save that is given up with `AcceptAllChanges`, or a save that another interceptor answered.
@@ -42,6 +42,7 @@ Everything here is optional. The library never calls an extension, and the queri
 - `inbox.unknown_names_returned` and `inbox.unknown_names_counted` (counters, `Princz.Messaging` only): deliveries whose message name has no handler in that instance, or whose compression or dictionary it does not know; the log says which. Returned ones wait for an instance that knows it and are normal during a deployment; one message counts again at each return. Counted ones are older than `UnknownNameWait` or have no name, and become dead letters at the delivery limit. After a deployment both should stop.
 - Span `inbox.process` (source `MessagingInstrumentation.ActivitySourceName`, `Princz.Messaging` only): one for each group of messages, with the publisher as its parent for a message alone and a link to each publisher for several. `inbox.outcome` is `acknowledged`, `duplicate`, `rejected`, `dead_lettered`, `returned` or `mixed`; for `mixed`, `inbox.outcome.<name>` has the numbers. Its status is an error when a message failed or the group went back because of a fault. `MessagingInstrumentation.MeterName` is the meter of the `inbox.*` metrics, `Princz.Outbox`.
 - `inbox.messages_too_large` (counter, tagged `messaging.destination.name` = queue, `Princz.Messaging` only): messages above `MaxMessageBytes`, as they were sent or decompressed, or above the `maxDecompressedBytes` of the serializer (16 MiB by default), which became dead letters. Any value needs a look: the setting is too small or a producer sends too much. After a correction the messages can be sent again from the dead-letter queue.
+- `inbox.faults_not_stored` (counter, tagged `messaging.destination.name` = queue, `Princz.Messaging` with `PublishFaults()` only): dead letters whose `Faulted<T>` the database refused, so no subscriber is told. Expected 0. Each one is also an `Error` in the log with the message id. While the database is away or a right is missing the message waits instead, with a `Warning` at each return; one that was sent again from a dead-letter queue does not wait and counts here, because each wait would run its handler once more.
 - `inbox.handlers_left_behind` (up-down counter, tagged `messaging.destination.name` = queue, `Princz.Messaging` only): handlers that ignore their cancellation and still run. Alert above 0 for more than a few minutes. At 8 the queue is no longer received from and its health check is `Unhealthy`.
 - Bucket limits of the two age histograms: both advise the limits 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300 and 1800 seconds, so a 100 ms target can be read; OpenTelemetry's default limits (0, 5, 10, 25 and so on) would put every age up to 5 s into one bucket. The OpenTelemetry .NET SDK honours this advice from version 1.10; a view that sets its own bucket limits or another aggregation replaces it, a view that only renames the metric or limits its tags keeps these limits, and collectors that ignore advice keep their defaults. Existing charts of `outbox.message_age_at_publish` change with the new buckets, and each series gets about one more bucket. Queries and alerts that name a former limit, such as `le="25"`, must be changed, and ages above 1800 s now share the last bucket (the defaults went up to 10,000 s); for long outages use `outbox.oldest_pending_age`. The histograms in milliseconds keep the defaults.
 - `outbox.messages_purged` (counter, tagged `kind` = processed, failed or inbox): what retention removed. Flat while the tables grow means cleanup has stalled.
@@ -229,6 +230,16 @@ SELECT count(*) AS dead_letters FROM outbox.outbox_messages WHERE failed_permane
 
 This counts rows, so run it ad hoc, not on a tight schedule against a large backlog. For a continuous signal use `outbox.oldest_pending_age`.
 
+**Scheduled messages** have no metric of their own. Alert on the error that begins with `Moving the due scheduled messages to the outbox failed`, and check how
+late the oldest one is. More than a few seconds means that no process runs `AddOutboxScheduleService`, that its moves fail, or that the outbox is full:
+
+```sql
+SELECT now() - min(due_at) AS late FROM outbox.scheduled_messages WHERE due_at <= now();
+```
+
+A scheduled message keeps the id of the moment it was scheduled, so `inbox.message_age_at_handler` includes the planned wait: a reminder for next week
+records seven days although it is on time. `outbox.message_age_at_publish` counts from the move into the outbox.
+
 Rows sent again after an incident with the statements in the guide's [Sending published events again](guide.md#sending-published-events-again) count as `retries_due`, or as `retries_waiting` after a failed attempt or while they are deferred, until they are published. While they are due, `outbox.oldest_pending_age` reports the age of their creation time, which can be hours or days, and retries that fall due wait behind them. `outbox.message_age_at_publish` and `inbox.message_age_at_handler` record the resent messages with that old age, often above the highest bucket limit (1800 s), so their high percentiles rise although new events are on time.
 
 No table stores the enqueue time: every id is a ULID or UUIDv7 whose first 48 bits are that time, and the migrations create `outbox.message_time(id)` to read it (the same instant as `OutboxMessageIds.GetTimestamp` in C#). Both queries below walk one partial index; under the Split layout read `outbox.outbox_message_state` instead of `outbox.outbox_messages`.
@@ -285,12 +296,12 @@ answer.
 
 Two kinds of row cannot be sent by a process even though the broker works: a row whose type id the process does not
 know (`outbox.unknown_type`; the RabbitMQ, Kafka and NATS publishers report it only with `WireFormats`, and without it
-send every type id), and a row whose destination the transport reports missing, such as a queue or exchange that does
+send every type id; a row for a [queue](guide.md#send-to-one-queue) that the publisher or the process does not know counts here too), and a row whose destination the transport reports missing, such as a queue or exchange that does
 not exist, a topic that does not exist or is closed to the client, or a subject no stream captures. The second kind is
 reported only by publishers with more than one destination: RabbitMQ AMQP 1.0 with `RoutingKeyForType`, the Confluent and
-Dekaf Kafka publishers with `TopicForType`, NATS with `SubjectForType`, each of them with `WireFormats`, and the Wolverine
-bus publisher for a missing exchange (reply code 404). With one destination nothing behind such a row could be sent
-either, so it counts as an outage. A RabbitMQ message that reaches its exchange but no queue is neither: the broker
+Dekaf Kafka publishers with `TopicForType`, NATS with `SubjectForType`, each of them with `WireFormats`, the RabbitMQ publishers over AMQP 0.9.1 for a message that names a
+queue, and the Wolverine bus publisher for a missing exchange (reply code 404). With one destination nothing behind such a row could be sent
+either, so it counts as an outage. A published RabbitMQ message that reaches its exchange but no queue is neither: the broker
 answered, so it is `Failed`, charged and a dead letter after its last retry, unless its type has
 `MessageTypeHelper.AllowNoSubscribers` ([guide](guide.md#events-that-nobody-reads-yet)).
 

@@ -37,12 +37,28 @@ public static class RabbitMqMessagingBuilderExtensions
         options.Validate();
         return messaging.UseTransport(() =>
         {
-            string[] names = [.. messaging.Messages.Select(type => type.GetCustomAttribute<MessageAttribute>(inherit: false)!.Name)];
+            string[] names = [.. messaging.Messages.Select(MessagingNames.Of)];
             messaging.Services.AddRabbitMqOutboxPublisher((_, ct) => ConnectPublisherAsync(uri, options, names, ct), publisher => publisher.WireFormats = messaging.Formats);
             messaging.Services.AddSingleton(sp => new RabbitMqReceivers(sp.GetRequiredService<MessagingStorage>(), sp.GetRequiredService<HandlerEndpoints>(), queue => Factory(uri, options, queue), options,
                 sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<ILoggerFactory>()));
             messaging.Services.AddSingleton<IHostedService>(sp => sp.GetRequiredService<RabbitMqReceivers>());
         });
+    }
+
+    /// <summary>
+    /// Names the queues that this host sends to, for <see cref="MessageContext.Send"/>, <see cref="TransactionContext.Send"/> and
+    /// <see cref="OutboxPublishOptions.Queue"/>. Any other queue is refused at the call. It calls <see cref="OutboxQueues.Add"/>.
+    /// </summary>
+    /// <remarks>Nothing is created: the host whose handler has the queue creates it. Until then the message waits in the outbox, and
+    /// counts as failed when others are sent meanwhile. Every host that dispatches from the same outbox needs the same names.</remarks>
+    /// <param name="messaging">The builder of <c>AddMessaging</c>.</param>
+    /// <param name="queues">For example <c>"payment.take-payment"</c>, the service and the handler class in kebab case.</param>
+    /// <exception cref="ArgumentException">A name is empty, has more than 255 bytes or a control character, or begins with <c>amq.</c>.</exception>
+    public static MessagingBuilder SendsTo(this MessagingBuilder messaging, params string[] queues)
+    {
+        ArgumentNullException.ThrowIfNull(messaging);
+        OutboxQueues.Add(queues);
+        return messaging;
     }
 
     private static ConnectionFactory Factory(Uri uri, RabbitMqMessagingOptions options, string name)

@@ -6,7 +6,8 @@ namespace Princz.Outbox;
 
 /// <summary>
 /// With <see cref="OutboxOptions.DestinationTimeout"/> on, fails the start of a host that cannot support it, and then runs the
-/// early claim: a loop of its own, so that neither the fresh lane nor the retry lane waits for a probe. Otherwise it does nothing.
+/// early claim: a loop of its own, so that neither the fresh lane nor the retry lane waits for a probe. Also warns at startup
+/// when registered queue names cannot be served by the publisher.
 /// </summary>
 /// <remarks>One batch at a time, so it holds at most one dispatch connection. The dispatcher is otherwise built at the first batch,
 /// where an error would only be logged and repeated.</remarks>
@@ -23,8 +24,12 @@ internal sealed class OutboxIsolationService(
 
     public override Task StartAsync(CancellationToken cancellationToken)
     {
+        var isolates = options.Value.IsolatesDestinations;
+        if (!isolates && !OutboxQueues.HasNames) return Task.CompletedTask;
         // A host without a publisher only writes, whatever settings it shares with its dispatchers.
-        if (!options.Value.IsolatesDestinations || services.GetService<IOutboxPublisher>() is null) return Task.CompletedTask;
+        if (services.GetService<IOutboxPublisher>() is not { } publisher) return Task.CompletedTask;
+        if (OutboxQueues.HasNames && !publisher.SendsToQueues) OutboxLogger.LogPublisherCannotSendToQueues(logger);
+        if (!isolates) return Task.CompletedTask;
         if (services.GetService<OutboxWorkerMarker>() is null)
         {
             throw new InvalidOperationException($"{nameof(OutboxOptions)}.{nameof(OutboxOptions.DestinationTimeout)} needs the background workers, " +

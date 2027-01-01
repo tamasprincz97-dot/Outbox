@@ -348,4 +348,23 @@ public sealed class HandlerTestTests
         };
         Assert.All(errors, error => Assert.Contains("needs a real PostgreSQL", error.Message, StringComparison.Ordinal));
     }
+
+    [Fact]
+    public async Task RecordedEvent_HasWireNameForFaultedMessage()
+    {
+        new OutboxWireFormats().Named(typeof(Faulted<Placed>), MessagingNames.Of(typeof(Faulted<Placed>)));
+        var fault = new Faulted<Placed>
+        {
+            FaultedMessageId = Guid.NewGuid(),
+            Message = Order,
+            Queue = "orders.ship",
+            Reason = FaultReason.Failed,
+            Attempts = 6,
+            FaultedAt = DateTimeOffset.UtcNow,
+        };
+        var result = await RunAsync(context => context.Publish(fault));
+        var recorded = Assert.Single(result.Events);
+        Assert.Equal("handler-test.placed.v1.faulted", recorded.Name);
+        Assert.Equal(fault.FaultedMessageId, recorded.Read<Faulted<Placed>>().FaultedMessageId);
+    }
 }

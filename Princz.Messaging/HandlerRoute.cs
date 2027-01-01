@@ -17,9 +17,46 @@ internal abstract class HandlerRoute
     /// <summary>Undoes the encoding of a body. Null when the messages of this route are always plain.</summary>
     internal IOutboxContentDecoder? Decoder { get; set; }
 
+    /// <summary>Where a <see cref="Faulted{T}"/> goes when a message becomes a dead letter. Null when none is sent.</summary>
+    internal FaultTarget? Fault { get; set; }
+
     /// <summary>Decodes the body of <paramref name="delivery"/> before it returns; the handler never sees the buffer.</summary>
     /// <exception cref="UnreadableMessageException">The body is not the JSON of the message.</exception>
     internal abstract ValueTask HandleAsync(Delivery delivery, MessageContext context, CancellationToken ct);
+
+    /// <summary>Writes the plain body of <paramref name="delivery"/> as the property <paramref name="name"/>, or nothing when it is not JSON.</summary>
+    internal void WriteBody(Delivery delivery, Utf8JsonWriter json, ReadOnlySpan<byte> name)
+    {
+        if (delivery.DecodedBytes == 0)
+        {
+            Write(delivery.Body.Span, name);
+            return;
+        }
+        if (Decoder is null) return;
+        var buffer = ArrayPool<byte>.Shared.Rent(delivery.DecodedBytes);
+        try
+        {
+            var plain = buffer.AsSpan(0, delivery.DecodedBytes);
+            try { Decoder.Decode(delivery.Body.Span, plain); }
+            catch (InvalidDataException) { return; }
+            Write(plain, name);
+        }
+        finally { ArrayPool<byte>.Shared.Return(buffer); }
+
+        void Write(ReadOnlySpan<byte> body, ReadOnlySpan<byte> property)
+        {
+            // Before the name is written. As deep as the options of the message allowed.
+            var reader = new Utf8JsonReader(body, new JsonReaderOptions { MaxDepth = int.MaxValue });
+            try
+            {
+                if (!reader.Read()) return;
+                while (reader.Read()) { }
+            }
+            catch (JsonException) { return; }
+            json.WritePropertyName(property);
+            json.WriteRawValue(body, skipInputValidation: true);
+        }
+    }
 
     protected T Decode<T>(Delivery delivery, JsonTypeInfo<T> json)
     {

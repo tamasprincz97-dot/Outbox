@@ -97,7 +97,7 @@ public sealed partial class NpgsqlOutboxWriter
     /// <summary>
     /// Whether the message of <paramref name="row"/> is stored under <paramref name="id"/>; false when no such row exists. This is
     /// the only place that says what counts as the same message: the type, the format, the content before compression,
-    /// the outside message id and the headers.
+    /// the outside message id, the queue and the headers.
     /// </summary>
     /// <exception cref="InvalidOperationException">Another message is stored under the id.</exception>
     private async Task<bool> IsStoredAsync(NpgsqlConnection connection, NpgsqlArrayWriteBuffer row, Guid id, int timeout, CancellationToken ct)
