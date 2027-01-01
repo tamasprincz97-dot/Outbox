@@ -316,6 +316,9 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   `x-death` is `rejected` and no longer `delivery_limit`, and the queues have an `x-delivery-limit` that is one above `DeliveryLimit`. **A queue that
   an earlier build created must be deleted or renamed**, or the host does not start. Added: the counter `inbox.faults_not_stored`. Tests:
   `GroupProcessorTests`, `RabbitMqReceiverTests` and `MessagingHostTests`, each in its file `Faults`.
+- `Princz.Messaging` (not published yet): `Use<TFilter>()` runs an `IHandlerFilter` around every handler of the host
+  ([guide](../guide.md#code-around-every-handler)). A filter can leave a message out with `Skip(reason)`, which the new counter
+  `inbox.messages_skipped` shows. Tests: `GroupProcessorTests` and `TransactionHandlerTests`, each in its file `Filters`, and `MessagingRegistrationTests`.
 - Added: `OutboxSchema.MetadataColumnSql(layout, schema)`, the statement that adds the column within 5 s or changes nothing.
   The start of a dispatcher checks for the column.
 - Added: `OutboxStoredMessage.Metadata` and `OutboxStoredMessage.WireId`. A publisher of your own sends `WireId` as the message

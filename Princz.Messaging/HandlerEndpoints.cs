@@ -25,11 +25,12 @@ internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvi
 
     private readonly Dictionary<Type, object> _instances = [];
     private readonly TransactionEnlistment[] _enlistments = [.. services.GetServices<TransactionEnlistment>()];
+    private (Type Type, IHandlerFilter? Instance)[] _filters = [];
     private HandlerEndpoint[]? _all;
 
     internal IReadOnlyList<HandlerEndpoint> All => _all ??= Create();
 
-    /// <summary>Makes each handler once: a service that is missing must fail the start, and not each message.</summary>
+    /// <summary>Makes each handler and each filter once: a service that is missing must fail the start, and not each message.</summary>
     internal async Task CheckHandlersAsync()
     {
         if (All.Any(static endpoint => MessagingBuilder.IsInTransaction(endpoint.Handler)))
@@ -38,12 +39,12 @@ internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvi
             await using var other = services.CreateAsyncScope();
             foreach (var enlistment in _enlistments) enlistment.Check(scope.ServiceProvider, other.ServiceProvider, services.GetRequiredService<MessagingDataSource>().Source);
         }
-        foreach (var endpoint in All)
+        foreach (var type in All.Select(static endpoint => endpoint.Handler).Concat(messaging.Filters))
         {
             // Those that are one instance exist already. By the exact type: a handler can derive from another one.
-            if (_instances.ContainsKey(endpoint.Handler) || DescriptorOf(endpoint.Handler).Lifetime == ServiceLifetime.Singleton) continue;
+            if (_instances.ContainsKey(type) || DescriptorOf(type).Lifetime == ServiceLifetime.Singleton) continue;
             await using var scope = services.CreateAsyncScope();
-            scope.ServiceProvider.GetRequiredService(endpoint.Handler);
+            scope.ServiceProvider.GetRequiredService(type);
         }
     }
 
@@ -55,6 +56,7 @@ internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvi
 
     private HandlerEndpoint[] Create()
     {
+        _filters = [.. messaging.Filters.Select(type => (type, (IHandlerFilter?)InstanceOf(type)))];
         var endpoints = messaging.Handlers.Select(Create).ToArray();
         foreach (var queue in endpoints.GroupBy(endpoint => endpoint.Queue, StringComparer.Ordinal))
             if (queue.Count() > 1)
@@ -83,7 +85,7 @@ internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvi
         var source = services.GetRequiredService<MessagingDataSource>().Source;
         var writer = services.GetRequiredService<NpgsqlOutboxWriter>();
         var logger = services.GetRequiredService<ILoggerFactory>().CreateLogger(handler);
-        var scopes = instance is null ? services.GetRequiredService<IServiceScopeFactory>() : null;
+        var scopes = instance is null || Array.Exists(_filters, static filter => filter.Instance is null) ? services.GetRequiredService<IServiceScopeFactory>() : null;
         var enlistments = _enlistments.Length > 0 && MessagingBuilder.IsInTransaction(handler) ? new TransactionEnlistments(_enlistments, services.GetRequiredService<IServiceScopeFactory>()) : null;
         var time = services.GetRequiredService<TimeProvider>();
         return new(handler, queue, consumerId, GroupSizeOf(handler, settings), settings.Concurrency, (ushort)settings.Prefetch, routes, settings.OwnTimeout,
@@ -113,13 +115,16 @@ internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvi
                 ? Activator.CreateInstance(typeof(ScopedHandlerRoute<>).MakeGenericType(message), handler, info)
                 : Activator.CreateInstance(typeof(HandlerRoute<>).MakeGenericType(message), instance, info))!;
         route.Decoder = decoder;
+        if (_filters.Length > 0) route.Filters = new(queue, _filters);
         if (messaging.SendsFaults && !MessagingNames.IsFault(message)) route.Fault = new(MessageTypeHelper.GetIdFromType(typeof(Faulted<>).MakeGenericType(message)), queue);
         return route;
     }
 
-    // Null for a handler that needs a scope.
+    // Null for a handler or a filter that needs a scope.
     private object? InstanceOf(Type handler)
     {
+        // A class can be both.
+        if (_instances.TryGetValue(handler, out var known)) return known;
         var descriptor = DescriptorOf(handler);
         if (descriptor is not MessagingBuilder.HandlerDescriptor) return descriptor.Lifetime == ServiceLifetime.Singleton ? services.GetRequiredService(handler) : null;
         if (!NeedsNoScope(handler)) return null;

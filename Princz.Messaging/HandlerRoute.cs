@@ -20,9 +20,22 @@ internal abstract class HandlerRoute
     /// <summary>Where a <see cref="Faulted{T}"/> goes when a message becomes a dead letter. Null when none is sent.</summary>
     internal FaultTarget? Fault { get; set; }
 
+    /// <summary>What runs around the handler. Null when there is nothing.</summary>
+    internal HandlerFilters? Filters { get; set; }
+
     /// <summary>Decodes the body of <paramref name="delivery"/> before it returns; the handler never sees the buffer.</summary>
     /// <exception cref="UnreadableMessageException">The body is not the JSON of the message.</exception>
     internal abstract ValueTask HandleAsync(Delivery delivery, MessageContext context, CancellationToken ct);
+
+    /// <summary>Runs one filter, or after all of them the handler.</summary>
+    internal abstract ValueTask StepAsync(object message, FilterContext context, int index, int run, CancellationToken ct);
+
+    /// <summary>Calls the filter at <paramref name="index"/>, which comes from <paramref name="services"/> unless it is one instance.</summary>
+    protected ValueTask FilterAsync<T>(object message, FilterContext context, int index, int run, IServiceProvider? services, CancellationToken ct)
+    {
+        var (type, instance) = Filters!.All[index];
+        return (instance ?? (IHandlerFilter)services!.GetRequiredService(type)).InvokeAsync((T)message, context, new HandlerNext(context, index + 1, run), ct);
+    }
 
     /// <summary>Writes the plain body of <paramref name="delivery"/> as the property <paramref name="name"/>, or nothing when it is not JSON.</summary>
     internal void WriteBody(Delivery delivery, Utf8JsonWriter json, ReadOnlySpan<byte> name)
@@ -82,22 +95,36 @@ internal abstract class HandlerRoute
     }
 }
 
+/// <summary>For <see cref="IHandle{T}"/>.</summary>
+internal abstract class RecordingRoute<T>(JsonTypeInfo<T> json) : HandlerRoute
+{
+    protected abstract ValueTask CallAsync(T message, MessageContext context, CancellationToken ct);
+
+    internal sealed override ValueTask HandleAsync(Delivery delivery, MessageContext context, CancellationToken ct)
+    {
+        var message = Decode(delivery, json);
+        return Filters is null ? CallAsync(message, context, ct) : context.Filtering.RunAsync(this, message!, ct);
+    }
+
+    internal sealed override ValueTask StepAsync(object message, FilterContext context, int index, int run, CancellationToken ct) =>
+        index < Filters!.All.Length ? FilterAsync<T>(message, context, index, run, context.Recording!.Services, ct) : CallAsync((T)message, context.Recording!, ct);
+}
+
 /// <summary>For a handler that is one instance for the process.</summary>
-internal sealed class HandlerRoute<T>(IHandle<T> handler, JsonTypeInfo<T> json) : HandlerRoute
+internal sealed class HandlerRoute<T>(IHandle<T> handler, JsonTypeInfo<T> json) : RecordingRoute<T>(json)
 {
     internal override Type HandlerType => handler.GetType();
 
-    internal override ValueTask HandleAsync(Delivery delivery, MessageContext context, CancellationToken ct) =>
-        handler.HandleAsync(Decode(delivery, json), context, ct);
+    protected override ValueTask CallAsync(T message, MessageContext context, CancellationToken ct) => handler.HandleAsync(message, context, ct);
 }
 
 /// <summary>For a handler that comes from the scope of its group.</summary>
-internal sealed class ScopedHandlerRoute<T>(Type handlerType, JsonTypeInfo<T> json) : HandlerRoute
+internal sealed class ScopedHandlerRoute<T>(Type handlerType, JsonTypeInfo<T> json) : RecordingRoute<T>(json)
 {
     internal override Type HandlerType => handlerType;
 
-    internal override ValueTask HandleAsync(Delivery delivery, MessageContext context, CancellationToken ct) =>
-        ((IHandle<T>)context.Services!.GetRequiredService(handlerType)).HandleAsync(Decode(delivery, json), context, ct);
+    protected override ValueTask CallAsync(T message, MessageContext context, CancellationToken ct) =>
+        ((IHandle<T>)context.Services!.GetRequiredService(handlerType)).HandleAsync(message, context, ct);
 }
 
 /// <summary>For <see cref="IHandleInTransaction{T}"/>.</summary>
@@ -110,22 +137,36 @@ internal abstract class TransactionRoute(IsolationLevel isolationLevel) : Handle
     internal sealed override ValueTask HandleAsync(Delivery delivery, MessageContext context, CancellationToken ct) => throw new UnreachableException();
 }
 
+/// <summary>For the messages of an <see cref="IHandleInTransaction{T}"/>.</summary>
+internal abstract class ClaimedRoute<T>(JsonTypeInfo<T> json, IsolationLevel isolationLevel) : TransactionRoute(isolationLevel)
+{
+    protected abstract ValueTask CallAsync(T message, TransactionContext context, CancellationToken ct);
+
+    internal sealed override ValueTask HandleAsync(Delivery delivery, TransactionContext context, CancellationToken ct)
+    {
+        var message = Decode(delivery, json);
+        return Filters is null ? CallAsync(message, context, ct) : context.Filtering.RunAsync(this, message!, ct);
+    }
+
+    internal sealed override ValueTask StepAsync(object message, FilterContext context, int index, int run, CancellationToken ct) =>
+        index < Filters!.All.Length ? FilterAsync<T>(message, context, index, run, context.Transaction!.Services, ct) : CallAsync((T)message, context.Transaction!, ct);
+}
+
 /// <summary>For a handler that is one instance for the process.</summary>
-internal sealed class TransactionRoute<T>(IHandleInTransaction<T> handler, JsonTypeInfo<T> json, IsolationLevel isolationLevel) : TransactionRoute(isolationLevel)
+internal sealed class TransactionRoute<T>(IHandleInTransaction<T> handler, JsonTypeInfo<T> json, IsolationLevel isolationLevel) : ClaimedRoute<T>(json, isolationLevel)
 {
     internal override Type HandlerType => handler.GetType();
 
-    internal override ValueTask HandleAsync(Delivery delivery, TransactionContext context, CancellationToken ct) =>
-        handler.HandleAsync(Decode(delivery, json), context, ct);
+    protected override ValueTask CallAsync(T message, TransactionContext context, CancellationToken ct) => handler.HandleAsync(message, context, ct);
 }
 
 /// <summary>For a handler that comes from the scope of its message.</summary>
-internal sealed class ScopedTransactionRoute<T>(Type handlerType, JsonTypeInfo<T> json, IsolationLevel isolationLevel) : TransactionRoute(isolationLevel)
+internal sealed class ScopedTransactionRoute<T>(Type handlerType, JsonTypeInfo<T> json, IsolationLevel isolationLevel) : ClaimedRoute<T>(json, isolationLevel)
 {
     internal override Type HandlerType => handlerType;
 
-    internal override ValueTask HandleAsync(Delivery delivery, TransactionContext context, CancellationToken ct) =>
-        ((IHandleInTransaction<T>)context.Services!.GetRequiredService(handlerType)).HandleAsync(Decode(delivery, json), context, ct);
+    protected override ValueTask CallAsync(T message, TransactionContext context, CancellationToken ct) =>
+        ((IHandleInTransaction<T>)context.Services!.GetRequiredService(handlerType)).HandleAsync(message, context, ct);
 }
 
 /// <summary>No attempt can read the message. Its own type, because a handler can throw a <see cref="JsonException"/> as well.</summary>

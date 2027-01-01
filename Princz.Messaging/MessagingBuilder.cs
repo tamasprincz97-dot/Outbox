@@ -17,6 +17,7 @@ public sealed class MessagingBuilder
 
     private readonly List<Type> _handlers = [];
     private readonly HashSet<Type> _messages = [];
+    private readonly List<Type> _filters = [];
     private readonly Dictionary<int, Type> _consumers = [];
     private Action? _storage, _transport;
 
@@ -26,6 +27,9 @@ public sealed class MessagingBuilder
     public IServiceCollection Services { get; }
 
     internal IReadOnlyList<Type> Handlers => _handlers;
+
+    /// <summary>What runs around each of them, the outermost first.</summary>
+    internal IReadOnlyList<Type> Filters => _filters;
 
     /// <summary>What this host handles or sends, each with a <see cref="MessageAttribute"/>.</summary>
     internal IReadOnlyCollection<Type> Messages => _messages;
@@ -149,6 +153,14 @@ public sealed class MessagingBuilder
     /// <typeparam name="THandler">A class with <see cref="IHandle{T}"/> or <see cref="IHandleInTransaction{T}"/>, once or several times, but not both. It gets one queue for all of them.</typeparam>
     public MessagingBuilder AddHandler<THandler>() where THandler : class => AddHandler(typeof(THandler));
 
+    /// <summary>Runs <typeparamref name="TFilter"/> around every handler of this host. The first one that is added is the outermost.</summary>
+    /// <typeparam name="TFilter">Added once, however often it is named. Its lifetime is that of a handler: see <see cref="IHandlerFilter"/>.</typeparam>
+    public MessagingBuilder Use<TFilter>() where TFilter : class, IHandlerFilter
+    {
+        if (!_filters.Contains(typeof(TFilter))) _filters.Add(typeof(TFilter));
+        return this;
+    }
+
     /// <summary>Adds every type of <paramref name="assembly"/> with a <see cref="MessageAttribute"/>, so that this host can send it.</summary>
     public MessagingBuilder AddMessages(Assembly assembly)
     {
@@ -224,7 +236,7 @@ public sealed class MessagingBuilder
         Services.AddSingleton(this);
         Services.AddSingleton<HandlerEndpoints>();
         // Scoped is right for each of them. HandlerEndpoints makes one instance of those that allow it.
-        foreach (var handler in _handlers)
+        foreach (var handler in _handlers.Concat(_filters))
             if (!Services.Any(service => IsHandler(service, handler))) Services.Add(new HandlerDescriptor(handler));
         _transport();
     }

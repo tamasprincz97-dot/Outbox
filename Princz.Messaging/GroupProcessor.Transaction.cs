@@ -140,6 +140,7 @@ internal sealed partial class GroupProcessor
             _returned = true;
             return null;
         }
+        if (delivery.Route.Filters is not null) delivery.SkipReason = _transactional.Filtering.SkipReason;
         if (canceled && !NpgsqlOutage.IsDatabaseAway(error)) return OverTime(error);
         return error;
     }

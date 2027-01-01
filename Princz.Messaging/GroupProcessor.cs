@@ -283,6 +283,7 @@ internal sealed partial class GroupProcessor : IDisposable
         }
         // Also when it returned: it can have stopped in the middle because of its token.
         if (canceled && !NpgsqlOutage.IsDatabaseAway(error)) error = OverTime(error);
+        if (delivery.Route.Filters is not null) delivery.SkipReason = _context.Filtering.SkipReason;
         if (error is null)
         {
             try
@@ -500,7 +501,7 @@ internal sealed partial class GroupProcessor : IDisposable
         _pool.Return(reusable: true);
     }
 
-    private static void Finish(List<Delivery> group, DateTimeOffset startedAt, long started)
+    private void Finish(List<Delivery> group, DateTimeOffset startedAt, long started)
     {
         Span<Guid> newIds = group.Count <= 16 ? stackalloc Guid[16] : new Guid[group.Count];
         var (count, duplicates) = (0, 0);
@@ -509,11 +510,19 @@ internal sealed partial class GroupProcessor : IDisposable
             if (delivery is { Original: { } original, Settlement: Settlement.Pending })
                 (delivery.Settlement, delivery.Duplicate) = (original.Settlement, original.Settlement == Settlement.Acknowledge);
             else if (delivery.Settlement == Settlement.Pending) delivery.Settlement = Settlement.Return;
+            if (delivery is { SkipReason: { } reason, Settlement: Settlement.Acknowledge, Duplicate: false, Failure: null }) CountSkipped(delivery, reason);
             delivery.Failure = null;
             if (delivery.Duplicate) duplicates++;
             else if (delivery.Settlement != Settlement.Return && delivery.Original is null && !delivery.IsSpare) newIds[count++] = delivery.MessageId;
         }
         InboxProcessor.CountRecordedGroup(newIds[..count], duplicates, startedAt, started);
+    }
+
+    private void CountSkipped(Delivery delivery, string reason)
+    {
+        OutboxInstrumentation.InboxMessagesSkipped.Add(1, new KeyValuePair<string, object?>("messaging.destination.name", delivery.Route.Filters!.Queue));
+        try { LogSkipped(_logger, delivery.MessageId, delivery.Route.HandlerType, reason); }
+        catch (Exception) { /* As for the other lines. */ }
     }
 
     private async Task PauseAsync(CancellationToken ct)
@@ -543,6 +552,9 @@ internal sealed partial class GroupProcessor : IDisposable
 
     [LoggerMessage(3, LogLevel.Warning, "A service of the scope of a group cannot be disposed. Its messages are not affected.")]
     private static partial void LogNotDisposed(ILogger logger, Exception exception);
+
+    [LoggerMessage(6, LogLevel.Information, "Message {MessageId} was skipped before {Handler}: {Reason}")]
+    private static partial void LogSkipped(ILogger logger, Guid messageId, Type handler, string reason);
 
     public void Dispose()
     {

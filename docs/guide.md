@@ -1339,6 +1339,48 @@ if (!await outbox.For(connection, transaction).CancelScheduledAsync(timeout, ct)
   `await context.CancelScheduledAsync(id)` in an `IHandleInTransaction<T>`, which does.
 - **The rest is as for `InsertAsync`**, also in an inbox handler with `outbox.For(session)`. Cleanup does not touch scheduled messages.
 
+### Code around every handler
+
+Only with `Princz.Messaging` (not published yet). A filter runs around each handler of the host, for example to set the tenant or a log scope, or
+to leave a message out:
+
+```csharp
+builder.Services.AddMessaging(m => m.Use<TenantFilter>() /* … */);
+
+public sealed class TenantFilter(TenantAccessor tenants, ILogger<TenantFilter> logger) : IHandlerFilter
+{
+    public async ValueTask InvokeAsync<T>(T message, FilterContext context, HandlerNext next, CancellationToken ct)
+    {
+        if (message is not ITenantMessage { Tenant: var tenant })
+        {
+            await next.InvokeAsync();
+            return;
+        }
+        if (tenants.IsClosed(tenant))
+        {
+            context.Skip("the tenant is closed");
+            return;
+        }
+        using var scope = logger.BeginScope("Tenant {Tenant}", tenant);
+        tenants.Current = tenant;                                       // an AsyncLocal reaches the handler
+        await next.InvokeAsync();
+    }
+}
+```
+
+- **Order.** The first `Use` is the outermost. A filter that is named twice runs once.
+- **Call `next` once and await it, or call `Skip`.** Anything else fails the message, with the reason in the log.
+- **`Skip` means done.** The handler does not run, the message is acknowledged, and a repeated delivery runs nothing. It is counted in
+  `inbox.messages_skipped` and logged as `Information` with your reason, so put no secret in it. What the filter itself recorded is committed.
+- **A filter cannot save a failed message.** It sees the exception of the handler and can measure or log it, but the first error decides, also when a
+  filter catches or replaces it. Otherwise half of the work of a handler could be committed, or a message could use up its attempts while the database is away.
+- **It writes with the handler.** `context.Recording` is what an `IHandle<T>` gets, and `context.Transaction` what an `IHandleInTransaction<T>` gets;
+  the other one is null. Code after `next` still runs before the commit, so it is no place to tell others that the work is done.
+- **It runs whenever the handler does**, so again at a retry, and also for a `Faulted<T>`. Its time counts within the time limit of the handler.
+- **Lifetime.** As for a handler: one instance for all messages when its constructor asks only for singletons, otherwise one from the scope of the
+  handler. With a filter that needs a scope, every handler of the host gets one, which costs memory for each group.
+- `HandlerTest` runs the handler alone, without filters.
+
 ### A message that its handler gives up on
 
 Only with `Princz.Messaging` (not published yet). When a handler has failed for the last time, its message goes to the dead-letter queue, and other
