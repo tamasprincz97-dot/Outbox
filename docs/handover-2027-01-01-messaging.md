@@ -41,7 +41,7 @@ the first package they cannot.
 | Test | What is known |
 |---|---|
 | `ArrayWriter_CommitOnAnotherConnection_AllocatesNoMoreThanOnTheSame` | Also unstable on `main`. Correct how it measures; do not raise the limit |
-| `MessagingRecoveryTests.EachMessageTwice_OnTwoHosts_HasItsEffectsOnce` | Failed once with "One host did all the work" while a build ran beside it, then passed 4 of 4. Load is a guess, not a proof |
+| `MessagingRecoveryTests.EachMessageTwice_OnTwoHosts_HasItsEffectsOnce` | **Fixed in `683e1fc7`**: the first host emptied the queues before the second one was up. Both `wip` feature branches still have the old test |
 
 What the review corrected, so that it is not taken back by accident: the service asks for the next due time after a move that ended at its limit; its pause
 doubles from 20 to 320 ms while the outbox is full; the count before a move starts at the bound of the claims; a handler that catches an error of
