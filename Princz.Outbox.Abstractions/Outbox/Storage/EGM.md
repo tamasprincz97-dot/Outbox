@@ -49,8 +49,10 @@ unless they say that the code enforces them.
   `WireId`. [IOutboxStore.cs:OutboxStoredMessage] [IOutboxStore.cs:WireId]
 - `OutboxStoredMessage.ReadHeaders()` returns the application's headers and reads `Metadata` again at each call.
   [IOutboxStore.cs:ReadHeaders]
+- `OutboxStoredMessage.ReadQueue()` returns the queue that the message names, or null, and reads `Metadata` again at each call.
+  [IOutboxStore.cs:ReadQueue]
 - `OutboxMetadata` (internal) writes and reads the text of the `metadata` column, `{"v":1,"messageId":"<D guid>"}`. Version 2 adds
-  `conversationId`, `initiatorId` and `headers`, and is written only for a row that has one of them. The headers are sorted, so
+  `conversationId`, `initiatorId` and `headers`, and is written only for a row that has one of them. Version 3 adds `queue` and is written only for a row that names one. The headers are sorted, so
   equal values give equal bytes. `v` is
   the format version and always comes first. A higher version than `OutboxMetadata.Version` is newer, anything else that
   does not parse is invalid. Raise the version only when an older dispatcher would send the row wrongly.

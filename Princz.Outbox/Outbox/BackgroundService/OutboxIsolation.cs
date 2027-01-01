@@ -24,6 +24,8 @@ internal sealed class OutboxIsolation(IOutboxIsolatingPublisher publisher, IOutb
     private static readonly ConcurrentDictionary<OutboxIsolation, byte> s_shown = new();
     private long _pausedMessages = NotCounted;
     private readonly ConcurrentDictionary<int, OutboxDestination> _byType = new();
+    // Only queues that the process knows, so a row adds no entry by its text.
+    private readonly ConcurrentDictionary<string, OutboxDestination> _byQueue = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, OutboxDestination> _byName = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _wake = new(0);
     private readonly Walk _sweep = new();
@@ -64,8 +66,24 @@ internal sealed class OutboxIsolation(IOutboxIsolatingPublisher publisher, IOutb
     private OutboxDestination Add(int typeId)
     {
         var name = options.DestinationForType?.Invoke(typeId) ?? publisher.GetDestination(typeId);
-        return _byType.GetOrAdd(typeId, _byName.GetOrAdd(name, static (key, isolation) => new OutboxDestination(isolation, key), this));
+        return _byType.GetOrAdd(typeId, Named(name));
     }
+
+    /// <summary>The destination of a message: <paramref name="queue"/>, a name that the process knows, or else that of its type.</summary>
+    internal OutboxDestination Of(int typeId, string? queue) =>
+        queue is null ? Of(typeId) : _byQueue.TryGetValue(queue, out var known) ? known : _byQueue.GetOrAdd(queue, Named(publisher.GetDestination(queue)));
+
+    /// <summary>As above, for a row whose metadata nobody has read yet.</summary>
+    internal OutboxDestination Of(in OutboxStoredMessage message)
+    {
+        _ = OutboxQueues.TryRead(message, out var queue);
+        return Of(message.TypeId, queue);
+    }
+
+    /// <summary>For tests: every destination that has an entry.</summary>
+    internal ICollection<string> Names => _byName.Keys;
+
+    private OutboxDestination Named(string name) => _byName.GetOrAdd(name, static (key, isolation) => new OutboxDestination(isolation, key), this);
 
     /// <summary>Rule 1: the setting, or three times the last answer time if that is longer, at most half of the batch's time.</summary>
     internal TimeSpan LimitOf(OutboxDestination destination, bool probe)

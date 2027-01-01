@@ -24,6 +24,8 @@ internal ref struct OutboxMetadataContent
     public Guid? MessageId;
     public Guid? ConversationId;
     public Guid? InitiatorId;
+    /// <summary>The name of the queue; empty for a message that goes to the subscribers of its type.</summary>
+    public ReadOnlySpan<byte> Queue;
     public ReadOnlySpan<byte> Headers;
 }
 
@@ -36,12 +38,13 @@ internal ref struct OutboxMetadataContent
 /// name it does not know, so the version rises only when an older dispatcher would send the row wrongly, and a writer stores
 /// the lowest version that fits the row. A row that needs no metadata stores NULL.
 /// <para>Version 1 has <c>messageId</c>. Version 2 adds <c>conversationId</c>, <c>initiatorId</c> and <c>headers</c>: a dispatcher
-/// of version 1 would send such a row without them and count it as published, so it must leave the row alone.</para>
+/// of version 1 would send such a row without them and count it as published, so it must leave the row alone.
+/// Version 3 adds <c>queue</c>: a dispatcher of version 2 would send such a row to the subscribers of its type.</para>
 /// </remarks>
 internal static class OutboxMetadata
 {
     /// <summary>The highest version this library reads.</summary>
-    internal const int Version = 2;
+    internal const int Version = 3;
 
     // The text goes into a text column and into message bodies, never into HTML.
     private static readonly JsonWriterOptions s_writer = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
@@ -68,19 +71,20 @@ internal static class OutboxMetadata
     /// a <see cref="string"/>, <see cref="long"/>, <see cref="double"/>, <see cref="bool"/>, <see cref="Guid"/> or
     /// <see cref="DateTimeOffset"/>.
     /// </summary>
-    internal static string? Format(Guid? messageId, Guid? conversationId, Guid? initiatorId, SortedDictionary<string, object>? headers)
+    internal static string? Format(Guid? messageId, Guid? conversationId, Guid? initiatorId, SortedDictionary<string, object>? headers, string? queue = null)
     {
         if (headers is { Count: 0 }) headers = null;
-        if (conversationId is null && initiatorId is null && headers is null)
+        if (conversationId is null && initiatorId is null && headers is null && queue is null)
             return messageId is { } only ? Format(only) : null;
         var buffer = new ArrayBufferWriter<byte>(256);
         using (var writer = new Utf8JsonWriter(buffer, s_writer))
         {
             writer.WriteStartObject();
-            writer.WriteNumber("v"u8, 2);
+            writer.WriteNumber("v"u8, queue is null ? 2 : 3);
             if (messageId is { } message) writer.WriteString("messageId"u8, message);
             if (conversationId is { } conversation) writer.WriteString("conversationId"u8, conversation);
             if (initiatorId is { } initiator) writer.WriteString("initiatorId"u8, initiator);
+            if (queue is not null) writer.WriteString("queue"u8, queue);
             if (headers is not null)
             {
                 writer.WriteStartObject("headers"u8);
@@ -143,6 +147,16 @@ internal static class OutboxMetadata
                 if (reader.ValueTextEquals("messageId"u8)) valid = TryReadId(ref reader, out found.MessageId);
                 else if (reader.ValueTextEquals("conversationId"u8)) valid = TryReadId(ref reader, out found.ConversationId);
                 else if (reader.ValueTextEquals("initiatorId"u8)) valid = TryReadId(ref reader, out found.InitiatorId);
+                // Compared without unescaping, which throws for a short name that is no text. Only this library writes the name.
+                else if (reader.ValueSpan.SequenceEqual("queue"u8))
+                {
+                    reader.Read();
+                    if (reader.TokenType != JsonTokenType.String) return OutboxMetadataState.Invalid;
+                    // Known limit: a name with a quote, a backslash or an emoji is escaped and makes a string and an array at each read.
+                    // ! A string token is never null.
+                    found.Queue = reader.ValueIsEscaped ? Encoding.UTF8.GetBytes(reader.GetString()!) : reader.ValueSpan;
+                    valid = !found.Queue.IsEmpty;
+                }
                 else if (reader.ValueTextEquals("headers"u8))
                 {
                     reader.Read();
@@ -221,7 +235,7 @@ internal static class OutboxMetadata
     }
 
     /// <summary>
-    /// What makes two rows different messages when a call is repeated: the outside id or the headers. Null for the same message.
+    /// What makes two rows different messages when a call is repeated: the outside id, the queue or the headers. Null for the same message.
     /// The conversation and the initiator tell where a message came from, as the trace does, and are not compared.
     /// </summary>
     internal static string? Difference(string? stored, string? given)
@@ -230,6 +244,6 @@ internal static class OutboxMetadata
         ReadOnlySpan<byte> storedText = Encoding.UTF8.GetBytes(stored ?? ""), givenText = Encoding.UTF8.GetBytes(given ?? "");
         if (ReadAll(storedText, out OutboxMetadataContent a) != OutboxMetadataState.Readable
             || ReadAll(givenText, out OutboxMetadataContent b) != OutboxMetadataState.Readable) return "metadata";
-        return a.MessageId != b.MessageId ? "message id" : a.Headers.SequenceEqual(b.Headers) ? null : "set of headers";
+        return a.MessageId != b.MessageId ? "message id" : !a.Queue.SequenceEqual(b.Queue) ? "queue" : a.Headers.SequenceEqual(b.Headers) ? null : "set of headers";
     }
 }

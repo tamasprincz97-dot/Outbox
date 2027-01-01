@@ -480,7 +480,7 @@ public sealed partial class NpgsqlOutboxWriter(
         EnsureRegistered(type, message, callForMany);
         var id = EventId(message, eventId);
         var typeSerializer = serializer.For(type);
-        var metadata = OutboxEventId.MetadataOf(message, typeSerializer, options);
+        var metadata = OutboxEventId.MetadataOf(message, typeSerializer, options, RegistersNamedMessages);
         correlationId = OutboxEventId.CorrelationOf(message, typeSerializer, options) ?? correlationId;
         OutboxMessageIds.EnsureTimeOrdered(id, timeProvider.GetUtcNow(), _maxIdClockSkew, maxIdAge);
         var writer = buffer.Payload;

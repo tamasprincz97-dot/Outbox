@@ -5,12 +5,14 @@ This directory contains small helpers that the core project shares with the pers
 
 - `MessageTypeHelper` maps message type ids to .NET types. A row stores only the id, so producers, dispatchers and
   consumers must register the same pairs.
+- `OutboxQueues` holds the names of the queues that a message may name. It is static, as the type ids are, because the same
+  check serves every write path and the dispatcher.
 - `OutboxEventId` reads and checks the id of an event at enqueue, and collects its traceparent and correlation id.
 - `OutboxLogger` holds the log messages of the workers, the inbox, the cleanup and the PostgreSQL package.
 - `IPooledResettable` is the contract of objects that a pool reuses, and `OutboxThrowHelper` throws an
   `AggregateException`.
 
-Only `MessageTypeHelper` is public, and some of its members are internal. All other types are internal.
+Only `MessageTypeHelper` and `OutboxQueues` are public, and some of their members are internal. All other types are internal.
 
 ## Interface
 - `MessageTypeHelper.Add(int id, Type type)` registers a pair. Registering the same pair again does nothing.
@@ -28,6 +30,11 @@ Only `MessageTypeHelper` is public, and some of its members are internal. All ot
   [MessageTypeHelper.cs:RefuseNoSubscribersToAQueue]
 - Internal: `MessageTypeHelper.EnsureExactType` checks that an event is passed as its runtime type. The writers call it
   before they store a message. [MessageTypeHelper.cs:EnsureExactType]
+- `OutboxQueues.Add(params string[] queues)` allows names for the life of the process, or throws `ArgumentException` and adds none.
+  [OutboxQueues.cs:Add]
+- Internal: `OutboxQueues.EnsureAllowed` is the check of a publishing call. `TryGet` and `TryRead` find the one string of a name by
+  the bytes of a row, without an allocation; they are false for a name that this process does not know.
+  [OutboxQueues.cs:EnsureAllowed] [OutboxQueues.cs:TryGet] [OutboxQueues.cs:TryRead]
 - Internal: `OutboxEventId.ForEnqueue` returns the id of an event after the checks for an empty id and for its time. One
   overload keeps an upper bound so that a unit of work does not read the clock for every event.
   [OutboxEventId.cs:ForEnqueue]
@@ -36,9 +43,9 @@ Only `MessageTypeHelper` is public, and some of its members are internal. All ot
   writer stores with a row. Both can be null. The correlation id is the one of the options, else the message's
   `IOutboxCorrelated`, else MassTransit's rule for a serializer of `CreateMassTransit`. [OutboxEventId.cs:CurrentTraceParent]
   [OutboxEventId.cs:CorrelationOf]
-- Internal: `OutboxEventId.MetadataOf(message, serializer, options)` returns the metadata text for an outside id, headers and what
-  the message takes over from a consumed one; null without any. It refuses an empty id and any outside id for an
-  `IOutboxEvent`. Every write path calls it. [OutboxEventId.cs:MetadataOf]
+- Internal: `OutboxEventId.MetadataOf(message, serializer, options)` returns the metadata text for an outside id, a queue, headers and what
+  the message takes over from a consumed one; null without any. It refuses an empty id, any outside id for an
+  `IOutboxEvent` and a queue that was not added. Every write path calls it. [OutboxEventId.cs:MetadataOf]
 - Internal: `OutboxHeaders.Collect` checks the caller's headers and throws; `OutboxHeaders.Copy` filters those of a consumed message,
   never throws and counts what it drops. Together they may take 32 KiB. [OutboxHeaders.cs:Collect] [OutboxHeaders.cs:Copy]
   [OutboxHeaders.cs:MaxBytes]

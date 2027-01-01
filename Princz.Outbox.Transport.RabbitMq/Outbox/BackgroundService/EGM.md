@@ -144,6 +144,10 @@ Outcomes:
   stays, and `CreateAsync` and the registration's publisher refuse such a type with `InvalidOperationException`, because
   RabbitMQ confirms a message to a queue that does not exist. A missing exchange is still a 404.
   [RabbitMqConfirmedChannel.cs:PublishAsync] [RabbitMqOutboxPublisher.cs:WireCache]
+- A message that names a queue goes through the default exchange with the queue as routing key, always `mandatory`, with the
+  body, type and headers that the format of its type gives. When the broker returns it, the result is `MissingDestination` and not
+  `Failed`, because the queue can come later. A name that `OutboxQueues` does not know is `UnknownType`.
+  [RabbitMqOutboxPublisher.cs:TryWire] [RabbitMqWireFormat.cs:Missing]
 - A destination that a wire format chose and that does not exist, or that has nothing bound to it, is the message's own
   failure. It is `Failed`, with the format's retry delay if it has one, when the broker returned the message, or when a 404
   closed the channel while this message was the only one in flight or was sent alone. [RabbitMqWireFormat.cs:Missing]

@@ -217,7 +217,7 @@ public sealed class OutboxDispatcherDetailTests
     {
         var typeId = UniqueTypeId();
         var store = new MemoryOutboxStore(5, typeId);
-        store.Messages[1] = store.Messages[1].WithMetadata("""{"v":3}""");
+        store.Messages[1] = store.Messages[1].WithMetadata("""{"v":4}""");
         store.Messages[2] = store.Messages[2].WithMetadata("{}");
         store.Messages[3] = store.Messages[3].WithOutsideId(Guid.NewGuid());
         var publisher = new SeenBatchPublisher();

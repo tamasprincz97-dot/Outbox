@@ -110,6 +110,41 @@ public sealed class NoSubscribersTests : IClassFixture<RabbitMqPublisherFixture>
         AssertMix(rows, await Task.WhenAll(rows.Select(row => publisher.PublishAloneAsync(row).AsTask())));
     }
 
+    /// <summary>A message for a queue has one receiver, so the exemption of its type does not count. It looks like a published one.</summary>
+    [Fact]
+    public async Task Direct091_AnExemptTypeForAQueue_IsRefusedWithoutTheQueue_AndArrivesWithIt()
+    {
+        var (connection, channel, exchange) = await ExchangeAsync();
+        await using var _ = connection;
+        await using var __ = channel;
+        var queue = $"outbox-nosub-{Guid.NewGuid():N}";
+        OutboxQueues.Add(queue);
+        await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
+            new RabbitMqOutboxPublisherOptions { Exchange = exchange, RoutingKey = "published", ChannelCount = 1 });
+        var row = Row(Exempt).WithMetadata(OutboxMetadata.Format(null, null, null, null, queue)!);
+        var results = new OutboxPublishResult[1];
+
+        await publisher.PublishBatchAsync([row], results, maxInFlight: 1);
+        foreach (var result in new[] { results[0], await publisher.PublishAsync(row), await publisher.PublishAloneAsync(row) })
+            Assert.Equal((OutboxPublishStatus.Unavailable, true), (result.Status, result.DestinationMissing));
+
+        await channel.QueueDeclareAsync(queue, durable: false, exclusive: true, autoDelete: true);
+        await channel.QueueBindAsync(queue, exchange, "published");
+        Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(row)).Status);
+        var sent = await RabbitMqPublisherFixture.GetAsync(channel, queue, Patience);
+        Assert.Equal(("", queue), (sent.Exchange, sent.RoutingKey));
+        Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(row with { Metadata = default })).Status);
+        var published = await RabbitMqPublisherFixture.GetAsync(channel, queue, Patience);
+        Assert.Equal((exchange, "published"), (published.Exchange, published.RoutingKey));
+        Assert.Equal(Described(published), Described(sent));
+
+        static string Described(BasicGetResult message) => JsonSerializer.Serialize(new
+        {
+            message.BasicProperties.Type, message.BasicProperties.ContentType, message.BasicProperties.ContentEncoding, message.BasicProperties.MessageId,
+            message.BasicProperties.CorrelationId, message.BasicProperties.Persistent, Headers = message.BasicProperties.Headers?.Keys.Order(), Body = message.Body.ToArray(),
+        });
+    }
+
     [Fact]
     public async Task Direct091_AnExemptTypeWithABoundQueue_StillArrives()
     {

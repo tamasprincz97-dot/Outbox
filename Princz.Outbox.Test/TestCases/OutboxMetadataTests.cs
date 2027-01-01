@@ -36,7 +36,7 @@ public sealed class OutboxMetadataTests
 
     // The rest of a newer text can be anything, so it is not looked at.
     [Theory]
-    [InlineData("""{"v":3,"messageId":17}""")]
+    [InlineData("""{"v":4,"messageId":17}""")]
     [InlineData("""{"v":2147483647}""")]
     public void Read_OfAHigherVersion_IsNewer(string text) =>
         Assert.Equal((OutboxMetadataState.NewerVersion, null), Read(text));
@@ -59,8 +59,50 @@ public sealed class OutboxMetadataTests
     [InlineData("""{"v":1} {}""")]
     [InlineData("""{"v":1,"messageId":"\ud800"}""")]
     [InlineData("not json")]
+    [InlineData("""{"v":3,"queue":""}""")]
+    [InlineData("""{"v":3,"queue":null}""")]
+    [InlineData("""{"v":3,"queue":["a"]}""")]
+    [InlineData("""{"v":3,"queue":"\ud800"}""")]
     public void Read_OfAnythingElse_IsInvalid_AndDoesNotThrow(string text) =>
         Assert.Equal((OutboxMetadataState.Invalid, null), Read(text));
+
+    private static OutboxStoredMessage Row() =>
+        new(OutboxMessageIds.New(), 1, "{}"u8.ToArray(), 0, OutboxContentFormat.Json, OutboxContentEncoding.None);
+
+    /// <summary>Only a row with a queue needs a dispatcher that knows queues: every other row keeps its bytes.</summary>
+    [Fact]
+    public void AQueue_MakesVersion3_AndNothingElseDoes()
+    {
+        var id = Guid.Parse(Id);
+        var headers = new SortedDictionary<string, object>(StringComparer.Ordinal) { ["a"] = 1L };
+        Assert.Null(OutboxMetadata.Format(null, null, null, null, null));
+        Assert.Equal($$"""{"v":1,"messageId":"{{Id}}"}""", OutboxMetadata.Format(id, null, null, null, null));
+        Assert.Equal($$$"""{"v":2,"messageId":"{{{Id}}}","headers":{"a":1}}""", OutboxMetadata.Format(id, null, null, headers, null));
+
+        Assert.Equal("""{"v":3,"queue":"billing.pay"}""", OutboxMetadata.Format(null, null, null, null, "billing.pay"));
+        var all = OutboxMetadata.Format(id, id, id, headers, "billing.pay")!;
+        Assert.Equal($$$"""{"v":3,"messageId":"{{{Id}}}","conversationId":"{{{Id}}}","initiatorId":"{{{Id}}}","queue":"billing.pay","headers":{"a":1}}""", all);
+        Assert.Equal((OutboxMetadataState.Readable, id), Read(all));
+        Assert.Equal("billing.pay", Row().WithMetadata(all).ReadQueue());
+        Assert.Null(Row().ReadQueue());
+        Assert.Null(Row().WithOutsideId(id).ReadQueue());
+    }
+
+    [Theory]
+    [InlineData("a \"quoted\" \\ name")]
+    [InlineData("árvíz-\U0001F4E6")]
+    public void AQueueNameOfAnyText_ReadsBack(string queue) =>
+        Assert.Equal(queue, Row().WithMetadata(OutboxMetadata.Format(null, null, null, null, queue)!).ReadQueue());
+
+    [Fact]
+    public void AnotherQueue_IsAnotherMessage()
+    {
+        string first = OutboxMetadata.Format(null, null, null, null, "a")!, second = OutboxMetadata.Format(null, null, null, null, "b")!;
+        Assert.Equal("queue", OutboxMetadata.Difference(first, second));
+        Assert.Equal("queue", OutboxMetadata.Difference(first, null));
+        Assert.Equal("queue", OutboxMetadata.Difference(null, first));
+        Assert.Null(OutboxMetadata.Difference(first, OutboxMetadata.Format(null, Guid.NewGuid(), null, null, "a")));
+    }
 
     [Fact]
     public void Read_DoesNotAllocate()
@@ -81,7 +123,7 @@ public sealed class OutboxMetadataTests
         Assert.Equal(row.Id, row.WithMetadata("""{"v":1}""").WireId);
         Assert.Equal(Guid.Parse(Id), row.WithOutsideId(Guid.Parse(Id)).WireId);
         Assert.Throws<InvalidOperationException>(() => row.WithMetadata("{}").WireId);
-        Assert.Throws<InvalidOperationException>(() => row.WithMetadata("""{"v":3}""").WireId);
+        Assert.Throws<InvalidOperationException>(() => row.WithMetadata("""{"v":4}""").WireId);
     }
 
     // The batch owns its memory, so nothing it hands out points to the source.

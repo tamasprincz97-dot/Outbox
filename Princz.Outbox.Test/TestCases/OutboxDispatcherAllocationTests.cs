@@ -105,7 +105,8 @@ public sealed class OutboxDispatcherAllocationTests(ITestOutputHelper output)
 
     /// <summary>
     /// With an allocation-free store and publisher, a warm sequential dispatch allocates nothing: outcome arrays, state
-    /// machines and the time-limit source are reused, with or without a host token to stop on, and also when destinations are isolated.
+    /// machines and the time-limit source are reused, with or without a host token to stop on, and also when destinations are isolated
+    /// or the messages name a queue.
     /// Everything runs synchronously on this thread.
     /// </summary>
     // The absolute bound holds for optimized code only; Debug builds allocate more in the async state machines.
@@ -114,15 +115,18 @@ public sealed class OutboxDispatcherAllocationTests(ITestOutputHelper output)
 #else
     [Theory]
 #endif
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    public async Task WarmSequentialDispatch_AllocatesNothing(bool withHostToken, bool isolated)
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, true)]
+    [InlineData(false, true, true)]
+    public async Task WarmSequentialDispatch_AllocatesNothing(bool withHostToken, bool isolated, bool toAQueue)
     {
+        OutboxQueues.Add("allocation.queue");
         using var host = new CancellationTokenSource();
         var ct = withHostToken ? host.Token : CancellationToken.None;
-        var store = new ReusableStore(100);
+        var store = new ReusableStore(100, metadata: toAQueue ? OutboxMetadata.Format(null, null, null, null, "allocation.queue") : null);
         var dispatcher = !isolated ? Dispatcher(store, new CompletedPublisher(), parallelism: 1)
             : new OutboxDispatcher(store, new CompletedPublisher(),
                 Options.Create(new OutboxOptions { PublishParallelism = 1, DestinationTimeout = TimeSpan.FromSeconds(1) }), NullLogger<OutboxDispatcher>.Instance);
@@ -332,13 +336,14 @@ public sealed class OutboxDispatcherAllocationTests(ITestOutputHelper output)
 
     private sealed class CompletedPublisher : IOutboxIsolatingPublisher
     {
+        public bool SendsToQueues => true;
         public ValueTask<OutboxPublishResult> PublishWithinAsync(OutboxStoredMessage message, OutboxSendLimit limit, CancellationToken ct = default) => new(OutboxPublishResult.Published);
         public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) => new(OutboxPublishResult.Published);
     }
 
     /// <summary>Hands out the same batch on every read, so the store itself allocates nothing.</summary>
     /// <remarks>A traced store gives each run of <paramref name="sharedBy"/> neighbours the same traceparent, in its own array.</remarks>
-    private sealed class ReusableStore(int count, bool traced = false, int sharedBy = 1) : IOutboxStore, IOutboxReadBatch, IOutboxEarlyClaimStore
+    private sealed class ReusableStore(int count, bool traced = false, int sharedBy = 1, string? metadata = null) : IOutboxStore, IOutboxReadBatch, IOutboxEarlyClaimStore
     {
         public ValueTask<int> CountPausedAsync(int limit, CancellationToken ct = default) => throw new NotSupportedException();
         public ValueTask<OutboxEarlyClaim> ClaimEarlyAsync(int limit, string? mark, IReadOnlyCollection<string> exceptMarks, OutboxEarlyPosition? after,
@@ -349,7 +354,7 @@ public sealed class OutboxDispatcherAllocationTests(ITestOutputHelper output)
             .Select(_ => $"00-{TraceId}-{System.Diagnostics.ActivitySpanId.CreateRandom()}-01").ToArray();
         private readonly OutboxStoredMessage[] _messages = Enumerable.Range(0, count)
             .Select(i => new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { (byte)i }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None,
-                traced ? System.Text.Encoding.UTF8.GetBytes(TraceParents[i / sharedBy]) : default)).ToArray();
+                traced ? System.Text.Encoding.UTF8.GetBytes(TraceParents[i / sharedBy]) : default) { Metadata = metadata is null ? default : System.Text.Encoding.UTF8.GetBytes(metadata) }).ToArray();
         internal static string TraceParentOf(int index, int sharedBy) => TraceParents[index / sharedBy];
         public IReadOnlyList<OutboxStoredMessage> Messages => _messages;
         public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default) => new(this);

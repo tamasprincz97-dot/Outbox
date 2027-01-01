@@ -31,9 +31,11 @@ without a commit does.
   success. [IStandaloneOutbox.cs:PublishInNewTransactionAsync] [IStandaloneOutbox.cs:OutboxStoreResult]
 
 - `OutboxPublishOptions` (public, sealed) holds the ids of one publishing call: `EventId`, and `MessageId`, the id that
-  consumers see instead. The calls of `outbox.For(...)` and `IStandaloneOutbox` take it; the units of work
+  consumers see instead, the correlation id, the headers and `Queue`, the one queue that gets the message. The calls of `outbox.For(...)` and `IStandaloneOutbox` take it; the units of work
   do not.
   [OutboxPublishOptions.cs:OutboxPublishOptions]
+- Internal: `OutboxPublishOptions.To(queue, options)` copies every property, so add a new one there too.
+  [OutboxPublishOptions.cs:To]
 
 ## Invariants
 - `TK` must be the runtime type of the event. Passing an event as its base class or as an interface throws

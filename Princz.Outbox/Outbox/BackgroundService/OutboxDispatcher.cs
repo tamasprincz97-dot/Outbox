@@ -76,6 +76,8 @@ public sealed class OutboxDispatcher(
     private static readonly ConcurrentDictionary<short, string> s_unknownEncodings = new();
     // 1 once a row with metadata of a newer version was logged (NewerMetadata).
     private static int s_newerMetadataLogged;
+    // 1 once a row for a queue that this process cannot send to was logged (QueueNotSent).
+    private static int s_queueNotSentLogged;
     // Boxed type ids for the outbox.type_id tag of the failure counters and outbox.unknown_type, boxed once per type id.
     private static readonly ConcurrentDictionary<int, object> s_typeTags = new();
     private const long ShortestDeferralMilliseconds = 60_000, LongestDeferralMilliseconds = 15 * 60_000;
@@ -473,7 +475,7 @@ public sealed class OutboxDispatcher(
                 for (var i = 0; i < count; i++)
                 {
                     if (outcomes[i].State == PublishState.PutOff)
-                        _isolation.Of(batch[i].TypeId).EndPutOff(saved);
+                        _isolation.Of(batch[i]).EndPutOff(saved);
                 }
             }
             // Every publisher has finished here, so the payloads can go back with the connection.
@@ -928,9 +930,15 @@ public sealed class OutboxDispatcher(
             var message = _batch[index];
             send = default;
             publish = default;
+            // It has no destination here, so no pause touches it.
+            if (!dispatcher.CanSend(message, out var queue, out var refusal))
+            {
+                publish = new(refusal);
+                return true;
+            }
             OutboxDestination destination;
             // The name can come from the application. Its error is no message's: it ends the batch, and nobody is charged.
-            try { destination = isolation.Of(message.TypeId); }
+            try { destination = isolation.Of(message.TypeId, queue); }
             catch (Exception ex)
             {
                 Error ??= ExceptionDispatchInfo.Capture(ex);
@@ -946,10 +954,10 @@ public sealed class OutboxDispatcher(
             if (_firstSends > 0) _firstSends--;
             else if (limit + isolation.Times.Questions > dispatcher._options.PublishBatchTimeout - Stopwatch.GetElapsedTime(_started)) return false;
             send = new IsolatedSend(destination, destination.StartSend());
-            publish = dispatcher.StartPublish(message, _publishToken, new OutboxSendLimit(limit, probe)
+            publish = isolation.Publisher.PublishWithinAsync(message, new OutboxSendLimit(limit, probe)
             {
                 Observer = destination, Sequence = send.Sequence, WaitsForOwnFailure = _lane == OutboxReadLane.Due && _early is null,
-            });
+            }, _publishToken);
             return true;
         }
 
@@ -1081,7 +1089,7 @@ public sealed class OutboxDispatcher(
     {
         if (publishToken.IsCancellationRequested) return;
         var message = batch[index];
-        var destination = isolation.Of(message.TypeId);
+        var destination = isolation.Of(message);
         if (destination.IsPaused && !ReferenceEquals(early?.Probe, destination))
         {
             results[index] = PutOff(destination, early);
@@ -1142,22 +1150,37 @@ public sealed class OutboxDispatcher(
         return destination.BelongsToPause(send.Sequence) ? PutOff(destination, null) : outcome;
     }
 
+    /// <summary>The start of one publish without isolation, for a row that <see cref="CanSend"/> lets through.</summary>
+    private ValueTask<OutboxPublishResult> StartPublish(in OutboxStoredMessage message, CancellationToken publishToken) =>
+        CanSend(message, out _, out var refusal) ? publisher.PublishAsync(message, publishToken) : new(refusal);
+
     /// <summary>
-    /// The start of one publish. A row in an encoding this version does not know is not handed over: the publisher would send
+    /// Whether the publisher may get the row. One in an encoding this version does not know is not handed over: the publisher would send
     /// its body without naming the encoding, and the consumer could not tell. The same holds for metadata of a newer version,
-    /// which would go out incomplete. Metadata that is no metadata at all cannot get better by waiting: a dead letter.
+    /// which would go out incomplete, and for a queue that the publisher or this process does not know, whose message would go elsewhere.
+    /// Metadata that is no metadata at all cannot get better by waiting: a dead letter.
     /// </summary>
-    private ValueTask<OutboxPublishResult> StartPublish(in OutboxStoredMessage message, CancellationToken publishToken, in OutboxSendLimit? limit = null)
+    /// <param name="message">The row, whose metadata is read here once.</param>
+    /// <param name="queue">The queue that the row names, or null.</param>
+    /// <param name="refusal">What to report for a row that may not.</param>
+    private bool CanSend(in OutboxStoredMessage message, out string? queue, out OutboxPublishResult refusal)
     {
-        if (!Knows(message.Encoding)) return new(OutboxPublishResult.UnknownType);
-        return MetadataState(message) switch
+        queue = null;
+        refusal = default;
+        if (Knows(message.Encoding))
         {
-            // ! A limit is given only with isolation.
-            OutboxMetadataState.Readable => limit is null ? publisher.PublishAsync(message, publishToken)
-                : _isolation!.Publisher.PublishWithinAsync(message, limit.GetValueOrDefault(), publishToken),
-            OutboxMetadataState.NewerVersion => new(OutboxPublishResult.UnknownType),
-            _ => new(OutboxPublishResult.Rejected("The row's metadata is not valid.")),
-        };
+            if (message.Metadata.IsEmpty) return true;
+            switch (OutboxMetadata.ReadAll(message.Metadata.Span, out var metadata))
+            {
+                case OutboxMetadataState.Readable when metadata.Queue.IsEmpty || (publisher.SendsToQueues && OutboxQueues.TryGet(metadata.Queue, out queue)):
+                    return true;
+                case OutboxMetadataState.Invalid:
+                    refusal = OutboxPublishResult.Rejected("The row's metadata is not valid.");
+                    return false;
+            }
+        }
+        refusal = OutboxPublishResult.UnknownType;
+        return false;
     }
 
     private static OutboxMetadataState MetadataState(in OutboxStoredMessage message) =>
@@ -1166,13 +1189,10 @@ public sealed class OutboxDispatcher(
     internal static bool Knows(OutboxContentEncoding encoding) =>
         encoding is OutboxContentEncoding.None or OutboxContentEncoding.MessagePackLz4BlockArray or OutboxContentEncoding.ZstdDictionary;
 
-    private static bool CanSendAll(IReadOnlyList<OutboxStoredMessage> batch)
+    private bool CanSendAll(IReadOnlyList<OutboxStoredMessage> batch)
     {
         for (var i = 0; i < batch.Count; i++)
-        {
-            var message = batch[i];
-            if (!Knows(message.Encoding) || MetadataState(message) != OutboxMetadataState.Readable) return false;
-        }
+            if (!CanSend(batch[i], out _, out _)) return false;
         return true;
     }
 
@@ -1204,6 +1224,7 @@ public sealed class OutboxDispatcher(
                 var message = batch[index];
                 var (tag, error) = !Knows(message.Encoding) ? (TypeTag(message.TypeId), UnknownEncodingOf(message.Encoding))
                     : MetadataState(message) == OutboxMetadataState.NewerVersion ? (TypeTag(message.TypeId), NewerMetadata())
+                    : QueueNotSent(message) is { } noQueue ? (TypeTag(message.TypeId), noQueue)
                     : UnknownTypeOf(message.TypeId);
                 OutboxInstrumentation.UnknownTypes.Add(1, new KeyValuePair<string, object?>("outbox.type_id", tag));
                 return new PublishResult(PublishState.UnknownType, error);
@@ -1279,7 +1300,7 @@ public sealed class OutboxDispatcher(
             if (outcomes[i].State == PublishState.PutOff)
             {
                 // ! Only isolation puts a row off.
-                OutboxInstrumentation.MessagesPutOff.Add(1, new KeyValuePair<string, object?>(OutboxInstrumentation.DestinationTag, _isolation!.Of(row.TypeId).Name));
+                OutboxInstrumentation.MessagesPutOff.Add(1, new KeyValuePair<string, object?>(OutboxInstrumentation.DestinationTag, _isolation!.Of(row).Name));
                 continue;
             }
             var tag = new KeyValuePair<string, object?>("outbox.type_id", TypeTag(row.TypeId));
@@ -1309,6 +1330,16 @@ public sealed class OutboxDispatcher(
         known = string.Create(CultureInfo.InvariantCulture, $"This version does not know payload encoding {value}.");
         if (s_unknownEncodings.TryAdd(value, known)) OutboxLogger.LogUnknownEncoding(logger, value);
         return known;
+    }
+
+    /// <summary>The text a deferral stores for a row whose queue this process cannot send to, logged once in this process; null for any other row.</summary>
+    private string? QueueNotSent(in OutboxStoredMessage message)
+    {
+        if (message.ReadQueue() is not { } queue || (publisher.SendsToQueues && OutboxQueues.TryRead(message, out _))) return null;
+        var reason = publisher.SendsToQueues ? $"the queue '{queue}' is not registered in this process (OutboxQueues.Add, SendsTo)."
+            : $"the publisher of this process does not send to a queue, and the row names '{queue}'.";
+        if (Interlocked.Exchange(ref s_queueNotSentLogged, 1) == 0) OutboxLogger.LogQueueNotSent(logger, reason);
+        return reason;
     }
 
     /// <summary>The text a deferral stores for metadata of a newer version, logged once in this process.</summary>
