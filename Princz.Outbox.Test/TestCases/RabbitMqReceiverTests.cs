@@ -85,7 +85,7 @@ public sealed partial class RabbitMqReceiverTests(TestDbInDockerFixture fixture,
         await AssertQueuesAsync(waiting: 0, dead: 0);
     }
 
-    // A reject counts and is delayed longer each time; at the limit the broker makes the dead letter. The neighbours commit once.
+    // A reject counts and is delayed longer each time; at the limit the library ends the message. The neighbours commit once.
     [Fact]
     public async Task MessageThatAlwaysFails_IsCounted_Delayed_AndADeadLetterAtTheLimit()
     {
@@ -106,7 +106,7 @@ public sealed partial class RabbitMqReceiverTests(TestDbInDockerFixture fixture,
 
         Assert.Equal(ids[3].ToString(), dead.BasicProperties.MessageId);
         Assert.Equal(_name, dead.BasicProperties.Type);
-        Assert.Equal("delivery_limit", ReasonOf(dead));
+        Assert.Equal("rejected", ReasonOf(dead));
         Assert.Equal(Queue.DeliveryLimit + 1, attempts.Count);
         var times = attempts.ToArray();
         var gaps = times.Zip(times.Skip(1), (a, b) => b - a).ToArray();
@@ -364,7 +364,7 @@ public sealed partial class RabbitMqReceiverTests(TestDbInDockerFixture fixture,
             await receiver.StartAsync(default);
 
             var dead = await GetAsync(Queue.DeadLetterName);
-            Assert.Equal((ids[3].ToString(), "delivery_limit"), (dead.BasicProperties.MessageId, ReasonOf(dead)));
+            Assert.Equal((ids[3].ToString(), "rejected"), (dead.BasicProperties.MessageId, ReasonOf(dead)));
             Assert.Equal(Queue.DeliveryLimit + 1, Volatile.Read(ref attempts));
             Guid[] others = [.. ids.Where((_, i) => i != 3)];
             await CommittedAsync(others);

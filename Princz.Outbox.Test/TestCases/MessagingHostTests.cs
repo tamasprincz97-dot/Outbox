@@ -103,12 +103,18 @@ public sealed partial class MessagingHostTests(TestDbInDockerFixture fixture, Ra
         await channel.ExchangeDeleteAsync("host.placed.v1");
         await channel.ExchangeDeleteAsync("host.shipped.v1");
         await channel.ExchangeDeleteAsync("host.reminder.v1");
+        await channel.ExchangeDeleteAsync("host.placed.v1.faulted");
     }
 
-    public Task DisposeAsync() => Task.CompletedTask;
+    public Task DisposeAsync()
+    {
+        // PublishFaults adds to a static registry, which a later test with a publisher to a queue would meet.
+        MessageTypeHelper.ForgetNoSubscribers();
+        return Task.CompletedTask;
+    }
 
     private IHost Host(Action<MessagingBuilder> configure, Uri? uri = null, string? environment = null,
-        Action<IServiceCollection>? before = null, Action<IServiceCollection>? after = null, NpgsqlDataSource? source = null)
+        Action<IServiceCollection>? before = null, Action<IServiceCollection>? after = null, NpgsqlDataSource? source = null, int deliveryLimit = 5)
     {
         var builder = Microsoft.Extensions.Hosting.Host.CreateEmptyApplicationBuilder(new() { EnvironmentName = environment ?? Environments.Development });
         builder.Services.AddLogging();
@@ -122,7 +128,7 @@ public sealed partial class MessagingHostTests(TestDbInDockerFixture fixture, Ra
         {
             configure(m);
             // Last, to show that the order does not matter.
-            m.UseRabbitMq(uri ?? new Uri(broker.ConnectionString), options => options.ReconnectMinimum = TimeSpan.FromMilliseconds(50)).ForService(_service);
+            m.UseRabbitMq(uri ?? new Uri(broker.ConnectionString), options => (options.ReconnectMinimum, options.DeliveryLimit) = (TimeSpan.FromMilliseconds(50), deliveryLimit)).ForService(_service);
             if (source is null) m.UseNpgsql(TestDbContextFactory.ConnectionString);
             else m.UseNpgsql(source);
         });

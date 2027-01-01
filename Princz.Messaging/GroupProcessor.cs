@@ -119,6 +119,9 @@ internal sealed partial class GroupProcessor : IDisposable
         _started = Stopwatch.GetTimestamp();
         (_returned, _outage) = (false, false);
         for (var i = 0; i < group.Count; i++) group[i].Begin(FirstCopy(group, i));
+        // Its handler does not run: it may be what ends the process.
+        foreach (var delivery in group)
+            if (delivery is { IsSpare: true, Original: null }) delivery.Failure = new ConnectionLostException();
         StartActivity(group);
         try
         {
@@ -173,13 +176,25 @@ internal sealed partial class GroupProcessor : IDisposable
         if (_outage && !ct.IsCancellationRequested) await PauseAsync(ct);
     }
 
-    private TimeoutException OverTime(Exception? end) => new($"The handler was not done after {_limits.HandlerTimeout}.", end);
+    private HandlerTimeoutException OverTime(Exception? end) => new($"The handler was not done after {_limits.HandlerTimeout}.", end);
 
+    // A spare delivery runs no handler, so one that does stands before it, wherever it is in the group.
     private static Delivery? FirstCopy(List<Delivery> group, int index)
     {
-        for (var i = 0; i < index; i++)
-            if (group[i].MessageId == group[index].MessageId) return group[i];
-        return null;
+        Delivery? spare = null;
+        for (var i = 0; i < group.Count; i++)
+        {
+            if (i == index)
+            {
+                if (!group[index].IsSpare) return null;
+            }
+            else if (group[i].MessageId == group[index].MessageId)
+            {
+                if (!group[i].IsSpare) return group[i];
+                if (i < index) spare ??= group[i];
+            }
+        }
+        return spare;
     }
 
     private bool IsOverTime => Stopwatch.GetElapsedTime(_started) > _limits.Group;
@@ -192,7 +207,7 @@ internal sealed partial class GroupProcessor : IDisposable
     {
         foreach (var delivery in group)
         {
-            if (delivery.Original is not null) continue;
+            if (!IsOpen(delivery)) continue;
             await RecordAsync(delivery, ct);
             if (_returned) return;
         }
@@ -399,7 +414,7 @@ internal sealed partial class GroupProcessor : IDisposable
     private static Delivery Find(List<Delivery> group, Guid id)
     {
         foreach (var delivery in group)
-            if (delivery.MessageId == id) return delivery;
+            if (delivery.MessageId == id && delivery.Original is null) return delivery;
         throw new UnreachableException();
     }
 
@@ -434,10 +449,11 @@ internal sealed partial class GroupProcessor : IDisposable
         }
         foreach (var delivery in group)
         {
-            if (delivery.Failure is not { } failure) continue;
-            delivery.Settlement = failure is UnreadableMessageException or TransactionEndedException ? Settlement.DeadLetter : Settlement.Reject;
+            // Copies fail together, but the broker counts each of them.
+            if ((delivery.Original ?? delivery).Failure is not { } failure) continue;
             _error ??= failure;
-            Log(delivery, failure);
+            delivery.Settlement = delivery.IsLast || failure is UnreadableMessageException or TransactionEndedException ? await EndMessageAsync(delivery, failure, ct) : Settlement.Reject;
+            if (delivery.Settlement != Settlement.Return) Log(delivery, failure);
         }
     }
 
@@ -480,12 +496,12 @@ internal sealed partial class GroupProcessor : IDisposable
         var (count, duplicates) = (0, 0);
         foreach (var delivery in group)
         {
-            if (delivery.Original is { } original)
+            if (delivery is { Original: { } original, Settlement: Settlement.Pending })
                 (delivery.Settlement, delivery.Duplicate) = (original.Settlement, original.Settlement == Settlement.Acknowledge);
             else if (delivery.Settlement == Settlement.Pending) delivery.Settlement = Settlement.Return;
             delivery.Failure = null;
             if (delivery.Duplicate) duplicates++;
-            else if (delivery.Settlement != Settlement.Return && delivery.Original is null) newIds[count++] = delivery.MessageId;
+            else if (delivery.Settlement != Settlement.Return && delivery.Original is null && !delivery.IsSpare) newIds[count++] = delivery.MessageId;
         }
         InboxProcessor.CountRecordedGroup(newIds[..count], duplicates, startedAt, started);
     }

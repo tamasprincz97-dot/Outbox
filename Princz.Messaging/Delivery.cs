@@ -18,7 +18,7 @@ internal enum Settlement
     /// <summary>It is not its fault. The broker delivers it again and does not count.</summary>
     Return,
 
-    /// <summary>It can never be read.</summary>
+    /// <summary>It has failed for the last time, or can never be read.</summary>
     DeadLetter,
 }
 
@@ -40,6 +40,18 @@ internal class Delivery
 
     /// <summary>Goes on to the events of the handler that have none of their own.</summary>
     internal Guid? CorrelationId { get; set; }
+
+    /// <summary>How many earlier deliveries counted as failed.</summary>
+    internal int Counted { get; set; }
+
+    /// <summary>Whether a failure of this delivery makes the message a dead letter.</summary>
+    internal bool IsLast { get; set; }
+
+    /// <summary>Whether the last attempt ended with its process or its connection. The handler does not run again. Also <see cref="IsLast"/>.</summary>
+    internal bool IsSpare { get; set; }
+
+    /// <summary>Differs each time the message comes back from the dead-letter queue; zero before the first time.</summary>
+    internal (long Count, long Time) Round { get; set; }
 
     /// <summary>The trace of the publisher, while somebody listens and when the header was valid.</summary>
     internal ActivityContext Trace { get; private set; }

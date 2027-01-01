@@ -117,7 +117,7 @@ internal sealed class RabbitMqSession : IAsyncBasicConsumer
         {
             var settlement = Settlement.Return;
             // At the end it goes back with the others, so it needs no room here.
-            var delivery = Volatile.Read(ref _ending) ? new() { Session = this } : _receiver.Read(properties, body, this, out settlement);
+            var delivery = Volatile.Read(ref _ending) ? new() { Session = this } : _receiver.Read(properties, redelivered, body, this, out settlement);
             if (delivery is null)
             {
                 // Without the gate: every tag that an acknowledgement can cover is lower, and the next callback waits for this one.
