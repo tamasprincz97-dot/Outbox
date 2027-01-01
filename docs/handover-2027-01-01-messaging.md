@@ -18,7 +18,7 @@ few allocations.
 | Branch | Head | State |
 |---|---|---|
 | `main` | `0d754986` | Everything up to [PR 125](https://github.com/tamasprincz97-dot/Outbox/pull/125): handlers, receiver, transactions, EF Core, `HandlerTest`, traces, compression, scheduled messages |
-| `feat/messaging-send-and-faulted` | `ef10661` (+ review fixes in progress) | Combined branch on `0d754986`: cherry-picks of `wip/messaging-send` and `wip/messaging-faulted` with conflicts resolved. Release build passed (0 warnings, 0 errors). Applying review fixes, combined tests, and full test runs before opening the PR |
+| `feat/messaging-send-and-faulted` | `d299fdf` | Combined branch on `0d754986` (`Send` + `Faulted<T>` + review fixes + combined/missing tests). Release build passed (0 warnings, 0 errors); 390/390 targeted SingleTable tests passed (PG 17.11, RMQ 4.4) including allocation and round-trip gates. Running Split layout, RabbitMQ 4.3, and Npgsql 11 next |
 | `wip/messaging-send` | `34b9c2ce` | Cherry-picked into `feat/messaging-send-and-faulted`. Delete once the combined PR merges |
 | `wip/messaging-faulted` | `80acb606` | Cherry-picked into `feat/messaging-send-and-faulted`. Delete once the combined PR merges |
 | `wip/messaging-handover` | this page | Documents only. Updated at each milestone; delete once the combined PR merges |
