@@ -20,7 +20,12 @@ internal sealed partial class GroupProcessor
     {
         if (delivery.Route.Fault is not { } target) return Settlement.DeadLetter;
         // The others of the group would meet the same, each after its time limit.
-        if (_outage) return WithoutFault(delivery, failure);
+        if (_outage)
+        {
+            var same = WithoutFault(delivery, failure);
+            if (same == Settlement.DeadLetter) CountNotStored(delivery, target, failure);
+            return same;
+        }
         NpgsqlArrayWriteBuffer? row = null;
         try
         {
@@ -68,8 +73,8 @@ internal sealed partial class GroupProcessor
         TransactionEndedException => Settlement.DeadLetter,
         // No handler runs for these, so they can come again until the fault is stored.
         ConnectionLostException or UnreadableMessageException => Settlement.Return,
-        // A replayed message has no spare delivery; rejecting would exceed x-delivery-limit during an outage and lose the fault.
-        _ when delivery.Round != default => Settlement.Return,
+        // A replayed message has no spare delivery, so each return or reject would run its handler once more.
+        _ when delivery.IsReplayed => Settlement.DeadLetter,
         // Counted, which leads to the spare delivery: the handler, which has failed for the last time, does not run again.
         _ => Settlement.Reject,
     };

@@ -148,6 +148,47 @@ public sealed partial class RabbitMqReceiverTests
 
     private static readonly Guid Foreign = OutboxMessageIds.New();
 
+    // A message that was a dead letter before has no spare delivery, whichever queue it comes from.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ReplayWhileNoFaultCanBeStored_EndsAfterItsLastAttempt(bool ownQueue)
+    {
+        await using var source = Source();
+        await using var receiver = Faulting(source, (_, _, _) => throw new FormatException());
+        await receiver.StartAsync(default);
+        await ExecuteAsync($"""
+            CREATE OR REPLACE FUNCTION refuse_replay() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused' USING ERRCODE = '53100'; END $$;
+            CREATE TRIGGER refuse_replay BEFORE INSERT ON {TestLayout.Tables.FirstInsert} FOR EACH ROW WHEN (NEW.type_id = {FaultedTypeId}) EXECUTE FUNCTION refuse_replay();
+            """);
+        var id = OutboxMessageIds.New();
+        try
+        {
+            await using var confirming = await _connection.CreateChannelAsync(new CreateChannelOptions(true, true));
+            await confirming.BasicPublishAsync(_name, "", mandatory: true, new BasicProperties
+            {
+                MessageId = id.ToString(), Type = _name, DeliveryMode = DeliveryModes.Persistent,
+                Headers = new Dictionary<string, object?>
+                {
+                    ["x-death"] = new List<object?>
+                    {
+                        new Dictionary<string, object?>
+                        {
+                            ["queue"] = ownQueue ? Queue.Name : "another.queue", ["reason"] = "rejected", ["count"] = 1L,
+                            ["time"] = new AmqpTimestamp(1798814248), ["exchange"] = "", ["routing-keys"] = new List<object?> { "key" },
+                        },
+                    },
+                },
+            }, JsonSerializer.SerializeToUtf8Bytes(new Job(1)));
+            Assert.Equal("rejected", ReasonOf(await GetAsync(Queue.DeadLetterName)));
+        }
+        finally { await ExecuteAsync($"DROP TRIGGER refuse_replay ON {TestLayout.Tables.FirstInsert}"); }
+        await receiver.StopAsync(default);
+        Assert.Equal(2, _calls.Count);
+        Assert.Empty(await FaultsAsync(id));
+        await AssertQueuesAsync(waiting: 0, dead: 0);
+    }
+
     // "Move messages" of the management interface is a shovel with amqp091. One with "local" keeps the count of the broker, so its message
     // has one attempt; as a spare delivery it would have none.
     [Theory]

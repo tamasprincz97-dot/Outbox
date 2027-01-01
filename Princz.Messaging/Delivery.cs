@@ -50,6 +50,9 @@ internal class Delivery
     /// <summary>Whether the last attempt ended with its process or its connection. The handler does not run again. Also <see cref="IsLast"/>.</summary>
     internal bool IsSpare { get; set; }
 
+    /// <summary>Whether the message was a dead letter before, here or in another queue. It then gets no spare delivery.</summary>
+    internal bool IsReplayed { get; set; }
+
     /// <summary>Differs each time the message comes back from the dead-letter queue; zero before the first time.</summary>
     internal (long Count, long Time) Round { get; set; }
 
