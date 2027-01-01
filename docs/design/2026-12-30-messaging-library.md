@@ -104,6 +104,23 @@ public sealed class ReserveLocked : IHandleInTransaction<OrderPlaced>
 so the check runs in PostgreSQL: for any other count it casts a fixed text to a number, and the error quotes that text (built). So the
 runtime tells it from every error of the statement itself, such as a division by zero in the `UPDATE`, which counts at once.
 
+**A test of a handler** needs no database and no broker (built, namespace `Princz.Messaging.Testing`):
+
+```csharp
+var result = await new HandlerTest().RunAsync(new ShipOrder(), new OrderPlaced(orderId, "O'Hara"));
+
+Assert.Equal("INSERT INTO shipments (message_id, order_id) VALUES ($1, $2)", result.Statements[0].Sql);
+Assert.Equal(orderId, result.Statements[0].Parameters[1].Value);
+Assert.Equal(new ShipmentRequested(orderId), result.Events[0].Read<ShipmentRequested>());
+```
+
+- `RunAsync<ShipOrder, OrderPlaced>(services, message)` takes the handler from a new scope of a container, with its serializer and clock.
+- An exception of the handler leaves `RunAsync` unchanged, and there is no result. What production refuses while the handler runs, such as a
+  `COMMIT` or a value in quotes, is refused here with the same error.
+- PostgreSQL never sees the statements. Whether they are right, how many rows `ExecuteOne` changes, and every `IHandleInTransaction<T>`
+  need a test with a database.
+- Events register themselves here. That the host knows an event of another assembly (`AddMessages`) is not tested.
+
 ## 3. MassTransit's conveniences, one by one
 
 | MassTransit | Here | Step |
@@ -115,7 +132,7 @@ runtime tells it from every error of the statement itself, such as a division by
 | `UseMessageRetry`, `UseDelayedRedelivery` | Short retry in the process for deadlocks and serialization failures; delayed retry by the broker | M1 |
 | `_error` and `_skipped` queues | One dead-letter queue for each queue. RabbitMQ's shovel moves messages back. | M1 |
 | `Batch<T>` | Groups work without any change to the handler. `IHandleGroup<T>` for SQL over a whole group. | M1, M2 |
-| Test harness | `HandlerTest`: call the handler, then look at the recorded statements and events. No container, no waiting. Later a harness in memory for whole flows. | M1, M2 |
+| Test harness | `HandlerTest`: call the handler, then look at the recorded statements and events. No container, no waiting (built, [section 2](#2-how-it-looks)). Later a harness in memory for whole flows. | M1, M2 |
 | `ISendEndpoint` | `context.Send(message, "queue")` | M2 |
 | `Fault<T>` | `IHandle<Faulted<T>>`, published when a message becomes a dead letter | M2 |
 | Filters | `m.Use(...)`, composed at the start; no cost when absent | M2 |
@@ -365,7 +382,7 @@ complete the packages are previews.
 | Step | Content | Changes in the present code | Done when |
 |---|---|---|---|
 | **M1a**, built | The parts of the present packages, internal until M1b uses them | **Persistence.Npgsql:** `NpgsqlRecordedBatch` sends markers without `ON CONFLICT`, recorded statements and events in one round trip, and takes a failed or processed message out; the public `NpgsqlOutage.IsDatabaseAway` replaces the copies in the guide, the README and the samples. **Core:** `OutboxWireFormats.Named` takes the message name, the exchange and the type id from `[Message]`. **Inbox metrics:** `InboxProcessor.CountRecordedGroup`. | Their own tests; `OutboxDispatcherAllocationTests` unchanged |
-| **M1b**, begun: group processing and `AddMessaging` (`Princz.Messaging`), the receiver and `UseRabbitMq` (`Princz.Messaging.RabbitMq`) are built, not published yet | Handlers, conventions, recorded batch, `IHandleInTransaction<T>`, failure rules, clean stop, reconnect, `HandlerTest`. `IHandleInTransaction<T>` is built. Still missing: EF Core, `HandlerTest`, activities, compressed content, packages. | `InternalsVisibleTo` for the new packages, `[Message]` public, and `Directory.Build.targets` and `ci/pack-release.sh` also for `Princz.Messaging*` | The tests and gates of section 8 for M1 (M1a and M1b). |
+| **M1b**, begun: group processing and `AddMessaging` (`Princz.Messaging`), the receiver and `UseRabbitMq` (`Princz.Messaging.RabbitMq`) are built, not published yet | Handlers, conventions, recorded batch, `IHandleInTransaction<T>`, failure rules, clean stop, reconnect, `HandlerTest`. `IHandleInTransaction<T>` and `HandlerTest` are built. Still missing: EF Core, activities, compressed content, packages. | `InternalsVisibleTo` for the new packages, `[Message]` public, and `Directory.Build.targets` and `ci/pack-release.sh` also for `Princz.Messaging*` | The tests and gates of section 8 for M1 (M1a and M1b). |
 | **M0**, later | Repair the guide's clean stop as in [section 5](#5-when-something-fails) | `docs/guide.md`, `ConsumerOutageTests.cs` | More clean stops than the delivery limit, and no dead letter |
 | **M2** | Send, `Faulted<T>`, filters, order by key, group handlers, harness in memory, MassTransit guide | `OutboxMetadata` version 3, `OutboxDispatcher`, the isolating publisher | Both directions of a move under load without a lost or doubled effect |
 | **M3** | Schedule, recurring messages | One table in `outbox.sql` and a migration | 100,000 messages due in one second do not break the latency limits of normal traffic |

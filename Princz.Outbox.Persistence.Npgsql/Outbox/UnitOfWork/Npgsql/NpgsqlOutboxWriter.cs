@@ -42,6 +42,9 @@ public sealed partial class NpgsqlOutboxWriter(
 
     internal OutboxLayoutSql Sql => _sql;
 
+    /// <summary>For a test of a handler, which has no host: an event with a <see cref="MessageAttribute"/> is registered when it is first written.</summary>
+    internal bool RegistersNamedMessages { get; init; }
+
     private readonly ObjectPool<NpgsqlArrayWriteBuffer> _buffers = NpgsqlOutboxUnitOfWorkProvider.ArrayBufferPool(OutboxLayoutSql.For(layout, schema));
     private readonly TimeSpan _maxIdClockSkew = maxIdClockSkew ?? OutboxOptions.DefaultMaxIdClockSkew;
 
@@ -543,10 +546,15 @@ public sealed partial class NpgsqlOutboxWriter(
             ThrowHelper.ThrowArgumentException(nameof(transaction), "Pass an active transaction from the supplied connection.");
     }
 
-    private static void EnsureRegistered<T>(Type type, T message, string? callForMany) where T : notnull
+    private void EnsureRegistered<T>(Type type, T message, string? callForMany) where T : notnull
     {
         if (MessageTypeHelper.IsRegistered(type))
             return;
+        if (RegistersNamedMessages && type.IsDefined(typeof(MessageAttribute), inherit: false))
+        {
+            new OutboxWireFormats().Named(type);
+            return;
+        }
         ThrowHelper.ThrowInvalidOperationException(message is System.Collections.IEnumerable and not string
             ? $"{type.FullName} is a collection, not a registered message type." + (callForMany is null ? "" : $" Pass several messages to {callForMany}.")
             : $"The message type {type.FullName} is not registered. Register it with AddType<{type.Name}>(id); a derived type needs a "

@@ -180,6 +180,23 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
         _positions.RemoveRange(index, count);
     }
 
+    /// <summary>One row with a copy of its payload.</summary>
+    internal readonly record struct Row(Guid Id, int TypeId, OutboxContentFormat Format, OutboxContentEncoding Encoding, Guid? CorrelationId,
+        string? Metadata, byte[] Content);
+
+    /// <summary>Copies the rows, for a test of a handler.</summary>
+    internal Row[] CopyRows()
+    {
+        var rows = new Row[Count];
+        for (var i = 0; i < rows.Length; i++)
+        {
+            var (offset, length) = _positions[i];
+            rows[i] = new(_ids[i], _types[i], (OutboxContentFormat)_formats[i], (OutboxContentEncoding)_encodings[i], _correlations[i], _metadata[i],
+                Payload.WrittenMemory.Slice(offset, length).ToArray());
+        }
+        return rows;
+    }
+
     /// <summary>Slices the payloads out of <paramref name="content"/>; true when the rows differ in format.</summary>
     private bool Fill(ReadOnlyMemory<byte> content)
     {

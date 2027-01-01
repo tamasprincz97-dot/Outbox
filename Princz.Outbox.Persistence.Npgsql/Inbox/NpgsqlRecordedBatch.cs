@@ -65,6 +65,9 @@ internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consume
         ids.AddRange(_messages);
     }
 
+    /// <summary>What is recorded, for a test of a handler. The events are copies; the commands belong to the recording.</summary>
+    internal (NpgsqlBatchCommand[] Commands, NpgsqlArrayWriteBuffer.Row[] Events) Snapshot() => ([.. _commands], _events.CopyRows());
+
     /// <summary>Whether the last <see cref="SendAsync"/> got a connection. Without one its error is no message's fault.</summary>
     internal bool Connected { get; private set; }
 
