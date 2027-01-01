@@ -94,6 +94,9 @@ public sealed class MessageContext
         _batch.CancelScheduled(id);
     }
 
+    /// <summary>For the filters around the handler. Made for the first message that has any.</summary>
+    internal FilterContext Filtering => field ??= new(this, null);
+
     /// <summary>The scope of the group, for a handler that needs one.</summary>
     internal IServiceProvider? Services { get; set; }
 

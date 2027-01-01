@@ -474,4 +474,58 @@ public sealed class MessagingRegistrationTests
         using var other = own.BuildServiceProvider();
         Assert.Equal(JsonNamingPolicy.SnakeCaseLower, Assert.IsType<SystemTextJsonOutboxSerializer>(other.GetRequiredService<IOutboxSerializer>()).Options.PropertyNamingPolicy);
     }
+
+    public class PassingFilter : IHandlerFilter
+    {
+        public ValueTask InvokeAsync<T>(T message, FilterContext context, HandlerNext next, CancellationToken ct) => next.InvokeAsync();
+    }
+
+    public sealed class OuterFilter : PassingFilter, IDisposable
+    {
+        public bool IsDisposed { get; private set; }
+
+        public void Dispose() => IsDisposed = true;
+    }
+
+    public sealed class ScopedFilter(ScopedService service) : PassingFilter
+    {
+        public ScopedService Service => service;
+    }
+
+    public sealed class ScopedService;
+
+    [Fact]
+    public async Task Filters_AreAroundEveryHandler_InTheOrderOfTheirFirstCall()
+    {
+        OuterFilter outer;
+        await using (var services = Build(m =>
+        {
+            Complete(m).Use<OuterFilter>().AddHandler<ShipOrder>().AddHandler<Transactional>().Use<ScopedFilter>().Use<OuterFilter>();
+            m.Services.AddScoped<ScopedService>();
+        }))
+        {
+            var filters = Endpoints(services).SelectMany(e => e.Routes.Values.Select(route => (e.Queue, route.Filters))).ToArray();
+
+            Assert.Equal(3, filters.Length);
+            Assert.All(filters, f => Assert.Equal(f.Queue, f.Filters!.Queue));
+            Assert.All(filters, f => Assert.Equal([typeof(OuterFilter), typeof(ScopedFilter)], f.Filters!.All.Select(filter => filter.Type)));
+            // One instance for the process, as a handler that allows it. The other one comes from the scope.
+            outer = Assert.IsType<OuterFilter>(Assert.Single(filters.Select(f => f.Filters!.All[0].Instance).Distinct()));
+            Assert.All(filters, f => Assert.Null(f.Filters!.All[1].Instance));
+            await services.GetRequiredService<HandlerEndpoints>().CheckHandlersAsync();
+        }
+        Assert.True(outer.IsDisposed);
+
+        await using var without = Build(m => Complete(m).AddHandler<ShipOrder>());
+        Assert.All(Assert.Single(Endpoints(without)).Routes.Values, route => Assert.Null(route.Filters));
+    }
+
+    // At the start, and not at each message.
+    [Fact]
+    public async Task ServiceThatAFilterLacks_FailsTheStart()
+    {
+        await using var services = Build(m => Complete(m).AddHandler<ShipOrder>().Use<ScopedFilter>());
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => services.GetRequiredService<HandlerEndpoints>().CheckHandlersAsync());
+        Assert.Contains(nameof(ScopedService), error.Message, StringComparison.Ordinal);
+    }
 }

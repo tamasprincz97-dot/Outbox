@@ -459,6 +459,14 @@ public static class OutboxInstrumentation
             description: "Dead letters whose fault event could not be stored.");
 
     /// <summary>
+    /// Messages that a filter left out, so that their handler did not run and never will. Tagged with the queue as
+    /// <c>messaging.destination.name</c>. Only the receivers of Princz.Messaging record this. Instrument name: <c>inbox.messages_skipped</c>.
+    /// </summary>
+    public static readonly Counter<long> InboxMessagesSkipped =
+        Meter.CreateCounter<long>("inbox.messages_skipped", unit: MessagesUnit,
+            description: "Messages that a filter left out.");
+
+    /// <summary>
     /// Handlers that ignored their cancellation and still run. Tagged with the queue as <c>messaging.destination.name</c>. At eight the queue is no
     /// longer received from. Only the receivers of Princz.Messaging record this. Instrument name: <c>inbox.handlers_left_behind</c>.
     /// </summary>

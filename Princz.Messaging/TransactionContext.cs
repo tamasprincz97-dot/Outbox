@@ -117,6 +117,9 @@ public sealed class TransactionContext
         }
     }
 
+    /// <summary>For the filters around the handler. Made for the first message that has any.</summary>
+    internal FilterContext Filtering => field ??= new(null, this);
+
     /// <summary>The scope of the message, for a handler that needs one.</summary>
     internal IServiceProvider? Services { get; set; }
 

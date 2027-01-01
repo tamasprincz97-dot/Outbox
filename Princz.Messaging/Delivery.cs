@@ -73,8 +73,12 @@ internal class Delivery
     /// <summary>Why the message failed, until its marker was looked for.</summary>
     internal Exception? Failure { get; set; }
 
+    /// <summary>Why a filter left the message out the last time that its handler was to run, or null.</summary>
+    internal string? SkipReason { get; set; }
+
     internal void Begin(Delivery? original)
     {
+        SkipReason = null;
         Settlement = Settlement.Pending;
         Duplicate = false;
         Original = original;
