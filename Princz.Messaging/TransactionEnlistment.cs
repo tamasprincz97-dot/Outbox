@@ -10,7 +10,13 @@ internal abstract class TransactionEnlistment
     internal abstract Type Service { get; }
 
     /// <summary>Throws at the start of the host what would otherwise fail each message.</summary>
-    internal abstract void Check(IServiceProvider scoped, NpgsqlDataSource source);
+    /// <param name="scoped">The scope of a message.</param>
+    /// <param name="other">That of another message, open at the same time.</param>
+    /// <param name="source">That of the messaging library.</param>
+    internal abstract void Check(IServiceProvider scoped, IServiceProvider other, NpgsqlDataSource source);
+
+    /// <summary>Before each handler, in the flow that also saves: what is set for it holds in all methods of the handler.</summary>
+    internal virtual void BeginFlow() { }
 
     internal abstract Enlisted Enlist(IServiceProvider scoped, NpgsqlConnection connection, NpgsqlTransaction transaction);
 }

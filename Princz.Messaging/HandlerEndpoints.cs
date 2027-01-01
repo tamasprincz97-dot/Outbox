@@ -35,7 +35,8 @@ internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvi
         if (All.Any(static endpoint => MessagingBuilder.IsInTransaction(endpoint.Handler)))
         {
             await using var scope = services.CreateAsyncScope();
-            foreach (var enlistment in _enlistments) enlistment.Check(scope.ServiceProvider, services.GetRequiredService<MessagingDataSource>().Source);
+            await using var other = services.CreateAsyncScope();
+            foreach (var enlistment in _enlistments) enlistment.Check(scope.ServiceProvider, other.ServiceProvider, services.GetRequiredService<MessagingDataSource>().Source);
         }
         foreach (var endpoint in All)
         {

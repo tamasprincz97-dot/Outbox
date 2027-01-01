@@ -63,7 +63,7 @@ internal sealed partial class OutboxWireFormatsCheck(OutboxWireFormats formats, 
             // Exactly this serializer: a zstd wrapper reports its inner format, and a custom one cannot be read.
             if (writer is not null and not SystemTextJsonOutboxSerializer)
                 ThrowHelper.ThrowInvalidOperationException(
-                    $"{type} has a wire format, which needs its rows stored as JSON with no encoding, but its serializer is " +
+                    $"{type} has a wire format, which needs its rows stored as JSON{(formats.TakesEncodedRows(type) ? "" : " with no encoding")}, but its serializer is " +
                     $"{writer.GetType().Name} ({writer.Format}). Register it with services.AddOutboxSerializers(defaultSerializer, " +
                     $"s => s.For<{type.Name}>(new SystemTextJsonOutboxSerializer(options))).");
             if (writer is SystemTextJsonOutboxSerializer { IsMassTransit: false } && formats.NeedsMassTransitSerializer(type))

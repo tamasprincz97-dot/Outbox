@@ -76,6 +76,11 @@ public sealed class TransactionContext
     /// <summary>The handler can do nothing more with it.</summary>
     internal void Close() => (_connection, _transaction) = (null, null);
 
+    internal void BeginFlow()
+    {
+        foreach (var enlistment in _enlistments) enlistment.BeginFlow();
+    }
+
     /// <summary>The unit of work of this type, in the transaction.</summary>
     /// <param name="service">Its type.</param>
     /// <param name="advice">How to register it, for the error.</param>

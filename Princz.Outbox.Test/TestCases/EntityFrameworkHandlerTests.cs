@@ -74,6 +74,8 @@ public sealed class EntityFrameworkHandlerTests(TestDbInDockerFixture fixture) :
         protected override void ConfigureConventions(ModelConfigurationBuilder configurationBuilder) => configurationBuilder.AddOutboxConventions();
     }
 
+    public sealed class OtherDb(DbContextOptions<OtherDb> options) : DbContext(options);
+
     public sealed class Repository(JobsDb db)
     {
         public void Add(Guid message, int number) => db.Add(new Effect { MessageId = message, Number = number });
@@ -147,7 +149,7 @@ public sealed class EntityFrameworkHandlerTests(TestDbInDockerFixture fixture) :
                 if (registration == "retrying pool") npgsql.EnableRetryOnFailure();
                 Timeout(npgsql);
             });
-            options.AddInterceptors(new OutboxSaveChangesInterceptor(Serializer, TimeProvider.System, notifier: _notifier));
+            options.AddInterceptors(new OutboxSaveChangesInterceptor(Serializer, TimeProvider.System, notifier: registration == "pool without a notifier" ? null : _notifier));
             if (interceptor is not null) options.AddInterceptors(interceptor);
         }
         if (registration == "scoped") services.AddDbContext<JobsDb>(Configure);
@@ -159,14 +161,18 @@ public sealed class EntityFrameworkHandlerTests(TestDbInDockerFixture fixture) :
 
     /// <summary>The handler has no scope unless <paramref name="scoped"/>, which makes it from one.</summary>
     private GroupProcessor Processor(NpgsqlDataSource source, IServiceProvider services, Func<Job, TransactionContext, CancellationToken, ValueTask> handle,
-        GroupLimits? limits = null, IsolationLevel level = IsolationLevel.ReadCommitted, Type? scoped = null)
+        GroupLimits? limits = null, IsolationLevel level = IsolationLevel.ReadCommitted, Type? scoped = null, params TransactionEnlistment[] others)
     {
         var json = (JsonTypeInfo<Job>)JsonSerializerOptions.Default.GetTypeInfo(typeof(Job));
         _route = scoped is null ? new TransactionRoute<Job>(new Handler(handle), json, level) : new ScopedTransactionRoute<Job>(scoped, json, level);
         var scopes = services.GetRequiredService<IServiceScopeFactory>();
+        TransactionEnlistment[] enlistments = [new DbContextEnlistment<JobsDb>(), .. others];
+        // As the start of the host.
+        using (IServiceScope one = scopes.CreateScope(), other = scopes.CreateScope())
+            foreach (var enlistment in enlistments) enlistment.Check(one.ServiceProvider, other.ServiceProvider, source);
         return new(source, new NpgsqlOutboxWriter(Serializer, TimeProvider.System, _notifier, TestLayout.Current, schema: TestSchema.Current),
             ConsumerId, limits, TimeProvider.System, new Log(_log), scoped is null ? null : scopes,
-            new([new DbContextEnlistment<JobsDb>()], scopes));
+            new(enlistments, scopes));
     }
 
     private sealed class Handler(Func<Job, TransactionContext, CancellationToken, ValueTask> handle) : IHandleInTransaction<Job>
@@ -271,13 +277,15 @@ public sealed class EntityFrameworkHandlerTests(TestDbInDockerFixture fixture) :
     [Theory]
     [InlineData("stage", 1)]
     [InlineData("pending", 1)]
+    [InlineData("stage, without a notifier", 1)]
     [InlineData("stage, own save", 1)]
     [InlineData("pending, own save", 1)]
     [InlineData("stage and publish", 2)]
     [InlineData("none", 0)]
     public async Task EventsOfTheContext_AreStored_AndTheDispatcherIsWokenOnce(string how, int events)
     {
-        await using var services = Services();
+        // An interceptor without one still tells the library, whose writer has one.
+        await using var services = Services(how == "stage, without a notifier" ? "pool without a notifier" : "pool");
         await using var source = Source();
         using var processor = Processor(source, services, async (job, context, ct) =>
         {
@@ -393,6 +401,61 @@ public sealed class EntityFrameworkHandlerTests(TestDbInDockerFixture fixture) :
         Assert.Equal((2, 3), (await ScalarAsync($"SELECT \"Value\" FROM ef_counters WHERE \"Id\" = '{id}'"), reads));
     }
 
+    // EF keeps what is current for the flow of a method, and that of a helper ends before the handler goes on.
+    [Fact]
+    public async Task RetryingContext_FromAHelperOfTheHandler_WorksInTheWholeHandler()
+    {
+        await using var services = Services("retrying pool");
+        await using var source = Source();
+        static async Task<JobsDb> HelperAsync(TransactionContext context)
+        {
+            await Task.Yield();
+            return context.Db<JobsDb>();
+        }
+        using var processor = Processor(source, services, async (job, context, ct) =>
+        {
+            var db = await HelperAsync(context);
+            Assert.Empty(await db.Effects.Where(effect => effect.MessageId == context.MessageId).ToListAsync(ct));
+            Change(job, context);
+            await db.SaveChangesAsync(ct);
+        });
+        var group = Group();
+        await processor.ProcessAsync(group, default);
+        AssertSettled(group, Settlement.Acknowledge);
+        Assert.Equal((1, 1, 1), await StoredAsync(group[0]));
+    }
+
+    [Fact]
+    public async Task TwoRetryingContexts_WorkTogether_AndThenTheSecondAlone()
+    {
+        void Retrying(DbContextOptionsBuilder options) =>
+            NpgsqlDbContextOptionsBuilderExtensions.UseNpgsql(options, ConnectionString, static npgsql => npgsql.EnableRetryOnFailure());
+        await using var services = new ServiceCollection().AddDbContext<JobsDb>(Retrying).AddDbContext<OtherDb>(Retrying).BuildServiceProvider(validateScopes: true);
+        await using var source = Source();
+        using var processor = Processor(source, services, async (job, context, ct) =>
+        {
+            if (job.Number == 0) Change(job, context);
+            Assert.Equal(1, await context.Db<OtherDb>().Database.SqlQuery<int>($"SELECT 1 AS \"Value\"").SingleAsync(ct));
+        }, others: new DbContextEnlistment<OtherDb>());
+        var group = Group(2);
+        await processor.ProcessAsync(group, default);
+        AssertSettled(group, Settlement.Acknowledge, Settlement.Acknowledge);
+    }
+
+    [Fact]
+    public async Task CommandTimeoutOfTheApplication_ComesBackAfterTheMessage()
+    {
+        await using var services = Services("scoped");
+        await using var source = Source();
+        await using var scope = services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<JobsDb>();
+        db.Database.SetCommandTimeout(33);
+        await using var connection = await source.OpenConnectionAsync();
+        await using var transaction = await connection.BeginTransactionAsync();
+        new DbContextEnlistment<JobsDb>().Enlist(scope.ServiceProvider, connection, transaction).End();
+        Assert.Equal(33, db.Database.GetCommandTimeout());
+    }
+
     [Fact]
     public async Task ContextThatIsNotKnown_OrAskedForTooLate_IsRefused()
     {
@@ -420,6 +483,7 @@ public sealed class EntityFrameworkHandlerTests(TestDbInDockerFixture fixture) :
     [InlineData("healthy", null)]
     [InlineData("missing", "AddDbContextPool<JobsDb>")]
     [InlineData("transient", "scoped")]
+    [InlineData("singleton", "scoped")]
     [InlineData("database", "'elsewhere'")]
     public async Task RegistrationThatCannotWork_FailsTheStart(string how, string? expected)
     {
@@ -428,7 +492,7 @@ public sealed class EntityFrameworkHandlerTests(TestDbInDockerFixture fixture) :
         if (how != "missing")
         {
             var own = how == "database" ? new NpgsqlConnectionStringBuilder(ConnectionString) { Database = "elsewhere" }.ConnectionString : ConnectionString;
-            services.AddDbContext<JobsDb>(options => NpgsqlDbContextOptionsBuilderExtensions.UseNpgsql(options, own), how == "transient" ? ServiceLifetime.Transient : ServiceLifetime.Scoped);
+            services.AddDbContext<JobsDb>(options => NpgsqlDbContextOptionsBuilderExtensions.UseNpgsql(options, own), how switch { "transient" => ServiceLifetime.Transient, "singleton" => ServiceLifetime.Singleton, _ => ServiceLifetime.Scoped });
         }
         services.AddTestSchema().AddOutboxStorageLayout(TestLayout.Current);
         // Twice is the same as once.

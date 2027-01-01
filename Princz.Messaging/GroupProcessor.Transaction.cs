@@ -117,6 +117,7 @@ internal sealed partial class GroupProcessor
         Exception? error = null;
         try
         {
+            _transactional.BeginFlow();
             if (_scopes is not null)
             {
                 _transactional.Services = BeginScope(_scopes);

@@ -116,7 +116,7 @@ application registered with `AddDbContextPool` or `AddDbContext` into that trans
   the span of the message, but get neither its correlation id nor, when the sampler dropped the span, its trace. `context.Publish` has both.
 - The runtime commits, not EF, so an interceptor for `TransactionCommitted` is not called. Enums, NodaTime and other mappings of a data
   source must be set on the one of the messaging library.
-- The start fails for a context that is missing, not scoped, not on Npgsql, on another database, or with a model that EF refuses.
+- The start fails for a context that is missing, not scoped (also a singleton), not on Npgsql, on another database, or with a model that EF refuses.
 
 **A rule for a single update.** `context.ExecuteOne($"UPDATE …")` demands exactly one changed row. The answer comes after the commit,
 so the check runs in PostgreSQL: for any other count it casts a fixed text to a number, and the error quotes that text (built). So the

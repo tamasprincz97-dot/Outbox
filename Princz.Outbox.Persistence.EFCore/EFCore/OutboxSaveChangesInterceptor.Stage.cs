@@ -17,6 +17,8 @@ public sealed partial class OutboxSaveChangesInterceptor
     private static readonly ConditionalWeakTable<DbContext, StagedRows> Staged = new();
     // A due signal belongs to the transaction, for every context and interceptor that saves in it.
     private static readonly ConditionalWeakTable<DbTransaction, StagedDue> StagedDues = new();
+    // For an interceptor without a notifier: nobody waits on it, and TakeDue still finds the signal.
+    private static readonly OutboxNotifier Nobody = new();
 
     /// <summary>The staged rows of <paramref name="db"/>; finds its interceptor under the lock on first use (rule 6).</summary>
     internal static StagedRows StagedRowsOf(DbContext db)
@@ -192,7 +194,7 @@ public sealed partial class OutboxSaveChangesInterceptor
     private void GiveStagedSignal(object? transaction, int due)
     {
         OutboxInstrumentation.CountEnqueued(due);
-        if (_notifier is not { } notifier) return;
+        var notifier = _notifier ?? Nobody;
         switch (transaction)
         {
             case null:

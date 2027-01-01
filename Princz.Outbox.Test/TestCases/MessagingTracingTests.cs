@@ -98,7 +98,7 @@ public sealed class MessagingTracingTests(TestDbInDockerFixture fixture, RabbitM
         using var listener = Listen();
         await using var source = Source();
         using var processor = Processor(source, inTransaction);
-        processor.Tags = [new("messaging.system", "test")];
+        processor.Tags = [new("messaging.system.name", "test")];
         var parent = NewParent();
         var group = Group(parent.Header);
 
@@ -113,7 +113,7 @@ public sealed class MessagingTracingTests(TestDbInDockerFixture fixture, RabbitM
         Assert.True(span.Duration > TimeSpan.Zero);
         Assert.Equal(new Dictionary<string, object?>
         {
-            ["messaging.system"] = "test", ["messaging.operation.name"] = "process", ["messaging.operation.type"] = "process",
+            ["messaging.system.name"] = "test", ["messaging.operation.name"] = "process", ["messaging.operation.type"] = "process",
             ["messaging.message.id"] = group[0].MessageId.ToString(), ["inbox.handler"] = group[0].Route.HandlerType.FullName,
             ["inbox.outcome"] = "acknowledged",
         }, span.TagObjects.ToDictionary());
@@ -391,7 +391,7 @@ public sealed class MessagingTracingTests(TestDbInDockerFixture fixture, RabbitM
         Assert.Equal(5, spans.Length);
         Assert.Equal([parent.Span, "0000000000000000", "0000000000000000", "0000000000000000", last.Span], spans.Select(span => span.ParentSpanId.ToString()));
         Assert.Equal(5, spans.Select(span => span.TraceId).Distinct().Count());
-        Assert.All(spans, span => Assert.Equal(("rabbitmq", queue.Name), (span.GetTagItem("messaging.system"), span.GetTagItem("messaging.destination.name"))));
+        Assert.All(spans, span => Assert.Equal(("rabbitmq", queue.Name), (span.GetTagItem("messaging.system.name"), span.GetTagItem("messaging.destination.name"))));
         var deliveries = ids.Select(id => new Delivery { MessageId = id }).ToArray();
         Assert.Equal(spans.Select(span => span.Id), await TraceParentsOfEventsAsync(deliveries));
         Assert.Equal([correlation, null, null, null, null], await Task.WhenAll(deliveries.Select(delivery => StoredAsync<Guid?>("correlation_id", delivery))));
@@ -416,7 +416,7 @@ public sealed class MessagingTracingTests(TestDbInDockerFixture fixture, RabbitM
         var limits = new GroupLimits { HandlerTimeout = TimeSpan.FromMilliseconds(100), HandlerAbort = TimeSpan.FromMilliseconds(100) };
         using var next = Processor(source);
         using var lost = Processor(source, async (_, _, _) => await release.Task, limits);
-        lost.Tags = [new("messaging.system", "test")];
+        lost.Tags = [new("messaging.system.name", "test")];
         var parent = NewParent();
         var group = Group(parent.Header);
 
@@ -426,7 +426,7 @@ public sealed class MessagingTracingTests(TestDbInDockerFixture fixture, RabbitM
 
         var span = Assert.Single(_spans);
         Assert.Equal(("rejected", typeof(TimeoutException).FullName, "test"),
-            (span.GetTagItem("inbox.outcome"), span.GetTagItem("error.type"), span.GetTagItem("messaging.system")));
+            (span.GetTagItem("inbox.outcome"), span.GetTagItem("error.type"), span.GetTagItem("messaging.system.name")));
         Assert.Equal(parent.Span, span.ParentSpanId.ToString());
         release.SetResult();
         Assert.False(await running);

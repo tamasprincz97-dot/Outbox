@@ -89,7 +89,7 @@ public sealed partial class RabbitMqReceiverTests
         await DeclareAsync();
         var before = await PublishCompressedAsync(good);
         var bad = await PublishCompressedAsync(body);
-        var after = await PublishCompressedAsync(good);
+        var after = await PublishCompressedAsync(good, "X-Zstd-Dictionary");
         await receiver.StartAsync(default);
 
         var dead = await GetAsync(Queue.DeadLetterName);

@@ -136,7 +136,7 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
         }
         _queueTag = new("messaging.destination.name", Queue);
         _routes = routes.ToFrozenDictionary(StringComparer.Ordinal);
-        KeyValuePair<string, object?>[] tags = [new("messaging.system", "rabbitmq"), _queueTag];
+        KeyValuePair<string, object?>[] tags = [new("messaging.system.name", "rabbitmq"), _queueTag];
         _createProcessor = () =>
         {
             var processor = createProcessor();
@@ -468,7 +468,7 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
         decodedBytes = 0;
         settlement = Settlement.DeadLetter;
         var encoding = properties.ContentEncoding!;
-        if (route.Decoder is not { } decoder || encoding != OutboxContentTypes.ContentEncoding(decoder.Encoding))
+        if (route.Decoder is not { } decoder || !encoding.Equals(OutboxContentTypes.ContentEncoding(decoder.Encoding), StringComparison.OrdinalIgnoreCase))
         {
             settlement = ForUnknownContent(id, name, properties, 0);
             return false;

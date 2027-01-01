@@ -17,10 +17,11 @@ public static class EntityFrameworkMessagingExtensions
     /// handler it uses the connection of the messaging library and not its own, so what the application sets on its own data source, such as
     /// enums or NodaTime, must also be set on the one that it gives to <c>UseNpgsql</c> of the messaging library.</para>
     /// <para>A handler that takes scoped services gets a context that is in the transaction already, also inside a repository. A context from
-    /// an <see cref="IDbContextFactory{TContext}"/> is not in it.</para>
+    /// an <see cref="IDbContextFactory{TContext}"/> is not in it. With several contexts, each message of such a handler gets and saves all of
+    /// them, so their save interceptors run also for a context that it does not use.</para>
     /// <para>A retrying execution strategy (<c>EnableRetryOnFailure</c>) is off inside the handler: the runtime repeats the whole message.
     /// The runtime commits, not EF, so interceptors for <c>TransactionCommitted</c> are not called. Events of <c>outbox.For(db)</c> and
-    /// <c>AddPendingMessage</c> are sent as usual.</para>
+    /// <c>AddPendingMessage</c> are sent as usual, but without the correlation id of the message: prefer <c>context.Publish</c>.</para>
     /// <para>Handlers of <see cref="IHandle{T}"/> can read with the context. What they save is committed apart from their message.</para>
     /// </remarks>
     /// <typeparam name="TContext">A scoped context on PostgreSQL. The start of the host fails when it is something else.</typeparam>
@@ -34,7 +35,7 @@ public static class EntityFrameworkMessagingExtensions
 
     /// <summary>
     /// The context of this message, in its transaction: the same instance that the services of its scope get. Change entities and return; the
-    /// runtime saves and commits. A save of the handler itself is allowed.
+    /// runtime saves and commits. A save of the handler itself is allowed. Do not dispose the context: a pool would give it to another message.
     /// </summary>
     /// <exception cref="InvalidOperationException"><see cref="UseEntityFramework{TContext}"/> was not called for
     /// <typeparamref name="TContext"/>, or the handler has returned.</exception>
