@@ -16,6 +16,8 @@ public static class OutboxQueues
     // Replaced as a whole. The name is kept as one string, so a lookup by the bytes of a row makes none.
     private static volatile FrozenDictionary<byte[], string> s_names = FrozenDictionary.ToFrozenDictionary<byte[], string>([], Utf8Comparer.Instance);
 
+    internal static bool HasNames => s_names.Count != 0;
+
     /// <summary>
     /// Allows <paramref name="queues"/>. Call it at startup in every process that writes a message for a queue and in every process
     /// that dispatches one. A publishing call refuses another name, and a dispatcher leaves a row for another queue waiting.

@@ -118,6 +118,7 @@ internal sealed partial class GroupProcessor : IDisposable
         _startedAt = _time.GetUtcNow();
         _started = Stopwatch.GetTimestamp();
         (_returned, _outage) = (false, false);
+        _faultStorageOutage = null;
         for (var i = 0; i < group.Count; i++) group[i].Begin(FirstCopy(group, i));
         // Its handler does not run: it may be what ends the process.
         foreach (var delivery in group)
@@ -147,7 +148,11 @@ internal sealed partial class GroupProcessor : IDisposable
         if (LeftBehind.IsCompleted) return false;
         Finish(group, _startedAt, _started);
         EndActivity(_activity, group, ct.IsCancellationRequested);
-        if (_outage && !ct.IsCancellationRequested) await PauseAsync(ct);
+        if (_outage)
+        {
+            _faultStorageOutage = null;
+            if (!ct.IsCancellationRequested) await PauseAsync(ct);
+        }
         return true;
     }
 
@@ -159,6 +164,7 @@ internal sealed partial class GroupProcessor : IDisposable
     internal async Task SettleLeftBehindAsync(GroupProcessor lost, List<Delivery> group, CancellationToken ct)
     {
         (_returned, _outage) = (false, false);
+        _faultStorageOutage = null;
         // From now on the handler gets an error when it uses its context, which may end it.
         lost._context.Close();
         lost._transactional.Close();
@@ -173,7 +179,11 @@ internal sealed partial class GroupProcessor : IDisposable
         }
         Finish(group, lost._startedAt, lost._started);
         EndActivity(lost._activity, group, ct.IsCancellationRequested);
-        if (_outage && !ct.IsCancellationRequested) await PauseAsync(ct);
+        if (_outage)
+        {
+            _faultStorageOutage = null;
+            if (!ct.IsCancellationRequested) await PauseAsync(ct);
+        }
     }
 
     private HandlerTimeoutException OverTime(Exception? end) => new($"The handler was not done after {_limits.HandlerTimeout}.", end);

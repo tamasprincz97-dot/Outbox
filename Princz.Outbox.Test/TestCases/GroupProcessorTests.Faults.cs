@@ -1,5 +1,6 @@
 using System.Data;
 using System.Text.Json;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using Princz.Messaging;
@@ -199,7 +200,10 @@ public sealed partial class GroupProcessorTests
         await processor.ProcessAsync(group, default);
         AssertSettled(group, Settlement.DeadLetter, Settlement.DeadLetter);
         Assert.Equal([0], _calls);
-        Assert.Equal([FaultReason.ConnectionLost, FaultReason.Unreadable], (await FaultsAsync(group)).Select(stored => stored.Fault.Reason));
+        var faults = await FaultsAsync(group);
+        Assert.Equal(2, faults.Count);
+        Assert.Equal(FaultReason.ConnectionLost, Assert.Single(faults, stored => stored.Fault.FaultedMessageId == group[0].MessageId).Fault.Reason);
+        Assert.Equal(FaultReason.Unreadable, Assert.Single(faults, stored => stored.Fault.FaultedMessageId == group[1].MessageId).Fault.Reason);
     }
 
     [Fact]
@@ -300,7 +304,8 @@ public sealed partial class GroupProcessorTests
     public async Task ReplayedLastAttempts_WhileNoFaultCanBeStored_AreDeadLetters_AndEachIsCounted()
     {
         await using var source = Source();
-        using var processor = Processor(source, (_, _) => throw new FormatException(), new() { Outage = TimeSpan.Zero });
+        var logger = new FaultStorageLog();
+        using var processor = Processor(source, (_, _, _) => throw new FormatException(), new() { Outage = TimeSpan.Zero }, logger: logger);
         var group = LastAttempts(2);
         // One from its own dead-letter queue, and one from that of another queue, which has no round here.
         (group[0].IsReplayed, group[0].Round, group[1].IsReplayed) = (true, (1, 1798814248), true);
@@ -313,12 +318,32 @@ public sealed partial class GroupProcessorTests
         Assert.Equal(2, _calls.Count);
         Assert.Empty(await FaultsAsync(group));
         Assert.Equal(2, Interlocked.Read(ref notStored));
+        Assert.Equal(2, logger.Errors.Count);
+        Assert.All(logger.Errors, error => Assert.Equal("53100", Assert.IsType<PostgresException>(error).SqlState));
+    }
+
+    private sealed class FaultStorageLog : ILogger
+    {
+        internal List<Exception?> Errors { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (eventId.Id == 5 && logLevel == LogLevel.Error) Errors.Add(exception);
+        }
     }
 
     [Theory]
     [InlineData("TimedOut", FaultReason.TimedOut)]
     [InlineData("AddedLater", FaultReason.Unknown)]
     [InlineData("77", FaultReason.Unknown)]
+    [InlineData("1", FaultReason.Unknown)]
+    [InlineData("+2", FaultReason.Unknown)]
+    [InlineData(" Failed ", FaultReason.Unknown)]
+    [InlineData("Failed, TimedOut", FaultReason.Unknown)]
+    [InlineData("failed", FaultReason.Unknown)]
+    [InlineData("Failed", FaultReason.Failed)]
     public void ReasonOfANewerSender_CanBeRead(string text, FaultReason expected) =>
         Assert.Equal(expected, JsonSerializer.Deserialize<FaultReason>($"\"{text}\""));
 }

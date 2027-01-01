@@ -14,16 +14,18 @@ namespace Princz.Messaging;
 // twice, with one message id, and never loses it.
 internal sealed partial class GroupProcessor
 {
+    private Exception? _faultStorageOutage;
+
     /// <summary>Stores the fault of a message that ends here, when the service publishes faults.</summary>
     /// <returns>What to tell the broker.</returns>
     private async ValueTask<Settlement> EndMessageAsync(Delivery delivery, Exception failure, CancellationToken ct)
     {
         if (delivery.Route.Fault is not { } target) return Settlement.DeadLetter;
         // The others of the group would meet the same, each after its time limit.
-        if (_outage)
+        if (_faultStorageOutage is { } storageError)
         {
             var same = WithoutFault(delivery, failure);
-            if (same == Settlement.DeadLetter) CountNotStored(delivery, target, failure);
+            if (same == Settlement.DeadLetter) CountNotStored(delivery, target, storageError);
             return same;
         }
         NpgsqlArrayWriteBuffer? row = null;
@@ -55,6 +57,7 @@ internal sealed partial class GroupProcessor
         catch (Exception e)
         {
             _outage = true;
+            _faultStorageOutage = e;
             var settlement = WithoutFault(delivery, failure);
             if (settlement == Settlement.DeadLetter) CountNotStored(delivery, target, e);
             else Log(delivery, target, e);

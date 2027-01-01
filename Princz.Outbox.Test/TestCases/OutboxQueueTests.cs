@@ -1,4 +1,7 @@
 using System.Collections.Concurrent;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Princz.Messaging;
@@ -145,6 +148,55 @@ public sealed class OutboxQueueTests
 
         public ValueTask PublishBatchAsync(IReadOnlyList<OutboxStoredMessage> messages, Memory<OutboxPublishResult> results, int maxInFlight, CancellationToken ct = default) =>
             inner.PublishBatchAsync(messages, results, maxInFlight, ct);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Start_WithRegisteredQueues_WarnsOnlyForAnUnsupportedPublisher(bool capable)
+    {
+        var logger = new WarningLog<OutboxIsolationService>();
+        var publisher = new OlderPublisher();
+        var services = new ServiceCollection().AddLogging();
+        services.AddSingleton<IOutboxPublisher>(capable ? new NewerPublisher(publisher) : publisher);
+        services.AddSingleton<ILogger<OutboxIsolationService>>(logger);
+        services.AddOutboxDispatcher();
+        await using var provider = services.BuildServiceProvider();
+        var service = provider.GetServices<IHostedService>().OfType<OutboxIsolationService>().Single();
+
+        await service.StartAsync(default);
+        await service.StopAsync(default);
+
+        Assert.Equal(!capable, logger.Warnings.Any(message => message.Contains("cannot send to a named queue", StringComparison.Ordinal)));
+        Assert.Empty(publisher.Seen);
+    }
+
+    [Fact]
+    public async Task UnsupportedQueue_WarnsOnceForEachName()
+    {
+        var first = "queue-tests.missing-" + Guid.NewGuid().ToString("N");
+        var second = "queue-tests.missing-" + Guid.NewGuid().ToString("N");
+        var store = new MemoryOutboxStore(3, Type);
+        store.Messages[0] = store.Messages[0].WithMetadata(To(first));
+        store.Messages[1] = store.Messages[1].WithMetadata(To(first));
+        store.Messages[2] = store.Messages[2].WithMetadata(To(second));
+        var logger = new WarningLog<OutboxDispatcher>();
+        var dispatcher = new OutboxDispatcher(store, new NewerPublisher(new OlderPublisher()), Options.Create(new OutboxOptions()), logger);
+
+        await dispatcher.DispatchAsync();
+        Assert.Single(logger.Warnings, warning => warning.Contains(first, StringComparison.Ordinal));
+        Assert.Single(logger.Warnings, warning => warning.Contains(second, StringComparison.Ordinal));
+    }
+
+    private sealed class WarningLog<T> : ILogger<T>
+    {
+        internal ConcurrentQueue<string> Warnings { get; } = new();
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => logLevel == LogLevel.Warning;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel == LogLevel.Warning) Warnings.Enqueue(formatter(state, exception));
+        }
     }
 
     /// <summary>

@@ -76,8 +76,9 @@ public sealed class OutboxDispatcher(
     private static readonly ConcurrentDictionary<short, string> s_unknownEncodings = new();
     // 1 once a row with metadata of a newer version was logged (NewerMetadata).
     private static int s_newerMetadataLogged;
-    // 1 once a row for a queue that this process cannot send to was logged (QueueNotSent).
-    private static int s_queueNotSentLogged;
+    // Bound the diagnostic cache because row metadata can name unregistered queues.
+    private static readonly Lock s_queueNotSentGate = new();
+    private static readonly HashSet<string> s_queueNotSentLogged = new(StringComparer.Ordinal);
     // Boxed type ids for the outbox.type_id tag of the failure counters and outbox.unknown_type, boxed once per type id.
     private static readonly ConcurrentDictionary<int, object> s_typeTags = new();
     private const long ShortestDeferralMilliseconds = 60_000, LongestDeferralMilliseconds = 15 * 60_000;
@@ -1332,13 +1333,15 @@ public sealed class OutboxDispatcher(
         return known;
     }
 
-    /// <summary>The text a deferral stores for a row whose queue this process cannot send to, logged once in this process; null for any other row.</summary>
+    /// <summary>The text a deferral stores for a row whose queue this process cannot send to, logged once per queue for up to 256 names; null for any other row.</summary>
     private string? QueueNotSent(in OutboxStoredMessage message)
     {
         if (message.ReadQueue() is not { } queue || (publisher.SendsToQueues && OutboxQueues.TryRead(message, out _))) return null;
         var reason = publisher.SendsToQueues ? $"the queue '{queue}' is not registered in this process (OutboxQueues.Add, SendsTo)."
             : $"the publisher of this process does not send to a queue, and the row names '{queue}'.";
-        if (Interlocked.Exchange(ref s_queueNotSentLogged, 1) == 0) OutboxLogger.LogQueueNotSent(logger, reason);
+        bool log;
+        lock (s_queueNotSentGate) log = s_queueNotSentLogged.Count < 256 && s_queueNotSentLogged.Add(queue);
+        if (log) OutboxLogger.LogQueueNotSent(logger, reason);
         return reason;
     }
 

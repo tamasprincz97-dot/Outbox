@@ -976,9 +976,11 @@ public sealed partial class RabbitMqReceiverTests(TestDbInDockerFixture fixture,
 
     // The gates of the design with RabbitMQ.Client: the whole path without the decoded message, 512 B of JSON, one insert and one event.
     [Theory]
-    [InlineData(16, 1_300)]
-    [InlineData(1, 2_400)]
-    public async Task WarmReceiver_StaysInsideItsAllocationGate(int size, int gate)
+    [InlineData(16, 1_300, false)]
+    [InlineData(1, 2_400, false)]
+    [InlineData(16, 1_300, true)]
+    [InlineData(1, 2_400, true)]
+    public async Task WarmReceiver_StaysInsideItsAllocationGate(int size, int gate, bool faults)
     {
         const int Messages = 4_000, First = 1_000;
         await using var source = Source(maxAutoPrepare: 20);
@@ -991,7 +993,7 @@ public sealed partial class RabbitMqReceiverTests(TestDbInDockerFixture fixture,
             context.Publish(new JobDone(context.MessageId, message.Number));
             Interlocked.Increment(ref committed);
             return ValueTask.CompletedTask;
-        }), PaddedJson);
+        }), PaddedJson) { Fault = faults ? new(FaultedTypeId, _name) : null };
         var allocated = await WarmAllocation.MeasureAsync(async () =>
         {
             // The messages wait in the queue, so that the publisher of the test allocates outside the measured time.
