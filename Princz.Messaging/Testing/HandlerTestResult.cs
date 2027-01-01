@@ -14,7 +14,7 @@ public sealed class HandlerTestResult
     /// <summary>The statements of <see cref="MessageContext.Execute"/> and <see cref="MessageContext.ExecuteOne"/>.</summary>
     public IReadOnlyList<RecordedStatement> Statements { get; }
 
-    /// <summary>The events of <see cref="MessageContext.Publish"/>.</summary>
+    /// <summary>The messages of <see cref="MessageContext.Publish"/> and <see cref="MessageContext.Send"/>.</summary>
     public IReadOnlyList<RecordedEvent> Events { get; }
 
     /// <summary>The messages of <see cref="MessageContext.Schedule"/>, also those that the handler cancelled again.</summary>
@@ -77,6 +77,7 @@ public sealed class RecordedEvent
         Type = type!;
         OutboxMetadata.ReadAll(Encoding.UTF8.GetBytes(row.Metadata ?? ""), out var metadata);
         MessageId = metadata.MessageId ?? row.Id;
+        Queue = metadata.Queue.IsEmpty ? null : Encoding.UTF8.GetString(metadata.Queue);
         Headers = new Dictionary<string, object>(OutboxMetadata.ReadHeaders(metadata.Headers), StringComparer.OrdinalIgnoreCase);
     }
 
@@ -85,6 +86,9 @@ public sealed class RecordedEvent
 
     /// <summary>The id on the wire: <see cref="OutboxPublishOptions.MessageId"/>, or else <see cref="Id"/>.</summary>
     public Guid MessageId { get; }
+
+    /// <summary>The queue that gets it, or null when the subscribers of its type get it.</summary>
+    public string? Queue { get; }
 
     /// <summary>The correlation id on the wire, or null.</summary>
     public Guid? CorrelationId => _row.CorrelationId;
