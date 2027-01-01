@@ -1018,11 +1018,16 @@ public sealed partial class RabbitMqReceiverTests(TestDbInDockerFixture fixture,
         const int First = 300, Messages = 500;
         await using var source = Source(maxAutoPrepare: 20);
         await DeclareAsync();
-        var one = await MeasureAsync(1);
-        var eight = await MeasureAsync(8);
-        output.WriteLine($"{one:F0} B for each message with one worker, {eight:F0} B with eight");
-        // One wake-up is about 95 B. It was seven more for each message, 660 B.
-        Assert.InRange(eight - one, double.NegativeInfinity, 250);
+        // One wake-up is about 95 B. It was seven more for each message, 660 B, in every round.
+        const int Limit = 250;
+        var more = await WarmAllocation.MeasureAsync(async () =>
+        {
+            var one = await MeasureAsync(1);
+            var eight = await MeasureAsync(8);
+            output.WriteLine($"{one:F0} B for each message with one worker, {eight:F0} B with eight");
+            return eight - one;
+        }, Limit);
+        Assert.InRange(more, double.NegativeInfinity, Limit);
 
         async Task<double> MeasureAsync(int workers)
         {
