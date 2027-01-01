@@ -18,10 +18,10 @@ few allocations.
 | Branch | Head | State |
 |---|---|---|
 | `main` | `0d754986` | Everything up to [PR 125](https://github.com/tamasprincz97-dot/Outbox/pull/125): handlers, receiver, transactions, EF Core, `HandlerTest`, traces, compression, scheduled messages |
-| `feat/messaging-send-and-faulted` | `d299fdf` | Combined branch on `0d754986` (`Send` + `Faulted<T>` + review fixes + combined/missing tests). Release build passed (0 warnings, 0 errors); 390/390 SingleTable (PG 17.11, RMQ 4.4) passed incl. allocation and round-trip gates; 117/117 RabbitMQ 4.3 (`rabbitmq:4.3-alpine`) passed. Split layout running; Npgsql 11 next |
+| `feat/messaging-send-and-faulted` | `583bd7d` | Combined branch on `0d754986` (`Send` + `Faulted<T>` + review fixes + combined/missing tests + `RecoveryHost.RunAsync` stdout race fix). Release build 0 warnings / 0 errors; 390/390 SingleTable (PG 17.11, RMQ 4.4), 117/117 RabbitMQ 4.3, 336/336 Split chunk A, and 2/2 Split `ProcessKilledInAHandler_AnotherHostFinishes` passed. See [reviewer guide](review-guide-2027-01-01-send-and-faulted.md) |
 | `wip/messaging-send` | `34b9c2ce` | Cherry-picked into `feat/messaging-send-and-faulted`. Delete once the combined PR merges |
 | `wip/messaging-faulted` | `80acb606` | Cherry-picked into `feat/messaging-send-and-faulted`. Delete once the combined PR merges |
-| `wip/messaging-handover` | this page | Documents only. Updated at each milestone; delete once the combined PR merges |
+| `wip/messaging-handover` | this page | Documents only (includes [reviewer guide](review-guide-2027-01-01-send-and-faulted.md)). Delete once the combined PR merges |
 
 `feat/messaging-send-and-faulted` was created from `origin/main` (`0d754986`) by cherry-picking the three commits of `wip/messaging-send` and the three commits of `wip/messaging-faulted` (skipping the pre-squash PR 125 commits). Conflicts in `OutboxEventId.cs`, `NpgsqlOutboxWriter.Schedule.cs`, `MessagingHostTests.cs`, `Npgsql/EGM.md`, and `docs/design/2026-12-30-messaging-library.md` are resolved; no `WithMessageId` remains.
 
