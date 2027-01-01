@@ -18,7 +18,7 @@ few allocations.
 | Branch | Head | State |
 |---|---|---|
 | `main` | `6c123a2d` | Everything up to [PR 124](https://github.com/tamasprincz97-dot/Outbox/pull/124): handlers, receiver, transactions, EF Core, `HandlerTest`, traces, compression |
-| `claude/eloquent-wozniak-95cxkv` | `32e7efe0` | [PR 125](https://github.com/tamasprincz97-dot/Outbox/pull/125), scheduled messages, with the corrections of a review. **Open.** Only the owner merges or allows it |
+| `claude/eloquent-wozniak-95cxkv` | `683e1fc7` (one test fix on `32e7efe0`) | [PR 125](https://github.com/tamasprincz97-dot/Outbox/pull/125), scheduled messages, with the corrections of a review. **Open.** Only the owner merges or allows it |
 | `wip/messaging-send` | `34b9c2ce` | Messages for one named queue, and OUT-2. Finished by its author, **not reviewed**. No pull request |
 | `wip/messaging-faulted` | see 2.3 | `Faulted<T>`. **Not reviewed**. No pull request |
 | `wip/messaging-handover` | this page | Documents only. Delete the branch when the work is taken over |
