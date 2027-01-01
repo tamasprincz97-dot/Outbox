@@ -51,9 +51,10 @@ public sealed class MessagingRecoveryTests(TestDbInDockerFixture fixture, Rabbit
     [InlineData(RecoveryHost.InTransaction)]
     public async Task ProcessKilledInAHandler_AnotherHostFinishes(string kind)
     {
+        // All in the queues already: a message that the outbox still holds would be sent again and hide a lost one.
+        await PublishToQueuesAsync(Messages);
         using (var child = await ChildAsync(broker.ConnectionString, TestDbContextFactory.ConnectionString, held: kind))
         {
-            await PublishAsync(Messages);
             await child.ExpectAsync(RecoveryHost.Holding);
             await child.KillAsync();
         }
@@ -167,8 +168,10 @@ public sealed class MessagingRecoveryTests(TestDbInDockerFixture fixture, Rabbit
     [Fact]
     public async Task EachMessageTwice_OnTwoHosts_HasItsEffectsOnce()
     {
-        var first = new RecoveryHost.Behaviour { DelayMilliseconds = 5 };
-        var second = new RecoveryHost.Behaviour { DelayMilliseconds = 5 };
+        // The first host could empty the queues before the second one runs, so the handlers wait until both hosts have messages.
+        var both = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var first = new RecoveryHost.Behaviour { DelayMilliseconds = 5, Gate = both.Task };
+        var second = new RecoveryHost.Behaviour { DelayMilliseconds = 5, Gate = both.Task };
         await PublishToQueuesAsync(5 * Messages);
         await using (var connection = await broker.ConnectAmqp091Async())
         await using (var channel = await connection.CreateChannelAsync(new(publisherConfirmationsEnabled: true, publisherConfirmationTrackingEnabled: true)))
@@ -184,8 +187,9 @@ public sealed class MessagingRecoveryTests(TestDbInDockerFixture fixture, Rabbit
 
         using var one = await HostAsync(first);
         using var two = await HostAsync(second);
+        await Polling.WaitUntil(() => first.Calls > 0 && second.Calls > 0, "both hosts have messages");
+        both.SetResult();
         await AllOnceAsync(one, two);
-        Assert.True(first.Calls > 0 && second.Calls > 0, "One host did all the work.");
     }
 
     [Fact]

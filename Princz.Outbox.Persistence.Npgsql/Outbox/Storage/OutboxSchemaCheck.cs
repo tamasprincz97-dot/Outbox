@@ -32,13 +32,15 @@ internal sealed class OutboxSchemaCheck(IServiceProvider services, ILogger<Outbo
         if (services.GetService<IOutboxStore>() is not NpgsqlOutboxStore store) return;
         _store = store;
         await OutboxRegistration.CheckSchemasAsync(services, store);
-        if (await store.CheckSchemaAsync(MaintainedOrDeclared, logger, cancellationToken)) await CheckRegistrationsAsync(store, cancellationToken);
+        if (await store.CheckSchemaAsync(MaintainedOrDeclared, logger, cancellationToken, schedules: Schedules)) await CheckRegistrationsAsync(store, cancellationToken);
         else await base.StartAsync(cancellationToken);
     }
 
     // Without the worker another process may dispatch the other outbox, so only a dispatching host can tell.
     private Task CheckRegistrationsAsync(NpgsqlOutboxStore store, CancellationToken ct) =>
         services.GetService<OutboxWorkerMarker>() is null ? Task.CompletedTask : OutboxRegistration.CheckAsync(services, store, logger, ct);
+
+    private bool Schedules => services.GetService<OutboxScheduleMarker>() is not null;
 
     private bool MaintainedOrDeclared => services.GetService<OutboxCleanupMarker>() is not null
         || services.GetService<OutboxPartitioningMarker>() is not null;
@@ -65,7 +67,8 @@ internal sealed class OutboxSchemaCheck(IServiceProvider services, ILogger<Outbo
             Registered(typeof(IOutboxNotifier)), Used(options?.PollInterval), worker ? Registered(typeof(IOutboxPublisher)) : "not used",
             $"{store.Completion}", $"{store.Layout}", store.Partitioning is not null, cleanup, Used(options?.CleanupInterval),
             Used(options?.ProcessedRetentionDuration), Used(options?.FailedRetentionDuration), Used(options?.InboxRetentionDuration));
-        OutboxLogger.LogTables(logger, string.Join(", ", store.Sql.Tables.Append("inbox_messages").Select(t => store.Sql.Prefix + t)));
+        OutboxLogger.LogTables(logger, string.Join(", ", store.Sql.Tables.Append("inbox_messages")
+            .Concat(Schedules ? [OutboxScheduleSql.TableName] : Array.Empty<string>()).Select(t => store.Sql.Prefix + t)));
 
         static string Used(TimeSpan? value) => value?.ToString() ?? "not used";
     }
@@ -99,7 +102,7 @@ internal sealed class OutboxSchemaCheck(IServiceProvider services, ILogger<Outbo
 
         async Task<bool> ReachedAsync()
         {
-            try { return await store.CheckSchemaAsync(MaintainedOrDeclared, logger, stoppingToken, logUnreachable: false); }
+            try { return await store.CheckSchemaAsync(MaintainedOrDeclared, logger, stoppingToken, logUnreachable: false, Schedules); }
             // Lost again during the check.
             catch (Exception e) when (e is NpgsqlException { IsTransient: true } or TimeoutException or SocketException) { return false; }
         }

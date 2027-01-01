@@ -35,6 +35,7 @@ Install scripts:
   [outbox.sql:outbox_messages]
 - `outbox-split.sql` creates `outbox_message_records`, `outbox_message_state`, `outbox_message_types` and `inbox_messages` in
   schema `outbox`. [outbox-split.sql:outbox_message_records]
+- Both scripts create `scheduled_messages`, where messages wait until they are due. [outbox.sql:PK_scheduled_messages]
 - Both scripts create the SQL functions `outbox.message_time(id)`, which reads the time from a time-ordered id, and
   `outbox.id_upper_bound(t)`, which returns the smallest id for a time. [outbox.sql:id_upper_bound]
 - Both scripts are packed in the folder `sql`, which the startup error for a missing table names. `ci/pack-release.sh` checks

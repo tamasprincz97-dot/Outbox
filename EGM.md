@@ -126,6 +126,9 @@ Payloads and diagnostics:
   `outbox_messages` (or
   `outbox_message_records` and `outbox_message_state` under the split layout) and `inbox_messages`.
   [Princz.Outbox.Persistence.Npgsql/Outbox/Storage/OutboxStorageLayout.cs:OutboxStorageLayout]
+- With `AddOutboxScheduleService`, due rows of `scheduled_messages` move into the outbox tables; `ScheduleAsync` and
+  `CancelScheduledAsync` insert and delete them there.
+  [Princz.Outbox.Persistence.Npgsql/Outbox/Storage/OutboxScheduleSql.cs:Move]
 - With partitioned tables, cleanup also creates, detaches and drops partitions.
   [Princz.Outbox.Persistence.Npgsql/Outbox/Storage/OutboxPartitioning.cs:MaintainAsync]
 - The opt-in notifiers hold a `LISTEN` connection or a logical replication connection. The `LISTEN` notifier sends

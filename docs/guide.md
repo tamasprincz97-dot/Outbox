@@ -1269,6 +1269,45 @@ may be stored. Repeat it only when a unique business key or the event ids stop a
 `InnerException`. The units of work of `AddNpgsqlOutboxServices` follow the same rules for their own commits (see the
 release notes); the EF Core unit of work and the inbox sessions keep their errors.
 
+### A message that goes out later
+
+`ScheduleAsync` stores a message in your transaction together with its due time. `CancelScheduledAsync` takes it back and
+says whether that was in time:
+
+```csharp
+// At the start, in at least one process of the service:
+services.AddOutboxScheduleService();
+
+// With the order: cancel it when it is not paid in time.
+var timeout = await outbox.For(connection, transaction)
+    .ScheduleAsync(new CancelUnpaidOrder(id), DateTimeOffset.UtcNow.AddMinutes(30), ct);
+// ... store the returned id with the order, then commit ...
+
+// With the payment, in its transaction:
+if (!await outbox.For(connection, transaction).CancelScheduledAsync(timeout, ct))
+{
+    // Too late: the message is sent or on its way. Its consumer must check whether the order is paid.
+}
+```
+
+- **When it is sent.** At the due time or soon after, and never before. The clock of the database decides. The service looks every
+  `OutboxOptions.RetryPollInterval` (1 second) and at the time of the next message that it knows. A due time in the past sends the message
+  as soon as possible, also after a week without a running process. Messages can arrive in another order than their due times.
+- **The id** that the call returns cancels the message, and it is the message id on the wire unless the options set another one. The row
+  in the outbox gets an id of its own at the move, so look for a scheduled message by the message id and not by the row id.
+- **The answer of a cancel** counts when your transaction commits. `false` also means an unknown id. While the message is being moved, the call
+  waits for the end of the move. In a transaction above `READ COMMITTED` it can then fail with `40001`: roll back and try again.
+- **Many at once.** The service keeps at most about 500 scheduled messages waiting in the outbox, so that other messages do not wait behind
+  all that are due. While the outbox stays fuller than that, 50 of them move about every second.
+- **The message is serialized when you schedule it.** A dispatcher must still know its type and format when it is sent.
+- **The table** `scheduled_messages` comes with the migrations of the library and with `outbox.sql` and `outbox-split.sql`. With your own
+  `DbContext`, run `migrationBuilder.Sql(OutboxSchema.ScheduledMessagesSql())` in a migration. A process with
+  `AddOutboxScheduleService` does not start without the table. In another one the first `ScheduleAsync` fails with `42P01`.
+- **In a handler of `Princz.Messaging`** (not published yet) use the context: `context.Schedule(message, dueAt)` and
+  `context.CancelScheduled(id)` in an `IHandle<T>`, where nothing says whether a cancel was in time, or `await context.ScheduleAsync(...)` and
+  `await context.CancelScheduledAsync(id)` in an `IHandleInTransaction<T>`, which does.
+- **The rest is as for `InsertAsync`**, also in an inbox handler with `outbox.For(session)`. Cleanup does not touch scheduled messages.
+
 ### One message without business data
 
 A message that belongs to no business data, for example a request to rebuild a search index, needs no transaction of

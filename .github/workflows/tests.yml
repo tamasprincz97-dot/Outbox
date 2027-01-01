@@ -81,8 +81,8 @@ jobs:
           restore-keys: nuget-${{ runner.os }}-
       - name: Build the tests
         run: dotnet build Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release
-      - name: Partition and schema tests on PostgreSQL 18
-        run: dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --no-build --filter "FullyQualifiedName~OutboxPartitioningTests|FullyQualifiedName~Schema|FullyQualifiedName~OutboxLayout" --blame-hang-timeout 5m --blame-hang-dump-type none --logger trx --results-directory artifacts/tests/postgres-18-${{ matrix.layout }}
+      - name: Partition, schema and schedule tests on PostgreSQL 18
+        run: dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --no-build --filter "FullyQualifiedName~OutboxPartitioningTests|FullyQualifiedName~Schema|FullyQualifiedName~OutboxLayout|FullyQualifiedName~ScheduledMessages" --blame-hang-timeout 5m --blame-hang-dump-type none --logger trx --results-directory artifacts/tests/postgres-18-${{ matrix.layout }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:

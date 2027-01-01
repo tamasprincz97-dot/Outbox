@@ -140,4 +140,7 @@ internal static partial class OutboxLogger
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Could not read the schema of the inbox table from {Registration} at the start; its first delivery checks it")]
     internal static partial void LogInboxSchemaCheckSkipped(ILogger logger, Exception exception, string registration);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "Moving the due scheduled messages to the outbox failed ({ConsecutiveErrors} consecutive errors); trying again in {Delay}")]
+    internal static partial void LogScheduleMoveFailed(ILogger logger, Exception exception, int consecutiveErrors, TimeSpan delay);
 }

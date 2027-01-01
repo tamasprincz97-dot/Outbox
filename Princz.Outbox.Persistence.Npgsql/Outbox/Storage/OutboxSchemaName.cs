@@ -65,6 +65,11 @@ internal static partial class OutboxSchemaName
         ? OutboxPartitioning.PartitionLockKey
         : BinaryPrimitives.ReadInt64BigEndian(SHA256.HashData(Encoding.UTF8.GetBytes("Princz.Outbox partitions " + schema)));
 
+    /// <summary>The advisory lock of the one that moves scheduled messages. Each schema has its own, so two outboxes in one database
+    /// do not wait for each other.</summary>
+    internal static long ScheduleLockKey(string schema) =>
+        BinaryPrimitives.ReadInt64BigEndian(SHA256.HashData(Encoding.UTF8.GetBytes("Princz.Outbox schedule " + schema)));
+
     /// <summary>
     /// <paramref name="sql"/>, written for the default schema, in <paramref name="schema"/>; the same string for the default. It
     /// changes only a qualifier (<c>outbox.name</c>), the quoted name (<c>'outbox'</c>) and CREATE SCHEMA, so a second run

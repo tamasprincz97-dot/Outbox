@@ -18,7 +18,7 @@ namespace Princz.Outbox.Persistence.EFCore.Migrations.Split
     public sealed class OutboxSplitPostCreate : Migration
     {
         protected override void Up(MigrationBuilder migrationBuilder) =>
-            migrationBuilder.Sql(OutboxSchema.PostCreateSql(OutboxStorageLayout.Split));
+            migrationBuilder.Sql(OutboxSchema.FirstPostCreateSql(OutboxStorageLayout.Split));
 
         protected override void Down(MigrationBuilder migrationBuilder) =>
             migrationBuilder.Sql("""
@@ -30,6 +30,7 @@ namespace Princz.Outbox.Persistence.EFCore.Migrations.Split
                 DROP INDEX IF EXISTS outbox."IX_outbox_message_state_fresh";
                 ALTER TABLE outbox.outbox_message_state ADD CONSTRAINT "FK_outbox_message_state_outbox_message_records_id"
                     FOREIGN KEY (id) REFERENCES outbox.outbox_message_records (id) ON DELETE CASCADE;
+                DROP TABLE IF EXISTS outbox.scheduled_messages;
                 DROP FUNCTION IF EXISTS outbox.id_upper_bound(timestamptz);
                 DROP FUNCTION IF EXISTS outbox.message_time(uuid);
                 """);

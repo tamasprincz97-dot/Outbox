@@ -96,11 +96,13 @@ public sealed partial class MessagingHostTests(TestDbInDockerFixture fixture, Ra
     {
         await ScalarAsync("CREATE TABLE IF NOT EXISTS host_effects (order_id uuid NOT NULL, what text NOT NULL)");
         await ScalarAsync($"TRUNCATE host_effects, {TestLayout.Tables.FirstInsert} CASCADE");
+        await ScalarAsync($"TRUNCATE {TestSchema.In("outbox.scheduled_messages")}");
         // A binding outlives its test, and an event for a queue without a consumer would stay there.
         await using var connection = await broker.ConnectAmqp091Async();
         await using var channel = await connection.CreateChannelAsync();
         await channel.ExchangeDeleteAsync("host.placed.v1");
         await channel.ExchangeDeleteAsync("host.shipped.v1");
+        await channel.ExchangeDeleteAsync("host.reminder.v1");
     }
 
     public Task DisposeAsync() => Task.CompletedTask;
@@ -159,6 +161,67 @@ public sealed partial class MessagingHostTests(TestDbInDockerFixture fixture, Ra
             Assert.Equal(0u, await channel.MessageCountAsync($"{_service}.{queue}"));
             Assert.Equal(0u, await channel.MessageCountAsync($"{_service}.{queue}.dead-letters"));
         }
+    }
+
+    [Message("host.reminder.v1")]
+    public sealed record Reminder(Guid Order, DateTimeOffset DueAt);
+
+    /// <summary>Of each four orders it reminds of one from now, of one from the past, and of two that it cancels: at once, or with the next message.</summary>
+    public sealed class RemindLater : IHandle<Placed>
+    {
+        public ValueTask HandleAsync(Placed message, MessageContext context, CancellationToken ct)
+        {
+            var due = DateTimeOffset.UtcNow.AddSeconds(message.Number % 4 == 1 ? -60 : 5);
+            var id = context.Schedule(new Reminder(message.Order, due), due);
+            if (message.Number % 4 == 2) context.CancelScheduled(id);
+            if (message.Number % 4 == 3) context.Publish(new Shipped(id));
+            context.Execute($"INSERT INTO host_effects VALUES ({message.Order}, 'placed')");
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    public sealed class CancelReminder : IHandleInTransaction<Shipped>
+    {
+        public async ValueTask HandleAsync(Shipped message, TransactionContext context, CancellationToken ct)
+        {
+            await using var write = new NpgsqlCommand("INSERT INTO host_effects VALUES ($1, $2)", context.Connection, context.Transaction)
+            {
+                Parameters =
+                {
+                    new NpgsqlParameter<Guid> { TypedValue = message.Order },
+                    new NpgsqlParameter<string> { TypedValue = await context.CancelScheduledAsync(message.Order, ct) ? "cancelled" : "too late" },
+                },
+            };
+            await write.ExecuteNonQueryAsync(ct);
+        }
+    }
+
+    public sealed class Remind : IHandle<Reminder>
+    {
+        public ValueTask HandleAsync(Reminder message, MessageContext context, CancellationToken ct)
+        {
+            context.Execute($"INSERT INTO host_effects SELECT {message.Order}, CASE WHEN clock_timestamp() >= {message.DueAt} THEN 'reminded' ELSE 'early' END");
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    [Fact]
+    public async Task ScheduledMessage_ReachesItsHandlerWhenItIsDue_UnlessItIsCancelled()
+    {
+        using var host = Host(m => m.AddHandler<RemindLater>().AddHandler<CancelReminder>().AddHandler<Remind>(),
+            after: services => services.AddOutboxScheduleService());
+        await host.StartAsync();
+        var orders = await PublishAsync(host, 40);
+
+        await EffectsAsync("cancelled", 10);
+        await EffectsAsync("reminded", 20);
+        // Until what was cancelled would have been due.
+        await Task.Delay(1_500);
+        await host.StopAsync();
+
+        Assert.Equal(orders.Where((_, i) => i % 4 < 2).Order(), (await OrdersAsync("reminded")).Order());
+        Assert.Equal(0L, await ScalarAsync("SELECT count(*) FROM host_effects WHERE what IN ('early', 'too late')"));
+        Assert.Equal(0L, await ScalarAsync(TestSchema.In("SELECT count(*) FROM outbox.scheduled_messages")));
     }
 
     /// <summary>Reads a row under a lock and writes what it found, which recorded statements cannot.</summary>

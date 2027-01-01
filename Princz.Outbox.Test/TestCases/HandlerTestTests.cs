@@ -310,6 +310,28 @@ public sealed class HandlerTestTests
         Assert.Contains("IHandle<Shipped>", error.Message, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task ScheduledMessages_AreSeparateFromTheEventsAndTheStatements()
+    {
+        var due = new DateTimeOffset(2030, 1, 2, 3, 4, 5, TimeSpan.FromHours(2));
+        var (id, other) = (Guid.Empty, Guid.NewGuid());
+        var result = await RunAsync(context =>
+        {
+            context.Publish(new Shipped(Order.OrderId, 1));
+            id = context.Schedule(new Shipped(Order.OrderId, 2), due, new() { Headers = new Dictionary<string, object>(StringComparer.Ordinal) { ["tenant"] = "a" } });
+            context.Execute($"DELETE FROM carts WHERE order_id = {Order.OrderId}");
+            context.CancelScheduled(other);
+        });
+
+        Assert.Single(result.Statements);
+        Assert.Equal(1, Assert.Single(result.Events).Read<Shipped>().Number);
+        var scheduled = Assert.Single(result.Scheduled);
+        Assert.Equal((due, id, id), (scheduled.DueAt, scheduled.Event.Id, scheduled.Event.MessageId));
+        Assert.Equal(new Shipped(Order.OrderId, 2), scheduled.Event.Read<Shipped>());
+        Assert.Equal("a", scheduled.Event.Headers["tenant"]);
+        Assert.Equal([other], result.Cancelled);
+    }
+
     public sealed class Locks : IHandleInTransaction<Placed>
     {
         public ValueTask HandleAsync(Placed message, TransactionContext context, CancellationToken ct) => throw new InvalidOperationException("It ran.");

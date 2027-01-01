@@ -32,18 +32,19 @@ public sealed partial class GroupProcessorTests
         using var processor = Processor(source, Record);
         for (var i = 0; i < 4; i++) await processor.ProcessAsync(Group(size), default);
 
-        var (parsed, synced, queries) = (frames['P'], frames['S'], frames['Q']);
+        var parsed = frames['P'];
         for (var i = 0; i < Groups; i++)
         {
             var group = Group(size);
+            var before = frames.Sent;
             await processor.ProcessAsync(group, default);
+            // The Query is the reset of the pool, which travels in front of the next batch and has no Sync of its own.
+            Assert.Equal(new(Syncs: 1, Queries: 1), frames.Sent - before);
             Assert.All(group, delivery => Assert.Equal(Settlement.Acknowledge, delivery.Settlement));
         }
 
-        output.WriteLine($"{(frames['P'] - parsed) / (double)Groups} Parse, {(frames['S'] - synced) / (double)Groups} Sync and {(frames['Q'] - queries) / (double)Groups} Query for each group of {size}{more}");
+        output.WriteLine($"{(frames['P'] - parsed) / (double)Groups} Parse for each group of {size}{more}");
         Assert.Equal(parses, frames['P'] > parsed);
-        // The reset of the pool travels in front of the next batch and has no Sync of its own.
-        Assert.Equal(Groups, frames['S'] - synced);
     }
 
     // The limit has to hold before the insert is parsed or its plan is taken from the cache: both take a lock on the table.

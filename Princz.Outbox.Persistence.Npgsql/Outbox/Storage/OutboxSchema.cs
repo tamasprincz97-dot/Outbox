@@ -4,7 +4,7 @@ namespace Princz.Outbox.Persistence.Npgsql;
 
 /// <summary>
 /// The part of the outbox schema EF cannot express in the model: the SQL functions, primary-key fillfactor 100, lz4 for the
-/// payload column, and under Split the fresh index on <c>(id)</c>, the state table's autovacuum parameters and the removal of
+/// payload column, the table of the scheduled messages, and under Split the fresh index on <c>(id)</c>, the state table's autovacuum parameters and the removal of
 /// EF's linking foreign key. <see cref="MetadataColumnSql"/> is apart from it: a column that EF maps, added to a schema that is in
 /// use. Each migration set runs it in a hand-written migration. A database made by
 /// <c>EnsureCreated</c> must run <see cref="PostCreateSql"/> once afterwards, or it keeps EF's foreign key and lacks the
@@ -54,6 +54,27 @@ public static class OutboxSchema
         "CREATE SCHEMA IF NOT EXISTS outbox;\n" + OutboxLayoutSql.MessageTimeFunctionSql + "\n" +
         "CREATE OR REPLACE FUNCTION outbox.id_upper_bound(t timestamptz) RETURNS uuid LANGUAGE sql IMMUTABLE PARALLEL SAFE " +
         $"RETURN {IdUpperBoundSql("t")};\n";
+
+    // Rows are inserted and deleted, never updated, so the pages need no free space. The checks are those of the outbox tables: a
+    // row that one of them refused would stop every move. Created before the statements below use it.
+    private static readonly string ScheduledSql = $"""
+        CREATE TABLE IF NOT EXISTS outbox.scheduled_messages (
+            id uuid NOT NULL,
+            due_at timestamptz NOT NULL,
+            type_id integer NOT NULL,
+            content_format smallint NOT NULL,
+            content_encoding smallint NOT NULL,
+            correlation_id uuid,
+            traceparent text,
+            content bytea NOT NULL,
+            metadata text,
+            CONSTRAINT "PK_scheduled_messages" PRIMARY KEY (id) WITH (fillfactor = 100),
+            CONSTRAINT "CK_scheduled_messages_id_not_empty" CHECK (id <> '00000000-0000-0000-0000-000000000000'),
+            CONSTRAINT "CK_scheduled_messages_traceparent" CHECK (traceparent IS NULL OR octet_length(traceparent) = 55)
+        ) WITH ({ChurnStorageSql});
+        CREATE INDEX IF NOT EXISTS "IX_scheduled_messages_due" ON outbox.scheduled_messages (due_at, id);
+
+        """ + PayloadCompressionOf("scheduled_messages");
 
     private static readonly string SingleSql = FunctionsSql +
         "ALTER INDEX outbox.\"PK_outbox_messages\" SET (fillfactor = 100);\n" + PayloadCompressionOf("outbox_messages");
@@ -250,15 +271,29 @@ public static class OutboxSchema
             """;
     }
 
+    /// <summary>
+    /// Creates the table of the scheduled messages, <c>scheduled_messages</c>, with its index, the same in both layouts. A
+    /// migration of the library and <see cref="PostCreateSql"/> run it. An application whose own <c>DbContext</c> created its tables
+    /// before puts it in a migration, because the EF model does not map the table. Safe to run again. It locks no other table.
+    /// Contains no curly brackets, so <c>ExecuteSqlRaw</c> takes it as it is.
+    /// </summary>
+    /// <param name="schema">The schema of the library's tables (<c>AddOutboxSchema</c>). It must exist.</param>
+    public static string ScheduledMessagesSql(string schema = "outbox") => OutboxSchemaName.In(ScheduledSql, OutboxSchemaName.Validate(schema));
+
     /// <summary>The statements that complete a schema EF created (migrations run it; run it after EnsureCreated). Idempotent.</summary>
     /// <param name="layout">The table layout of the outbox schema.</param>
     /// <param name="schema">The schema of the tables (<c>AddOutboxSchema</c>).</param>
-    public static string PostCreateSql(OutboxStorageLayout layout, string schema = "outbox") => OutboxSchemaName.In(layout switch
+    public static string PostCreateSql(OutboxStorageLayout layout, string schema = "outbox") =>
+        OutboxSchemaName.In(FirstPostCreateSql(layout) + ScheduledSql, OutboxSchemaName.Validate(schema));
+
+    /// <summary><see cref="PostCreateSql"/> as the first version had it, for the migrations of that version: what a released migration
+    /// does must not change. A later migration creates the rest.</summary>
+    internal static string FirstPostCreateSql(OutboxStorageLayout layout) => layout switch
     {
         OutboxStorageLayout.SingleTable => SingleSql,
         OutboxStorageLayout.Split => SplitSql,
         _ => ThrowHelper.ThrowArgumentOutOfRangeException<string>(nameof(layout)),
-    }, OutboxSchemaName.Validate(schema));
+    };
 
     /// <summary>
     /// The deployment script of the package (<c>sql/outbox.sql</c>, or <c>sql/outbox-split.sql</c> under Split) for

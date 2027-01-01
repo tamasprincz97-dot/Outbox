@@ -37,6 +37,9 @@ internal static class RecoveryHost
 
         public int DelayMilliseconds { get; init; }
 
+        /// <summary>No handler goes on before this ends.</summary>
+        public Task Gate { get; init; } = Task.CompletedTask;
+
         /// <summary>Called when a handler begins to hold.</summary>
         public Action OnHold { get; init; } = static () => { };
 
@@ -47,6 +50,7 @@ internal static class RecoveryHost
         internal async ValueTask BeginAsync(string kind, int number, CancellationToken ct)
         {
             Interlocked.Increment(ref _calls);
+            await Gate.WaitAsync(ct);
             if (number == 0 && (Held == kind || Held == Both))
             {
                 OnHold();

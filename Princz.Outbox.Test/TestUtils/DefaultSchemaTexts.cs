@@ -16,7 +16,8 @@ internal static class DefaultSchemaTexts
         foreach (var layout in new[] { OutboxStorageLayout.SingleTable, OutboxStorageLayout.Split })
         {
             foreach (var text in Of(OutboxLayoutSql.For(layout))) yield return $"{layout} {text}";
-            yield return $"{layout} post {OutboxSchema.PostCreateSql(layout)}";
+            // What the released migration runs. PostCreateSql adds the tables of later versions.
+            yield return $"{layout} post {OutboxSchema.FirstPostCreateSql(layout)}";
             yield return $"{layout} lz4 {OutboxSchema.PayloadCompressionSql(layout)}";
             yield return $"{layout} fill {OutboxSchema.ChurnFillFactorSql(layout, 80)}";
             yield return $"{layout} metadata {OutboxSchema.MetadataColumnSql(layout)}";

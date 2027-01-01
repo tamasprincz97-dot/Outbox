@@ -8,7 +8,8 @@ namespace Princz.Messaging.Testing;
 /// <summary>What a handler recorded, in its order. These are copies: nothing that runs later changes them.</summary>
 public sealed class HandlerTestResult
 {
-    private HandlerTestResult(IReadOnlyList<RecordedStatement> statements, IReadOnlyList<RecordedEvent> events) => (Statements, Events) = (statements, events);
+    private HandlerTestResult(IReadOnlyList<RecordedStatement> statements, IReadOnlyList<RecordedEvent> events, IReadOnlyList<ScheduledEvent> scheduled,
+        IReadOnlyList<Guid> cancelled) => (Statements, Events, Scheduled, Cancelled) = (statements, events, scheduled, cancelled);
 
     /// <summary>The statements of <see cref="MessageContext.Execute"/> and <see cref="MessageContext.ExecuteOne"/>.</summary>
     public IReadOnlyList<RecordedStatement> Statements { get; }
@@ -16,12 +17,19 @@ public sealed class HandlerTestResult
     /// <summary>The events of <see cref="MessageContext.Publish"/>.</summary>
     public IReadOnlyList<RecordedEvent> Events { get; }
 
+    /// <summary>The messages of <see cref="MessageContext.Schedule"/>, also those that the handler cancelled again.</summary>
+    public IReadOnlyList<ScheduledEvent> Scheduled { get; }
+
+    /// <summary>The ids of <see cref="MessageContext.CancelScheduled"/>.</summary>
+    public IReadOnlyList<Guid> Cancelled { get; }
+
     internal static HandlerTestResult Copy(NpgsqlRecordedBatch batch, RecordedSqlPool pool, IOutboxSerializer serializer)
     {
-        var (commands, events) = batch.Snapshot();
+        var (commands, events, scheduled, cancelled) = batch.Snapshot();
         // By the batch and not by the pool, which also holds what the batch refused.
         return new([.. commands.Select(command => CopyOf(pool.Used.First(used => ReferenceEquals(used.Command, command))))],
-            [.. events.Select(row => new RecordedEvent(serializer, row))]);
+            [.. events.Select(row => new RecordedEvent(serializer, row))],
+            [.. scheduled.Select(one => new ScheduledEvent(one.DueAt, new(serializer, one.Row)))], cancelled);
     }
 
     private static RecordedStatement CopyOf(RecordedSqlPool.Pooled recorded) => new(recorded.Sql,
@@ -50,6 +58,11 @@ public sealed record RecordedStatement(string Sql, IReadOnlyList<RecordedParamet
 /// <param name="Value">The value. Arrays, lists and memory of bytes are copied; any other object is the handler's own.</param>
 public readonly record struct RecordedParameter(Type Type, object? Value);
 
+/// <summary>One scheduled message.</summary>
+/// <param name="DueAt">The earliest time at which it is sent, in UTC.</param>
+/// <param name="Event">The message.</param>
+public sealed record ScheduledEvent(DateTimeOffset DueAt, RecordedEvent Event);
+
 /// <summary>One recorded event.</summary>
 public sealed class RecordedEvent
 {
@@ -67,7 +80,7 @@ public sealed class RecordedEvent
         Headers = new Dictionary<string, object>(OutboxMetadata.ReadHeaders(metadata.Headers), StringComparer.OrdinalIgnoreCase);
     }
 
-    /// <summary>The id that <see cref="MessageContext.Publish"/> returned.</summary>
+    /// <summary>The id that <see cref="MessageContext.Publish"/> or <see cref="MessageContext.Schedule"/> returned.</summary>
     public Guid Id => _row.Id;
 
     /// <summary>The id on the wire: <see cref="OutboxPublishOptions.MessageId"/>, or else <see cref="Id"/>.</summary>

@@ -67,11 +67,49 @@ public sealed class TransactionContext
             _delivery is { } delivery ? delivery.EventTraceParent() : OutboxEventId.CurrentTraceParent(), _delivery?.CorrelationId);
     }
 
+    /// <summary>
+    /// Stores a message in the transaction that is sent at <paramref name="dueAt"/> or soon after, never before, and returns its id for
+    /// <see cref="CancelScheduledAsync"/>. A process of the service must run <c>AddOutboxScheduleService</c>.
+    /// </summary>
+    /// <remarks>The clock of the database decides when it is due. A time in the past sends it as soon as possible.</remarks>
+    /// <param name="message">A message with a registered type.</param>
+    /// <param name="dueAt">The earliest time at which it is sent.</param>
+    /// <param name="options">What else to set, or null.</param>
+    /// <param name="ct">Cancels the insert, which then fails the message.</param>
+    public ValueTask<Guid> ScheduleAsync<T>(T message, DateTimeOffset dueAt, OutboxPublishOptions? options = null, CancellationToken ct = default)
+        where T : notnull => WatchAsync(_writer.ScheduleAsync(Connection, Transaction, message, dueAt, options,
+            _delivery is { } delivery ? delivery.EventTraceParent() : OutboxEventId.CurrentTraceParent(), _delivery?.CorrelationId, ct));
+
+    /// <summary>
+    /// Cancels a scheduled message in the transaction. True: it was in time, and the message is never sent if the transaction commits.
+    /// False: too late, or the id is not known. When the message is on its way at this moment, the call waits for the result.
+    /// </summary>
+    /// <param name="id">What <see cref="ScheduleAsync"/> returned.</param>
+    /// <param name="ct">Cancels the statement, which then fails the message.</param>
+    public ValueTask<bool> CancelScheduledAsync(Guid id, CancellationToken ct = default) =>
+        WatchAsync(_writer.CancelScheduledAsync(Connection, Transaction, id, ct));
+
+    /// <summary>The error of the last statement of the library that failed here, which can come from the deployment and not from the message.</summary>
+    internal PostgresException? ScheduleError { get; private set; }
+
+    private async ValueTask<T> WatchAsync<T>(ValueTask<T> statement)
+    {
+        try
+        {
+            return await statement;
+        }
+        catch (PostgresException e)
+        {
+            ScheduleError = e;
+            throw;
+        }
+    }
+
     /// <summary>The scope of the message, for a handler that needs one.</summary>
     internal IServiceProvider? Services { get; set; }
 
     internal void Open(Guid messageId, NpgsqlConnection connection, NpgsqlTransaction transaction, Delivery? delivery = null) =>
-        (_messageId, _connection, _transaction, _delivery) = (messageId, connection, transaction, delivery);
+        (_messageId, _connection, _transaction, _delivery, ScheduleError) = (messageId, connection, transaction, delivery, null);
 
     /// <summary>The handler can do nothing more with it.</summary>
     internal void Close() => (_connection, _transaction) = (null, null);

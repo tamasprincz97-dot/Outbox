@@ -464,6 +464,75 @@ public sealed partial class TransactionHandlerTests(TestDbInDockerFixture fixtur
     }
 
     [Fact]
+    public async Task ScheduledMessage_IsStoredAndCancelledWithTheMessage()
+    {
+        await using var source = Source();
+        var due = DateTimeOffset.UtcNow.AddDays(1);
+        var (scheduled, correlation, answers) = (Guid.Empty, Guid.NewGuid(), new List<bool>());
+        using var processor = Processor(source, async (job, context, ct) =>
+        {
+            await WriteAsync(job, context, ct);
+            if (job.Number < 2) scheduled = await context.ScheduleAsync(new JobDone(context.MessageId), due, ct: ct);
+            else answers.AddRange([await context.CancelScheduledAsync(scheduled, ct), await context.CancelScheduledAsync(scheduled, ct)]);
+            if (job.Number is 0 or 2) throw new InvalidOperationException("After the statement.");
+        });
+        var group = Group(4);
+        foreach (var delivery in group) delivery.CorrelationId = correlation;
+        int[] left = [0, 1, 1, 0];
+        for (var i = 0; i < group.Count; i++)
+        {
+            await processor.ProcessAsync([group[i]], default);
+            Assert.Equal(i is 0 or 2 ? Settlement.Reject : Settlement.Acknowledge, group[i].Settlement);
+            Assert.Equal(left[i], await ScalarAsync(TestSchema.In(
+                $"SELECT count(*)::int FROM outbox.scheduled_messages WHERE id = '{scheduled}' AND correlation_id = '{correlation}'")));
+        }
+        Assert.Equal([true, false, true, false], answers);
+    }
+
+    [Theory]
+    [InlineData("INSERT", false)]
+    [InlineData("DELETE", false)]
+    [InlineData("INSERT", true)]
+    public async Task ScheduleTableThatCannotBeWritten_ReturnsTheMessage_ButAnErrorOfTheHandlerCounts(string right, bool caught)
+    {
+        var role = "tx_consumer_" + Guid.NewGuid().ToString("N");
+        var (schema, table) = (TestSchema.Current, TestSchema.In("outbox.scheduled_messages"));
+        await ExecuteAsync($"""
+            CREATE ROLE {role} LOGIN PASSWORD 'consumer';
+            GRANT USAGE ON SCHEMA {schema}, public TO {role};
+            GRANT SELECT, INSERT, DELETE ON ALL TABLES IN SCHEMA {schema}, public TO {role};
+            REVOKE {right} ON {table} FROM {role};
+            """);
+        await using (var source = Source(user: role))
+        {
+            using var processor = Processor(source, async (job, context, ct) =>
+            {
+                await WriteAsync(job, context, ct);
+                if (job.Number == 1) await SqlAsync(context, "SELECT * FROM tx_missing", ct);
+                try { await context.CancelScheduledAsync(await context.ScheduleAsync(new JobDone(context.MessageId), DateTimeOffset.MaxValue, ct: ct), ct); }
+                catch (PostgresException) when (caught) { }
+            }, new() { Outage = TimeSpan.FromMilliseconds(1) });
+            var group = Group(1);
+            for (var delivery = 0; delivery < 6; delivery++)
+            {
+                await processor.ProcessAsync(group, default);
+                AssertSettled(group, Settlement.Return);
+            }
+            await AssertStoredAsync(group, 0);
+            // The same kind of error, from a statement of the handler, also right after one of ours.
+            var wrong = Group(1, 1);
+            await processor.ProcessAsync(wrong, default);
+            AssertSettled(wrong, Settlement.Reject);
+
+            await ExecuteAsync($"GRANT {right} ON {table} TO {role}");
+            await processor.ProcessAsync(group, default);
+            AssertSettled(group, Settlement.Acknowledge);
+            await AssertStoredAsync(group, 1);
+        }
+        await ExecuteAsync($"DROP OWNED BY {role}; DROP ROLE {role};");
+    }
+
+    [Fact]
     public async Task ContextUsedAfterItsHandler_Throws()
     {
         await using var source = Source();
@@ -478,6 +547,8 @@ public sealed partial class TransactionHandlerTests(TestDbInDockerFixture fixtur
         Assert.Throws<InvalidOperationException>(() => kept!.Transaction);
         Assert.Throws<InvalidOperationException>(() => kept!.MessageId);
         Assert.Throws<InvalidOperationException>(() => kept!.Publish(new JobDone(Guid.NewGuid())));
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await kept!.ScheduleAsync(new JobDone(Guid.NewGuid()), DateTimeOffset.UtcNow));
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await kept!.CancelScheduledAsync(Guid.NewGuid()));
     }
 
     // The limits of the claim are for its own transaction, and the connection goes back to the pool.

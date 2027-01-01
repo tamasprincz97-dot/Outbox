@@ -60,6 +60,32 @@ public sealed class MessageContext
             : _batch.Publish(message, options?.EventId, options);
     }
 
+    /// <summary>
+    /// Records a message that is sent at <paramref name="dueAt"/> or soon after, never before, and returns its id for
+    /// <see cref="CancelScheduled"/>. A process of the service must run <c>AddOutboxScheduleService</c>.
+    /// </summary>
+    /// <remarks>The clock of the database decides when it is due. A time in the past sends it as soon as possible.</remarks>
+    /// <param name="message">A message with a registered type.</param>
+    /// <param name="dueAt">The earliest time at which it is sent.</param>
+    /// <param name="options">What else to set, or null.</param>
+    public Guid Schedule<T>(T message, DateTimeOffset dueAt, OutboxPublishOptions? options = null) where T : notnull
+    {
+        EnsureOpen();
+        return _batch.Schedule(message, dueAt, options,
+            _delivery is { } delivery ? delivery.EventTraceParent() : OutboxEventId.CurrentTraceParent(), _delivery?.CorrelationId);
+    }
+
+    /// <summary>
+    /// Records that a scheduled message is cancelled if it is still there. One that is on its way already is sent, and nothing says so: the
+    /// statement runs after the handler. Where that matters, use <see cref="TransactionContext.CancelScheduledAsync"/>.
+    /// </summary>
+    /// <param name="id">What <see cref="Schedule"/> returned.</param>
+    public void CancelScheduled(Guid id)
+    {
+        EnsureOpen();
+        _batch.CancelScheduled(id);
+    }
+
     /// <summary>The scope of the group, for a handler that needs one.</summary>
     internal IServiceProvider? Services { get; set; }
 
