@@ -98,10 +98,15 @@ The reason: the message is safe in the dead-letter queue and can be sent again, 
 **Checked:** 275 of 275 in the default layout (group processor, receiver, host, tracing and `HandlerTest` tests); in the Split layout the group processor
 and host tests and three receiver tests; on RabbitMQ 4.3 the tests of replay, spare delivery and foreign count, 7 of 7. CI of PR 126 runs the rest.
 
+### Tests of a lost process and a database that is away
+
+In `MessagingRecoveryTests.Faults.cs`, with whole hosts and processes that are killed: a process killed in the last attempt; one killed also at the spare
+delivery, with the fault stored and not stored; 60 s without a database at the last attempt while six of seven hosts stop.
+
 ### Still without a test
 
-A process that is killed at the last attempt; a connection lost at the last and at the spare delivery; many clean stops and a 60 s outage at the last
-attempt; a partitioned outbox; an old and a new dispatcher together; the allocation gate with `PublishFaults()`; a queue that really hangs.
+`Send`, schedule and `Faulted<T>` with a partitioned outbox; an old and a new dispatcher together; a queue that really hangs, for rows that name their
+queue (`RabbitMqIsolationClusterTests` has it for rows that are routed by type).
 
 ## 4. Work that can start beside PR 126
 

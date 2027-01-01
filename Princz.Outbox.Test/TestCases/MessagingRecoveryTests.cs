@@ -13,7 +13,7 @@ using Xunit.Abstractions;
 namespace Princz.Outbox.Test.TestCases;
 
 /// <summary>A whole host when its process, PostgreSQL or RabbitMQ fails: every published message has its effects once, and none is a dead letter.</summary>
-public sealed class MessagingRecoveryTests(TestDbInDockerFixture fixture, RabbitMqPublisherFixture broker, ITestOutputHelper output)
+public sealed partial class MessagingRecoveryTests(TestDbInDockerFixture fixture, RabbitMqPublisherFixture broker, ITestOutputHelper output)
     : TestDbTestBase(fixture), IClassFixture<RabbitMqPublisherFixture>, IAsyncLifetime
 {
     private const int Messages = 16;
@@ -34,7 +34,7 @@ public sealed class MessagingRecoveryTests(TestDbInDockerFixture fixture, Rabbit
         await using (var channel = await connection.CreateChannelAsync())
         {
             // The queues of the last test would get the messages of this one.
-            foreach (var exchange in new[] { "recovery.recorded.v1", "recovery.transaction.v1", "recovery.done.v1" }) await channel.ExchangeDeleteAsync(exchange);
+            foreach (var exchange in new[] { "recovery.recorded.v1", "recovery.transaction.v1", "recovery.done.v1", "recovery.recorded.v1.faulted", "recovery.transaction.v1.faulted" }) await channel.ExchangeDeleteAsync(exchange);
         }
         // Never started: it writes events, and sends none.
         _producer = RecoveryHost.Create(broker.ConnectionString, TestDbContextFactory.ConnectionString, _service, new(), receives: false);
@@ -265,16 +265,16 @@ public sealed class MessagingRecoveryTests(TestDbInDockerFixture fixture, Rabbit
         }
     }
 
-    private async Task<IHost> HostAsync(RecoveryHost.Behaviour? behaviour = null, string? database = null)
+    private async Task<IHost> HostAsync(RecoveryHost.Behaviour? behaviour = null, string? database = null, bool faults = false)
     {
-        var host = RecoveryHost.Create(broker.ConnectionString, database ?? TestDbContextFactory.ConnectionString, _service, behaviour ?? new());
+        var host = RecoveryHost.Create(broker.ConnectionString, database ?? TestDbContextFactory.ConnectionString, _service, behaviour ?? new(), faults: faults);
         await host.StartAsync();
         return host;
     }
 
-    private async Task<Child> ChildAsync(string uri, string database, string held)
+    private async Task<Child> ChildAsync(string uri, string database, string held, bool faults = false)
     {
-        var child = new Child(RecoveryHost.Mode, uri, database, _service, held);
+        var child = new Child([RecoveryHost.Mode, uri, database, _service, held, .. faults ? [RecoveryHost.Faults] : Array.Empty<string>()]);
         try { await child.ExpectAsync(RecoveryHost.Ready); }
         catch { child.Dispose(); throw; }
         return child;
