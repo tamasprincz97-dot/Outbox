@@ -48,7 +48,10 @@ public static class OutboxQueues
     internal static void EnsureAllowed(string queue, bool unlisted)
     {
         if (Error(queue) is { } error) ThrowHelper.ThrowArgumentException(nameof(OutboxPublishOptions.Queue), error);
-        if (!unlisted && !TryGet(Encoding.UTF8.GetBytes(queue), out _))
+        if (unlisted) return;
+        Span<byte> utf8 = stackalloc byte[MaxBytes];
+        var length = Encoding.UTF8.GetBytes(queue, utf8);
+        if (!TryGet(utf8[..length], out _))
             ThrowHelper.ThrowArgumentException(nameof(OutboxPublishOptions.Queue), $"The queue '{queue}' is not registered, so a wrong name cannot "
                 + $"leave a message without a receiver. Call SendsTo(\"{queue}\") in AddMessaging, or OutboxQueues.Add(\"{queue}\") at startup without it. The dispatchers need the same call.");
     }

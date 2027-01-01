@@ -104,6 +104,7 @@ public sealed partial class MessagingHostTests(TestDbInDockerFixture fixture, Ra
         await channel.ExchangeDeleteAsync("host.shipped.v1");
         await channel.ExchangeDeleteAsync("host.reminder.v1");
         await channel.ExchangeDeleteAsync("host.charge.v1");
+        await channel.ExchangeDeleteAsync("host.charge.v1.faulted");
         await channel.ExchangeDeleteAsync("host.placed.v1.faulted");
     }
 

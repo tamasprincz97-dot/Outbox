@@ -1,4 +1,3 @@
-using System.Reflection;
 using System.Text;
 using Princz.Outbox;
 using Princz.Outbox.Persistence.Npgsql;
@@ -96,8 +95,8 @@ public sealed class RecordedEvent
     /// <summary>The class of the message.</summary>
     public Type Type { get; }
 
-    /// <summary>The name of its <see cref="MessageAttribute"/>, or null without one.</summary>
-    public string? Name => Type.GetCustomAttribute<MessageAttribute>(inherit: false)?.Name;
+    /// <summary>The name of its <see cref="MessageAttribute"/>, or null without one; for a <see cref="Faulted{T}"/>, that of <c>T</c> with <c>.faulted</c>.</summary>
+    public string? Name => MessagingNames.TryOf(Type);
 
     /// <summary>The serialized message.</summary>
     public ReadOnlyMemory<byte> Content => _row.Content;

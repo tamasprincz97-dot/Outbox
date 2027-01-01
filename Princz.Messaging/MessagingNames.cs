@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Text;
 using CommunityToolkit.Diagnostics;
 using Princz.Outbox;
@@ -21,6 +22,15 @@ internal static class MessagingNames
     }
 
     internal static bool IsFault(Type message) => message.IsGenericType && message.GetGenericTypeDefinition() == typeof(Faulted<>);
+
+    /// <summary>The wire name of <paramref name="message"/>, or null when it has none.</summary>
+    internal static string? TryOf(Type message)
+    {
+        if (!IsFault(message)) return message.GetCustomAttribute<MessageAttribute>(inherit: false)?.Name;
+        var failed = message.GenericTypeArguments[0];
+        if (IsFault(failed)) return null;
+        return TryOf(failed) is { } inner && Encoding.UTF8.GetByteCount(inner) <= 119 ? inner + ".faulted" : null;
+    }
 
     /// <summary><c>ShipOrder</c> becomes <c>ship-order</c>, and <c>Shipping.Service</c> becomes <c>shipping-service</c>. The names of queues
     /// come from it, so its answers must never change.</summary>

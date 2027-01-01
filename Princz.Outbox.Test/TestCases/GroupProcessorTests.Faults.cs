@@ -276,4 +276,43 @@ public sealed partial class GroupProcessorTests
     [InlineData("ffffffff-ffff-4fff-bfff-ffffffffffff", "áruház.rendelés", 3, 1798814248, "ffffffff-ffff-76b9-89df-808c00f991a4")]
     public void FaultId_IsFixed(string message, string queue, long count, long time, string expected) =>
         Assert.Equal(expected, GroupProcessor.FaultId(Guid.Parse(message), queue, (count, time)).ToString());
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    public async Task SpareDeliveryWithEmptyOrWhitespaceBody_WritesValidFaultJson(string body)
+    {
+        await using var source = Source();
+        using var processor = Processor(source, Record);
+        var group = LastAttempts(1);
+        MakeSpare(group[0]);
+        group[0].Body = System.Text.Encoding.UTF8.GetBytes(body);
+        await processor.ProcessAsync(group, default);
+
+        AssertSettled(group, Settlement.DeadLetter);
+        Assert.Empty(_calls);
+        var (fault, _, _) = Assert.Single(await FaultsAsync(group));
+        Assert.Equal((group[0].MessageId, FaultReason.ConnectionLost, null, 6), (fault.FaultedMessageId, fault.Reason, fault.ExceptionType, fault.Attempts));
+        Assert.Null(fault.Message);
+    }
+
+    [Fact]
+    public async Task ReplayedLastAttempt_WhenFaultIsRefusedByOutage_ReturnsUncounted()
+    {
+        await using var source = Source();
+        using var processor = Processor(source, (_, _) => throw new FormatException(), new() { Outage = TimeSpan.Zero });
+        var group = LastAttempts(1);
+        group[0].Round = (1, 1798814248);
+        await using (await RefuseFaultsAsync("53100"))
+        {
+            await processor.ProcessAsync(group, default);
+            AssertSettled(group, Settlement.Return);
+            Assert.Empty(await FaultsAsync(group));
+        }
+        await processor.ProcessAsync(group, default);
+        AssertSettled(group, Settlement.DeadLetter);
+        var (fault, id, _) = Assert.Single(await FaultsAsync(group));
+        Assert.Equal(FaultReason.Failed, fault.Reason);
+        Assert.Equal(GroupProcessor.FaultId(group[0].MessageId, FaultQueue, group[0].Round).ToString(), id);
+    }
 }

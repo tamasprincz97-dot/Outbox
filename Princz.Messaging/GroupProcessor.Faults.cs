@@ -30,7 +30,7 @@ internal sealed partial class GroupProcessor
             if (delivery.Trace == default) delivery.ReadTrace();
             row.Add(id, target.TypeId, 0, row.Payload.WrittenCount, OutboxContentEncoding.None, OutboxContentFormat.Json, delivery.EventTraceParent(),
                 delivery.CorrelationId, OutboxMetadata.Format(FaultId(delivery.MessageId, target.Queue, delivery.Round)));
-            // ponytail: one commit for each fault. One insert for all of a group, if dead letters ever come in numbers that matter.
+            // shortcut: one commit for each fault. One insert for all of a group, if dead letters ever come in numbers that matter.
             await using var connection = await _source.OpenConnectionAsync(ct);
             await _writer.StoreStandaloneAsync(connection, row, id, ct);
             _writer.NotifyCommitted();
@@ -68,6 +68,8 @@ internal sealed partial class GroupProcessor
         TransactionEndedException => Settlement.DeadLetter,
         // No handler runs for these, so they can come again until the fault is stored.
         ConnectionLostException or UnreadableMessageException => Settlement.Return,
+        // A replayed message has no spare delivery; rejecting would exceed x-delivery-limit during an outage and lose the fault.
+        _ when delivery.Round != default => Settlement.Return,
         // Counted, which leads to the spare delivery: the handler, which has failed for the last time, does not run again.
         _ => Settlement.Reject,
     };

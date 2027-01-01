@@ -32,11 +32,12 @@ internal abstract class HandlerRoute
             Write(delivery.Body.Span, name);
             return;
         }
+        if (Decoder is null) return;
         var buffer = ArrayPool<byte>.Shared.Rent(delivery.DecodedBytes);
         try
         {
             var plain = buffer.AsSpan(0, delivery.DecodedBytes);
-            try { Decoder!.Decode(delivery.Body.Span, plain); }
+            try { Decoder.Decode(delivery.Body.Span, plain); }
             catch (InvalidDataException) { return; }
             Write(plain, name);
         }
@@ -46,7 +47,11 @@ internal abstract class HandlerRoute
         {
             // Before the name is written. As deep as the options of the message allowed.
             var reader = new Utf8JsonReader(body, new JsonReaderOptions { MaxDepth = int.MaxValue });
-            try { while (reader.Read()) { } }
+            try
+            {
+                if (!reader.Read()) return;
+                while (reader.Read()) { }
+            }
             catch (JsonException) { return; }
             json.WritePropertyName(property);
             json.WriteRawValue(body, skipInputValidation: true);
