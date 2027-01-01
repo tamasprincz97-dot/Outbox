@@ -486,6 +486,16 @@ public sealed partial class NpgsqlOutboxWriter(
     /// <summary>An empty buffer outside the pool, for a <see cref="NpgsqlRecordedBatch"/>, which keeps it.</summary>
     internal NpgsqlArrayWriteBuffer CreateBuffer() => new(_sql);
 
+    /// <summary>A pooled buffer for <see cref="Append"/>. It ends with <see cref="InsertAsync(NpgsqlConnection, NpgsqlTransaction, NpgsqlArrayWriteBuffer, CancellationToken)"/>
+    /// or <see cref="ReturnBuffer"/>.</summary>
+    internal NpgsqlArrayWriteBuffer RentBuffer() => _buffers.Get();
+
+    internal void ReturnBuffer(NpgsqlArrayWriteBuffer buffer) => _buffers.Return(buffer);
+
+    /// <summary>Inserts the events of <paramref name="buffer"/>, at least one, and takes the buffer back whatever the outcome.</summary>
+    internal ValueTask<int> InsertAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, NpgsqlArrayWriteBuffer buffer, CancellationToken ct) =>
+        SendAsync(connection, transaction, buffer, null, buffer.Count, ct);
+
     internal string Schema => schema;
 
     // A pooled buffer that holds the messages of a collection that is not empty, or none when a check throws.

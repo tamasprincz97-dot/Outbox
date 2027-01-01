@@ -160,6 +160,44 @@ public sealed class MessagingHostTests(TestDbInDockerFixture fixture, RabbitMqPu
         }
     }
 
+    /// <summary>Reads a row under a lock and writes what it found, which recorded statements cannot.</summary>
+    public sealed class CountInTransaction(Seen seen, Unit unit) : IHandleInTransaction<Placed>
+    {
+        public async ValueTask HandleAsync(Placed message, TransactionContext context, CancellationToken ct)
+        {
+            seen.Calls.Enqueue((this, unit));
+            await using var read = new NpgsqlCommand("SELECT what FROM host_effects WHERE order_id = $1 FOR UPDATE", context.Connection, context.Transaction)
+            {
+                Parameters = { new NpgsqlParameter<Guid> { TypedValue = Guid.Empty } },
+            };
+            var next = int.Parse((string)(await read.ExecuteScalarAsync(ct))!, System.Globalization.CultureInfo.InvariantCulture) + 1;
+            await using var write = new NpgsqlCommand("UPDATE host_effects SET what = $1 WHERE order_id = $2", context.Connection, context.Transaction)
+            {
+                Parameters = { new NpgsqlParameter<string> { TypedValue = $"{next}" }, new NpgsqlParameter<Guid> { TypedValue = Guid.Empty } },
+            };
+            await write.ExecuteNonQueryAsync(ct);
+            context.Publish(new Shipped(message.Order));
+        }
+    }
+
+    [Fact]
+    public async Task HandlerInATransaction_LosesNoUpdateBesideOthers_AndItsEventReachesTheNext()
+    {
+        await ScalarAsync($"INSERT INTO host_effects VALUES ('{Guid.Empty}', '0')");
+        using var host = Host(m => m.AddHandler<CountInTransaction>().AddHandler<TellCustomer>());
+        await host.StartAsync();
+        var orders = await PublishAsync(host, 40);
+
+        await EffectsAsync("told", 40);
+        await host.StopAsync();
+
+        Assert.Equal("40", await ScalarAsync($"SELECT what FROM host_effects WHERE order_id = '{Guid.Empty}'"));
+        Assert.Equal(orders.Order(), (await OrdersAsync("told")).Order());
+        // A scope for each message.
+        Assert.Equal(_seen.Calls.Count, _seen.Calls.Select(call => call.Unit).Distinct().Count());
+        Assert.Empty(_seen.Calls.Select(call => (object)call.Unit!).Except(_seen.Disposed));
+    }
+
     // A context that has cached the row would answer the second read from its cache.
     [Fact]
     public async Task HandlerWithAScopedService_GetsOneScopeForEachGroup_AndANewOneToReadAgain()

@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Frozen;
+using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Threading.Channels;
 using Microsoft.Extensions.Logging;
@@ -34,7 +35,17 @@ internal sealed record RabbitMqReceiverOptions
     internal TimeSpan UnknownNameWait { get; init; } = TimeSpan.FromDays(1);
 
     // A full group for each worker, and with groups of one a second message that waits for it.
-    internal ushort Prefetch => checked((ushort)(Workers * Math.Max(2, GroupSize)));
+    internal ushort Prefetch
+    {
+        get => field > 0 ? field : checked((ushort)(Workers * Math.Max(2, GroupSize)));
+        init;
+    }
+
+    /// <summary>A larger message is a dead letter. Null for no limit.</summary>
+    internal int? MaxMessageBytes { get; init; }
+
+    /// <summary>The most bytes in arrays for bodies. Only with <see cref="MaxMessageBytes"/>. Null for no limit.</summary>
+    internal long? MaxBufferedBytes { get; init; }
 }
 
 /// <summary>What a health check tells of a receiver.</summary>
@@ -46,6 +57,9 @@ internal enum RabbitMqReceiverState
 
     /// <summary>It has received, lost its connection, and tries again.</summary>
     Reconnecting,
+
+    /// <summary>Too many handlers ignore that they were canceled. It receives again when enough of them have ended.</summary>
+    Stuck,
 
     /// <summary>The broker refused it. It does not try again.</summary>
     Refused,
@@ -60,6 +74,10 @@ internal enum RabbitMqReceiverState
 /// its own. See <see cref="RabbitMqSession"/>.</remarks>
 internal sealed partial class RabbitMqReceiver : IAsyncDisposable
 {
+    /// <summary>How many handlers may be left behind before the receiver stops. One message that always hangs leaves six with the default
+    /// delivery limit, until it is a dead letter.</summary>
+    internal const int MostLeftBehind = 8;
+
     private static readonly long LastSecond = DateTimeOffset.MaxValue.ToUnixTimeSeconds();
 
     private readonly ConnectionFactory _factory;
@@ -81,7 +99,10 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
     private volatile Exception? _refused;
     private volatile RabbitMqSession? _session;
     private readonly UnknownNameLog _unknownLog = new();
-    private readonly ushort _prefetch;
+    private readonly HandlersLeftBehind _leftBehind = new(MostLeftBehind);
+    private readonly UnknownNameLog _tooLargeLog = new();
+    private readonly BodyBudget? _budget;
+    private readonly KeyValuePair<string, object?> _queueTag;
     private long _returnedUnknown;
 
     /// <summary>Creates a receiver, which connects in <see cref="PrepareAsync"/>.</summary>
@@ -98,7 +119,14 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
         factory.AutomaticRecoveryEnabled = factory.TopologyRecoveryEnabled = false;
         _factory = factory;
         _options = options;
-        _prefetch = options.Prefetch;
+        Prefetch = options.Prefetch;
+        if (options.MaxBufferedBytes is { } bytes)
+        {
+            var most = (int)Math.Min(int.MaxValue, bytes / RabbitMqMessagingOptions.ArrayFor(options.MaxMessageBytes!.Value));
+            Prefetch = (ushort)Math.Min(Prefetch, most);
+            _budget = new(most, Prefetch);
+        }
+        _queueTag = new("messaging.destination.name", Queue);
         _routes = routes.ToFrozenDictionary(StringComparer.Ordinal);
         _createProcessor = createProcessor;
         _time = time;
@@ -109,13 +137,17 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
     /// <summary>The present session, or null while there is no connection.</summary>
     internal RabbitMqSession? Session => _session;
 
+    /// <summary>How many messages the broker sends ahead when nothing else holds the memory for them.</summary>
+    internal ushort Prefetch { get; }
+
     /// <summary>How many deliveries went back because their name is unknown here.</summary>
     internal long ReturnedUnknown => Volatile.Read(ref _returnedUnknown);
 
     internal string Queue => _options.Queue.Name;
 
     internal RabbitMqReceiverState State => _refused is not null ? RabbitMqReceiverState.Refused
-        : _stopping.IsCancellationRequested ? RabbitMqReceiverState.Stopped : _state;
+        : _stopping.IsCancellationRequested ? RabbitMqReceiverState.Stopped
+        : _state == RabbitMqReceiverState.Reconnecting && _budget is { IsStuck: true } ? RabbitMqReceiverState.Stuck : _state;
 
     /// <summary>Connects, and creates what is missing on the broker, without receiving anything. Can be called again after a connection that
     /// did not come about.</summary>
@@ -163,10 +195,10 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
         try
         {
             var session = _session ?? throw new InvalidOperationException("The receiver is not prepared.");
-            _workers = Task.WhenAll(_processors.Select(processor => Task.Run(() => WorkAsync(processor), CancellationToken.None)));
+            _workers = Task.WhenAll(_processors.Select(processor => Task.Run(() => KeepWorkingAsync(processor), CancellationToken.None)));
             try
             {
-                await session.ConsumeAsync(Queue, _prefetch, either.Token);
+                await BeginAsync(session, either.Token);
             }
             catch (Exception e) when (!either.IsCancellationRequested && !RabbitMqRefusal.Is(e))
             {
@@ -244,17 +276,49 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
         }
     }
 
+    // Waits here and never in a callback: the client would go on reading into a queue that has no limit.
+    private async Task BeginAsync(RabbitMqSession session, CancellationToken ct)
+    {
+        _budget?.Begin(session);
+        await session.ConsumeAsync(Queue, _budget is null ? Prefetch : await _budget.GrowAsync().WaitAsync(ct), ct);
+    }
+
     private async Task StayConnectedAsync()
     {
         var stop = Task.Delay(Timeout.Infinite, _stopping.Token);
         while (_session is { } session)
         {
-            await Task.WhenAny(session.Ended, stop);
+            var tooMany = _leftBehind.TooMany;
+            if (_budget is null) await Task.WhenAny(session.Ended, tooMany, stop);
+            else
+            {
+                var more = _budget.GrowAsync();
+                await Task.WhenAny(session.Ended, tooMany, stop, more);
+                if (more.IsCompleted && !session.Ended.IsCompleted && !tooMany.IsCompleted && !_stopping.IsCancellationRequested)
+                {
+                    try
+                    {
+                        await session.ConsumeAsync(Queue, await more, _stopping.Token);
+                    }
+                    catch (Exception e) when (!_stopping.IsCancellationRequested)
+                    {
+                        session.Lose(e);
+                    }
+                    // Not lost: the end still gives its messages back uncounted.
+                    catch (Exception) { }
+                    continue;
+                }
+            }
             if (_stopping.IsCancellationRequested) break;
-            LogLost(_logger, session.LostBecause, Queue);
-            _state = RabbitMqReceiverState.Reconnecting;
+            var stuck = tooMany.IsCompleted;
+            if (stuck) LogStuck(_logger, Queue, MostLeftBehind);
+            else if (session.IsFull) LogFull(_logger, Queue);
+            else LogLost(_logger, session.LostBecause, Queue);
+            _state = stuck ? RabbitMqReceiverState.Stuck : RabbitMqReceiverState.Reconnecting;
             _session = null;
             Retire(session);
+            // Without a session, so another instance gets the messages.
+            if (stuck) await Task.WhenAny(_leftBehind.Room, stop);
             _session = await OpenAgainAsync();
         }
         await EndAsync();
@@ -306,7 +370,7 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
                 var session = await OpenAsync(_stopping.Token);
                 try
                 {
-                    await session.ConsumeAsync(Queue, _prefetch, _stopping.Token);
+                    await BeginAsync(session, _stopping.Token);
                 }
                 catch
                 {
@@ -342,8 +406,10 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
     /// <summary>Copies a message, whose body is valid only during the callback. Null when no handler can see it.</summary>
     /// <param name="properties">The id and the name are read, and for an unknown name the time.</param>
     /// <param name="body">The body.</param>
+    /// <param name="session">Where it came from.</param>
     /// <param name="settlement">For null: what to tell the broker.</param>
-    internal RabbitMqDelivery? Read(IReadOnlyBasicProperties properties, ReadOnlyMemory<byte> body, out Settlement settlement)
+    /// <returns>Without an array when there is no room for one.</returns>
+    internal RabbitMqDelivery? Read(IReadOnlyBasicProperties properties, ReadOnlyMemory<byte> body, RabbitMqSession session, out Settlement settlement)
     {
         settlement = Settlement.DeadLetter;
         if (!Guid.TryParse(properties.MessageId, out var id) || id == Guid.Empty)
@@ -356,10 +422,18 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
             settlement = ForUnknownName(id, properties);
             return null;
         }
+        if (body.Length > _options.MaxMessageBytes)
+        {
+            OutboxInstrumentation.InboxMessagesTooLarge.Add(1, _queueTag);
+            if (_tooLargeLog.Allows(name, counted: true, _time.GetUtcNow())) LogTooLarge(_logger, id, name, body.Length, _options.MaxMessageBytes.Value, Queue);
+            return null;
+        }
         if (!_free.TryDequeue(out var delivery)) delivery = new();
+        (delivery.MessageId, delivery.Route, delivery.Session) = (id, route, session);
+        if (_budget?.TryTake(session) == false) return delivery;
         delivery.Rented = _bodies.Rent(body.Length);
         body.CopyTo(delivery.Rented);
-        (delivery.MessageId, delivery.Route, delivery.Body) = (id, route, delivery.Rented.AsMemory(0, body.Length));
+        delivery.Body = delivery.Rented.AsMemory(0, body.Length);
         return delivery;
     }
 
@@ -404,10 +478,40 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
     /// <returns>False after the end of the receiver; the array then stays with the caller.</returns>
     internal bool Enqueue(RabbitMqDelivery delivery) => _buffer.Writer.TryWrite(delivery);
 
-    private async Task WorkAsync(GroupProcessor processor)
+    /// <summary>One worker for its whole life. When a handler is left behind, it goes on with another processor and settles the group.</summary>
+    private async Task KeepWorkingAsync(GroupProcessor processor)
+    {
+        while (true)
+        {
+            var group = new List<Delivery>(_options.GroupSize);
+            var settled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            // On a thread of its own, which the handler can block.
+            var work = Task.Run(() => WorkAsync(processor, group, settled.Task), CancellationToken.None);
+            if (await Task.WhenAny(processor.LeftBehind, work) == work)
+            {
+                await work;
+                return;
+            }
+            var lost = processor;
+            _leftBehind.Add();
+            OutboxInstrumentation.InboxHandlersLeftBehind.Add(1, _queueTag);
+            LogLeftBehind(_logger, lost.Current.MessageId, lost.Current.Route.HandlerType, Queue);
+            processor = _createProcessor();
+            await processor.SettleLeftBehindAsync(lost, group, _abort.Token);
+            // The handler can still read the body of its own message.
+            _budget?.LeaveBehind((RabbitMqDelivery)lost.Current);
+            foreach (var delivery in group)
+                if (delivery != lost.Current) ReturnBody((RabbitMqDelivery)delivery);
+            await SettleAsync(group);
+            foreach (var delivery in group)
+                if (delivery != lost.Current) Release((RabbitMqDelivery)delivery);
+            settled.SetResult();
+        }
+    }
+
+    private async Task WorkAsync(GroupProcessor processor, List<Delivery> group, Task settled)
     {
         using var _ = processor;
-        var group = new List<Delivery>(_options.GroupSize);
         var reader = _buffer.Reader;
         while (await reader.WaitToReadAsync(CancellationToken.None))
         {
@@ -417,17 +521,32 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
                 else ReturnBody(delivery);
             }
             if (group.Count == 0) continue;
-            await processor.ProcessAsync(group, _abort.Token);
-            // After a reconnect the group can hold the end of one session and the beginning of the next.
-            for (int start = 0, end; start < group.Count; start = end)
+            if (!await processor.ProcessAsync(group, _abort.Token))
             {
-                var session = ((RabbitMqDelivery)group[start]).Session;
-                end = start + 1;
-                while (end < group.Count && ReferenceEquals(((RabbitMqDelivery)group[end]).Session, session)) end++;
-                await session.SettleAsync(group, start, end);
+                await settled;
+                Release((RabbitMqDelivery)processor.Current);
+                OutboxInstrumentation.InboxHandlersLeftBehind.Add(-1, _queueTag);
+                _leftBehind.Remove();
+                return;
             }
+            // Before the answers, for which the broker sends the next messages.
+            foreach (var delivery in group) ReturnBody((RabbitMqDelivery)delivery);
+            await SettleAsync(group);
             foreach (var delivery in group) Release((RabbitMqDelivery)delivery);
             group.Clear();
+        }
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private static async ValueTask SettleAsync(List<Delivery> group)
+    {
+        // After a reconnect the group can hold the end of one session and the beginning of the next.
+        for (int start = 0, end; start < group.Count; start = end)
+        {
+            var session = ((RabbitMqDelivery)group[start]).Session;
+            end = start + 1;
+            while (end < group.Count && ReferenceEquals(((RabbitMqDelivery)group[end]).Session, session)) end++;
+            await session.SettleAsync(group, start, end);
         }
     }
 
@@ -441,11 +560,55 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
         _free.Enqueue(delivery);
     }
 
-    /// <summary>Gives only the array back. The object can still stand in the list of its session, which needs its tag.</summary>
+    /// <summary>Gives only the array back, if it is not back yet. The object can still stand in the list of its session, which needs its tag.</summary>
     internal void ReturnBody(RabbitMqDelivery delivery)
     {
-        _bodies.Return(delivery.Rented);
-        (delivery.Rented, delivery.Body) = ([], default);
+        if (delivery.Rented is not { } rented) return;
+        (delivery.Rented, delivery.Body) = (null, default);
+        _bodies.Return(rented);
+        _budget?.Return(delivery);
+    }
+
+    /// <summary>Counts the handlers that ignored their cancellation and still run.</summary>
+    private sealed class HandlersLeftBehind(int most)
+    {
+        private readonly Lock _lock = new();
+        private int _count;
+        private TaskCompletionSource _tooMany = New(), _room = New();
+
+        /// <summary>Ends when there are <c>most</c> of them.</summary>
+        internal Task TooMany
+        {
+            get { lock (_lock) return _tooMany.Task; }
+        }
+
+        /// <summary>Ends when there are fewer again.</summary>
+        internal Task Room
+        {
+            get { lock (_lock) return _room.Task; }
+        }
+
+        internal void Add()
+        {
+            lock (_lock)
+            {
+                if (++_count != most) return;
+                _room = New();
+                _tooMany.SetResult();
+            }
+        }
+
+        internal void Remove()
+        {
+            lock (_lock)
+            {
+                if (_count-- != most) return;
+                _tooMany = New();
+                _room.SetResult();
+            }
+        }
+
+        private static TaskCompletionSource New() => new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
     /// <summary>A log that throws must not end the loop that keeps the receiver connected.</summary>
@@ -489,4 +652,16 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
 
     [LoggerMessage(5, LogLevel.Error, "A handler of queue {Queue} ignores its cancellation and is left behind. Its messages have gone back to the broker.")]
     private static partial void LogAbandoned(ILogger logger, string queue);
+
+    [LoggerMessage(8, LogLevel.Error, "Message {MessageId} is left behind in {Handler}, which is over its time and ignores that it was canceled. The attempt counts, and the rest of its group goes back to queue {Queue} uncounted. What the handler still does is not committed.")]
+    private static partial void LogLeftBehind(ILogger logger, Guid messageId, Type handler, string queue);
+
+    [LoggerMessage(9, LogLevel.Error, "Queue {Queue} is not received from: {Count} handlers ignore that they were canceled. It goes on when one of them has ended; if none does, start the host again.")]
+    private static partial void LogStuck(ILogger logger, string queue, int count);
+
+    [LoggerMessage(12, LogLevel.Warning, "Message {MessageId}, a {MessageName}, has {Bytes} bytes and is a dead letter: MaxMessageBytes is {MaxMessageBytes}. Others of this name are not logged for a minute. Queue {Queue}.")]
+    private static partial void LogTooLarge(ILogger logger, Guid messageId, string messageName, int bytes, int maxMessageBytes, string queue);
+
+    [LoggerMessage(13, LogLevel.Warning, "Queue {Queue} has reached MaxBufferedBytes, because handlers that were left behind still hold their messages. It is received from again with a smaller prefetch, and nothing counts.")]
+    private static partial void LogFull(ILogger logger, string queue);
 }

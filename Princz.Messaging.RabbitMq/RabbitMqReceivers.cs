@@ -78,7 +78,7 @@ internal sealed partial class RabbitMqReceivers(MessagingStorage storage, Handle
     {
         await EachAsync(static (receiver, ct) => receiver.ActivateAsync(ct), ct);
         _began = true;
-        foreach (var endpoint in endpoints.All) LogEndpoint(_logger, endpoint.Handler, endpoint.Queue, endpoint.ConsumerId, string.Join(", ", endpoint.Routes.Keys));
+        foreach (var (endpoint, receiver) in endpoints.All.Zip(_receivers)) LogEndpoint(_logger, endpoint.Handler, endpoint.Queue, endpoint.ConsumerId, receiver.Prefetch, string.Join(", ", endpoint.Routes.Keys));
     }
 
     // The first failure cancels the others, and is the one that is thrown.
@@ -127,6 +127,8 @@ internal sealed partial class RabbitMqReceivers(MessagingStorage storage, Handle
         if (_failed is { } error) return HealthCheckResult.Unhealthy("The receivers failed to start, and do not try again until the host is started again.", error);
         if (_stopping.IsCancellationRequested) return HealthCheckResult.Unhealthy("The receivers have stopped.");
         if (!_began) return HealthCheckResult.Unhealthy("The receivers have not begun. They wait for the database or the broker.");
+        var stuck = Queues(RabbitMqReceiverState.Stuck);
+        if (stuck.Length > 0) return HealthCheckResult.Unhealthy($"Too many handlers ignore that they were canceled: {stuck}. If they do not end, start the host again.");
         var away = Queues(RabbitMqReceiverState.Reconnecting);
         return away.Length > 0 ? HealthCheckResult.Degraded($"The connection is lost and is tried again: {away}.") : HealthCheckResult.Healthy();
     }
@@ -146,12 +148,15 @@ internal sealed partial class RabbitMqReceivers(MessagingStorage storage, Handle
         Queue = new(endpoint.Queue) { DeliveryLimit = options.DeliveryLimit, RetryMinimum = options.RetryMinimum, RetryMaximum = options.RetryMaximum },
         Workers = endpoint.Concurrency,
         GroupSize = endpoint.GroupSize,
+        Prefetch = endpoint.Prefetch,
+        MaxMessageBytes = options.MaxMessageBytes,
+        MaxBufferedBytes = options.MaxBufferedBytes,
         ReconnectMinimum = options.ReconnectMinimum,
         UnknownNameWait = options.UnknownNameWait,
-    }, endpoint.Routes, endpoint.CreateProcessor, time, _logger);
+    }, endpoint.Routes, () => endpoint.CreateProcessor(new() { HandlerTimeout = endpoint.Timeout ?? options.HandlerTimeout }), time, _logger);
 
-    [LoggerMessage(10, LogLevel.Information, "{Handler} receives from queue {Queue} as consumer {ConsumerId}: {MessageNames}.")]
-    private static partial void LogEndpoint(ILogger logger, Type handler, string queue, int consumerId, string messageNames);
+    [LoggerMessage(10, LogLevel.Information, "{Handler} receives from queue {Queue} as consumer {ConsumerId} with a prefetch of {Prefetch}: {MessageNames}.")]
+    private static partial void LogEndpoint(ILogger logger, Type handler, string queue, int consumerId, ushort prefetch, string messageNames);
 
     [LoggerMessage(11, LogLevel.Error, "This host does not receive until it is started again: the database or the broker refuses it.")]
     private static partial void LogRefused(ILogger logger, Exception exception);

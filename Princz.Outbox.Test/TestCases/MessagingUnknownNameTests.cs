@@ -49,7 +49,7 @@ public sealed class RabbitMqUnknownNameTests
         var properties = new BasicProperties { MessageId = id.ToString() };
         if (name is not null) properties.Type = name;
         if (timestamp is { } seconds) properties.Timestamp = new AmqpTimestamp(seconds);
-        Assert.Null(receiver.Read(properties, default, out var settlement));
+        Assert.Null(receiver.Read(properties, default, null!, out var settlement));
         return settlement;
     }
 

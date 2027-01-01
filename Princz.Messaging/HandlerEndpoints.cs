@@ -11,9 +11,9 @@ using Princz.Outbox.Persistence.Npgsql;
 
 namespace Princz.Messaging;
 
-/// <summary>One handler class with everything that a receiver needs.</summary>
-internal sealed record HandlerEndpoint(Type Handler, string Queue, int ConsumerId, int GroupSize, int Concurrency,
-    IReadOnlyDictionary<string, HandlerRoute> Routes, Func<GroupProcessor> CreateProcessor);
+/// <summary>One handler class with everything that a receiver needs. A prefetch of 0 leaves it to the receiver.</summary>
+internal sealed record HandlerEndpoint(Type Handler, string Queue, int ConsumerId, int GroupSize, int Concurrency, ushort Prefetch,
+    IReadOnlyDictionary<string, HandlerRoute> Routes, TimeSpan? Timeout, Func<GroupLimits, GroupProcessor> CreateProcessor);
 
 /// <summary>Builds the endpoints when the host starts, by reflection, so that a delivery needs none. Owns the handlers that are one instance.</summary>
 internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvider services) : IAsyncDisposable, IDisposable
@@ -44,6 +44,8 @@ internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvi
 
     internal static HandlerAttribute SettingsOf(Type handler) => handler.GetCustomAttribute<HandlerAttribute>(inherit: false) ?? new();
 
+    internal static int GroupSizeOf(Type handler, HandlerAttribute settings) => MessagingBuilder.IsInTransaction(handler) ? 1 : settings.GroupSize;
+
     private HandlerEndpoint[] Create()
     {
         var endpoints = messaging.Handlers.Select(Create).ToArray();
@@ -69,15 +71,15 @@ internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvi
         var settings = SettingsOf(handler);
         var instance = InstanceOf(handler);
         var routes = MessagingBuilder.MessagesOf(handler).ToDictionary(message => message.GetCustomAttribute<MessageAttribute>(inherit: false)!.Name,
-            message => Route(handler, message, instance), StringComparer.Ordinal);
+            message => Route(handler, message, instance, settings), StringComparer.Ordinal);
         var consumerId = settings.OwnConsumerId ?? InboxConsumerId.Of(handler);
         var source = services.GetRequiredService<MessagingDataSource>().Source;
         var writer = services.GetRequiredService<NpgsqlOutboxWriter>();
         var logger = services.GetRequiredService<ILoggerFactory>().CreateLogger(handler);
         var scopes = instance is null ? services.GetRequiredService<IServiceScopeFactory>() : null;
         var time = services.GetRequiredService<TimeProvider>();
-        return new(handler, Checked(handler, settings.Queue ?? QueueOf(handler)), consumerId, settings.GroupSize, settings.Concurrency, routes,
-            () => new GroupProcessor(source, writer, consumerId, null, time, logger, scopes));
+        return new(handler, Checked(handler, settings.Queue ?? QueueOf(handler)), consumerId, GroupSizeOf(handler, settings), settings.Concurrency, (ushort)settings.Prefetch, routes, settings.OwnTimeout,
+            limits => new GroupProcessor(source, writer, consumerId, limits, time, logger, scopes));
     }
 
     private string QueueOf(Type handler)
@@ -88,11 +90,17 @@ internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvi
         return $"{MessagingNames.Kebab(service)}.{MessagingNames.Kebab(handler.Name)}";
     }
 
-    private HandlerRoute Route(Type handler, Type message, object? instance)
+    private HandlerRoute Route(Type handler, Type message, object? instance, HandlerAttribute settings)
     {
         if (services.GetRequiredService<IOutboxSerializer>().For(message) is not SystemTextJsonOutboxSerializer json)
             return ThrowHelper.ThrowInvalidOperationException<HandlerRoute>($"{message} needs a SystemTextJsonOutboxSerializer: a named message is JSON on the wire.");
         JsonTypeInfo info = json.Options.GetTypeInfo(message);
+        if (MessagingBuilder.IsInTransaction(handler))
+        {
+            return (HandlerRoute)(instance is null
+                ? Activator.CreateInstance(typeof(ScopedTransactionRoute<>).MakeGenericType(message), handler, info, settings.IsolationLevel)
+                : Activator.CreateInstance(typeof(TransactionRoute<>).MakeGenericType(message), instance, info, settings.IsolationLevel))!;
+        }
         return (HandlerRoute)(instance is null
             ? Activator.CreateInstance(typeof(ScopedHandlerRoute<>).MakeGenericType(message), handler, info)
             : Activator.CreateInstance(typeof(HandlerRoute<>).MakeGenericType(message), instance, info))!;

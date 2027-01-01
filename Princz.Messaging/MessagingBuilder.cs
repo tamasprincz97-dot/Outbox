@@ -1,3 +1,4 @@
+using System.Data;
 using System.Reflection;
 using CommunityToolkit.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
@@ -107,7 +108,7 @@ public sealed class MessagingBuilder
     }
 
     /// <summary>
-    /// Adds every <see cref="IHandle{T}"/> class of <paramref name="assembly"/>, also those that are not public, and every type there with a
+    /// Adds every <see cref="IHandle{T}"/> and <see cref="IHandleInTransaction{T}"/> class of <paramref name="assembly"/>, also those that are not public, and every type there with a
     /// <see cref="MessageAttribute"/>. Messages of another assembly that this host only sends need <see cref="AddMessages"/>.
     /// </summary>
     public MessagingBuilder AddHandlers(Assembly assembly)
@@ -119,7 +120,7 @@ public sealed class MessagingBuilder
     }
 
     /// <summary>Adds one handler class and the messages that it handles.</summary>
-    /// <typeparam name="THandler">A class with <see cref="IHandle{T}"/>, once or several times. It gets one queue for all of them.</typeparam>
+    /// <typeparam name="THandler">A class with <see cref="IHandle{T}"/> or <see cref="IHandleInTransaction{T}"/>, once or several times, but not both. It gets one queue for all of them.</typeparam>
     public MessagingBuilder AddHandler<THandler>() where THandler : class => AddHandler(typeof(THandler));
 
     /// <summary>Adds every type of <paramref name="assembly"/> with a <see cref="MessageAttribute"/>, so that this host can send it.</summary>
@@ -143,12 +144,23 @@ public sealed class MessagingBuilder
     {
         if (_handlers.Contains(handler)) return this;
         Type[] messages = [.. MessagesOf(handler)];
-        if (messages.Length == 0) ThrowHelper.ThrowInvalidOperationException($"{handler} is no handler: it needs IHandle<T>.");
+        if (messages.Length == 0) ThrowHelper.ThrowInvalidOperationException($"{handler} is no handler: it needs IHandle<T> or IHandleInTransaction<T>.");
         var settings = HandlerEndpoints.SettingsOf(handler);
+        var inTransaction = IsInTransaction(handler);
+        // They have one queue, and a queue has one way to commit.
+        if (inTransaction && HandledBy(handler, typeof(IHandle<>)).Any()) ThrowHelper.ThrowInvalidOperationException($"{handler} has both IHandle<T> and IHandleInTransaction<T>. Make two classes of it.");
+        if (inTransaction && settings.OwnGroupSize is not (null or 1)) ThrowHelper.ThrowInvalidOperationException($"{handler}: [Handler(GroupSize = {settings.GroupSize})] must be 1, because IHandleInTransaction<T> has one transaction for each message.");
+        if (!inTransaction && settings.OwnIsolationLevel is not null) ThrowHelper.ThrowInvalidOperationException($"{handler}: [Handler(IsolationLevel = …)] needs IHandleInTransaction<T>. The statements of IHandle<T> are committed in one batch.");
+        if (settings.IsolationLevel is not (IsolationLevel.ReadCommitted or IsolationLevel.RepeatableRead or IsolationLevel.Serializable or IsolationLevel.Snapshot))
+            ThrowHelper.ThrowInvalidOperationException($"{handler}: [Handler(IsolationLevel = {settings.IsolationLevel})] must be ReadCommitted, RepeatableRead, Snapshot or Serializable.");
+        var groupSize = HandlerEndpoints.GroupSizeOf(handler, settings);
         if (settings.Queue is not null && string.IsNullOrWhiteSpace(settings.Queue)) ThrowHelper.ThrowInvalidOperationException($"{handler}: [Handler(Queue = …)] needs a name.");
         if (settings.GroupSize is < 1 or > 1_000) ThrowHelper.ThrowInvalidOperationException($"{handler}: [Handler(GroupSize = {settings.GroupSize})] must be from 1 to 1000.");
-        if (settings.Concurrency is < 1 or > 1_000 || settings.Concurrency * settings.GroupSize > ushort.MaxValue)
-            ThrowHelper.ThrowInvalidOperationException($"{handler}: [Handler(Concurrency = {settings.Concurrency})] must be from 1 to 1000, and with GroupSize {settings.GroupSize} at most {ushort.MaxValue} messages.");
+        if (settings.OwnPrefetch is < 1 or > ushort.MaxValue) ThrowHelper.ThrowInvalidOperationException($"{handler}: [Handler(Prefetch = {settings.Prefetch})] must be from 1 to {ushort.MaxValue}.");
+        if (settings.Concurrency is < 1 or > 1_000 || settings.Concurrency * groupSize > ushort.MaxValue)
+            ThrowHelper.ThrowInvalidOperationException($"{handler}: [Handler(Concurrency = {settings.Concurrency})] must be from 1 to 1000, and with GroupSize {groupSize} at most {ushort.MaxValue} messages.");
+        if (settings.OwnTimeoutSeconds is < -1 or 0 or > int.MaxValue / 1_000)
+            ThrowHelper.ThrowInvalidOperationException($"{handler}: [Handler(TimeoutSeconds = {settings.TimeoutSeconds})] must be from 1 to {int.MaxValue / 1_000}, or -1 for no limit.");
         var id = settings.OwnConsumerId ?? InboxConsumerId.Of(handler);
         if (!_consumers.TryAdd(id, handler))
             ThrowHelper.ThrowInvalidOperationException($"{handler} and {_consumers[id]} have the same consumer number {id}, so one would skip what the other processed. Give one of them another [Handler(ConsumerId = …)].");
@@ -157,8 +169,12 @@ public sealed class MessagingBuilder
         return this;
     }
 
-    internal static IEnumerable<Type> MessagesOf(Type handler) => handler.GetInterfaces()
-        .Where(type => type.IsGenericType && type.GetGenericTypeDefinition() == typeof(IHandle<>)).Select(type => type.GenericTypeArguments[0]);
+    internal static IEnumerable<Type> MessagesOf(Type handler) => HandledBy(handler, typeof(IHandle<>)).Concat(HandledBy(handler, typeof(IHandleInTransaction<>)));
+
+    internal static bool IsInTransaction(Type handler) => HandledBy(handler, typeof(IHandleInTransaction<>)).Any();
+
+    private static IEnumerable<Type> HandledBy(Type handler, Type definition) => handler.GetInterfaces()
+        .Where(type => type.IsGenericType && type.GetGenericTypeDefinition() == definition).Select(type => type.GenericTypeArguments[0]);
 
     internal void Register()
     {

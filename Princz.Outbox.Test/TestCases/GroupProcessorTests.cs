@@ -590,6 +590,67 @@ public sealed class GroupProcessorTests(TestDbInDockerFixture fixture, ITestOutp
         }
     }
 
+    // A handler that gives up quietly may have done only half of its work, so nothing of it is committed either.
+    [Theory]
+    [InlineData("throws")]
+    [InlineData("returns")]
+    public async Task HandlerThatTakesTooLong_IsCanceled_AndFailsItsMessageOnly(string end)
+    {
+        await using var source = Source();
+        using var processor = Processor(source, async (work, context, ct) =>
+        {
+            Record(work, context);
+            if (work.Number != 1) return;
+            var waited = Task.Delay(Timeout.Infinite, ct);
+            if (end == "throws") await waited;
+            else await waited.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }, new() { HandlerTimeout = TimeSpan.FromMilliseconds(200) });
+
+        var group = Group(4);
+        await processor.ProcessAsync(group, default).AsTask().WaitAsync(TimeSpan.FromSeconds(20));
+        AssertSettled(group, Settlement.Acknowledge, Settlement.Reject, Settlement.Acknowledge, Settlement.Acknowledge);
+        await AssertStoredAsync(group, 0, 2, 3);
+
+        var next = Group(2, first: 2);
+        await processor.ProcessAsync(next, default);
+        AssertSettled(next, Settlement.Acknowledge, Settlement.Acknowledge);
+    }
+
+    [Fact]
+    public async Task StoredMessageWhoseHandlerTakesTooLong_IsAcknowledged()
+    {
+        await using var source = Source();
+        var hangs = false;
+        using var processor = Processor(source, async (work, context, ct) =>
+        {
+            Record(work, context);
+            if (hangs) await Task.Delay(Timeout.Infinite, ct);
+        }, new() { HandlerTimeout = TimeSpan.FromMilliseconds(200) });
+        var group = Group(1);
+        await processor.ProcessAsync(group, default);
+        hangs = true;
+        await processor.ProcessAsync(group, default).AsTask().WaitAsync(TimeSpan.FromSeconds(20));
+        AssertSettled(group, Settlement.Acknowledge);
+        Assert.True(group[0].Duplicate);
+        await AssertStoredAsync(group, 0);
+    }
+
+    // The limit is for one message and not for the group.
+    [Fact]
+    public async Task HandlersThatTakeLongTogether_AreNotCanceled()
+    {
+        await using var source = Source();
+        using var processor = Processor(source, async (work, context, ct) =>
+        {
+            await Task.Delay(400, ct);
+            Record(work, context);
+        }, new() { HandlerTimeout = TimeSpan.FromSeconds(1.5) });
+        var group = Group(5);
+        await processor.ProcessAsync(group, default);
+        Assert.All(group, delivery => Assert.Equal(Settlement.Acknowledge, delivery.Settlement));
+        await AssertStoredAsync(group, 0, 1, 2, 3, 4);
+    }
+
     [Fact]
     public async Task StatementThatIsNotAllowed_FailsItsMessageOnly()
     {
@@ -656,7 +717,8 @@ public sealed class GroupProcessorTests(TestDbInDockerFixture fixture, ITestOutp
 
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
         {
-            Waits++;
+            // The timer for the handlers begins without a time.
+            if (dueTime != Timeout.InfiniteTimeSpan) Waits++;
             return base.CreateTimer(callback, state, dueTime, period);
         }
     }

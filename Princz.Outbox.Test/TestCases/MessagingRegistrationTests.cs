@@ -1,3 +1,4 @@
+using System.Data;
 using System.Reflection;
 using System.Runtime.Loader;
 using System.Text.Json;
@@ -41,7 +42,7 @@ public sealed class MessagingRegistrationTests
         public sealed class RenamedQueue : Handles<FirstRegistered>;
     }
 
-    [Handler(ConsumerId = 101, Queue = "old.queue", GroupSize = 1, Concurrency = 2)]
+    [Handler(ConsumerId = 101, Queue = "old.queue", GroupSize = 1, Concurrency = 2, Prefetch = 7, TimeoutSeconds = 90)]
     public sealed class Configured : Handles<FirstRegistered>;
 
     [Handler(ConsumerId = 101)]
@@ -49,8 +50,47 @@ public sealed class MessagingRegistrationTests
 
     public sealed class HandlesNameless : Handles<NamelessMessage>;
 
+    public class HandlesInTransaction<T> : IHandleInTransaction<T>
+    {
+        public ValueTask HandleAsync(T message, TransactionContext context, CancellationToken ct) => ValueTask.CompletedTask;
+    }
+
+    public sealed class Transactional : HandlesInTransaction<FirstRegistered>;
+
+    [Handler(IsolationLevel = IsolationLevel.Serializable, GroupSize = 1)]
+    public sealed class Strict(IServiceProvider services) : HandlesInTransaction<FirstRegistered>
+    {
+        public IServiceProvider Services => services;
+    }
+
+    [Handler(GroupSize = 4)]
+    public sealed class TransactionalGroup : HandlesInTransaction<FirstRegistered>;
+
+    [Handler(IsolationLevel = IsolationLevel.Chaos)]
+    public sealed class UnknownLevel : HandlesInTransaction<FirstRegistered>;
+
+    [Handler(IsolationLevel = IsolationLevel.Serializable)]
+    public sealed class LevelWithoutTransaction : Handles<FirstRegistered>;
+
+    public sealed class Both : HandlesInTransaction<FirstRegistered>, IHandle<SecondRegistered>
+    {
+        public ValueTask HandleAsync(SecondRegistered message, MessageContext context, CancellationToken ct) => ValueTask.CompletedTask;
+    }
+
     [Handler(GroupSize = 0)]
     public sealed class EmptyGroups : Handles<FirstRegistered>;
+
+    [Handler(TimeoutSeconds = -1)]
+    public sealed class Unlimited : Handles<FirstRegistered>;
+
+    [Handler(Prefetch = 0)]
+    public sealed class UnlimitedPrefetch : Handles<FirstRegistered>;
+
+    [Handler(Prefetch = 65_536)]
+    public sealed class TooLargePrefetch : Handles<FirstRegistered>;
+
+    [Handler(TimeoutSeconds = 0)]
+    public sealed class NoTime : Handles<FirstRegistered>;
 
     [Handler(Queue = "")]
     public sealed class NoQueue : Handles<FirstRegistered>;
@@ -79,6 +119,15 @@ public sealed class MessagingRegistrationTests
         Assert.Equal(["registration.first.v1", "registration.second.v1"], endpoints[0].Routes.Keys.Order());
         Assert.Equal((16, 8), (endpoints[0].GroupSize, endpoints[0].Concurrency));
         Assert.Equal((1, 2), (endpoints[1].GroupSize, endpoints[1].Concurrency));
+        Assert.Equal([null, TimeSpan.FromSeconds(90)], endpoints.Select(e => e.Timeout));
+        Assert.Equal([0, 7], endpoints.Select(e => (int)e.Prefetch));
+    }
+
+    [Fact]
+    public async Task HandlerWithoutALimit_HasNone()
+    {
+        await using var services = Build(m => Complete(m).AddHandler<Unlimited>());
+        Assert.Equal(Timeout.InfiniteTimeSpan, Assert.Single(Endpoints(services)).Timeout);
     }
 
     [Theory]
@@ -171,10 +220,31 @@ public sealed class MessagingRegistrationTests
     }
 
     [Fact]
+    public async Task TransactionalHandler_GetsGroupsOfOne_AndItsIsolationLevel()
+    {
+        await using var services = Build(m => Complete(m).AddHandler<Transactional>().AddHandler<Strict>());
+
+        var endpoints = Endpoints(services);
+
+        Assert.Equal([1, 1], endpoints.Select(e => e.GroupSize));
+        var routes = endpoints.Select(e => e.Routes["registration.first.v1"]).ToArray();
+        Assert.IsType<TransactionRoute<FirstRegistered>>(routes[0]);
+        Assert.IsType<ScopedTransactionRoute<FirstRegistered>>(routes[1]);
+        Assert.Equal([IsolationLevel.ReadCommitted, IsolationLevel.Serializable], routes.Select(route => ((TransactionRoute)route).IsolationLevel));
+    }
+
+    [Fact]
     public void WhatIsMissingOrWrong_FailsTheRegistration_WithTheRemedy()
     {
+        Assert.Contains("GroupSize", Refused(m => Complete(m).AddHandler<TransactionalGroup>()), StringComparison.Ordinal);
+        Assert.Contains("IsolationLevel", Refused(m => Complete(m).AddHandler<UnknownLevel>()), StringComparison.Ordinal);
+        Assert.Contains("IHandleInTransaction<T>", Refused(m => Complete(m).AddHandler<LevelWithoutTransaction>()), StringComparison.Ordinal);
+        Assert.Contains("two classes", Refused(m => Complete(m).AddHandler<Both>()), StringComparison.Ordinal);
         Assert.Contains("[Message(", Refused(m => Complete(m).AddHandler<HandlesNameless>()), StringComparison.Ordinal);
         Assert.Contains("GroupSize", Refused(m => Complete(m).AddHandler<EmptyGroups>()), StringComparison.Ordinal);
+        Assert.Contains("TimeoutSeconds", Refused(m => Complete(m).AddHandler<NoTime>()), StringComparison.Ordinal);
+        Assert.Contains("Prefetch", Refused(m => Complete(m).AddHandler<UnlimitedPrefetch>()), StringComparison.Ordinal);
+        Assert.Contains("Prefetch", Refused(m => Complete(m).AddHandler<TooLargePrefetch>()), StringComparison.Ordinal);
         Assert.Contains("Queue", Refused(m => Complete(m).AddHandler<NoQueue>()), StringComparison.Ordinal);
         Assert.Contains("IHandle<T>", Refused(m => Complete(m).AddHandler<NamelessMessage>()), StringComparison.Ordinal);
         Assert.Contains("UseNpgsql", Refused(m => m.UseRabbitMq("amqp://nowhere")), StringComparison.Ordinal);
