@@ -83,7 +83,7 @@ internal sealed partial class GroupProcessor
 
         if (error is null) return;
         // Without its message, which can hold what the customer wrote.
-        activity.SetTag("error.type", error.GetType().FullName);
+        activity.SetTag("error.type", (error is HandlerTimeoutException ? typeof(TimeoutException) : error.GetType()).FullName);
         activity.SetStatus(ActivityStatusCode.Error);
     }
 
