@@ -16,7 +16,7 @@ using Xunit;
 namespace Princz.Outbox.Test.TestCases;
 
 /// <summary><c>AddMessaging</c> in a host on PostgreSQL and RabbitMQ: only what an application writes.</summary>
-public sealed class MessagingHostTests(TestDbInDockerFixture fixture, RabbitMqPublisherFixture broker)
+public sealed partial class MessagingHostTests(TestDbInDockerFixture fixture, RabbitMqPublisherFixture broker)
     : TestDbTestBase(fixture), IClassFixture<RabbitMqPublisherFixture>, IAsyncLifetime
 {
     [Message("host.placed.v1")]

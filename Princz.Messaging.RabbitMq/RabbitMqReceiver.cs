@@ -99,7 +99,7 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
     private volatile RabbitMqReceiverState _state;
     private volatile Exception? _refused;
     private volatile RabbitMqSession? _session;
-    private readonly UnknownNameLog _unknownLog = new();
+    private readonly UnknownNameLog _unknownLog = new(), _unknownContentLog = new(), _unreadableContentLog = new();
     private readonly HandlersLeftBehind _leftBehind = new(MostLeftBehind);
     private readonly UnknownNameLog _tooLargeLog = new();
     private readonly BodyBudget? _budget;
@@ -123,7 +123,12 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
         Prefetch = options.Prefetch;
         if (options.MaxBufferedBytes is { } bytes)
         {
-            var most = (int)Math.Min(int.MaxValue, bytes / RabbitMqMessagingOptions.ArrayFor(options.MaxMessageBytes!.Value));
+            var array = RabbitMqMessagingOptions.ArrayFor(options.MaxMessageBytes!.Value);
+            // Each worker decompresses one message at a time, into an array that it gives back before the handler begins.
+            var decoding = routes.Values.Any(static route => route.Decoder is not null) ? options.Workers : 0;
+            var most = (int)Math.Min(int.MaxValue, (bytes / array) - decoding);
+            if (most < 1)
+                throw new InvalidOperationException($"{nameof(RabbitMqMessagingOptions.MaxBufferedBytes)} = {bytes} leaves no room for a message of queue {options.Queue.Name}: its {options.Workers} workers need an array of {array} bytes each to decompress.");
             Prefetch = (ushort)Math.Min(Prefetch, most);
             _budget = new(most, Prefetch);
         }
@@ -435,11 +440,14 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
             if (_tooLargeLog.Allows(name, counted: true, _time.GetUtcNow())) LogTooLarge(_logger, id, name, body.Length, _options.MaxMessageBytes.Value, Queue);
             return null;
         }
+        var decodedBytes = 0;
+        if (!IsPlain(properties.ContentEncoding) && !TryReadHeader(id, name, route, properties, body.Span, out decodedBytes, out settlement)) return null;
         if (!_free.TryDequeue(out var delivery)) delivery = new();
         (delivery.MessageId, delivery.Route, delivery.Session) = (id, route, session);
         // Also null, because the object had another message before.
         delivery.TraceParent = properties.Headers?.TryGetValue("traceparent", out var trace) == true ? trace as byte[] : null;
         delivery.CorrelationId = Guid.TryParse(properties.CorrelationId, out var correlation) && correlation != Guid.Empty ? correlation : null;
+        delivery.DecodedBytes = decodedBytes;
         if (_budget?.TryTake(session) == false) return delivery;
         delivery.Rented = _bodies.Rent(body.Length);
         body.CopyTo(delivery.Rented);
@@ -447,14 +455,47 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
         return delivery;
     }
 
+    // Other systems name the character set here, or say that there is nothing to undo.
+    private static bool IsPlain(string? encoding) => string.IsNullOrEmpty(encoding)
+        || encoding.Equals("utf-8", StringComparison.OrdinalIgnoreCase) || encoding.Equals("identity", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Looks at the header of a compressed body, so that nothing is copied or rented for one that no handler can see.</summary>
+    /// <returns>False with the answer for the broker.</returns>
+    private bool TryReadHeader(Guid id, string name, HandlerRoute route, IReadOnlyBasicProperties properties, ReadOnlySpan<byte> body, out int decodedBytes, out Settlement settlement)
+    {
+        decodedBytes = 0;
+        settlement = Settlement.DeadLetter;
+        var encoding = properties.ContentEncoding!;
+        if (route.Decoder is not { } decoder || encoding != OutboxContentTypes.ContentEncoding(decoder.Encoding))
+        {
+            settlement = ForUnknownContent(id, name, properties, 0);
+            return false;
+        }
+        var limit = _options.MaxMessageBytes ?? int.MaxValue;
+        switch (decoder.Inspect(body, limit, out var size, out var dictionary))
+        {
+            case OutboxContentState.Readable:
+                decodedBytes = (int)size;
+                return true;
+            case OutboxContentState.UnknownDictionary:
+                settlement = ForUnknownContent(id, name, properties, dictionary);
+                return false;
+            case OutboxContentState.TooLarge:
+                OutboxInstrumentation.InboxMessagesTooLarge.Add(1, _queueTag);
+                if (_tooLargeLog.Allows(name, counted: true, _time.GetUtcNow())) LogTooLargeDecoded(_logger, id, name, size, Queue);
+                return false;
+            default:
+                if (_unreadableContentLog.Allows(name, counted: true, _time.GetUtcNow())) LogUnreadableContent(_logger, id, name, encoding, Queue);
+                return false;
+        }
+    }
+
     // A newer instance may know the name. The broker's count cannot tell a deployment from a mistake, but the age of the event can.
     private Settlement ForUnknownName(Guid id, IReadOnlyBasicProperties properties)
     {
         var now = _time.GetUtcNow();
         var name = properties.IsTypePresent() ? properties.Type : null;
-        var counted = name is null || !IsYoung(id, properties, now);
-        (counted ? OutboxInstrumentation.InboxUnknownNamesCounted : OutboxInstrumentation.InboxUnknownNamesReturned).Add(1);
-        if (!counted) Interlocked.Increment(ref _returnedUnknown);
+        var counted = CountUnknown(known: name is not null, id, properties, now);
         // It comes again after each delay, so a line for each time would fill the log.
         if (_unknownLog.Allows(name, counted, now))
         {
@@ -462,6 +503,23 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
             else LogReturnedUnknown(_logger, id, name!, Queue, _options.UnknownNameWait);
         }
         return counted ? Settlement.Reject : Settlement.Return;
+    }
+
+    // The same: a publisher that compresses, or has a new dictionary, was deployed before this instance.
+    private Settlement ForUnknownContent(Guid id, string name, IReadOnlyBasicProperties properties, uint dictionary)
+    {
+        var now = _time.GetUtcNow();
+        var counted = CountUnknown(known: true, id, properties, now);
+        if (_unknownContentLog.Allows(name, counted, now)) LogUnknownContent(_logger, id, name, properties.ContentEncoding!, dictionary, Queue, counted ? "counts" : "does not count");
+        return counted ? Settlement.Reject : Settlement.Return;
+    }
+
+    private bool CountUnknown(bool known, Guid id, IReadOnlyBasicProperties properties, DateTimeOffset now)
+    {
+        var counted = !known || !IsYoung(id, properties, now);
+        (counted ? OutboxInstrumentation.InboxUnknownNamesCounted : OutboxInstrumentation.InboxUnknownNamesReturned).Add(1);
+        if (!counted) Interlocked.Increment(ref _returnedUnknown);
+        return counted;
     }
 
     // The timestamp is the time of the outbox row, in whole seconds. The id may come from outside and says something only when there is no
@@ -673,6 +731,15 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
 
     [LoggerMessage(12, LogLevel.Warning, "Message {MessageId}, a {MessageName}, has {Bytes} bytes and is a dead letter: MaxMessageBytes is {MaxMessageBytes}. Others of this name are not logged for a minute. Queue {Queue}.")]
     private static partial void LogTooLarge(ILogger logger, Guid messageId, string messageName, int bytes, int maxMessageBytes, string queue);
+
+    [LoggerMessage(14, LogLevel.Warning, "Message {MessageId}, a {MessageName}, has {Bytes} bytes when it is decompressed, which is more than MaxMessageBytes or the limit of the serializer, and is a dead letter. Others of this name are not logged for a minute. Queue {Queue}.")]
+    private static partial void LogTooLargeDecoded(ILogger logger, Guid messageId, string messageName, long bytes, string queue);
+
+    [LoggerMessage(15, LogLevel.Warning, "Message {MessageId}, a {MessageName}, is not the {Encoding} that its content-encoding says, and is a dead letter. Others of this name are not logged for a minute. Queue {Queue}.")]
+    private static partial void LogUnreadableContent(ILogger logger, Guid messageId, string messageName, string encoding, string queue);
+
+    [LoggerMessage(16, LogLevel.Warning, "Message {MessageId}, a {MessageName}, cannot be decoded here: content-encoding {Encoding}, dictionary {Dictionary}. It goes back for an instance that can, and this attempt {Counts}. Register the serializer and the dictionary before a publisher uses them. Others of this name are not logged for a minute. Queue {Queue}.")]
+    private static partial void LogUnknownContent(ILogger logger, Guid messageId, string messageName, string encoding, uint dictionary, string queue, string counts);
 
     [LoggerMessage(13, LogLevel.Warning, "Queue {Queue} has reached MaxBufferedBytes, because handlers that were left behind still hold their messages. It is received from again with a smaller prefetch, and nothing counts.")]
     private static partial void LogFull(ILogger logger, string queue);

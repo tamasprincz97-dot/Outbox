@@ -243,7 +243,7 @@ internal sealed partial class GroupProcessor : IDisposable
                 _scope = scope;
                 _context.Services = scope.ServiceProvider;
             }
-            await delivery.Route.HandleAsync(delivery.Body.Span, _context, handling);
+            await delivery.Route.HandleAsync(delivery, _context, handling);
         }
         catch (Exception e)
         {

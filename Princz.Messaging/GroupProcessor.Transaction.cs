@@ -126,7 +126,7 @@ internal sealed partial class GroupProcessor
                 _transactional.Services = BeginScope(_scopes);
                 _transactional.EnlistAll();
             }
-            await ((TransactionRoute)delivery.Route).HandleAsync(delivery.Body.Span, _transactional, handling);
+            await ((TransactionRoute)delivery.Route).HandleAsync(delivery, _transactional, handling);
             // Its own mistake, and Npgsql would refuse the commit in a way that looks like a fault of the connection.
             if ((connection.FullState & (ConnectionState.Executing | ConnectionState.Fetching)) != 0)
                 throw new InvalidOperationException("The handler returned while a command or a reader of its transaction was still open. Await and dispose everything that uses the connection.");

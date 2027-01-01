@@ -22,7 +22,7 @@ namespace Princz.Outbox.Test.TestCases;
 /// <see cref="RabbitMqReceiver"/> on a real quorum queue of RabbitMQ 4.4: what the broker counts and keeps, beside the rows that are
 /// committed. The rules for a group without a broker are in <see cref="GroupProcessorTests"/>.
 /// </summary>
-public sealed class RabbitMqReceiverTests(TestDbInDockerFixture fixture, RabbitMqPublisherFixture broker, ITestOutputHelper output)
+public sealed partial class RabbitMqReceiverTests(TestDbInDockerFixture fixture, RabbitMqPublisherFixture broker, ITestOutputHelper output)
     : TestDbTestBase(fixture), IClassFixture<RabbitMqPublisherFixture>, IAsyncLifetime
 {
     public sealed record Job(int Number);
@@ -1086,12 +1086,13 @@ public sealed class RabbitMqReceiverTests(TestDbInDockerFixture fixture, RabbitM
 
     private IChannel? _confirming;
 
-    private async Task PublishRawAsync(string? id, string? type, byte[] body, bool confirm = true, string? exchange = null)
+    private async Task PublishRawAsync(string? id, string? type, byte[] body, bool confirm = true, string? exchange = null, string? encoding = null)
     {
         _confirming ??= await _connection.CreateChannelAsync(new CreateChannelOptions(true, true));
         var properties = new BasicProperties { DeliveryMode = DeliveryModes.Persistent, ContentType = "application/json" };
         if (id is not null) properties.MessageId = id;
         if (type is not null) properties.Type = type;
+        if (encoding is not null) properties.ContentEncoding = encoding;
         await (confirm ? _confirming : _channel).BasicPublishAsync(exchange ?? _name, "", mandatory: true, properties, body);
     }
 

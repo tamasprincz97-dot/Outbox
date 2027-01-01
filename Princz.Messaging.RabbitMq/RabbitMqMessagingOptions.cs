@@ -21,8 +21,8 @@ public sealed class RabbitMqMessagingOptions
     public TimeSpan RetryMaximum { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>
-    /// How old a message with a name that this host does not know may be and still go back without a count, for a newer instance on the
-    /// same queue. Make it longer than a deployment takes. 1 day by default, and zero counts at once.
+    /// How old a message with a name, a compression or a dictionary that this host does not know may be and still go back without a count, for
+    /// a newer instance on the same queue. Make it longer than a deployment takes. 1 day by default, and zero counts at once.
     /// </summary>
     /// <remarks>The age is that of the event: the AMQP timestamp, which the outbox sets to the time of its row. An event that was replayed, or
     /// that waited in the outbox or the queue for longer than this, is counted. Raise this for a long deployment or before a large replay. A
@@ -37,7 +37,7 @@ public sealed class RabbitMqMessagingOptions
     /// <remarks>A consumer timeout of the broker must be longer than a whole group may take: up to <see cref="HandlerAttribute.GroupSize"/> times this.</remarks>
     public TimeSpan HandlerTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
-    /// <summary>The largest message that a handler gets, in bytes as it was sent. A larger one is a dead letter at once: it is neither copied nor
+    /// <summary>The largest message that a handler gets, in bytes as it was sent, and for a compressed one also when it is decompressed. A larger one is a dead letter at once: it is neither copied nor
     /// deserialized. No limit by default.</summary>
     /// <remarks>The client has received it by then. The broker refuses messages above its own <c>max_message_size</c>, and the client closes the
     /// connection for one above <see cref="ConnectionFactory.MaxInboundMessageBodySize"/>, so keep that one higher.</remarks>
@@ -48,6 +48,7 @@ public sealed class RabbitMqMessagingOptions
     /// <remarks>
     /// <para>The prefetch becomes smaller for it: the bytes divided by <see cref="MaxMessageBytes"/>, which is first rounded up to a power of two,
     /// because the arrays have such sizes. 64 MiB and messages of up to 1 MiB make 64. A small prefetch makes small groups, and so more commits.</para>
+    /// <para>A handler with compressed messages needs one more array for each worker, so its prefetch is smaller by its concurrency.</para>
     /// <para>Each handler class has this much for itself, in each process. It does not cover the buffers of the client, the deserialized
     /// messages, and arrays that wait in the shared pool to be used again.</para>
     /// </remarks>

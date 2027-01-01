@@ -10,7 +10,7 @@ namespace Princz.Outbox;
 /// </summary>
 internal sealed class OutboxWireCache<TWire> where TWire : class
 {
-    private readonly record struct Entry(TWire? Wire, bool Envelope);
+    private readonly record struct Entry(TWire? Wire, bool Envelope, bool TakesEncodedRows);
 
     private readonly Func<int, (OutboxWireResolution, Entry)> _resolve;
     // Per type id: its format, or a null wire for a type without one. UnknownType is never stored: the id may be registered later.
@@ -27,7 +27,7 @@ internal sealed class OutboxWireCache<TWire> where TWire : class
         _resolve = typeId =>
         {
             var resolution = formats.ResolveAmqp(typeId, out var format);
-            return (resolution, format is null ? default : new Entry(create(format), format.Envelope is not null));
+            return (resolution, format is null ? default : new Entry(create(format), format.Envelope is not null, format.TakesEncodedRows));
         };
     }
 
@@ -40,7 +40,7 @@ internal sealed class OutboxWireCache<TWire> where TWire : class
         _resolve = typeId =>
         {
             var resolution = formats.ResolveHeaders(typeId, transport, out var format);
-            return (resolution, format is null ? default : new Entry(create(format), false));
+            return (resolution, format is null ? default : new Entry(create(format), false, false));
         };
     }
 
@@ -68,7 +68,7 @@ internal sealed class OutboxWireCache<TWire> where TWire : class
         }
         wire = entry.Wire;
         if (wire is null) return true;
-        if (OutboxWireFormats.RejectReason(message, entry.Envelope) is not { } reason) return true;
+        if (OutboxWireFormats.RejectReason(message, entry.Envelope, entry.TakesEncodedRows) is not { } reason) return true;
         outcome = OutboxPublishResult.Rejected(reason);
         return false;
     }

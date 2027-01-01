@@ -496,6 +496,9 @@ namespace Princz.Outbox.Test.TestCases
             Assert.Null(OutboxWireFormats.RejectReason(Row("[1]"), envelope: false));
             Assert.Contains("MessagePack", OutboxWireFormats.RejectReason(Row("{}", format: OutboxContentFormat.MessagePack), envelope: false), StringComparison.Ordinal);
             Assert.NotNull(OutboxWireFormats.RejectReason(Row("{}", encoding: OutboxContentEncoding.ZstdDictionary), envelope: false));
+            // Only the receiver of Princz.Messaging decodes, and it reads JSON too.
+            Assert.Null(OutboxWireFormats.RejectReason(Row("{}", encoding: OutboxContentEncoding.ZstdDictionary), envelope: false, takesEncodedRows: true));
+            Assert.NotNull(OutboxWireFormats.RejectReason(Row("{}", format: OutboxContentFormat.MessagePack, encoding: OutboxContentEncoding.ZstdDictionary), envelope: false, takesEncodedRows: true));
             Assert.NotNull(OutboxWireFormats.RejectReason(Row("[1]"), envelope: true));
             Assert.NotNull(OutboxWireFormats.RejectReason(Row("\uFEFF{\"a\":1}"), envelope: true));
             Assert.NotNull(OutboxWireFormats.RejectReason(Row(""), envelope: true));

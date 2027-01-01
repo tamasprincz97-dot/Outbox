@@ -2,13 +2,16 @@
 
 Reference this package explicitly; the package ID is `Princz.Outbox.Compression.Zstd` (depends on `ZstdSharp.Port`). Applications that do not reference it do not get the dependency. It is published with the other Princz.Outbox packages, at the same version, and requires the Princz.Outbox packages it depends on at exactly that version.
 
-`ZstdDictionaryOutboxSerializer` wraps a serializer that writes plain content and compresses every payload with Zstandard level 3 and a trained dictionary. It supports three payload formats:
+`ZstdDictionaryOutboxSerializer` wraps a serializer that writes plain content and compresses every payload with Zstandard level 3 and a trained dictionary. It supports four payload formats:
 
 | Inner serializer | Stored format | content-type |
 | --- | --- | --- |
 | `new MemoryPackOutboxSerializer()` | `MemoryPack` (3) | `application/x-memorypack` |
 | `new MessagePackOutboxSerializer()` | `MessagePack` (2) | `application/x-msgpack` |
 | `new MessagePackOutboxSerializer(resolver: MessagePackOutboxResolver.Native)` | `MessagePackNative` (5) | `application/x-msgpack-native` |
+| `new SystemTextJsonOutboxSerializer(options)` | `Json` (1) | `application/json` |
+
+A message with a `[Message]` name, which `Princz.Messaging` sends and receives, needs the JSON one inside. MassTransit and Wolverine wire formats refuse compressed rows.
 
 Rows store `content_encoding = 2` (`OutboxContentEncoding.ZstdDictionary`) and the direct RabbitMQ publisher sends `content-encoding: x-zstd-dictionary`. The inner serializer must not compress (leave MessagePack's `useLz4` off). Rows of any other encoding, for example plain rows written before zstd was enabled, are passed to the inner serializer unchanged.
 

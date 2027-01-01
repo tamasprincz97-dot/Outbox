@@ -4,5 +4,7 @@ using System.Runtime.CompilerServices;
 [assembly: InternalsVisibleTo("Princz.Outbox")]
 [assembly: InternalsVisibleTo("Princz.Outbox.Persistence.Npgsql")]
 [assembly: InternalsVisibleTo("Princz.Outbox.Persistence.EFCore")]
+[assembly: InternalsVisibleTo("Princz.Outbox.Compression.Zstd")]
 [assembly: InternalsVisibleTo("Princz.Messaging")]
+[assembly: InternalsVisibleTo("Princz.Messaging.RabbitMq")]
 [assembly: InternalsVisibleTo("Princz.Outbox.Test")]

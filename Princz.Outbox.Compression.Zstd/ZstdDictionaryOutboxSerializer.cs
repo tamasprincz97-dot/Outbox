@@ -7,7 +7,7 @@ using ThrowHelper = CommunityToolkit.Diagnostics.ThrowHelper;
 namespace Princz.Outbox.Compression.Zstd;
 
 /// <summary>
-/// Zstandard level 3 with a trained dictionary on top of a MemoryPack or MessagePack serializer. Rows keep the inner serializer's
+/// Zstandard level 3 with a trained dictionary on top of a serializer for MemoryPack, MessagePack or JSON. Rows keep the inner serializer's
 /// format and store <see cref="OutboxContentEncoding.ZstdDictionary"/>; the direct RabbitMQ publisher sends them with
 /// <c>content-encoding: x-zstd-dictionary</c>.
 /// </summary>
@@ -15,9 +15,10 @@ namespace Princz.Outbox.Compression.Zstd;
 /// Writes compress with the current dictionary. Each zstd frame header carries its dictionary id, so reads pick the dictionary
 /// by that id: keep every dictionary that still has rows (or messages in flight) registered as a previous dictionary. A frame
 /// whose id is not registered fails with <see cref="InvalidDataException"/>. Rows of any other encoding go to the inner
-/// serializer unchanged. The inner serializer must write plain content (MessagePack without LZ4).
+/// serializer unchanged. The inner serializer must write plain content (MessagePack without LZ4). A message with a <c>[Message]</c> name
+/// of Princz.Messaging needs a <see cref="SystemTextJsonOutboxSerializer"/> inside.
 /// </remarks>
-public sealed class ZstdDictionaryOutboxSerializer : IOutboxSerializer
+public sealed class ZstdDictionaryOutboxSerializer : IOutboxSerializer, IOutboxContentDecoder
 {
     /// <summary>The zstd level every frame is compressed with.</summary>
     public const int CompressionLevel = 3;
@@ -31,7 +32,7 @@ public sealed class ZstdDictionaryOutboxSerializer : IOutboxSerializer
     private readonly int _maxDecompressedBytes;
 
     /// <summary>Wraps a serializer: its content is compressed with a trained zstd dictionary.</summary>
-    /// <param name="inner">Writes the plain content: MemoryPack or MessagePack (either resolver, without LZ4).</param>
+    /// <param name="inner">Writes the plain content: MemoryPack, MessagePack (either resolver, without LZ4) or JSON.</param>
     /// <param name="currentDictionary">Compresses every new row: a trained dictionary (see <see cref="ZstdOutboxDictionaries"/>).</param>
     /// <param name="previousDictionaries">Older dictionaries whose rows or messages may still be read.</param>
     /// <param name="maxDecompressedBytes">Frames declaring a larger decompressed size are rejected.</param>
@@ -155,19 +156,48 @@ public sealed class ZstdDictionaryOutboxSerializer : IOutboxSerializer
         return true;
     }
 
+    OutboxContentEncoding IOutboxContentDecoder.Encoding => OutboxContentEncoding.ZstdDictionary;
+
+    IOutboxSerializer IOutboxContentDecoder.Inner => _inner;
+
+    OutboxContentState IOutboxContentDecoder.Inspect(ReadOnlySpan<byte> content, int limit, out long size, out uint dictionary)
+    {
+        size = 0;
+        dictionary = ZstdOutboxDictionaries.FrameDictionaryId(content);
+        // Every frame of this serializer names its dictionary, and no format writes nothing.
+        if (dictionary == 0 || !ZstdOutboxDictionaries.TryGetFrameContentSize(content, out var declared) || declared == 0) return OutboxContentState.Corrupt;
+        size = (long)Math.Min(declared, long.MaxValue);
+        if (PoolOf(dictionary) is null) return OutboxContentState.UnknownDictionary;
+        return size > Math.Min(limit, _maxDecompressedBytes) ? OutboxContentState.TooLarge : OutboxContentState.Readable;
+    }
+
+    void IOutboxContentDecoder.Decode(ReadOnlySpan<byte> content, Span<byte> destination)
+    {
+        var pool = PoolOf(ZstdOutboxDictionaries.FrameDictionaryId(content)) ?? throw new InvalidDataException("The zstd dictionary of the frame is not registered.");
+        var decompressor = pool.Get();
+        try
+        {
+            var written = decompressor.Unwrap(content, destination);
+            if (written != destination.Length) ThrowHelper.ThrowInvalidDataException($"The zstd frame has {written} decompressed bytes and declares {destination.Length}.");
+        }
+        catch (ZstdException e) { throw new InvalidDataException("The zstd frame is corrupt.", e); }
+        finally { pool.Return(decompressor); }
+    }
+
+    private ObjectPool<Decompressor>? PoolOf(uint id)
+    {
+        // a loop, not Array.Find: its closure would allocate for every message read
+        foreach (var entry in _decompressors)
+            if (entry.Id == id) return entry.Pool;
+        return null;
+    }
+
     /// <summary>Decompresses a frame into a buffer of the shared array pool, which the caller returns.</summary>
     private byte[] Decompress(ReadOnlySpan<byte> data, out int written)
     {
         var id = ZstdOutboxDictionaries.FrameDictionaryId(data);
-        var index = 0; // a loop, not Array.Find: its closure would allocate for every message read
-        while (index < _decompressors.Length && _decompressors[index].Id != id) index++;
-        if (index == _decompressors.Length)
-        {
-            ThrowHelper.ThrowInvalidDataException($"The zstd frame was compressed with dictionary id {id}, which is not registered. " +
-                "Register every dictionary that still has rows or messages in flight as a previous dictionary.");
-        }
-
-        var pool = _decompressors[index].Pool;
+        var pool = PoolOf(id) ?? throw new InvalidDataException($"The zstd frame was compressed with dictionary id {id}, which is not registered. " +
+            "Register every dictionary that still has rows or messages in flight as a previous dictionary.");
         ulong size;
         try { size = Decompressor.GetDecompressedSize(data); }
         catch (ZstdException e) { throw new InvalidDataException("The zstd frame is corrupt.", e); }
@@ -277,6 +307,14 @@ public static class ZstdOutboxDictionaries
     public static unsafe uint FrameDictionaryId(ReadOnlySpan<byte> frame)
     {
         fixed (byte* p = frame) return ZstdSharp.Unsafe.Methods.ZSTD_getDictID_fromFrame(p, (nuint)frame.Length);
+    }
+
+    /// <summary>The decompressed size in a zstd frame header. False when it has none, or the frame is not one.</summary>
+    internal static unsafe bool TryGetFrameContentSize(ReadOnlySpan<byte> frame, out ulong size)
+    {
+        fixed (byte* p = frame) size = ZstdSharp.Unsafe.Methods.ZSTD_getFrameContentSize(p, (nuint)frame.Length);
+        // ZSTD_CONTENTSIZE_UNKNOWN is the largest number, and ZSTD_CONTENTSIZE_ERROR the one before it.
+        return size < ulong.MaxValue - 1;
     }
 #pragma warning restore S6640
 }

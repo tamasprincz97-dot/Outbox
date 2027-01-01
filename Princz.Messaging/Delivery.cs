@@ -32,6 +32,9 @@ internal class Delivery
     /// <summary>Valid until the group is settled.</summary>
     internal ReadOnlyMemory<byte> Body { get; set; }
 
+    /// <summary>How large the body is when it is decoded, or 0 for a plain one. The receiver has checked it against its limit.</summary>
+    internal int DecodedBytes { get; set; }
+
     /// <summary>The traceparent header as it came, or null. Nothing has checked it.</summary>
     internal byte[]? TraceParent { get; set; }
 

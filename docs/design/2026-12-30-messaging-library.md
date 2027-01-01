@@ -260,7 +260,8 @@ service. Sending from memory after the commit stays retired
 | No connection can be opened, also with too many connections (53300) | As for a database that is away. The recording stays complete (built). | no |
 | The database is away | Wait 1 s, return the group with a nack. Never one by one. | no |
 | The answer of the commit was lost | As above. The next attempt finds the markers. | no |
-| Content or message id cannot be read | Dead letter | at once |
+| Content or message id cannot be read, also a compressed body that is corrupt or does not say its size | Dead letter (built) | at once |
+| A compression or a dictionary that this instance does not know | As an unknown message name: a nack while the event is less than a day old, then counted (built). A newer publisher was deployed first. | as there |
 | Unknown message name, and the event is less than a day old | Nack; the broker delays it, and an instance that knows the name gets it (built). Old instances see new messages during a deployment. One log line a minute for each name. The age comes from the AMQP timestamp, the time of the outbox row, and from the id only without one, because an id from outside says nothing about the age (FIX-1, built). | no |
 | Unknown message name on an older event or one with a wrong timestamp, without a timestamp on an id that is not time-ordered, or no name at all | Reject with requeue; the broker delays it and dead-letters it at the limit (built). Not a dead letter at once: after a long backlog a healthy message can be a day old when it arrives. | yes |
 | Clean stop | Cancel, wait for the last callback, finish the running groups, nack the last received tag with `multiple: true, requeue: true`, close. Closing alone counts, and a nack of tag 0 does nothing (run). | no |
@@ -272,7 +273,7 @@ service. Sending from memory after the commit stays retired
 | A group takes longer than 1 min | Send nothing again, also not after its duplicates left, and try no further message alone, but always the first; return the rest (built). It ends no running step: a handler and the command timeout have their own limits. | What failed: yes. The rest: no |
 | A value in braces where PostgreSQL reads no parameter: in a string (`'…'`, `E'…'`, `$tag$…$tag$`), a quoted name or a comment, or directly beside a name, a number or another value | The message fails with an explanation (built). PostgreSQL would take most such texts and store `$1`. | yes |
 | A handler does not return | After 30 s, or the time set for it, its token is canceled and the message counts as failed (built). If it ignores that for 5 s more, it is left behind: another processor settles the group, what is committed stays, and the neighbours go back. At 8 such handlers the queue is no longer received from until one ends, so other instances get its messages. A consumer timeout of the broker must be longer than a whole group may take: from RabbitMQ 4.3 it returns the message without raising `delivery-count` (read). | yes, that one only |
-| A message is larger than `MaxMessageBytes` | A dead letter at once, neither copied nor deserialized (built). There is no limit by default |
+| A message is larger than `MaxMessageBytes`, as it was sent or decompressed | A dead letter at once, neither copied nor decompressed nor deserialized (built). There is no limit by default |
 | Large messages wait in memory | With `MaxBufferedBytes` the prefetch becomes so small that their arrays stay inside it, also after a lost connection and beside handlers that were left behind (built). There is no limit by default |
 | `ExecuteOne` found no row or several | What the handler read is out of date. Run that handler again, alone, up to three times; then reject. | Only after the third try |
 
@@ -296,7 +297,20 @@ partly random wait.
   another message: it is still in that session's list.
 - **A stop whose time is over** cancels the handlers, waits 5 s more, and returns what is not settled, uncounted. A handler that ignores its
   token is left behind, and what it recorded is not sent.
-- **Not in it yet:** compressed content, one connection for several queues.
+- **Not in it yet:** one connection for several queues.
+
+**Compressed messages** (built). A service compresses by its serializer: `AddZstdDictionaryOutboxSerializer(new SystemTextJsonOutboxSerializer(JsonSerializerOptions.Web), current, [previous])`,
+or `AddOutboxSerializers` for single types. The row, the message on the broker and the events of a handler then have `content-encoding: x-zstd-dictionary`.
+Nothing else changes, and a plain message is read as before.
+
+- The receiver looks at the header of the frame first: the dictionary, and the decompressed size against `MaxMessageBytes` and the limit of the serializer.
+  A frame without a size is refused. The worker decompresses into a pooled array right before the JSON is read, and gives it back before the handler begins.
+- `MaxBufferedBytes` covers that array too: one for each worker, so the prefetch is smaller by the concurrency.
+- **Order of a deployment:** first all receivers and dispatchers with the serializer and the dictionary, then the services that write with it. A
+  dispatcher of an older version refuses a compressed row of a named message for good. Keep an old dictionary until no row, message or dead letter needs it.
+- MassTransit and Wolverine formats still refuse compressed rows, because their consumers read the stored bytes as JSON.
+- Allocated per message by the receiver without the decoded object, in groups of up to 16: 950 B at 512 B of JSON, 945 B at 4 KiB, 875 B at 8 KiB; alone 2,056 B at
+  512 B. The gates of plain messages hold for them too. 512 B became 179 B, 4 KiB 892 B and 8 KiB 1,617 B on text of the test. Times were not measured.
 
 **Tracing** (built, `MessagingInstrumentation`). One trace runs from the publisher over the handler to the events that the handler publishes.
 
@@ -421,7 +435,7 @@ complete the packages are previews.
 | Step | Content | Changes in the present code | Done when |
 |---|---|---|---|
 | **M1a**, built | The parts of the present packages, internal until M1b uses them | **Persistence.Npgsql:** `NpgsqlRecordedBatch` sends markers without `ON CONFLICT`, recorded statements and events in one round trip, and takes a failed or processed message out; the public `NpgsqlOutage.IsDatabaseAway` replaces the copies in the guide, the README and the samples. **Core:** `OutboxWireFormats.Named` takes the message name, the exchange and the type id from `[Message]`. **Inbox metrics:** `InboxProcessor.CountRecordedGroup`. | Their own tests; `OutboxDispatcherAllocationTests` unchanged |
-| **M1b**, begun: group processing and `AddMessaging` (`Princz.Messaging`), the receiver and `UseRabbitMq` (`Princz.Messaging.RabbitMq`) are built, not published yet | Handlers, conventions, recorded batch, `IHandleInTransaction<T>`, failure rules, clean stop, reconnect, `HandlerTest`. `IHandleInTransaction<T>`, EF Core, `HandlerTest` and activities are built. Still missing: compressed content, packages. | `InternalsVisibleTo` for the new packages, `[Message]` public, and `Directory.Build.targets` and `ci/pack-release.sh` also for `Princz.Messaging*` | The tests and gates of section 8 for M1 (M1a and M1b). |
+| **M1b**, begun: group processing and `AddMessaging` (`Princz.Messaging`), the receiver and `UseRabbitMq` (`Princz.Messaging.RabbitMq`) are built, not published yet | Handlers, conventions, recorded batch, `IHandleInTransaction<T>`, failure rules, clean stop, reconnect, `HandlerTest`. `IHandleInTransaction<T>`, EF Core, `HandlerTest`, activities and compressed messages are built. Still missing: packages. | `InternalsVisibleTo` for the new packages, `[Message]` public, and `Directory.Build.targets` and `ci/pack-release.sh` also for `Princz.Messaging*` | The tests and gates of section 8 for M1 (M1a and M1b). |
 | **M0**, later | Repair the guide's clean stop as in [section 5](#5-when-something-fails) | `docs/guide.md`, `ConsumerOutageTests.cs` | More clean stops than the delivery limit, and no dead letter |
 | **M2** | Send, `Faulted<T>`, filters, order by key, group handlers, harness in memory, MassTransit guide | `OutboxMetadata` version 3, `OutboxDispatcher`, the isolating publisher | Both directions of a move under load without a lost or doubled effect |
 | **M3** | Schedule, recurring messages | One table in `outbox.sql` and a migration | 100,000 messages due in one second do not break the latency limits of normal traffic |

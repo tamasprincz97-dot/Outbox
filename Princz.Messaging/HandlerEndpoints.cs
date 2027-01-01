@@ -99,18 +99,20 @@ internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvi
 
     private HandlerRoute Route(Type handler, Type message, object? instance, HandlerAttribute settings)
     {
-        if (services.GetRequiredService<IOutboxSerializer>().For(message) is not SystemTextJsonOutboxSerializer json)
-            return ThrowHelper.ThrowInvalidOperationException<HandlerRoute>($"{message} needs a SystemTextJsonOutboxSerializer: a named message is JSON on the wire.");
+        var serializer = services.GetRequiredService<IOutboxSerializer>().For(message);
+        var decoder = serializer as IOutboxContentDecoder;
+        if ((decoder?.Inner ?? serializer) is not SystemTextJsonOutboxSerializer json)
+            return ThrowHelper.ThrowInvalidOperationException<HandlerRoute>($"{message} needs a SystemTextJsonOutboxSerializer, alone or inside a ZstdDictionaryOutboxSerializer: a named message is JSON on the wire.");
         JsonTypeInfo info = json.Options.GetTypeInfo(message);
-        if (MessagingBuilder.IsInTransaction(handler))
-        {
-            return (HandlerRoute)(instance is null
+        var route = (HandlerRoute)(MessagingBuilder.IsInTransaction(handler)
+            ? instance is null
                 ? Activator.CreateInstance(typeof(ScopedTransactionRoute<>).MakeGenericType(message), handler, info, settings.IsolationLevel)
-                : Activator.CreateInstance(typeof(TransactionRoute<>).MakeGenericType(message), instance, info, settings.IsolationLevel))!;
-        }
-        return (HandlerRoute)(instance is null
-            ? Activator.CreateInstance(typeof(ScopedHandlerRoute<>).MakeGenericType(message), handler, info)
-            : Activator.CreateInstance(typeof(HandlerRoute<>).MakeGenericType(message), instance, info))!;
+                : Activator.CreateInstance(typeof(TransactionRoute<>).MakeGenericType(message), instance, info, settings.IsolationLevel)
+            : instance is null
+                ? Activator.CreateInstance(typeof(ScopedHandlerRoute<>).MakeGenericType(message), handler, info)
+                : Activator.CreateInstance(typeof(HandlerRoute<>).MakeGenericType(message), instance, info))!;
+        route.Decoder = decoder;
+        return route;
     }
 
     // Null for a handler that needs a scope.
