@@ -82,6 +82,11 @@ Schema and partitioning:
 - `OutboxSchema.MetadataColumnSql(layout, schema)` (public) returns the idempotent statement that adds the `metadata`
   column to the table and its partitions, detached ones included. The library's migrations run it, and so do those of an
   application with its own context. [OutboxSchema.cs:MetadataColumnSql]
+- `OutboxSchema.ScheduledMessagesSql(schema)` (public) returns the idempotent statements that create `scheduled_messages` and its
+  index. `PostCreateSql` includes them, and the newest migration of each set runs them on older databases.
+  [OutboxSchema.cs:ScheduledMessagesSql]
+- `OutboxScheduleSql` (internal) holds the statements of the scheduled messages, and `OutboxScheduleMover` (internal) moves due ones
+  into the outbox of a store. [OutboxScheduleMover.cs:MoveAsync]
 - `OutboxSchema.ChurnFillFactorSql(layout, fillFactor, schema)` (public) returns an optional statement for the heap fillfactor;
   `PostCreateSql` does not include it. The extra space can help updates, including retries, but not rows deleted on
   completion. [OutboxSchema.cs:ChurnFillFactorSql]
@@ -343,6 +348,17 @@ Partitioning:
   The exact rules are in `Validate`. [OutboxPartitioning.cs:Validate]
 - `MaxPartitions` is checked at validation from an estimate. At run time, exceeding it only logs an error.
   [OutboxPartitioning.cs:MaxPartitions]
+
+- One transaction moves scheduled messages: a try-lock with the schema in its key, a count of at most `Cap` (500) fresh outbox rows, and one
+  statement that deletes and inserts. Without room it moves nothing, or `Floor` (50) messages when the caller says that they have
+  waited long enough. [OutboxScheduleMover.cs:Cap]
+  [Princz.Outbox.Test/TestCases/ScheduledMessagesTests.cs:AMove_OnlyFillsTheRoom_AndTheFirstDueGetsTheLowestId]
+- A moved row gets a new id of that moment, because `FreshClaimBound`, retention and partitions read the time from it. The wire id is in the
+  metadata from the time of scheduling. [OutboxScheduleSql.cs:Move]
+- The statement that cancels has no `SKIP LOCKED`, so that it waits for a move and answers correctly. What is due is decided
+  by `statement_timestamp()` and never by a clock of a process. [OutboxScheduleSql.cs:Cancel]
+  [Princz.Outbox.Test/TestCases/ScheduledMessagesTests.cs:ACancelDuringAMove_WaitsForItsEnd_AndThenTellsTheTruth]
+- The start check wants `scheduled_messages` only in a host with `AddOutboxScheduleService`. [NpgsqlOutboxStore.cs:CheckScheduleTableAsync]
 
 ## Side Effects
 

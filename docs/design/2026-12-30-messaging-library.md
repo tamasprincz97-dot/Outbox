@@ -155,7 +155,7 @@ Assert.Equal(new ShipmentRequested(orderId), result.Events[0].Read<ShipmentReque
 | `Fault<T>` | `IHandle<Faulted<T>>`, published when a message becomes a dead letter | M2 |
 | Filters | `m.Use(...)`, composed at the start; no cost when absent | M2 |
 | `UsePartitioner` | `q.InOrderOf<OrderPlaced>(m => m.OrderId)`: messages with one key run one after another in a process | M2 |
-| Message scheduler, Quartz, Hangfire | `context.Schedule(message, dueTime)`, a cancel call, and recurring messages, all in PostgreSQL | M3 |
+| Message scheduler, Quartz, Hangfire | `context.Schedule(message, dueTime)`, a cancel call, and recurring messages, all in PostgreSQL | M3; `outbox.For(...).ScheduleAsync` and `CancelScheduledAsync` are built |
 | Saga state machines | `Saga<TState>`: one method for each message, state as `jsonb` | M4 |
 | `IRequestClient<T>` | `IRequestClient.RequestAsync<TReply>(request)`, `context.Respond` | M5 |
 | OpenTelemetry, health checks | The present metrics, activities and health package, and a check for the receivers (built) | M1 |
@@ -366,11 +366,20 @@ row waiting. Only queues that are
 named at the start are allowed. Such a message is always `mandatory`. The pause of step 6 uses the row's destination when it has
 one.
 
-**Schedule.** A table of its own, `scheduled_messages`, written in the same batch as everything else. When rows are due, one
-statement deletes up to 1,000 of them and
-inserts them into the outbox with new time-ordered ids. `next_retry_at` is not used: the dispatcher treats a due row without a
-failure as put off, and the age
-of a row comes from its id (read). Cancelling deletes the row and answers whether it was in time.
+**Schedule** (built for a transaction of your own; `context.Schedule` and recurring messages are missing). A table of its own,
+`scheduled_messages`, the same in both layouts. `ScheduleAsync` writes the row in the business transaction.
+`AddOutboxScheduleService` asks each second, and earlier when the next message is due. When rows are due, one statement deletes
+them and inserts them into the outbox, and the dispatcher is woken after the commit.
+
+- **New row ids.** Claims, retention and partitions read the time from the id, so the move gives each row an id of that moment, made
+  in .NET. The message id on the wire is stored in `metadata` when the message is scheduled, so it stays the one that the call returned.
+- **Paced.** Claims take the lowest ids first, so a normal message waits behind everything that has moved. A move counts the waiting
+  messages up to 500 and fills only the rest. Without room, 50 messages move each second. More follow after 20 ms while messages are due.
+- **One mover at a time,** through an advisory lock with the schema in its key. `SKIP LOCKED` keeps two moves apart also without it.
+- **Cancelling** deletes the row by its id and waits for a move that holds it, so its answer is true. A `SKIP LOCKED` there would say
+  "too late" about a move that then rolls back.
+- **The database clock** decides what is due, for every process alike.
+- `next_retry_at` is not used: the dispatcher treats a due row without a failure as put off, and the age of a row comes from its id (read).
 
 **Sagas.**
 
@@ -439,7 +448,7 @@ complete the packages are previews.
 | **M1b**, begun: group processing and `AddMessaging` (`Princz.Messaging`), the receiver and `UseRabbitMq` (`Princz.Messaging.RabbitMq`) are built, not published yet | Handlers, conventions, recorded batch, `IHandleInTransaction<T>`, failure rules, clean stop, reconnect, `HandlerTest`. `IHandleInTransaction<T>`, EF Core, `HandlerTest`, activities and compressed messages are built. Still missing: packages. | `InternalsVisibleTo` for the new packages, `[Message]` public, and `Directory.Build.targets` and `ci/pack-release.sh` also for `Princz.Messaging*` | The tests and gates of section 8 for M1 (M1a and M1b). |
 | **M0**, later | Repair the guide's clean stop as in [section 5](#5-when-something-fails) | `docs/guide.md`, `ConsumerOutageTests.cs` | More clean stops than the delivery limit, and no dead letter |
 | **M2** | Send, `Faulted<T>`, filters, order by key, group handlers, harness in memory, MassTransit guide | `OutboxMetadata` version 3, `OutboxDispatcher`, the isolating publisher | Both directions of a move under load without a lost or doubled effect |
-| **M3** | Schedule, recurring messages | One table in `outbox.sql` and a migration | 100,000 messages due in one second do not break the latency limits of normal traffic |
+| **M3**, begun: `ScheduleAsync`, `CancelScheduledAsync` and the move are built | Schedule, recurring messages. Still missing: `context.Schedule` in handlers, recurring messages. | One table in `outbox.sql` and a migration | 100,000 messages due in one second do not break the latency limits of normal traffic |
 | **M4** | Sagas | One table for each saga type | No deadlock and no lost message with 1,000 sagas and with one hot one |
 | **M5** | Request and reply | none | Timeout, reconnect, late and doubled reply |
 | **M6** | Own receiver | none | The same tests as M1, broken frames, at most 50 B for each delivery, the allocation gate of section 8 |
@@ -512,7 +521,7 @@ rule that decides each item. Built from this table are MSG-1, FIX-1 to FIX-6 and
 |---|---|
 | M2 | The id of a `Faulted<T>` is derived from the original one, and must keep its time, because the inbox reads the age from it. Proposed: a version 7 layout with the 48 time bits of the original and 74 bits of a hash over original id, consumer and purpose. A version 5 id has no time |
 | M2 | `Faulted<T>` is published when the broker makes the dead letter, so a process that ends in between loses it or sends it twice |
-| M3 | A cancel that meets the move of a due row; the id of one occurrence of a recurring message, so that two hosts create it once |
+| M3 | The id of one occurrence of a recurring message, so that two hosts create it once |
 | M3, M4 | LZ4 for a new table is set as for the outbox's `content` (`OutboxSchema`): not at all on a server built without it, instead of a `CREATE TABLE` that fails there |
 | M4 | One lock order for markers and saga rows; a purge must not remove the row of a completed saga before its last marker |
 | M5 | A reply that is lost after the commit |

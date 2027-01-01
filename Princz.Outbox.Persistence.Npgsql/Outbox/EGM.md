@@ -2,8 +2,8 @@
 
 ## Overview
 
-This directory groups the PostgreSQL implementation of the outbox. Its four source files hold the injected service of the
-publishing calls, `IOutbox.cs`, the handle of an Npgsql transaction, `TransactionOutbox.cs`, the handle of a caller's
+This directory groups the PostgreSQL implementation of the outbox. Its five source files hold the injected service of the
+publishing calls, `IOutbox.cs`, the handle of an Npgsql transaction, `TransactionOutbox.cs` and `TransactionOutbox.Schedule.cs`, the handle of a caller's
 batch, `BatchOutbox.cs`, and the one-line call without a transaction, `StandaloneOutbox.cs`. A producer saves
 messages through a unit of work. The dispatcher in `Princz.Outbox` then claims them through a store, publishes them, and
 saves the outcomes through the same store. A notifier shortens the time between those two steps, and retention in the store
@@ -26,6 +26,9 @@ in BackgroundService connect the parts.
 - `TransactionOutbox` is a public readonly struct with `InsertAsync(message, ct)`, `InsertAsync(message, eventId, ct)`,
   `InsertAsync(message, options, ct)` and `InsertManyAsync(messages, ct)`. It holds the writer, the connection, the transaction and, for `For(session)`, the Npgsql
   inbox session, which then wakes the dispatcher after its commit. `default` refuses every call. [TransactionOutbox.cs:Writer]
+- `TransactionOutbox` also has `ScheduleAsync(message, dueAt, ct)` and `ScheduleAsync(message, dueAt, options, ct)`, which store a
+  message that is sent later and return its event id, and `CancelScheduledAsync(id, ct)`, which deletes it again and returns whether it
+  was still there. [TransactionOutbox.Schedule.cs:CancelScheduledAsync]
 - `BatchOutbox` is a public readonly struct with `ExecuteAndInsertAsync(message, ct)`, `ExecuteAndInsertAsync(message,
   eventId, ct)`, `ExecuteAndInsertAsync(message, options, ct)` and `ExecuteAndInsertManyAsync(messages, ct)`. It holds the writer, the caller's `NpgsqlBatch` and, for
   `For(session, batch)`, the Npgsql inbox session. Each call runs the batch's commands again and the insert after them, as

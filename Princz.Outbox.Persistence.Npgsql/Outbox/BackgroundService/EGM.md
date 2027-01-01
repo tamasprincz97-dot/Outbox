@@ -51,6 +51,8 @@ shorten the delay. The dispatcher keeps polling, so a lost signal delays a messa
 - `AddStandaloneOutbox(dataSource)` registers `IStandaloneOutbox` as a singleton with a writer of its own, and an
   `OutboxRegistration` for the start check. A second registration, also of the EF Core one, throws
   `InvalidOperationException`. [NpgsqlOutboxServiceCollectionExtensions.cs:AddStandaloneOutbox]
+- `AddOutboxScheduleService()` (public) registers `OutboxScheduleService` (internal hosted service), which moves due scheduled messages
+  into the outbox of the registered store. [NpgsqlOutboxServiceCollectionExtensions.cs:AddOutboxScheduleService]
 
 ## Invariants
 
@@ -154,6 +156,10 @@ Write-ahead log watcher:
   stop the host from starting. [NpgsqlOutboxServiceCollectionExtensions.cs:OutboxSchemaCheck]
 - `AddOutboxPartitioning` also registers the cleanup service, unless `runCleanupService` is false.
   [NpgsqlOutboxServiceCollectionExtensions.cs:AddOutboxCleanupService]
+- `OutboxScheduleService` asks the database every `RetryPollInterval`, or earlier when the next message is due, on a pooled
+  connection. After a move it adds to `outbox.messages_enqueued` and signals the notifier. An error is logged and delays the next try; it
+  never stops the host. [OutboxScheduleService.cs:LogScheduleMoveFailed]
+  [Princz.Outbox.Test/TestCases/ScheduledMessagesTests.cs:ANotifierThatFails_AndAnErrorOfTheDatabase_DoNotStopTheService]
 
 ## Verification
 

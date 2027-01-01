@@ -296,6 +296,11 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   and not rebuilt reads both producers ([recordings](../../interop/masstransit/README.md)). A type without the two settings is sent
   as before. Tests: `MassTransitContentTests`, `InboxConversationTests`.
 - Added: the counter `outbox.copied_headers_dropped`.
+- Added: scheduled messages. `outbox.For(...).ScheduleAsync(message, dueAt)` stores a message that goes out later,
+  `CancelScheduledAsync(id)` takes it back and says whether that was in time, and `AddOutboxScheduleService()` sends what is due
+  ([A message that goes out later](../guide.md#a-message-that-goes-out-later)). The table `scheduled_messages` comes with the migrations
+  `OutboxScheduledMessages` and `OutboxSplitScheduledMessages` and with the scripts; an application with its own `DbContext` runs
+  `OutboxSchema.ScheduledMessagesSql(schema)`. Only these calls need it. Tests: `ScheduledMessagesTests`, `ScheduledMessagesSchemaTests`.
 - Added: `OutboxSchema.MetadataColumnSql(layout, schema)`, the statement that adds the column within 5 s or changes nothing.
   The start of a dispatcher checks for the column.
 - Added: `OutboxStoredMessage.Metadata` and `OutboxStoredMessage.WireId`. A publisher of your own sends `WireId` as the message
