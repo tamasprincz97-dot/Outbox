@@ -73,8 +73,9 @@ internal sealed partial class GroupProcessor : IDisposable
     /// <param name="time">The clock.</param>
     /// <param name="logger">Gets each failed message and each returned group.</param>
     /// <param name="scopes">For handlers that need a scope: one for each group, and a new one when a message is tried alone.</param>
+    /// <param name="enlistments">What can join the transaction of <see cref="IHandleInTransaction{T}"/>.</param>
     internal GroupProcessor(NpgsqlDataSource source, NpgsqlOutboxWriter writer, int consumerId, GroupLimits? limits, TimeProvider time, ILogger logger,
-        IServiceScopeFactory? scopes = null)
+        IServiceScopeFactory? scopes = null, TransactionEnlistments? enlistments = null)
     {
         EnsureNamesFailedCommands(source, nameof(source));
         _scopes = scopes;
@@ -86,7 +87,7 @@ internal sealed partial class GroupProcessor : IDisposable
         var markerWait = checked((int)_limits.MarkerWait.TotalMilliseconds);
         _batch = new(writer, consumerId, markerWait);
         _context = new(_batch, _pool);
-        _transactional = new(writer);
+        _transactional = new(writer, enlistments?.All ?? [], enlistments is null ? null : () => BeginScope(enlistments.Scopes));
         // PostgreSQL ends the transaction of a handler that was left behind.
         _claim = new(writer.Schema, consumerId, markerWait, _limits.HandlerTimeout == Timeout.InfiniteTimeSpan ? null
             : (int)Math.Min(int.MaxValue, (_limits.HandlerTimeout + _limits.HandlerAbort).TotalMilliseconds));
@@ -118,6 +119,7 @@ internal sealed partial class GroupProcessor : IDisposable
         _started = Stopwatch.GetTimestamp();
         (_returned, _outage) = (false, false);
         for (var i = 0; i < group.Count; i++) group[i].Begin(FirstCopy(group, i));
+        StartActivity(group);
         try
         {
             if (group[0].Route is TransactionRoute)
@@ -141,6 +143,7 @@ internal sealed partial class GroupProcessor : IDisposable
         if (_scope is not null) await EndScopeAsync();
         if (LeftBehind.IsCompleted) return false;
         Finish(group, _startedAt, _started);
+        EndActivity(_activity, group, ct.IsCancellationRequested);
         if (_outage && !ct.IsCancellationRequested) await PauseAsync(ct);
         return true;
     }
@@ -166,6 +169,7 @@ internal sealed partial class GroupProcessor : IDisposable
             GoBack(e, outage: !ct.IsCancellationRequested);
         }
         Finish(group, lost._startedAt, lost._started);
+        EndActivity(lost._activity, group, ct.IsCancellationRequested);
         if (_outage && !ct.IsCancellationRequested) await PauseAsync(ct);
     }
 
@@ -228,7 +232,7 @@ internal sealed partial class GroupProcessor : IDisposable
     private async ValueTask RecordAsync(Delivery delivery, CancellationToken ct)
     {
         _current = delivery;
-        _context.Open(delivery.MessageId);
+        _context.Open(delivery.MessageId, delivery);
         var handling = _watch.Begin(ct);
         Exception? error = null;
         try
@@ -239,7 +243,7 @@ internal sealed partial class GroupProcessor : IDisposable
                 _scope = scope;
                 _context.Services = scope.ServiceProvider;
             }
-            await delivery.Route.HandleAsync(delivery.Body.Span, _context, handling);
+            await delivery.Route.HandleAsync(delivery, _context, handling);
         }
         catch (Exception e)
         {
@@ -432,6 +436,7 @@ internal sealed partial class GroupProcessor : IDisposable
         {
             if (delivery.Failure is not { } failure) continue;
             delivery.Settlement = failure is UnreadableMessageException or TransactionEndedException ? Settlement.DeadLetter : Settlement.Reject;
+            _error ??= failure;
             Log(delivery, failure);
         }
     }
@@ -451,11 +456,15 @@ internal sealed partial class GroupProcessor : IDisposable
         || (error.SqlState == PostgresErrorCodes.CheckViolation && error.ConstraintName is null);
 
     private static bool IsConflict(PostgresException error) =>
-        error.SqlState is PostgresErrorCodes.DeadlockDetected or PostgresErrorCodes.SerializationFailure;
+        error.SqlState is PostgresErrorCodes.DeadlockDetected or PostgresErrorCodes.SerializationFailure
+        // "Cached plan must not change result type": a migration changed a table after this connection prepared the statement. Npgsql
+        // forgets the statement, so the next try succeeds. The text is translated, and the code alone stands for other errors too.
+        || (error.SqlState == PostgresErrorCodes.FeatureNotSupported && error.Routine == "RevalidateCachedQuery");
 
     private void GoBack(Exception? reason, bool outage)
     {
         (_returned, _outage) = (true, outage);
+        _error ??= reason;
         Log(reason);
     }
 

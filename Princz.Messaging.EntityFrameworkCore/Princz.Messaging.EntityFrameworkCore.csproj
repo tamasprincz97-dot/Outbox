@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Princz.Messaging.EntityFrameworkCore</RootNamespace>
+    <!-- No package yet: it gets its PackageId, and its place in ci/pack-release.sh, together with Princz.Messaging. -->
+    <IsPackable>false</IsPackable>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../Princz.Messaging/Princz.Messaging.csproj" />
+    <ProjectReference Include="../Princz.Outbox.Persistence.EFCore/Princz.Outbox.Persistence.EFCore.csproj" />
+  </ItemGroup>
+</Project>

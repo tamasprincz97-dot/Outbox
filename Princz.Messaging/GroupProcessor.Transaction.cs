@@ -18,6 +18,7 @@ internal sealed partial class GroupProcessor
     {
         Claim,
         Handle,
+        // The insert of the events and the commit, in one batch.
         Insert,
         Commit,
     }
@@ -76,17 +77,12 @@ internal sealed partial class GroupProcessor
             }
             if (error is not null) return Decide(delivery, step, error, connection, ct);
 
-            step = Step.Insert;
-            var events = 0;
-            if (_transactional.TakeEvents() is { } recorded)
-            {
-                events = recorded.Count;
-                await _writer.InsertAsync(connection, transaction, recorded, ct);
-            }
-            step = Step.Commit;
-            await NpgsqlOutboxCommit.CommitAsync(transaction, ct);
+            var events = _transactional.TakeEvents();
+            step = events is null ? Step.Commit : Step.Insert;
+            if (events is null) await NpgsqlOutboxCommit.CommitAsync(transaction, ct);
+            else await _writer.InsertAndCommitAsync(transaction, events, ct);
             delivery.Settlement = Settlement.Acknowledge;
-            if (events > 0) _writer.NotifyCommitted();
+            if (_transactional.TakeStoredEvents() || events is not null) _writer.NotifyCommitted();
             return null;
         }
         catch (Exception e)
@@ -96,6 +92,7 @@ internal sealed partial class GroupProcessor
         finally
         {
             if (_transactional.TakeEvents() is { } unused) _writer.ReturnBuffer(unused);
+            _transactional.EndEnlisted();
             // First the services, which can use the connection. What did not commit is rolled back before the message is settled.
             if (_scope is not null) await EndScopeAsync();
             await EndAsync(transaction);
@@ -115,18 +112,23 @@ internal sealed partial class GroupProcessor
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<Exception?> HandleInTransactionAsync(Delivery delivery, NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken ct)
     {
-        _transactional.Open(delivery.MessageId, connection, transaction);
+        _transactional.Open(delivery.MessageId, connection, transaction, delivery);
         var handling = _watch.Begin(ct);
         Exception? error = null;
         try
         {
+            _transactional.BeginFlow();
             if (_scopes is not null)
             {
-                var scope = _scopes.CreateAsyncScope();
-                _scope = scope;
-                _transactional.Services = scope.ServiceProvider;
+                _transactional.Services = BeginScope(_scopes);
+                _transactional.EnlistAll();
             }
-            await ((TransactionRoute)delivery.Route).HandleAsync(delivery.Body.Span, _transactional, handling);
+            await ((TransactionRoute)delivery.Route).HandleAsync(delivery, _transactional, handling);
+            // Its own mistake, and Npgsql would refuse the commit in a way that looks like a fault of the connection.
+            if ((connection.FullState & (ConnectionState.Executing | ConnectionState.Fetching)) != 0)
+                throw new InvalidOperationException("The handler returned while a command or a reader of its transaction was still open. Await and dispose everything that uses the connection.");
+            // Without the transaction, each statement of the save would commit by itself.
+            if (_transactional.HasEnlisted && !IsEnded(connection, transaction)) await _transactional.SaveEnlistedAsync(handling);
         }
         catch (Exception e)
         {
@@ -139,10 +141,14 @@ internal sealed partial class GroupProcessor
             return null;
         }
         if (canceled && !NpgsqlOutage.IsDatabaseAway(error)) return OverTime(error);
-        // Its own mistake, and Npgsql would refuse the commit in a way that looks like a fault of the connection.
-        if (error is null && (connection.FullState & (ConnectionState.Executing | ConnectionState.Fetching)) != 0)
-            return new InvalidOperationException("The handler returned while a command or a reader of its transaction was still open. Await and dispose everything that uses the connection.");
         return error;
+    }
+
+    private IServiceProvider BeginScope(IServiceScopeFactory scopes)
+    {
+        var scope = scopes.CreateAsyncScope();
+        _scope = scope;
+        return scope.ServiceProvider;
     }
 
     // A broken connection ended it as well, and that is no mistake of the handler.
@@ -175,7 +181,7 @@ internal sealed partial class GroupProcessor
         else if (error is PostgresException { SqlState: PostgresErrorCodes.InFailedSqlTransaction } aborted) delivery.Failure = NpgsqlCheckedCommit.Aborted(aborted);
         else if ((connection!.FullState & ConnectionState.Broken) != 0) GoBack(error, outage: true);
         // The insert of the events has a fixed text, so these come from the deployment.
-        else if (step == Step.Insert && error is PostgresException fault && IsDeploymentFault(fault)) GoBack(error, outage: true);
+        else if (step == Step.Insert && error is PostgresException fault && fault.BatchCommand?.CommandText != NpgsqlCheckedCommit.CommitSql && IsDeploymentFault(fault)) GoBack(error, outage: true);
         // A value that is refused, a constraint that is checked at the commit, or a transaction that was aborted.
         else if (error is PostgresException or InvalidOperationException) delivery.Failure = error;
         // Also an OutboxCommitUnknownException: the marker knows.

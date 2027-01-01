@@ -55,6 +55,8 @@ internal sealed class OutboxAmqpWireFormat
     public MassTransitEnvelope? Envelope { get; init; }
     /// <summary>The retry delay for a missing destination of this format; null keeps the dispatcher's intervals.</summary>
     public TimeSpan? RetryMissingDestinationAfter { get; init; }
+    /// <summary>Its consumers read the <c>content-encoding</c>. Only Princz.Messaging does.</summary>
+    public bool TakesEncodedRows { get; init; }
 }
 
 /// <summary>A Kafka or NATS wire format: headers and a destination. No built-in format changes the body there.</summary>

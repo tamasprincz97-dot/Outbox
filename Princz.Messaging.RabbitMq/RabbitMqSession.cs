@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
@@ -102,7 +103,10 @@ internal sealed class RabbitMqSession : IAsyncBasicConsumer
         // For the consumers that follow; one that is there keeps its own.
         await Channel.BasicQosAsync(0, prefetch, global: false, CancellationToken.None);
         Interlocked.Increment(ref _consumers);
-        _consumerTags.Add(await Channel.BasicConsumeAsync(queue, autoAck: false, this, CancellationToken.None));
+        // The client makes a string of the tag for each delivery. It must be unique only in this channel, and that of the broker has 31 characters.
+        var tag = _consumerTags.Count.ToString(CultureInfo.InvariantCulture);
+        _consumerTags.Add(tag);
+        await Channel.BasicConsumeAsync(queue, autoAck: false, tag, this, CancellationToken.None);
     }
 
     // The callbacks come one after another, in the order of their tags.

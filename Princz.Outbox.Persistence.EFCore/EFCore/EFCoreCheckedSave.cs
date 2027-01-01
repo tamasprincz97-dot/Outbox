@@ -26,6 +26,17 @@ internal static class EFCoreCheckedSave
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     internal static async ValueTask SaveAndCommitAsync(DbContext context, IDbContextTransaction transaction, CancellationToken ct)
     {
+        await SaveAsync(context, ct);
+        await CheckWithNextCommandAsync(transaction, ct);
+        try { await transaction.CommitAsync(ct); }
+        catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.InFailedSqlTransaction) { throw NpgsqlCheckedCommit.Aborted(ex); }
+    }
+
+    /// <summary>The last save before the commit of the transaction that the context is in.</summary>
+    /// <exception cref="InvalidOperationException">The save left work unsaved.</exception>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    internal static async ValueTask SaveAsync(DbContext context, CancellationToken ct)
+    {
         // The commit follows. If the save fails, the owner rolls the transaction back, so EF's savepoint around the save would
         // protect nothing and cost a round trip. Saves that the application makes keep the context's own policy.
         var database = context.Database;
@@ -34,9 +45,6 @@ internal static class EFCoreCheckedSave
         try { await context.SaveChangesAsync(ct); }
         finally { database.AutoSavepointsEnabled = savepoints; }
         ThrowIfUnsaved(context);
-        await CheckWithNextCommandAsync(transaction, ct);
-        try { await transaction.CommitAsync(ct); }
-        catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.InFailedSqlTransaction) { throw NpgsqlCheckedCommit.Aborted(ex); }
     }
 
     /// <summary>For the time between the last save and the commit.</summary>

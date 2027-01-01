@@ -42,6 +42,9 @@ public sealed partial class NpgsqlOutboxWriter(
 
     internal OutboxLayoutSql Sql => _sql;
 
+    /// <summary>For a test of a handler, which has no host: an event with a <see cref="MessageAttribute"/> is registered when it is first written.</summary>
+    internal bool RegistersNamedMessages { get; init; }
+
     private readonly ObjectPool<NpgsqlArrayWriteBuffer> _buffers = NpgsqlOutboxUnitOfWorkProvider.ArrayBufferPool(OutboxLayoutSql.For(layout, schema));
     private readonly TimeSpan _maxIdClockSkew = maxIdClockSkew ?? OutboxOptions.DefaultMaxIdClockSkew;
 
@@ -465,36 +468,49 @@ public sealed partial class NpgsqlOutboxWriter(
     }
 
     /// <summary>Checks and serializes one message into <paramref name="buffer"/> and returns its id. When it throws, the buffer has no row more.</summary>
-    internal Guid Append<T>(NpgsqlArrayWriteBuffer buffer, T message, Guid? eventId, OutboxPublishOptions? options, string callForMany) where T : notnull
+    internal Guid Append<T>(NpgsqlArrayWriteBuffer buffer, T message, Guid? eventId, OutboxPublishOptions? options, string callForMany) where T : notnull =>
+        Append(buffer, message, eventId, options, callForMany, OutboxEventId.CurrentTraceParent(), null);
+
+    /// <summary>As above, with a trace that need not be the current one.</summary>
+    /// <param name="correlationId">For a message that has none and a call that gives none.</param>
+    internal Guid Append<T>(NpgsqlArrayWriteBuffer buffer, T message, Guid? eventId, OutboxPublishOptions? options, string callForMany,
+        string? traceParent, Guid? correlationId) where T : notnull
     {
         var type = message.GetType();
         EnsureRegistered(type, message, callForMany);
         var id = EventId(message, eventId);
         var typeSerializer = serializer.For(type);
         var metadata = OutboxEventId.MetadataOf(message, typeSerializer, options);
-        var correlationId = OutboxEventId.CorrelationOf(message, typeSerializer, options);
+        correlationId = OutboxEventId.CorrelationOf(message, typeSerializer, options) ?? correlationId;
         OutboxMessageIds.EnsureTimeOrdered(id, timeProvider.GetUtcNow(), _maxIdClockSkew, maxIdAge);
         var writer = buffer.Payload;
         var offset = writer.WrittenCount;
         // Serialize<T> only for the exact type: a message held as an interface keeps all its fields. No box for a struct.
         var encoding = typeof(T) == type ? typeSerializer.Serialize(message, writer) : typeSerializer.Serialize(message, type, writer);
         buffer.Add(id, MessageTypeHelper.GetIdFromType(type), offset, writer.WrittenCount - offset, encoding, typeSerializer.Format,
-            OutboxEventId.CurrentTraceParent(), correlationId, metadata);
+            traceParent, correlationId, metadata);
         return id;
     }
 
     /// <summary>An empty buffer outside the pool, for a <see cref="NpgsqlRecordedBatch"/>, which keeps it.</summary>
     internal NpgsqlArrayWriteBuffer CreateBuffer() => new(_sql);
 
-    /// <summary>A pooled buffer for <see cref="Append"/>. It ends with <see cref="InsertAsync(NpgsqlConnection, NpgsqlTransaction, NpgsqlArrayWriteBuffer, CancellationToken)"/>
+    /// <summary>A pooled buffer for <see cref="Append"/>. It ends with <see cref="InsertAndCommitAsync"/>
     /// or <see cref="ReturnBuffer"/>.</summary>
     internal NpgsqlArrayWriteBuffer RentBuffer() => _buffers.Get();
 
     internal void ReturnBuffer(NpgsqlArrayWriteBuffer buffer) => _buffers.Return(buffer);
 
-    /// <summary>Inserts the events of <paramref name="buffer"/>, at least one, and takes the buffer back whatever the outcome.</summary>
-    internal ValueTask<int> InsertAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, NpgsqlArrayWriteBuffer buffer, CancellationToken ct) =>
-        SendAsync(connection, transaction, buffer, null, buffer.Count, ct);
+    /// <summary>Inserts the events of <paramref name="buffer"/>, at least one, and commits, in one round trip. Takes the buffer back whatever
+    /// the outcome. Errors as for <see cref="NpgsqlOutboxCommit.CommitAsync"/>.</summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    internal async ValueTask InsertAndCommitAsync(NpgsqlTransaction transaction, NpgsqlArrayWriteBuffer buffer, CancellationToken ct)
+    {
+        var count = buffer.Count;
+        try { await NpgsqlOutboxCommit.CommitAsync(transaction, ct, buffer.BindRecorded()); }
+        finally { _buffers.Return(buffer); }
+        OutboxInstrumentation.CountEnqueued(count);
+    }
 
     internal string Schema => schema;
 
@@ -543,10 +559,15 @@ public sealed partial class NpgsqlOutboxWriter(
             ThrowHelper.ThrowArgumentException(nameof(transaction), "Pass an active transaction from the supplied connection.");
     }
 
-    private static void EnsureRegistered<T>(Type type, T message, string? callForMany) where T : notnull
+    private void EnsureRegistered<T>(Type type, T message, string? callForMany) where T : notnull
     {
         if (MessageTypeHelper.IsRegistered(type))
             return;
+        if (RegistersNamedMessages && type.IsDefined(typeof(MessageAttribute), inherit: false))
+        {
+            new OutboxWireFormats().Named(type);
+            return;
+        }
         ThrowHelper.ThrowInvalidOperationException(message is System.Collections.IEnumerable and not string
             ? $"{type.FullName} is a collection, not a registered message type." + (callForMany is null ? "" : $" Pass several messages to {callForMany}.")
             : $"The message type {type.FullName} is not registered. Register it with AddType<{type.Name}>(id); a derived type needs a "

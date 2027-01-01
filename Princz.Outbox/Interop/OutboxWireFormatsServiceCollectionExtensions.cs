@@ -14,7 +14,8 @@ public static class OutboxWireFormatsServiceCollectionExtensions
     /// <summary>
     /// Registers <paramref name="formats"/> and a start-up check. Call it in every host that declares the types: the hosts
     /// that write their rows as well as the dispatcher. The check fails the start when a registered type's serializer is not
-    /// <see cref="SystemTextJsonOutboxSerializer"/> (every built-in format needs JSON with no encoding), is not one of
+    /// <see cref="SystemTextJsonOutboxSerializer"/> (every built-in format needs JSON, and only a type that is sent under its
+    /// <see cref="MessageAttribute"/> may be compressed on top of it), is not one of
     /// <see cref="SystemTextJsonOutboxSerializer.CreateMassTransit"/> although its format has
     /// <see cref="MassTransitWireFormat.NativeContent"/>, or has no id registered
     /// with <see cref="MessageTypeHelper.Add"/>, logs a warning when a type's JSON options hold a <c>JsonStringEnumConverter</c>
@@ -58,10 +59,11 @@ internal sealed partial class OutboxWireFormatsCheck(OutboxWireFormats formats, 
                     $"{type.FullName} has a wire format but no message type id in this process, so its rows can be neither " +
                     $"written nor matched to the format. Call MessageTypeHelper.Add(id, typeof({type.Name})) before the host starts.");
             var writer = serializer?.For(type);
+            if (writer is IOutboxContentDecoder compressed && formats.TakesEncodedRows(type)) writer = compressed.Inner;
             // Exactly this serializer: a zstd wrapper reports its inner format, and a custom one cannot be read.
             if (writer is not null and not SystemTextJsonOutboxSerializer)
                 ThrowHelper.ThrowInvalidOperationException(
-                    $"{type} has a wire format, which needs its rows stored as JSON with no encoding, but its serializer is " +
+                    $"{type} has a wire format, which needs its rows stored as JSON{(formats.TakesEncodedRows(type) ? "" : " with no encoding")}, but its serializer is " +
                     $"{writer.GetType().Name} ({writer.Format}). Register it with services.AddOutboxSerializers(defaultSerializer, " +
                     $"s => s.For<{type.Name}>(new SystemTextJsonOutboxSerializer(options))).");
             if (writer is SystemTextJsonOutboxSerializer { IsMassTransit: false } && formats.NeedsMassTransitSerializer(type))

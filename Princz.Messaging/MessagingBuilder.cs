@@ -12,6 +12,9 @@ namespace Princz.Messaging;
 /// <summary>What <see cref="MessagingServiceCollectionExtensions.AddMessaging"/> registers. The order of the calls does not matter.</summary>
 public sealed class MessagingBuilder
 {
+    // More than the different statements that one connection sees: the group itself has seven, and the handlers add theirs.
+    private const string PreparedByDefault = "Max Auto Prepare=50;Auto Prepare Min Usages=2;";
+
     private readonly List<Type> _handlers = [];
     private readonly HashSet<Type> _messages = [];
     private readonly Dictionary<int, Type> _consumers = [];
@@ -47,17 +50,20 @@ public sealed class MessagingBuilder
     /// Keeps the outbox and the inbox in PostgreSQL, over a data source of its own that ends with the host. It is also the
     /// <see cref="NpgsqlDataSource"/> of the host, unless there is one.
     /// </summary>
-    /// <param name="connectionString">Gets <c>Include Failed Batched Command=true</c>, which names the statement that failed.</param>
+    /// <param name="connectionString">Gets <c>Include Failed Batched Command=true</c>, which names the statement that failed. Unless it says
+    /// otherwise, it also gets <c>Max Auto Prepare=50</c> and <c>Auto Prepare Min Usages=2</c>, so that the server parses each statement once for a
+    /// connection and not for every group. The server keeps the plans of each connection: at most <c>Maximum Pool Size</c> × 50. Write
+    /// <c>Max Auto Prepare=0</c> for a PgBouncer in transaction mode that is older than 1.21 or has <c>max_prepared_statements=0</c>.</param>
     public MessagingBuilder UseNpgsql(string connectionString)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
-        var settings = new NpgsqlConnectionStringBuilder(connectionString) { IncludeFailedBatchedCommand = true };
+        var settings = WithDefaults(connectionString);
         // The pool is made with the container, which would not report this before the start.
         if (string.IsNullOrWhiteSpace(settings.Host)) ThrowHelper.ThrowArgumentException(nameof(connectionString), "The connection string has no Host.");
         return UseStorage(() =>
         {
             // By a factory: a container disposes only what it made.
-            Services.AddSingleton(_ => new MessagingDataSource(NpgsqlDataSource.Create(settings)));
+            Services.AddSingleton(_ => new MessagingDataSource(NpgsqlDataSource.Create(settings), isGiven: false));
             Services.TryAddSingleton(static sp => sp.GetRequiredService<MessagingDataSource>().Source);
             AddStorage();
         });
@@ -67,7 +73,8 @@ public sealed class MessagingBuilder
     /// Keeps the outbox and the inbox in PostgreSQL. <c>AddOutboxSchema</c>, <c>AddOutboxStorageLayout</c> and
     /// <c>Configure&lt;OutboxOptions&gt;</c> apply, before or after this call.
     /// </summary>
-    /// <param name="dataSource">Built with <c>Include Failed Batched Command=true</c>. The caller owns it.</param>
+    /// <param name="dataSource">Built with <c>Include Failed Batched Command=true</c>, and for speed with <c>Max Auto Prepare=50;Auto Prepare Min
+    /// Usages=2</c>, which the other overload sets itself. The caller owns it.</param>
     /// <exception cref="ArgumentException">The data source lacks that setting.</exception>
     public MessagingBuilder UseNpgsql(NpgsqlDataSource dataSource)
     {
@@ -76,10 +83,14 @@ public sealed class MessagingBuilder
         return UseStorage(() =>
         {
             // An instance, which the container leaves to its owner.
-            Services.AddSingleton(new MessagingDataSource(dataSource));
+            Services.AddSingleton(new MessagingDataSource(dataSource, isGiven: true));
             AddStorage();
         });
     }
+
+    // In front, because the last one of two equal keywords counts, in every spelling that Npgsql knows.
+    internal static NpgsqlConnectionStringBuilder WithDefaults(string connectionString) =>
+        new(PreparedByDefault + connectionString) { IncludeFailedBatchedCommand = true };
 
     private MessagingBuilder UseStorage(Action register)
     {
@@ -204,9 +215,12 @@ public sealed class MessagingBuilder
 
 /// <summary>The data source of the recorded batches and of the outbox. A container that made this object ends the source with it.</summary>
 /// <remarks>A container that also gave the source out as <see cref="NpgsqlDataSource"/> disposes it a second time, which does nothing.</remarks>
-internal sealed class MessagingDataSource(NpgsqlDataSource source) : IAsyncDisposable, IDisposable
+internal sealed class MessagingDataSource(NpgsqlDataSource source, bool isGiven) : IAsyncDisposable, IDisposable
 {
     internal NpgsqlDataSource Source => source;
+
+    /// <summary>The application made it, with its own settings.</summary>
+    internal bool IsGiven => isGiven;
 
     public ValueTask DisposeAsync() => source.DisposeAsync();
 

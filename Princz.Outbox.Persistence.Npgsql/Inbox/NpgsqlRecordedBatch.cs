@@ -65,6 +65,9 @@ internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consume
         ids.AddRange(_messages);
     }
 
+    /// <summary>What is recorded, for a test of a handler. The events are copies; the commands belong to the recording.</summary>
+    internal (NpgsqlBatchCommand[] Commands, NpgsqlArrayWriteBuffer.Row[] Events) Snapshot() => ([.. _commands], _events.CopyRows());
+
     /// <summary>Whether the last <see cref="SendAsync"/> got a connection. Without one its error is no message's fault.</summary>
     internal bool Connected { get; private set; }
 
@@ -99,7 +102,11 @@ internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consume
 
     /// <summary>Records an event of the present message and returns its id: <paramref name="eventId"/>, its own, or a new one.</summary>
     internal Guid Publish<T>(T message, Guid? eventId = null, OutboxPublishOptions? options = null) where T : notnull =>
-        writer.Append(_events, message, eventId, options, nameof(Publish) + " one by one");
+        Publish(message, eventId, options, OutboxEventId.CurrentTraceParent(), null);
+
+    /// <summary>As above, with the trace and, for an event without a correlation id, the correlation id of the present message.</summary>
+    internal Guid Publish<T>(T message, Guid? eventId, OutboxPublishOptions? options, string? traceParent, Guid? correlationId) where T : notnull =>
+        writer.Append(_events, message, eventId, options, nameof(Publish) + " one by one", traceParent, correlationId);
 
     /// <summary>The handler of <paramref name="messageId"/> has returned: what was recorded since the last message belongs to it.</summary>
     /// <exception cref="ArgumentException">The id is empty, or was kept before: its marker would fail every send.</exception>

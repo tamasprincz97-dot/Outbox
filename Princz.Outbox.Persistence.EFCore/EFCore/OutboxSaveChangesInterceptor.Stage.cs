@@ -17,6 +17,8 @@ public sealed partial class OutboxSaveChangesInterceptor
     private static readonly ConditionalWeakTable<DbContext, StagedRows> Staged = new();
     // A due signal belongs to the transaction, for every context and interceptor that saves in it.
     private static readonly ConditionalWeakTable<DbTransaction, StagedDue> StagedDues = new();
+    // For an interceptor without a notifier: nobody waits on it, and TakeDue still finds the signal.
+    private static readonly OutboxNotifier Nobody = new();
 
     /// <summary>The staged rows of <paramref name="db"/>; finds its interceptor under the lock on first use (rule 6).</summary>
     internal static StagedRows StagedRowsOf(DbContext db)
@@ -192,7 +194,7 @@ public sealed partial class OutboxSaveChangesInterceptor
     private void GiveStagedSignal(object? transaction, int due)
     {
         OutboxInstrumentation.CountEnqueued(due);
-        if (_notifier is not { } notifier) return;
+        var notifier = _notifier ?? Nobody;
         switch (transaction)
         {
             case null:
@@ -242,6 +244,20 @@ public sealed partial class OutboxSaveChangesInterceptor
     {
         if (StagedDues.TryGetValue(transaction, out var due) && Interlocked.Exchange(ref due.Notifier, null) is { } notifier)
             Signal(notifier);
+    }
+
+    /// <summary>For a transaction that is committed outside EF: whether saves of the context stored events in it. The caller then wakes the
+    /// dispatcher after the commit. True once.</summary>
+    internal static bool TakeDue(DbContext context, DbTransaction transaction)
+    {
+        var due = StagedDues.TryGetValue(transaction, out var staged) && Interlocked.Exchange(ref staged.Notifier, null) is not null;
+        if (!Contexts.TryGetValue(context, out var state)) return due;
+        lock (state)
+        {
+            due |= state.SavedIn is not null;
+            state.SavedIn = null;
+        }
+        return due;
     }
 
     // A rollback drops a due signal, and so does a new transaction on the same object, which Npgsql uses again.

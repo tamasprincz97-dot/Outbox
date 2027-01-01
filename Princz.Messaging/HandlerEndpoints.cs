@@ -24,6 +24,7 @@ internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvi
     private const int MaxQueueBytes = 255 - 13;
 
     private readonly Dictionary<Type, object> _instances = [];
+    private readonly TransactionEnlistment[] _enlistments = [.. services.GetServices<TransactionEnlistment>()];
     private HandlerEndpoint[]? _all;
 
     internal IReadOnlyList<HandlerEndpoint> All => _all ??= Create();
@@ -31,6 +32,12 @@ internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvi
     /// <summary>Makes each handler once: a service that is missing must fail the start, and not each message.</summary>
     internal async Task CheckHandlersAsync()
     {
+        if (All.Any(static endpoint => MessagingBuilder.IsInTransaction(endpoint.Handler)))
+        {
+            await using var scope = services.CreateAsyncScope();
+            await using var other = services.CreateAsyncScope();
+            foreach (var enlistment in _enlistments) enlistment.Check(scope.ServiceProvider, other.ServiceProvider, services.GetRequiredService<MessagingDataSource>().Source);
+        }
         foreach (var endpoint in All)
         {
             // Those that are one instance exist already. By the exact type: a handler can derive from another one.
@@ -77,9 +84,10 @@ internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvi
         var writer = services.GetRequiredService<NpgsqlOutboxWriter>();
         var logger = services.GetRequiredService<ILoggerFactory>().CreateLogger(handler);
         var scopes = instance is null ? services.GetRequiredService<IServiceScopeFactory>() : null;
+        var enlistments = _enlistments.Length > 0 && MessagingBuilder.IsInTransaction(handler) ? new TransactionEnlistments(_enlistments, services.GetRequiredService<IServiceScopeFactory>()) : null;
         var time = services.GetRequiredService<TimeProvider>();
         return new(handler, Checked(handler, settings.Queue ?? QueueOf(handler)), consumerId, GroupSizeOf(handler, settings), settings.Concurrency, (ushort)settings.Prefetch, routes, settings.OwnTimeout,
-            limits => new GroupProcessor(source, writer, consumerId, limits, time, logger, scopes));
+            limits => new GroupProcessor(source, writer, consumerId, limits, time, logger, scopes, enlistments));
     }
 
     private string QueueOf(Type handler)
@@ -92,18 +100,20 @@ internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvi
 
     private HandlerRoute Route(Type handler, Type message, object? instance, HandlerAttribute settings)
     {
-        if (services.GetRequiredService<IOutboxSerializer>().For(message) is not SystemTextJsonOutboxSerializer json)
-            return ThrowHelper.ThrowInvalidOperationException<HandlerRoute>($"{message} needs a SystemTextJsonOutboxSerializer: a named message is JSON on the wire.");
+        var serializer = services.GetRequiredService<IOutboxSerializer>().For(message);
+        var decoder = serializer as IOutboxContentDecoder;
+        if ((decoder?.Inner ?? serializer) is not SystemTextJsonOutboxSerializer json)
+            return ThrowHelper.ThrowInvalidOperationException<HandlerRoute>($"{message} needs a SystemTextJsonOutboxSerializer, alone or inside a ZstdDictionaryOutboxSerializer: a named message is JSON on the wire.");
         JsonTypeInfo info = json.Options.GetTypeInfo(message);
-        if (MessagingBuilder.IsInTransaction(handler))
-        {
-            return (HandlerRoute)(instance is null
+        var route = (HandlerRoute)(MessagingBuilder.IsInTransaction(handler)
+            ? instance is null
                 ? Activator.CreateInstance(typeof(ScopedTransactionRoute<>).MakeGenericType(message), handler, info, settings.IsolationLevel)
-                : Activator.CreateInstance(typeof(TransactionRoute<>).MakeGenericType(message), instance, info, settings.IsolationLevel))!;
-        }
-        return (HandlerRoute)(instance is null
-            ? Activator.CreateInstance(typeof(ScopedHandlerRoute<>).MakeGenericType(message), handler, info)
-            : Activator.CreateInstance(typeof(HandlerRoute<>).MakeGenericType(message), instance, info))!;
+                : Activator.CreateInstance(typeof(TransactionRoute<>).MakeGenericType(message), instance, info, settings.IsolationLevel)
+            : instance is null
+                ? Activator.CreateInstance(typeof(ScopedHandlerRoute<>).MakeGenericType(message), handler, info)
+                : Activator.CreateInstance(typeof(HandlerRoute<>).MakeGenericType(message), instance, info))!;
+        route.Decoder = decoder;
+        return route;
     }
 
     // Null for a handler that needs a scope.

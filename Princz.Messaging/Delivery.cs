@@ -1,3 +1,6 @@
+using System.Diagnostics;
+using Princz.Outbox;
+
 namespace Princz.Messaging;
 
 /// <summary>What the receiver tells the broker about a delivery.</summary>
@@ -29,6 +32,20 @@ internal class Delivery
     /// <summary>Valid until the group is settled.</summary>
     internal ReadOnlyMemory<byte> Body { get; set; }
 
+    /// <summary>How large the body is when it is decoded, or 0 for a plain one. The receiver has checked it against its limit.</summary>
+    internal int DecodedBytes { get; set; }
+
+    /// <summary>The traceparent header as it came, or null. Nothing has checked it.</summary>
+    internal byte[]? TraceParent { get; set; }
+
+    /// <summary>Goes on to the events of the handler that have none of their own.</summary>
+    internal Guid? CorrelationId { get; set; }
+
+    /// <summary>The trace of the publisher, while somebody listens and when the header was valid.</summary>
+    internal ActivityContext Trace { get; private set; }
+
+    private string? _eventTraceParent;
+
     /// <summary>Decided by <see cref="GroupProcessor.ProcessAsync"/>.</summary>
     internal Settlement Settlement { get; set; }
 
@@ -47,5 +64,20 @@ internal class Delivery
         Duplicate = false;
         Original = original;
         Failure = null;
+        (Trace, _eventTraceParent) = (default, null);
     }
+
+    /// <summary>The traceparent of an event that the handler publishes now.</summary>
+    /// <remarks>An activity counts as the parent only in the trace of this message. The span of a group has another trace, and so can have
+    /// what the handler starts.</remarks>
+    internal string? EventTraceParent()
+    {
+        if (Trace == default) return OutboxEventId.CurrentTraceParent();
+        if (Activity.Current is { IdFormat: ActivityIdFormat.W3C } current && current.TraceId == Trace.TraceId) return current.Id;
+        // Not the header as it came: the parser takes other versions and separators.
+        return _eventTraceParent ??= $"00-{Trace.TraceId}-{Trace.SpanId}-{((Trace.TraceFlags & ActivityTraceFlags.Recorded) != 0 ? "01" : "00")}";
+    }
+
+    /// <summary>Sets <see cref="Trace"/>. Costs two strings, so only for a listener.</summary>
+    internal void ReadTrace() => Trace = TraceParentUtf8.TryParse(TraceParent, out var trace) ? trace : default;
 }

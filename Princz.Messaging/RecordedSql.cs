@@ -157,6 +157,9 @@ internal sealed class RecordedSqlPool
 
         internal bool One { get; set; }
 
+        /// <summary>The text of the handler, without what <see cref="Text.OneSql"/> puts around it.</summary>
+        internal string Sql => One ? shape.Texts.First(text => text.OneSql == Command.CommandText).Sql : Command.CommandText;
+
         internal void Set<T>(int index, T value)
         {
             var parameters = Command.Parameters;

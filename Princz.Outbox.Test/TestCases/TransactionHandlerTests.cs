@@ -16,7 +16,7 @@ namespace Princz.Outbox.Test.TestCases;
 /// <see cref="IHandleInTransaction{T}"/> without a broker: each case ends with the settlement and with what is committed, where the row of the
 /// handler, the marker and the event are there together or not at all.
 /// </summary>
-public sealed class TransactionHandlerTests(TestDbInDockerFixture fixture) : TestDbTestBase(fixture), IAsyncLifetime
+public sealed partial class TransactionHandlerTests(TestDbInDockerFixture fixture) : TestDbTestBase(fixture), IAsyncLifetime
 {
     public sealed record Job(int Number);
 
@@ -70,6 +70,26 @@ public sealed class TransactionHandlerTests(TestDbInDockerFixture fixture) : Tes
             await AssertStoredAsync(group, 1);
         }
         Assert.Equal(Enumerable.Range(0, 8), _calls);
+    }
+
+    // A migration while the host runs: the server refuses the old plan once for each connection, and the message is not to blame.
+    [Fact]
+    public async Task TableThatGetsAColumnBetweenTwoMessages_CostsNoAttempt()
+    {
+        await ExecuteAsync("DROP TABLE IF EXISTS tx_shape; CREATE TABLE tx_shape (a int)");
+        await using var source = Source(maxAutoPrepare: 20);
+        using var processor = Processor(source, async (job, context, ct) =>
+        {
+            await SqlAsync(context, "SELECT * FROM tx_shape", ct);
+            await WriteAsync(job, context, ct);
+        });
+        var group = Group(3);
+        await processor.ProcessAsync(group, default);
+        await ExecuteAsync("ALTER TABLE tx_shape ADD COLUMN b int");
+        group = Group(1);
+        await processor.ProcessAsync(group, default);
+        AssertSettled(group, Settlement.Acknowledge);
+        await AssertStoredAsync(group, 1);
     }
 
     [Fact]

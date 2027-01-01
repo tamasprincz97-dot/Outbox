@@ -1,8 +1,10 @@
+using System.Buffers;
 using System.Data;
 using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 using Microsoft.Extensions.DependencyInjection;
+using Princz.Outbox;
 
 namespace Princz.Messaging;
 
@@ -12,11 +14,28 @@ internal abstract class HandlerRoute
     /// <summary>For the logs.</summary>
     internal abstract Type HandlerType { get; }
 
-    /// <summary>Decodes <paramref name="body"/> before it returns; the handler never sees the buffer.</summary>
-    /// <exception cref="UnreadableMessageException">The body is not the JSON of the message.</exception>
-    internal abstract ValueTask HandleAsync(ReadOnlySpan<byte> body, MessageContext context, CancellationToken ct);
+    /// <summary>Undoes the encoding of a body. Null when the messages of this route are always plain.</summary>
+    internal IOutboxContentDecoder? Decoder { get; set; }
 
-    protected static T Decode<T>(ReadOnlySpan<byte> body, JsonTypeInfo<T> json)
+    /// <summary>Decodes the body of <paramref name="delivery"/> before it returns; the handler never sees the buffer.</summary>
+    /// <exception cref="UnreadableMessageException">The body is not the JSON of the message.</exception>
+    internal abstract ValueTask HandleAsync(Delivery delivery, MessageContext context, CancellationToken ct);
+
+    protected T Decode<T>(Delivery delivery, JsonTypeInfo<T> json)
+    {
+        if (delivery.DecodedBytes == 0) return Parse(delivery.Body.Span, json);
+        var buffer = ArrayPool<byte>.Shared.Rent(delivery.DecodedBytes);
+        try
+        {
+            var plain = buffer.AsSpan(0, delivery.DecodedBytes);
+            try { Decoder!.Decode(delivery.Body.Span, plain); }
+            catch (InvalidDataException e) { throw new UnreadableMessageException($"The compressed body of a {typeof(T)} is corrupt.", e); }
+            return Parse(plain, json);
+        }
+        finally { ArrayPool<byte>.Shared.Return(buffer); }
+    }
+
+    private static T Parse<T>(ReadOnlySpan<byte> body, JsonTypeInfo<T> json)
     {
         T? message;
         // Only this: a converter or a constructor that fails can work after a correction, so its message is tried again.
@@ -31,8 +50,8 @@ internal sealed class HandlerRoute<T>(IHandle<T> handler, JsonTypeInfo<T> json) 
 {
     internal override Type HandlerType => handler.GetType();
 
-    internal override ValueTask HandleAsync(ReadOnlySpan<byte> body, MessageContext context, CancellationToken ct) =>
-        handler.HandleAsync(Decode(body, json), context, ct);
+    internal override ValueTask HandleAsync(Delivery delivery, MessageContext context, CancellationToken ct) =>
+        handler.HandleAsync(Decode(delivery, json), context, ct);
 }
 
 /// <summary>For a handler that comes from the scope of its group.</summary>
@@ -40,8 +59,8 @@ internal sealed class ScopedHandlerRoute<T>(Type handlerType, JsonTypeInfo<T> js
 {
     internal override Type HandlerType => handlerType;
 
-    internal override ValueTask HandleAsync(ReadOnlySpan<byte> body, MessageContext context, CancellationToken ct) =>
-        ((IHandle<T>)context.Services!.GetRequiredService(handlerType)).HandleAsync(Decode(body, json), context, ct);
+    internal override ValueTask HandleAsync(Delivery delivery, MessageContext context, CancellationToken ct) =>
+        ((IHandle<T>)context.Services!.GetRequiredService(handlerType)).HandleAsync(Decode(delivery, json), context, ct);
 }
 
 /// <summary>For <see cref="IHandleInTransaction{T}"/>.</summary>
@@ -49,9 +68,9 @@ internal abstract class TransactionRoute(IsolationLevel isolationLevel) : Handle
 {
     internal IsolationLevel IsolationLevel => isolationLevel;
 
-    internal abstract ValueTask HandleAsync(ReadOnlySpan<byte> body, TransactionContext context, CancellationToken ct);
+    internal abstract ValueTask HandleAsync(Delivery delivery, TransactionContext context, CancellationToken ct);
 
-    internal sealed override ValueTask HandleAsync(ReadOnlySpan<byte> body, MessageContext context, CancellationToken ct) => throw new UnreachableException();
+    internal sealed override ValueTask HandleAsync(Delivery delivery, MessageContext context, CancellationToken ct) => throw new UnreachableException();
 }
 
 /// <summary>For a handler that is one instance for the process.</summary>
@@ -59,8 +78,8 @@ internal sealed class TransactionRoute<T>(IHandleInTransaction<T> handler, JsonT
 {
     internal override Type HandlerType => handler.GetType();
 
-    internal override ValueTask HandleAsync(ReadOnlySpan<byte> body, TransactionContext context, CancellationToken ct) =>
-        handler.HandleAsync(Decode(body, json), context, ct);
+    internal override ValueTask HandleAsync(Delivery delivery, TransactionContext context, CancellationToken ct) =>
+        handler.HandleAsync(Decode(delivery, json), context, ct);
 }
 
 /// <summary>For a handler that comes from the scope of its message.</summary>
@@ -68,8 +87,8 @@ internal sealed class ScopedTransactionRoute<T>(Type handlerType, JsonTypeInfo<T
 {
     internal override Type HandlerType => handlerType;
 
-    internal override ValueTask HandleAsync(ReadOnlySpan<byte> body, TransactionContext context, CancellationToken ct) =>
-        ((IHandleInTransaction<T>)context.Services!.GetRequiredService(handlerType)).HandleAsync(Decode(body, json), context, ct);
+    internal override ValueTask HandleAsync(Delivery delivery, TransactionContext context, CancellationToken ct) =>
+        ((IHandleInTransaction<T>)context.Services!.GetRequiredService(handlerType)).HandleAsync(Decode(delivery, json), context, ct);
 }
 
 /// <summary>No attempt can read the message. Its own type, because a handler can throw a <see cref="JsonException"/> as well.</summary>

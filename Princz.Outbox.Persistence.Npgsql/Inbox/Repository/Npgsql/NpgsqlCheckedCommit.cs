@@ -23,7 +23,12 @@ internal sealed class NpgsqlCheckedCommit : IPooledResettable
     // data source.
     private static readonly ObjectPool<NpgsqlCheckedCommit> Commits = NpgsqlCommandPool.Create(static () => new NpgsqlCheckedCommit());
 
-    private readonly NpgsqlBatch _batch = new() { BatchCommands = { new(CheckSql), new("COMMIT") } };
+    internal const string CommitSql = "COMMIT";
+
+    private readonly NpgsqlBatchCommand _check = new(CheckSql);
+    private readonly NpgsqlBatch _batch;
+
+    private NpgsqlCheckedCommit() => _batch = new() { BatchCommands = { _check, new(CommitSql) } };
 
     // The time limit of a preparation on a connection without a command timeout; reset after each use.
     private CancellationTokenSource? _limit;
@@ -36,10 +41,12 @@ internal sealed class NpgsqlCheckedCommit : IPooledResettable
     /// leaves the outcome unknown (<see cref="NpgsqlOutboxCommit.IsUnknown"/>), and do not let the token cancel that round trip.
     /// The preparation before it is not classified, because no COMMIT was sent then; it gets <paramref name="timeout"/> when the
     /// connection has no command timeout.</param>
+    /// <param name="last">A statement that returns no rows and runs before the COMMIT, in the same round trip. It takes the place of the
+    /// check, because it fails in an aborted transaction as well. Null for the check.</param>
     /// <exception cref="InvalidOperationException">PostgreSQL has aborted the transaction, or the application has ended it.</exception>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     internal static async ValueTask CommitAsync(NpgsqlTransaction transaction, CancellationToken ct, int? timeout = null,
-        bool reportUnknown = false)
+        bool reportUnknown = false, NpgsqlBatchCommand? last = null)
     {
         // Throws when the application ended the transaction itself: outside one, both statements would succeed.
         _ = transaction.IsolationLevel;
@@ -54,6 +61,7 @@ internal sealed class NpgsqlCheckedCommit : IPooledResettable
             // A prepared batch command keeps the statement name of the connection it was prepared on, until its text is set again
             // (NpgsqlPreparation). Without a round trip when this connection has the statements.
             var commands = batch.BatchCommands;
+            if (last is not null) commands[0] = last;
 #pragma warning disable S1656 // Deliberate: the setter is what drops the prepared statement.
             for (var i = 0; i < commands.Count; i++) commands[i].CommandText = commands[i].CommandText;
 #pragma warning restore S1656
@@ -126,6 +134,7 @@ internal sealed class NpgsqlCheckedCommit : IPooledResettable
     public bool TryReset()
     {
         _batch.Unbind();
+        _batch.BatchCommands[0] = _check;
         return true;
     }
 

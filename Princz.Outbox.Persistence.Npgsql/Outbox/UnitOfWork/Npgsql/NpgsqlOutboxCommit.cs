@@ -26,18 +26,21 @@ internal static class NpgsqlOutboxCommit
     /// The time limit, of the preparation as well, is the command timeout of the connection, or
     /// <see cref="DefaultTimeoutSeconds"/>.
     /// </summary>
+    /// <param name="transaction">The transaction to commit.</param>
+    /// <param name="ct">See above.</param>
+    /// <param name="last">A statement without rows that goes with the COMMIT, in the place of the check.</param>
     /// <exception cref="OperationCanceledException">The token was canceled before the COMMIT; nothing is committed.</exception>
     /// <exception cref="NpgsqlException">The preparation failed or exceeded the time limit; nothing is committed.</exception>
     /// <exception cref="InvalidOperationException">The transaction has ended, or PostgreSQL has aborted it.</exception>
     /// <exception cref="OutboxCommitUnknownException">The outcome is unknown.</exception>
-    internal static ValueTask CommitAsync(NpgsqlTransaction transaction, CancellationToken ct)
+    internal static ValueTask CommitAsync(NpgsqlTransaction transaction, CancellationToken ct, NpgsqlBatchCommand? last = null)
     {
         if (ct.IsCancellationRequested)
             return ValueTask.FromCanceled(ct);
         // A transaction that the application ended is a certain error, not an unknown outcome.
         _ = transaction.IsolationLevel;
         // ! An active transaction has its connection.
-        return NpgsqlCheckedCommit.CommitAsync(transaction, ct, TimeoutSeconds(transaction.Connection!), reportUnknown: true);
+        return NpgsqlCheckedCommit.CommitAsync(transaction, ct, TimeoutSeconds(transaction.Connection!), reportUnknown: true, last);
     }
 
     /// <summary>The time limit of a round trip that carries a commit: the command timeout of the connection, or

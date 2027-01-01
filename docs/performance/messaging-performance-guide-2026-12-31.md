@@ -28,8 +28,8 @@ garbage collection, and the measuring itself.
 
 1. **The runtime itself is nearly free of allocations.** Of the 849 B for each message in groups of 16, about 760 B are RabbitMQ.Client. Our own
    processor takes 53 to 160 B in groups. More pooling in our code gains nothing that a user could see.
-2. **The largest cheap gain is a setting.** `UseNpgsql(string)` leaves automatic preparation off, so PostgreSQL parses and plans every
-   statement of every group. All gates were measured with it on ([DB-1](#db-1-prepare-the-statements-by-default)).
+2. **The largest cheap gain was a setting.** `UseNpgsql(string)` left automatic preparation off, so PostgreSQL parsed and planned every
+   statement of every group. All gates were measured with it on ([DB-1](#db-1-prepare-the-statements-by-default), built).
 3. **Three things had no limit that need one:** the bytes that a receiver holds ([GC-1](#gc-1-bound-the-bytes-that-a-receiver-holds), built), the
    statements that a worker keeps ([GC-2](#gc-2-bound-the-pool-of-recorded-statements)) and the bytes of a claimed batch ([GC-3](#gc-3-bound-the-bytes-of-a-claimed-batch)).
 4. **Some choices cannot be changed after the first release,** above all the arguments of a queue ([RMQ-3](#rmq-3-decide-where-the-queue-leaders-go)).
@@ -84,7 +84,7 @@ the default completion is `MarkProcessed` (`OutboxOptions.cs:205`) and `DeleteMe
 |---|---|---|
 | Read the frame, make the delivery | RabbitMQ.Client | About 790 B with single acknowledgements and 786 B with one for 16. 8 KiB bodies cost the same (MEASURED) |
 | Copy the body into a rented array, find the route | `RabbitMqReceiver.cs:212-230` | One copy; the client takes its buffer back after the callback |
-| Take what waits, up to `GroupSize` | `RabbitMqReceiver.cs:255-267` | No wait for a fuller group. Wakes every idle worker ([RMQ-2](#rmq-2-wake-one-worker)) |
+| Take what waits, up to `GroupSize` | `RabbitMqReceiver.cs:255-267` | No wait for a fuller group. Wakes one idle worker ([RMQ-2](#rmq-2-wake-one-worker), built) |
 | One DI scope for each group, only if the handler needs it | `GroupProcessor.cs:165-175` | 336 B with the handler (MEASURED) |
 | Decode and run the handlers one after another | `GroupProcessor.cs:120-133` | One virtual call of ours |
 | `Execute` | `RecordedSql.cs` | 0 B for each statement when warm (MEASURED) |
@@ -168,9 +168,9 @@ Effort: S is up to a day, M some days, L more than a week for one engineer.
 |---|---|---|
 | **0. Built** | MSG-1 | A correctness fault |
 | **0b. Before the registration is merged** | FIX-3, FIX-1, FIX-2, FIX-4, in this order | FIX-3: events are never sent. FIX-1: dead letters of healthy messages. FIX-2: a start that hangs |
-| **1. Before M1b is published, any host** | FIX-5 (built), FIX-6 (built), GC-1 (built), then RMQ-1, GC-2, MEA-3 with MSG-6, MEA-4 with DB-6, DB-1, RMQ-2, DB-2 | Small, or they set defaults and public names that are hard to change later |
+| **1. Before M1b is published, any host** | FIX-5, FIX-6, GC-1, RMQ-1, RMQ-2, DB-1 (all built; the time part of DB-1 is in phase 4), DB-2 (the warning is built), then GC-2, MEA-3 with MSG-6, MEA-4 with DB-6 | Small, or they set defaults and public names that are hard to change later |
 | **1. Decide before M1b is published** | RMQ-3, the queue argument of RMQ-9, OUT-3 | The arguments of a queue cannot change afterwards |
-| **2. With the open parts of M1b** | DB-3 (EF Core), DB-4 (`IHandleInTransaction<T>`), MSG-5 (activities), the rules for compressed bodies in MSG-10, MSG-7, GC-4 | Part of those features |
+| **2. With the open parts of M1b** | DB-3 (EF Core), DB-4 (built), MSG-5 (activities), the rules for compressed bodies in MSG-10, MSG-7, GC-4 | Part of those features |
 | **3. The harness** | MEA-1 and MEA-9 first, then MEA-2, MEA-6, MEA-8, MEA-10, GC-5 | Nothing about time can be decided before |
 | **4. Quiet host** | The time part of DB-1; MSG-4, RMQ-6, OUT-3 (b), GC-6 | Needs the host |
 | **5. M2** | OUT-2, MSG-3, RMQ-9, MSG-10 | Rules of the milestone |
@@ -258,6 +258,13 @@ Two later reviews of the registration and the receiver named FIX-1 to FIX-5, and
 
 ### DB-1. Prepare the statements by default
 
+**Built**, without part (d) of the rule, which needs a quiet host. The finding below describes the code before that.
+
+- Counted on the wire: a warm group of 1 sends 0 Parse messages instead of 5 and a group of 16 sends 0 instead of 20, with one Sync for each group in both cases.
+- **A migration found a fault.** When a table gets a column, the server refuses the old plan of a `SELECT *` or `RETURNING *` once for each connection, and the first message of the group was charged an attempt for it. Such an
+  error now repeats the group, as a deadlock does. Other errors with the code 0A000 still count.
+- The lock limit holds on a cold and on a warm connection, and a handler's own read that ends with a lock timeout leaves no broken statement, at any of its first four uses.
+
 - **Where:** `MessagingBuilder.cs:50-53`; the batch in `NpgsqlRecordedBatch.cs:158-183`.
 - **Finding:** `UseNpgsql(string)` sets only `Include Failed Batched Command`. Npgsql's `Max Auto Prepare` is 0 by default, and nothing else prepares the group. So the server parses and plans the
   lock limit, the markers, the outbox insert and each statement of the handlers, for every group. The allocation tests use `Max Auto Prepare=20` and the prototype used 50. **A user does not get what the gates measured.**
@@ -277,6 +284,9 @@ Two later reviews of the registration and the receiver named FIX-1 to FIX-5, and
 - **Effort S.** Owner decision.
 
 ### DB-2. Compare the pool with the handlers at the start
+
+**The warning is built**, for a connection string and for a given data source. A pool is never raised: that is the open decision below. A full pool is tested: the group goes back uncounted and commits later. The log does not name the full
+pool beyond the error of Npgsql.
 
 - **Where:** `MessagingBuilder.cs:50-90`; `GroupProcessor.cs:245-248`.
 - **Finding:** all handlers, the dispatcher, the cleanup and the handlers' own reads share one pool. Npgsql allows 100 connections and waits 15 s for one. 13 handlers with 8 workers can ask for 104. When the wait ends, the group is treated as if the database were away: it goes back and
@@ -337,6 +347,9 @@ Two later reviews of the registration and the receiver named FIX-1 to FIX-5, and
 
 ### RMQ-1. Send a short consumer tag
 
+**Built.** The tags are the numbers 0, 1 and so on, because a receiver that gets more room adds a consumer to its channel. Median of three rounds: 866 to 793 B in groups of 16 and 2,064 to 2,021 B alone. The single rounds
+differ by more than that gain.
+
 - **Where:** `RabbitMqSession.cs:84`.
 - **Finding:** without a tag of ours the broker makes a long one, and the client builds it as a new string for each delivery.
 - **Change:** `BasicConsumeAsync(queue, autoAck: false, "c", this, ct)`. A tag must be unique in its channel, and a session has one channel with one consumer.
@@ -345,6 +358,9 @@ Two later reviews of the registration and the receiver named FIX-1 to FIX-5, and
 - **Effort S.** Do it first.
 
 ### RMQ-2. Wake one worker
+
+**Built** as below. With one message at a time, eight workers cost 602 to 619 B more for each message than one worker before, and 148 B after. With a full queue, eight alternating pairs gave 786 B before and 792 B after in groups of 16, and
+2,095 B and 2,082 B alone.
 
 - **Where:** `RabbitMqReceiver.cs:55, 255-267`.
 - **Finding:** all idle workers wait in `WaitToReadAsync`, and one message wakes them all (MEASURED, one message at a time):
@@ -405,6 +421,11 @@ Two later reviews of the registration and the receiver named FIX-1 to FIX-5, and
 - **Effort M.** Owner decision: pooled by default.
 
 ### DB-4. `IHandleInTransaction<T>`: the last insert travels with the commit
+
+**Built for the events that a handler publishes.** The insert takes the place of the check in front of the `COMMIT`, because it fails in an
+aborted transaction as well. Counted on the wire, a warm message whose handler runs one statement takes 3 round trips with 0, 1 and 3 events; with events
+it took 4. In one run the array insert with a round trip of its own allocated 2,778 B for each message with one event, and now 1,427 B (lowest of nine rounds).
+A refused commit still counts its message, and a missing grant on the outbox still does not. Events that a handler adds to a context of EF Core are tracked rows as before.
 
 - **Where:** planned. Reuse `NpgsqlInboxInsert`, `NpgsqlCheckedCommit`, `NpgsqlArrayWriteBuffer.BindRecorded` and `EFCoreCheckedSave`.
 - **Finding:** the gate is 3 round trips and those of the handler. As tracked rows of EF Core, one event costs 21.1 KB and five cost 62.0 KB, against 11.6 KB with the array insert; that insert needed one more round trip in the unit of work and was undone (RECORDED, [EF commit](ef-commit-2026-12-24.md)). Here the runtime owns the transaction and the events, so the insert and `COMMIT` can share one batch.
@@ -782,7 +803,7 @@ Sorted by when they are needed.
 - **The three reviews** of section 12 read and calculated; none ran anything. Read again in the code for this page: MSG-1, DB-1, GC-2, RMQ-1 to RMQ-3, OUT-2, OUT-4, MEA-1, MEA-3, MEA-9 and the throw of GC-3. The other items rest on one reading.
 - The whole path with a scoped handler, with our publisher's headers, or on Npgsql 11 with these changes. The figures by part come from Npgsql 10.0.3.
 - The fix of RMQ-2, the stall of DB-2 and the endless claim of GC-3. All three are findings from a part or from reading.
-- DB-4 with 1 and 5 events; the SQL of GC-3, PG-4 and PG-5; PG-3 with autovacuum on; PG-6 with several sessions.
+- The SQL of GC-3, PG-4 and PG-5; PG-3 with autovacuum on; PG-6 with several sessions.
 - Acknowledgement frames with 8 workers, writes for each publish, and memory for each connection and channel (RMQ-5, 7, 8).
 - Kafka: the bytes of both publishers and both consumers, a rebalance, and whether derived ids fit the age rules of the inbox. NATS: a real server.
 - PostgreSQL 18, a cluster of RabbitMQ, TLS, PgBouncer and a comparison of the GC settings.

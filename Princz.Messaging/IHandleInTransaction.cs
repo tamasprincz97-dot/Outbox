@@ -12,6 +12,7 @@ namespace Princz.Messaging;
 /// <para>After a deadlock or a serialization failure the handler runs again, up to three times, in a new transaction and a new scope. What
 /// it does in the database takes effect once for each message. A call to another system can repeat, and holds the locks while it waits.</para>
 /// <para>The scope is as for <see cref="IHandle{T}"/>, for each message instead of each group.</para>
+/// <para>The package Princz.Messaging.EntityFrameworkCore brings a context of EF Core into the transaction, and saves it: <c>context.Db&lt;TContext&gt;()</c>.</para>
 /// </remarks>
 /// <typeparam name="T">The message, with a <see cref="Princz.Outbox.MessageAttribute"/>.</typeparam>
 public interface IHandleInTransaction<in T>

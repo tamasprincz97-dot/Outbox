@@ -17,7 +17,7 @@ namespace Princz.Outbox.Test.TestCases;
 /// <see cref="GroupProcessor"/> without a broker: what each failure does to its own message and to the others of the group, checked
 /// on the settlements and on the committed rows.
 /// </summary>
-public sealed class GroupProcessorTests(TestDbInDockerFixture fixture, ITestOutputHelper output) : TestDbTestBase(fixture), IAsyncLifetime
+public sealed partial class GroupProcessorTests(TestDbInDockerFixture fixture, ITestOutputHelper output) : TestDbTestBase(fixture), IAsyncLifetime
 {
     public sealed record Work(int Number, string? Note = null);
 

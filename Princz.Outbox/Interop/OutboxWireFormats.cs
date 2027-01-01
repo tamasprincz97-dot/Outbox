@@ -13,7 +13,7 @@ namespace Princz.Outbox;
 /// A type may have one MassTransit and one Wolverine registration. They merge into one message when their body, content
 /// type and destination agree (MassTransit raw JSON with Wolverine native, or the MassTransit envelope with Wolverine's
 /// <see cref="WolverineWireFormat.MassTransitInterop"/>); otherwise the second throws. Every built-in format needs the
-/// type's rows stored as JSON with no encoding.
+/// type's rows stored as JSON, and all but that of a <see cref="MessageAttribute"/> with no encoding.
 /// </remarks>
 public sealed class OutboxWireFormats
 {
@@ -130,17 +130,20 @@ public sealed class OutboxWireFormats
     /// <summary>Whether <paramref name="type"/> was given MassTransit's native content, which its rows must hold too.</summary>
     internal bool NeedsMassTransitSerializer(Type type) => ByType[type].Registration.NativeContent;
 
+    /// <summary>Whether the consumers of <paramref name="type"/> read compressed content. Freezes the registry.</summary>
+    internal bool TakesEncodedRows(Type type) => ByType[type].Registration.TakesEncodedRows;
+
     /// <summary>One line on what <paramref name="type"/> sends, for the start-up log.</summary>
     internal string Describe(Type type) => ByType[type].Registration.Describe(type);
 
     /// <summary>
     /// Why a row cannot be sent in a wire format, or null when it can: every built-in format needs a row stored as JSON with
-    /// no encoding, and the MassTransit envelope needs a JSON object (first non-whitespace byte <c>{</c>, so a BOM fails).
+    /// no encoding (but see <paramref name="takesEncodedRows"/>), and the MassTransit envelope needs a JSON object (first non-whitespace byte <c>{</c>, so a BOM fails).
     /// </summary>
-    internal static string? RejectReason(in OutboxStoredMessage message, bool envelope)
+    internal static string? RejectReason(in OutboxStoredMessage message, bool envelope, bool takesEncodedRows = false)
     {
-        if (message.Format != OutboxContentFormat.Json || message.Encoding != OutboxContentEncoding.None)
-            return $"Type id {message.TypeId} has a wire format, which needs rows stored as Json with no encoding, but this row is " +
+        if (message.Format != OutboxContentFormat.Json || (message.Encoding != OutboxContentEncoding.None && !takesEncodedRows))
+            return $"Type id {message.TypeId} has a wire format, which needs rows stored as Json{(takesEncodedRows ? "" : " with no encoding")}, but this row is " +
                    $"{message.Format} with encoding {message.Encoding}. Give the type a JSON serializer " +
                    "(AddOutboxSerializers(..., s => s.For<T>(new SystemTextJsonOutboxSerializer(options)))). Replaying this row does not fix it.";
         if (envelope && !IsJsonObject(message.Content.Span))
@@ -216,6 +219,9 @@ internal sealed record OutboxWireRegistration(
     /// <summary>The <see cref="Framework"/> of a type registered by its <see cref="MessageAttribute"/>.</summary>
     public const string NamedFramework = "[Message]";
 
+    /// <summary>The receiver of Princz.Messaging decodes. MassTransit and Wolverine read the stored bytes as JSON.</summary>
+    public bool TakesEncodedRows => Framework == NamedFramework;
+
     /// <summary>One message for both frameworks: body, content type and destination must agree.</summary>
     public static OutboxWireRegistration Merge(Type type, OutboxWireRegistration first, OutboxWireRegistration second)
     {
@@ -267,6 +273,7 @@ internal sealed record OutboxWireRegistration(
             Headers = AmqpHeaders,
             Envelope = Envelope,
             RetryMissingDestinationAfter = RetryMissingDestinationAfter,
+            TakesEncodedRows = TakesEncodedRows,
         }, null);
     }
 

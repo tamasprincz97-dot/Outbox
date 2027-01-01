@@ -42,7 +42,8 @@ and 2,019 B in groups of up to 16**; MassTransit with this library's inbox takes
 public sealed record OrderPlaced(Guid OrderId, string Customer);
 
 builder.Services.AddMessaging(m => m
-    .UseNpgsql(dataSource)                         // or .UseEntityFramework<ShippingDbContext>()
+    .UseNpgsql(dataSource)
+    .UseEntityFramework<StockContext>()            // only for handlers that save with EF Core
     .UseRabbitMq("amqp://rabbit")
     .AddHandlers(typeof(Program).Assembly));       // queues, exchanges, bindings and dead letters follow
 
@@ -89,7 +90,7 @@ public sealed class ReserveLocked : IHandleInTransaction<OrderPlaced>
 | Cost of a duplicate | One `SELECT` and one more batch | None, it claims first |
 | Cost of a bad message for its group | None if the handler throws; one more batch if its SQL fails | None: each message has its own transaction |
 
-`IHandleInTransaction<T>` is built, without `Db<TContext>()`, which comes with the EF Core package. What the runtime does for it:
+`IHandleInTransaction<T>` is built. What the runtime does for it:
 
 - It opens the connection, begins the transaction (`[Handler(IsolationLevel = …)]`, `READ COMMITTED` by default), claims the marker, writes
   the events after the handler, and commits. The group size is always 1.
@@ -100,9 +101,43 @@ public sealed class ReserveLocked : IHandleInTransaction<OrderPlaced>
 - PostgreSQL ends the transaction of a handler that was left behind, after the time limit and 5 s without a statement
   (`idle_in_transaction_session_timeout`, for this transaction only). Until then a repeated delivery goes back uncounted.
 
+**EF Core** (built, `Princz.Messaging.EntityFrameworkCore`, not published yet). `UseEntityFramework<TContext>()` brings a context that the
+application registered with `AddDbContextPool` or `AddDbContext` into that transaction:
+
+- The runtime puts the context on the connection of the message, saves it when the handler returns, and commits it with the marker and the
+  events. Afterwards the context gets its own connection string and command timeout back, so a pool can give it to anybody.
+- A handler with scoped services gets the context in the transaction already, also inside a repository. Without the call, or from an
+  `IDbContextFactory`, a context has a connection of its own and commits apart from the message.
+- A save that fails, is caught or was answered by an interceptor without storing anything rejects the message. Nothing is saved for a
+  handler that ended the transaction.
+- A retrying execution strategy (`EnableRetryOnFailure`) is off inside the handler. It refuses a transaction that it did not begin, and
+  the runtime repeats the whole message with a new context.
+- Events of `outbox.For(db)` and `AddPendingMessage` are stored by the save, and the dispatcher is woken once after the commit. They continue
+  the span of the message, but get neither its correlation id nor, when the sampler dropped the span, its trace. `context.Publish` has both.
+- The runtime commits, not EF, so an interceptor for `TransactionCommitted` is not called. Enums, NodaTime and other mappings of a data
+  source must be set on the one of the messaging library.
+- The start fails for a context that is missing, not scoped (also a singleton), not on Npgsql, on another database, or with a model that EF refuses.
+
 **A rule for a single update.** `context.ExecuteOne($"UPDATE …")` demands exactly one changed row. The answer comes after the commit,
 so the check runs in PostgreSQL: for any other count it casts a fixed text to a number, and the error quotes that text (built). So the
 runtime tells it from every error of the statement itself, such as a division by zero in the `UPDATE`, which counts at once.
+
+**A test of a handler** needs no database and no broker (built, namespace `Princz.Messaging.Testing`):
+
+```csharp
+var result = await new HandlerTest().RunAsync(new ShipOrder(), new OrderPlaced(orderId, "O'Hara"));
+
+Assert.Equal("INSERT INTO shipments (message_id, order_id) VALUES ($1, $2)", result.Statements[0].Sql);
+Assert.Equal(orderId, result.Statements[0].Parameters[1].Value);
+Assert.Equal(new ShipmentRequested(orderId), result.Events[0].Read<ShipmentRequested>());
+```
+
+- `RunAsync<ShipOrder, OrderPlaced>(services, message)` takes the handler from a new scope of a container, with its serializer and clock.
+- An exception of the handler leaves `RunAsync` unchanged, and there is no result. What production refuses while the handler runs, such as a
+  `COMMIT` or a value in quotes, is refused here with the same error.
+- PostgreSQL never sees the statements. Whether they are right, how many rows `ExecuteOne` changes, and every `IHandleInTransaction<T>`
+  need a test with a database.
+- Events register themselves here. That the host knows an event of another assembly (`AddMessages`) is not tested.
 
 ## 3. MassTransit's conveniences, one by one
 
@@ -115,7 +150,7 @@ runtime tells it from every error of the statement itself, such as a division by
 | `UseMessageRetry`, `UseDelayedRedelivery` | Short retry in the process for deadlocks and serialization failures; delayed retry by the broker | M1 |
 | `_error` and `_skipped` queues | One dead-letter queue for each queue. RabbitMQ's shovel moves messages back. | M1 |
 | `Batch<T>` | Groups work without any change to the handler. `IHandleGroup<T>` for SQL over a whole group. | M1, M2 |
-| Test harness | `HandlerTest`: call the handler, then look at the recorded statements and events. No container, no waiting. Later a harness in memory for whole flows. | M1, M2 |
+| Test harness | `HandlerTest`: call the handler, then look at the recorded statements and events. No container, no waiting (built, [section 2](#2-how-it-looks)). Later a harness in memory for whole flows. | M1, M2 |
 | `ISendEndpoint` | `context.Send(message, "queue")` | M2 |
 | `Fault<T>` | `IHandle<Faulted<T>>`, published when a message becomes a dead letter | M2 |
 | Filters | `m.Use(...)`, composed at the start; no cost when absent | M2 |
@@ -220,12 +255,14 @@ service. Sending from memory after the commit stays retired
 | A handler throws while recording | Forget what it recorded. The group goes on without it. Reject it with requeue. | yes |
 | A statement fails | Npgsql names the failing command, the runtime knows its message. Take it out and send the rest again. | yes, that one only |
 | Deadlock or serialization failure | Repeat the group, at most three times | no |
+| A migration changed a table, and the server refuses the plan that a connection had prepared | As a deadlock (built) | no |
 | A local error of the batch: a timeout, a cancellation, a value that Npgsql cannot send | The recording is empty and the connection has ended (built), because Npgsql 10.0.3 leaves its commands and statements half prepared. Run the handlers again, one message at a time. | Only a message that then fails alone |
 | A handler throws, and its message was processed before | Look for its marker before the attempt is counted or the message becomes a dead letter. If there is one, acknowledge. | no |
 | No connection can be opened, also with too many connections (53300) | As for a database that is away. The recording stays complete (built). | no |
 | The database is away | Wait 1 s, return the group with a nack. Never one by one. | no |
 | The answer of the commit was lost | As above. The next attempt finds the markers. | no |
-| Content or message id cannot be read | Dead letter | at once |
+| Content or message id cannot be read, also a compressed body that is corrupt or does not say its size | Dead letter (built) | at once |
+| A compression or a dictionary that this instance does not know | As an unknown message name: a nack while the event is less than a day old, then counted (built). A newer publisher was deployed first. | as there |
 | Unknown message name, and the event is less than a day old | Nack; the broker delays it, and an instance that knows the name gets it (built). Old instances see new messages during a deployment. One log line a minute for each name. The age comes from the AMQP timestamp, the time of the outbox row, and from the id only without one, because an id from outside says nothing about the age (FIX-1, built). | no |
 | Unknown message name on an older event or one with a wrong timestamp, without a timestamp on an id that is not time-ordered, or no name at all | Reject with requeue; the broker delays it and dead-letters it at the limit (built). Not a dead letter at once: after a long backlog a healthy message can be a day old when it arrives. | yes |
 | Clean stop | Cancel, wait for the last callback, finish the running groups, nack the last received tag with `multiple: true, requeue: true`, close. Closing alone counts, and a nack of tag 0 does nothing (run). | no |
@@ -237,7 +274,7 @@ service. Sending from memory after the commit stays retired
 | A group takes longer than 1 min | Send nothing again, also not after its duplicates left, and try no further message alone, but always the first; return the rest (built). It ends no running step: a handler and the command timeout have their own limits. | What failed: yes. The rest: no |
 | A value in braces where PostgreSQL reads no parameter: in a string (`'…'`, `E'…'`, `$tag$…$tag$`), a quoted name or a comment, or directly beside a name, a number or another value | The message fails with an explanation (built). PostgreSQL would take most such texts and store `$1`. | yes |
 | A handler does not return | After 30 s, or the time set for it, its token is canceled and the message counts as failed (built). If it ignores that for 5 s more, it is left behind: another processor settles the group, what is committed stays, and the neighbours go back. At 8 such handlers the queue is no longer received from until one ends, so other instances get its messages. A consumer timeout of the broker must be longer than a whole group may take: from RabbitMQ 4.3 it returns the message without raising `delivery-count` (read). | yes, that one only |
-| A message is larger than `MaxMessageBytes` | A dead letter at once, neither copied nor deserialized (built). There is no limit by default |
+| A message is larger than `MaxMessageBytes`, as it was sent or decompressed | A dead letter at once, neither copied nor decompressed nor deserialized (built). There is no limit by default |
 | Large messages wait in memory | With `MaxBufferedBytes` the prefetch becomes so small that their arrays stay inside it, also after a lost connection and beside handlers that were left behind (built). There is no limit by default |
 | `ExecuteOne` found no row or several | What the handler read is out of date. Run that handler again, alone, up to three times; then reject. | Only after the third try |
 
@@ -261,7 +298,41 @@ partly random wait.
   another message: it is still in that session's list.
 - **A stop whose time is over** cancels the handlers, waits 5 s more, and returns what is not settled, uncounted. A handler that ignores its
   token is left behind, and what it recorded is not sent.
-- **Not in it yet:** activities and the trace context, compressed content, one connection for several queues.
+- **Not in it yet:** one connection for several queues.
+
+**Compressed messages** (built). A service compresses by its serializer: `AddZstdDictionaryOutboxSerializer(new SystemTextJsonOutboxSerializer(JsonSerializerOptions.Web), current, [previous])`,
+or `AddOutboxSerializers` for single types. The row, the message on the broker and the events of a handler then have `content-encoding: x-zstd-dictionary`.
+Nothing else changes, and a plain message is read as before.
+
+- The receiver looks at the header of the frame first: the dictionary, and the decompressed size against `MaxMessageBytes` and the limit of the serializer.
+  A frame without a size is refused. The worker decompresses into a pooled array right before the JSON is read, and gives it back before the handler begins.
+- `MaxBufferedBytes` covers that array too: one for each worker, so the prefetch is smaller by the concurrency.
+- **Order of a deployment:** first all receivers and dispatchers with the serializer and the dictionary, then the services that write with it. A
+  dispatcher of an older version refuses a compressed row of a named message for good. Keep an old dictionary until no row, message or dead letter needs it.
+- MassTransit and Wolverine formats still refuse compressed rows, because their consumers read the stored bytes as JSON.
+- Allocated per message by the receiver without the decoded object, in groups of up to 16: 950 B at 512 B of JSON, 945 B at 4 KiB, 875 B at 8 KiB; alone 2,056 B at
+  512 B. The gates of plain messages hold for them too. 512 B became 179 B, 4 KiB 892 B and 8 KiB 1,617 B on text of the test. Times were not measured.
+
+**Tracing** (built, `MessagingInstrumentation`). One trace runs from the publisher over the handler to the events that the handler publishes.
+
+- **The span.** `inbox.process`, of kind consumer, from the source `Princz.Messaging`: one for each group, from its first handler to the end of
+  its commit and not to the answer to the broker. For a message alone its parent is the publisher. A larger group is the root of a trace of
+  its own with a link to each publisher. It carries the queue, the handler, the outcome and, after a failure, the type of the error without its text.
+- **The events.** An event goes into the trace of its own message, also when the span of the group has another trace or the sampler dropped
+  it. Its parent is the current activity if that belongs to the trace of the message, and otherwise the publisher. A message without a
+  valid trace gives its events the span of the group. The same holds for `IHandleInTransaction<T>`.
+- **The correlation id** of a message goes on to its events, with or without a listener. An id of the event, and before it the one in
+  `OutboxPublishOptions`, counts more.
+- **The header.** `traceparent` is read as the runtime reads it: 55 bytes, otherwise it is ignored and the message is handled. What goes on is
+  written anew as version 00. `tracestate` is neither read nor sent.
+- **Sampling.** A message alone can follow the decision of its publisher. A group has no parent, so a sampler that follows parents decides
+  anew for each group. An event tells the next service the decision for its own trace.
+- **Without a listener** on the source the header is not used, and the trace ends at the service, as before. To pass it on would cost a
+  string for each event.
+- **Its cost** for each message with one event (run, a shared machine, without a broker): nothing measurable without a listener, also when the
+  message has a trace. With one that samples, about 1,040 B more alone and 395 B in groups of 16; with one that drops, about 300 B and 280 B.
+- **Not in it yet:** a span for each message of a group, a span for the answer to the broker, `tracestate`, and an option that
+  sets the trace of one event.
 
 **Needs from the outside:** Npgsql names the failing command only with `Include Failed Batched Command=true` (read, run). The
 runtime sets it on its own
@@ -365,7 +436,7 @@ complete the packages are previews.
 | Step | Content | Changes in the present code | Done when |
 |---|---|---|---|
 | **M1a**, built | The parts of the present packages, internal until M1b uses them | **Persistence.Npgsql:** `NpgsqlRecordedBatch` sends markers without `ON CONFLICT`, recorded statements and events in one round trip, and takes a failed or processed message out; the public `NpgsqlOutage.IsDatabaseAway` replaces the copies in the guide, the README and the samples. **Core:** `OutboxWireFormats.Named` takes the message name, the exchange and the type id from `[Message]`. **Inbox metrics:** `InboxProcessor.CountRecordedGroup`. | Their own tests; `OutboxDispatcherAllocationTests` unchanged |
-| **M1b**, begun: group processing and `AddMessaging` (`Princz.Messaging`), the receiver and `UseRabbitMq` (`Princz.Messaging.RabbitMq`) are built, not published yet | Handlers, conventions, recorded batch, `IHandleInTransaction<T>`, failure rules, clean stop, reconnect, `HandlerTest`. `IHandleInTransaction<T>` is built. Still missing: EF Core, `HandlerTest`, activities, compressed content, packages. | `InternalsVisibleTo` for the new packages, `[Message]` public, and `Directory.Build.targets` and `ci/pack-release.sh` also for `Princz.Messaging*` | The tests and gates of section 8 for M1 (M1a and M1b). |
+| **M1b**, begun: group processing and `AddMessaging` (`Princz.Messaging`), the receiver and `UseRabbitMq` (`Princz.Messaging.RabbitMq`) are built, not published yet | Handlers, conventions, recorded batch, `IHandleInTransaction<T>`, failure rules, clean stop, reconnect, `HandlerTest`. `IHandleInTransaction<T>`, EF Core, `HandlerTest`, activities and compressed messages are built. Still missing: packages. | `InternalsVisibleTo` for the new packages, `[Message]` public, and `Directory.Build.targets` and `ci/pack-release.sh` also for `Princz.Messaging*` | The tests and gates of section 8 for M1 (M1a and M1b). |
 | **M0**, later | Repair the guide's clean stop as in [section 5](#5-when-something-fails) | `docs/guide.md`, `ConsumerOutageTests.cs` | More clean stops than the delivery limit, and no dead letter |
 | **M2** | Send, `Faulted<T>`, filters, order by key, group handlers, harness in memory, MassTransit guide | `OutboxMetadata` version 3, `OutboxDispatcher`, the isolating publisher | Both directions of a move under load without a lost or doubled effect |
 | **M3** | Schedule, recurring messages | One table in `outbox.sql` and a migration | 100,000 messages due in one second do not break the latency limits of normal traffic |
@@ -406,6 +477,10 @@ never given to another message. A test registers them in two orders with a regis
   other arguments, is one error in the log and an unhealthy check, and that is not tried again until the host is started again. A limit of
   connections is no refusal, because a deployment reaches it for a moment.
 - **Pool (built):** that of a connection string ends with the host. One that the application passed, or registered itself, stays its own.
+  The start warns when it has fewer connections than the handlers and the dispatcher can use at the same time.
+- **Prepared statements (built):** a connection string gets `Max Auto Prepare=50` and `Auto Prepare Min Usages=2` unless it says otherwise. A warm
+  group then sends no Parse message. Write `Max Auto Prepare=0` for a PgBouncer in transaction mode that cannot keep prepared statements. A
+  data source that the application passed keeps its settings; the start writes one line when it prepares nothing.
 - **Keys (built):** a registration of a handler with a key is for whoever asks with that key. The receivers use the one without, and add it
   when it is missing.
 - **Scope:** a handler is one instance only when each constructor argument is registered as a singleton. A transient service counts as
@@ -517,7 +592,7 @@ the rows of the own receiver and the 8 KiB rows are two rounds.
 - The MassTransit row uses this library's inbox and one message at a time. MassTransit's own inbox, outbox and batch consumers
   were not measured, nor was Wolverine.
 - The prototype has no logs, metrics, activities, scopes or reconnect. The library will need more; the gates leave room for it.
-- Not tried: EF Core, sagas, schedule, requests, a killed process and a database outage on the new path. All
+- Not measured: EF Core. Not tried: sagas, schedule, requests, a killed process and a database outage on the new path. All
   figures above are for handlers that write without reading.
 - The prototype in the repository still claims first after a duplicate and runs handlers again. The loop of section 4 and the rule for
   `ExecuteOne` ran in a changed copy that is not in the repository, in single short runs; the `ExecuteOne` runs were made twice for each
