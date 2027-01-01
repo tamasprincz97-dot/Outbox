@@ -17,7 +17,7 @@ namespace Princz.Outbox.Persistence.Npgsql;
 /// timeout while it runs, leave the transaction aborted: roll it back. The first insert on a physical connection prepares the
 /// statement there, one more round trip. Await each result once.</para>
 /// </remarks>
-public readonly struct TransactionOutbox
+public readonly partial struct TransactionOutbox
 {
     private readonly NpgsqlOutboxWriter? _writer;
     private readonly NpgsqlConnection? _connection;

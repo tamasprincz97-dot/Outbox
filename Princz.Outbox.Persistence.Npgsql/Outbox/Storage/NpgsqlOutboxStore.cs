@@ -36,7 +36,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxEarlyClaimStore, 
 
     /// <summary>An open connection the caller disposes, which gives it back to its pool.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private protected async ValueTask<NpgsqlConnection> OpenAsync(CancellationToken ct)
+    internal async ValueTask<NpgsqlConnection> OpenAsync(CancellationToken ct)
     {
         if (_dataSource is not null) return await _dataSource.OpenConnectionAsync(ct);
         var connection = CreateUnopenedConnection();
@@ -609,9 +609,10 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxEarlyClaimStore, 
     /// <summary>
     /// The startup check (<see cref="OutboxSchemaCheck"/>): throws on a missing table, a half-partitioned Split schema, a DEFAULT partition,
     /// a Split schema without its fresh index or with EF's linking foreign key, or partitioning configured on plain tables; logs Critical when partitioned tables are maintained by nobody, or when the
-    /// newest partition is less than one Interval ahead. False when the database could not be reached, so nothing was checked.
+    /// newest partition is less than one Interval ahead. With <paramref name="schedules"/> the table of the scheduled messages must exist
+    /// too. False when the database could not be reached, so nothing was checked.
     /// </summary>
-    internal async Task<bool> CheckSchemaAsync(bool maintainedOrDeclared, ILogger logger, CancellationToken ct, bool logUnreachable = true)
+    internal async Task<bool> CheckSchemaAsync(bool maintainedOrDeclared, ILogger logger, CancellationToken ct, bool logUnreachable = true, bool schedules = false)
     {
         NpgsqlConnection connection;
         OutboxPartitioning.Detection found;
@@ -627,6 +628,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxEarlyClaimStore, 
         await using (connection)
         {
             await CheckTablesAsync(connection, ct);
+            if (schedules) await CheckScheduleTableAsync(connection, ct);
             found = await OutboxPartitioning.DetectAsync(connection, Sql, ct);
             if (found.Half)
                 ThrowHelper.ThrowInvalidOperationException($"Only some of the outbox tables ({string.Join(", ", Sql.Tables)}) are partitioned.");
@@ -676,15 +678,12 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxEarlyClaimStore, 
         };
         await using var reader = await command.ExecuteReaderAsync(ct);
         await reader.ReadAsync(ct);
-        var script = Schema == OutboxSchemaName.Default
-            ? $"run {(split ? "outbox-split.sql" : "outbox.sql")} (in the folder sql of the package Princz.Outbox.Persistence.Npgsql)"
-            : $"run the script that {nameof(OutboxSchema)}.{nameof(OutboxSchema.CreateSql)} returns for the schema {Schema}";
         if (await reader.IsDBNullAsync(0, ct))
         {
             if (reader.GetBoolean(2)) return;
             ThrowHelper.ThrowInvalidOperationException(
                 $"The table {Sql.Prefix}{Sql.Tables[0]} has no metadata column, which this version reads. Update the schema before the host starts: " +
-                $"{script} or the EF " +
+                $"{Script} or the EF " +
                 $"Core migrations. An application with its own DbContext runs {nameof(OutboxSchema)}.{nameof(OutboxSchema.MetadataColumnSql)} in a migration of its own.");
         }
         ThrowHelper.ThrowInvalidOperationException(
@@ -692,8 +691,24 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxEarlyClaimStore, 
             (reader.GetBoolean(1)
                 ? $"It has the tables of the {otherLayout} layout: if that is the one you use, register it with AddOutboxStorageLayout(OutboxStorageLayout.{otherLayout}). Otherwise create"
                 : "Create") +
-            $" the schema before the host starts: {script} or the EF Core migrations.");
+            $" the schema before the host starts: {Script} or the EF Core migrations.");
     }
+
+    /// <summary>Only a host that moves scheduled messages needs the table, so an update of the library alone stops no other.</summary>
+    private async ValueTask CheckScheduleTableAsync(NpgsqlConnection connection, CancellationToken ct)
+    {
+        await using var command = new NpgsqlCommand($"SELECT to_regclass('{Sql.Schedule.Table}') IS NULL", connection);
+        if (await command.ExecuteScalarAsync(ct) is not true) return;
+        ThrowHelper.ThrowInvalidOperationException(
+            $"{nameof(NpgsqlOutboxServiceCollectionExtensions.AddOutboxScheduleService)} needs the table {Sql.Schedule.Table}, which is missing. Create it before "
+            + $"the host starts: {Script} or the EF Core migrations. An application with its own DbContext runs "
+            + $"{nameof(OutboxSchema)}.{nameof(OutboxSchema.ScheduledMessagesSql)} in a migration of its own.");
+    }
+
+    // What creates the tables, for the messages of the start check.
+    private string Script => Schema == OutboxSchemaName.Default
+        ? $"run {(Layout == OutboxStorageLayout.Split ? "outbox-split.sql" : "outbox.sql")} (in the folder sql of the package Princz.Outbox.Persistence.Npgsql)"
+        : $"run the script that {nameof(OutboxSchema)}.{nameof(OutboxSchema.CreateSql)} returns for the schema {Schema}";
 
     /// <summary>
     /// Split needs <see cref="OutboxSchema.PostCreateSql"/>: without it the fresh claim walks the state primary key through all

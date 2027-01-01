@@ -50,6 +50,19 @@ internal static class OutboxMetadata
     internal static string Format(Guid messageId) => $$"""{"v":1,"messageId":"{{messageId:D}}"}""";
 
     /// <summary>
+    /// <paramref name="text"/>, a text that <c>Format</c> wrote, with <paramref name="messageId"/> when it has no message id: for a
+    /// row that gets a new id before it is sent. The bytes are those that <c>Format</c> gives with the id.
+    /// </summary>
+    internal static string WithMessageId(string? text, Guid messageId)
+    {
+        if (text is null) return Format(messageId);
+        if (Read(Encoding.UTF8.GetBytes(text), out var own) != OutboxMetadataState.Readable)
+            throw new InvalidOperationException("The metadata was not written by this version.");
+        // The version is the first property, and a text without an id has another one after it.
+        return own is not null ? text : text.Insert(text.IndexOf(',') + 1, $"\"messageId\":\"{messageId:D}\",");
+    }
+
+    /// <summary>
     /// The stored text of a row, or null when there is nothing to store. The names have a fixed order and the headers are sorted,
     /// so equal values give equal bytes in whatever order they were set. The publishing call has checked the headers: each value is
     /// a <see cref="string"/>, <see cref="long"/>, <see cref="double"/>, <see cref="bool"/>, <see cref="Guid"/> or

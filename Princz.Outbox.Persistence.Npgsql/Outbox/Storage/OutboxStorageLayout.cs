@@ -68,6 +68,8 @@ internal sealed class OutboxLayoutSql
     internal required OutboxStorageLayout Layout { get; init; }
     /// <summary>The schema of every table in the statements. This instance is so the one value for layout and schema.</summary>
     internal string Schema { get; private init; } = OutboxSchemaName.Default;
+    /// <summary>The statements of the scheduled messages.</summary>
+    internal OutboxScheduleSql Schedule => field ??= new(this);
     /// <summary>What stands before a table name.</summary>
     internal string Prefix => field ??= Schema + ".";
     /// <summary>A text written for the default schema, in this instance's (<see cref="OutboxSchemaName.In"/>).</summary>

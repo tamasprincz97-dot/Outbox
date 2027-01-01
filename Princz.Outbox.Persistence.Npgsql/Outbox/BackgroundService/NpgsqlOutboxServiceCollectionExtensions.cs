@@ -272,6 +272,29 @@ public static class NpgsqlOutboxServiceCollectionExtensions
     }
 
     /// <summary>
+    /// Registers the service that puts scheduled messages
+    /// (<see cref="TransactionOutbox.ScheduleAsync{T}(T, DateTimeOffset, CancellationToken)"/>) into the outbox when they are due,
+    /// from where the dispatcher sends them. Without it in at least one process of the service they stay where they are. Call it
+    /// beside <c>AddNpgsqlOutboxServices</c> or <c>AddOutboxServices</c>, in as many processes as you like: one works at a time.
+    /// </summary>
+    /// <remarks>
+    /// <para>The start fails when the table <c>scheduled_messages</c> is missing (<see cref="OutboxSchema.ScheduledMessagesSql"/>).
+    /// The clock of the database decides what is due. The service looks every <see cref="OutboxOptions.RetryPollInterval"/>,
+    /// and at the time of the next message that it knows.</para>
+    /// <para>Messages that fall due together enter the outbox in parts: a part fills it up to 500 waiting messages, so that other
+    /// messages do not wait behind all of them. While the outbox stays fuller than that, 50 of them enter each second.</para>
+    /// </remarks>
+    public static IServiceCollection AddOutboxScheduleService(this IServiceCollection services)
+    {
+        services.TryAddSingleton(new OutboxScheduleMarker());
+        services.TryAddSingleton<IOutboxNotifier, OutboxNotifier>();
+        services.AddOptions<OutboxOptions>();
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<OutboxOptions>, OutboxOptionsValidator>());
+        services.AddHostedService<OutboxScheduleService>();
+        return services;
+    }
+
+    /// <summary>
     /// Turns on partition maintenance for the stores the outbox registrations build (<c>AddOutboxServices</c>,
     /// <c>AddNpgsqlOutboxServices</c>; call before or after them). The schema must have been created with
     /// <see cref="OutboxPartitioning.EnableSql"/> using the same <paramref name="interval"/>. Also sets
