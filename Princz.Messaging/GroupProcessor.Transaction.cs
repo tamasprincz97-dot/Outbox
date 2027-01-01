@@ -116,7 +116,7 @@ internal sealed partial class GroupProcessor
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<Exception?> HandleInTransactionAsync(Delivery delivery, NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken ct)
     {
-        _transactional.Open(delivery.MessageId, connection, transaction);
+        _transactional.Open(delivery.MessageId, connection, transaction, delivery);
         var handling = _watch.Begin(ct);
         Exception? error = null;
         try

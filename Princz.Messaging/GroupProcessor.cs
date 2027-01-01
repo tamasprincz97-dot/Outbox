@@ -119,6 +119,7 @@ internal sealed partial class GroupProcessor : IDisposable
         _started = Stopwatch.GetTimestamp();
         (_returned, _outage) = (false, false);
         for (var i = 0; i < group.Count; i++) group[i].Begin(FirstCopy(group, i));
+        StartActivity(group);
         try
         {
             if (group[0].Route is TransactionRoute)
@@ -142,6 +143,7 @@ internal sealed partial class GroupProcessor : IDisposable
         if (_scope is not null) await EndScopeAsync();
         if (LeftBehind.IsCompleted) return false;
         Finish(group, _startedAt, _started);
+        EndActivity(_activity, group, ct.IsCancellationRequested);
         if (_outage && !ct.IsCancellationRequested) await PauseAsync(ct);
         return true;
     }
@@ -167,6 +169,7 @@ internal sealed partial class GroupProcessor : IDisposable
             GoBack(e, outage: !ct.IsCancellationRequested);
         }
         Finish(group, lost._startedAt, lost._started);
+        EndActivity(lost._activity, group, ct.IsCancellationRequested);
         if (_outage && !ct.IsCancellationRequested) await PauseAsync(ct);
     }
 
@@ -229,7 +232,7 @@ internal sealed partial class GroupProcessor : IDisposable
     private async ValueTask RecordAsync(Delivery delivery, CancellationToken ct)
     {
         _current = delivery;
-        _context.Open(delivery.MessageId);
+        _context.Open(delivery.MessageId, delivery);
         var handling = _watch.Begin(ct);
         Exception? error = null;
         try
@@ -433,6 +436,7 @@ internal sealed partial class GroupProcessor : IDisposable
         {
             if (delivery.Failure is not { } failure) continue;
             delivery.Settlement = failure is UnreadableMessageException or TransactionEndedException ? Settlement.DeadLetter : Settlement.Reject;
+            _error ??= failure;
             Log(delivery, failure);
         }
     }
@@ -457,6 +461,7 @@ internal sealed partial class GroupProcessor : IDisposable
     private void GoBack(Exception? reason, bool outage)
     {
         (_returned, _outage) = (true, outage);
+        _error ??= reason;
         Log(reason);
     }
 

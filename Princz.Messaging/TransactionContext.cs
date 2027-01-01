@@ -10,6 +10,7 @@ public sealed class TransactionContext
 {
     private readonly NpgsqlOutboxWriter _writer;
     private Guid _messageId;
+    private Delivery? _delivery;
     private NpgsqlConnection? _connection;
     private NpgsqlTransaction? _transaction;
     private NpgsqlArrayWriteBuffer? _events;
@@ -62,14 +63,15 @@ public sealed class TransactionContext
     public Guid Publish<T>(T message, OutboxPublishOptions? options = null) where T : notnull
     {
         _ = Transaction;
-        return _writer.Append(_events ??= _writer.RentBuffer(), message, options?.EventId, options, nameof(Publish) + " one by one");
+        return _writer.Append(_events ??= _writer.RentBuffer(), message, options?.EventId, options, nameof(Publish) + " one by one",
+            _delivery is { } delivery ? delivery.EventTraceParent() : OutboxEventId.CurrentTraceParent(), _delivery?.CorrelationId);
     }
 
     /// <summary>The scope of the message, for a handler that needs one.</summary>
     internal IServiceProvider? Services { get; set; }
 
-    internal void Open(Guid messageId, NpgsqlConnection connection, NpgsqlTransaction transaction) =>
-        (_messageId, _connection, _transaction) = (messageId, connection, transaction);
+    internal void Open(Guid messageId, NpgsqlConnection connection, NpgsqlTransaction transaction, Delivery? delivery = null) =>
+        (_messageId, _connection, _transaction, _delivery) = (messageId, connection, transaction, delivery);
 
     /// <summary>The handler can do nothing more with it.</summary>
     internal void Close() => (_connection, _transaction) = (null, null);

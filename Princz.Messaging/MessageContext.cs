@@ -11,6 +11,7 @@ public sealed class MessageContext
     private readonly NpgsqlRecordedBatch _batch;
     private readonly RecordedSqlPool _pool;
     private Guid _messageId;
+    private Delivery? _delivery;
     private bool _open;
 
     internal MessageContext(NpgsqlRecordedBatch batch, RecordedSqlPool pool)
@@ -54,7 +55,9 @@ public sealed class MessageContext
     public Guid Publish<T>(T message, OutboxPublishOptions? options = null) where T : notnull
     {
         EnsureOpen();
-        return _batch.Publish(message, options?.EventId, options);
+        return _delivery is { } delivery
+            ? _batch.Publish(message, options?.EventId, options, delivery.EventTraceParent(), delivery.CorrelationId)
+            : _batch.Publish(message, options?.EventId, options);
     }
 
     /// <summary>The scope of the group, for a handler that needs one.</summary>
@@ -69,7 +72,9 @@ public sealed class MessageContext
         }
     }
 
-    internal void Open(Guid messageId) => (_messageId, _open) = (messageId, true);
+    /// <param name="messageId">The id of the message.</param>
+    /// <param name="delivery">What the events inherit from, or null.</param>
+    internal void Open(Guid messageId, Delivery? delivery = null) => (_messageId, _delivery, _open) = (messageId, delivery, true);
 
     internal void Close() => _open = false;
 

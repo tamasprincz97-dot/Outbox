@@ -102,7 +102,11 @@ internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consume
 
     /// <summary>Records an event of the present message and returns its id: <paramref name="eventId"/>, its own, or a new one.</summary>
     internal Guid Publish<T>(T message, Guid? eventId = null, OutboxPublishOptions? options = null) where T : notnull =>
-        writer.Append(_events, message, eventId, options, nameof(Publish) + " one by one");
+        Publish(message, eventId, options, OutboxEventId.CurrentTraceParent(), null);
+
+    /// <summary>As above, with the trace and, for an event without a correlation id, the correlation id of the present message.</summary>
+    internal Guid Publish<T>(T message, Guid? eventId, OutboxPublishOptions? options, string? traceParent, Guid? correlationId) where T : notnull =>
+        writer.Append(_events, message, eventId, options, nameof(Publish) + " one by one", traceParent, correlationId);
 
     /// <summary>The handler of <paramref name="messageId"/> has returned: what was recorded since the last message belongs to it.</summary>
     /// <exception cref="ArgumentException">The id is empty, or was kept before: its marker would fail every send.</exception>

@@ -295,7 +295,28 @@ partly random wait.
   another message: it is still in that session's list.
 - **A stop whose time is over** cancels the handlers, waits 5 s more, and returns what is not settled, uncounted. A handler that ignores its
   token is left behind, and what it recorded is not sent.
-- **Not in it yet:** activities and the trace context, compressed content, one connection for several queues.
+- **Not in it yet:** compressed content, one connection for several queues.
+
+**Tracing** (built, `MessagingInstrumentation`). One trace runs from the publisher over the handler to the events that the handler publishes.
+
+- **The span.** `inbox.process`, of kind consumer, from the source `Princz.Messaging`: one for each group, from its first handler to the end of
+  its commit and not to the answer to the broker. For a message alone its parent is the publisher. A larger group is the root of a trace of
+  its own with a link to each publisher. It carries the queue, the handler, the outcome and, after a failure, the type of the error without its text.
+- **The events.** An event goes into the trace of its own message, also when the span of the group has another trace or the sampler dropped
+  it. Its parent is the current activity if that belongs to the trace of the message, and otherwise the publisher. A message without a
+  valid trace gives its events the span of the group. The same holds for `IHandleInTransaction<T>`.
+- **The correlation id** of a message goes on to its events, with or without a listener. An id of the event, and before it the one in
+  `OutboxPublishOptions`, counts more.
+- **The header.** `traceparent` is read as the runtime reads it: 55 bytes, otherwise it is ignored and the message is handled. What goes on is
+  written anew as version 00. `tracestate` is neither read nor sent.
+- **Sampling.** A message alone can follow the decision of its publisher. A group has no parent, so a sampler that follows parents decides
+  anew for each group. An event tells the next service the decision for its own trace.
+- **Without a listener** on the source the header is not used, and the trace ends at the service, as before. To pass it on would cost a
+  string for each event.
+- **Its cost** for each message with one event (run, a shared machine, without a broker): nothing measurable without a listener, also when the
+  message has a trace. With one that samples, about 1,040 B more alone and 395 B in groups of 16; with one that drops, about 300 B and 280 B.
+- **Not in it yet:** a span for each message of a group, a span for the answer to the broker, `tracestate`, and an option that
+  sets the trace of one event.
 
 **Needs from the outside:** Npgsql names the failing command only with `Include Failed Batched Command=true` (read, run). The
 runtime sets it on its own

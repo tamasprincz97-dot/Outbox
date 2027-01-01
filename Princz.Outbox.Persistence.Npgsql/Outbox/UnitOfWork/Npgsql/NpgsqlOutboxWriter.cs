@@ -468,21 +468,27 @@ public sealed partial class NpgsqlOutboxWriter(
     }
 
     /// <summary>Checks and serializes one message into <paramref name="buffer"/> and returns its id. When it throws, the buffer has no row more.</summary>
-    internal Guid Append<T>(NpgsqlArrayWriteBuffer buffer, T message, Guid? eventId, OutboxPublishOptions? options, string callForMany) where T : notnull
+    internal Guid Append<T>(NpgsqlArrayWriteBuffer buffer, T message, Guid? eventId, OutboxPublishOptions? options, string callForMany) where T : notnull =>
+        Append(buffer, message, eventId, options, callForMany, OutboxEventId.CurrentTraceParent(), null);
+
+    /// <summary>As above, with a trace that need not be the current one.</summary>
+    /// <param name="correlationId">For a message that has none and a call that gives none.</param>
+    internal Guid Append<T>(NpgsqlArrayWriteBuffer buffer, T message, Guid? eventId, OutboxPublishOptions? options, string callForMany,
+        string? traceParent, Guid? correlationId) where T : notnull
     {
         var type = message.GetType();
         EnsureRegistered(type, message, callForMany);
         var id = EventId(message, eventId);
         var typeSerializer = serializer.For(type);
         var metadata = OutboxEventId.MetadataOf(message, typeSerializer, options);
-        var correlationId = OutboxEventId.CorrelationOf(message, typeSerializer, options);
+        correlationId = OutboxEventId.CorrelationOf(message, typeSerializer, options) ?? correlationId;
         OutboxMessageIds.EnsureTimeOrdered(id, timeProvider.GetUtcNow(), _maxIdClockSkew, maxIdAge);
         var writer = buffer.Payload;
         var offset = writer.WrittenCount;
         // Serialize<T> only for the exact type: a message held as an interface keeps all its fields. No box for a struct.
         var encoding = typeof(T) == type ? typeSerializer.Serialize(message, writer) : typeSerializer.Serialize(message, type, writer);
         buffer.Add(id, MessageTypeHelper.GetIdFromType(type), offset, writer.WrittenCount - offset, encoding, typeSerializer.Format,
-            OutboxEventId.CurrentTraceParent(), correlationId, metadata);
+            traceParent, correlationId, metadata);
         return id;
     }
 

@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Frozen;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Threading.Channels;
@@ -128,7 +129,13 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
         }
         _queueTag = new("messaging.destination.name", Queue);
         _routes = routes.ToFrozenDictionary(StringComparer.Ordinal);
-        _createProcessor = createProcessor;
+        KeyValuePair<string, object?>[] tags = [new("messaging.system", "rabbitmq"), _queueTag];
+        _createProcessor = () =>
+        {
+            var processor = createProcessor();
+            processor.Tags = tags;
+            return processor;
+        };
         _time = time;
         _logger = new QuietLogger(logger);
         _bodies = bodies ?? ArrayPool<byte>.Shared;
@@ -404,7 +411,7 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
     private TimeSpan Longer(TimeSpan wait) => wait * 2 < _options.ReconnectMaximum ? wait * 2 : _options.ReconnectMaximum;
 
     /// <summary>Copies a message, whose body is valid only during the callback. Null when no handler can see it.</summary>
-    /// <param name="properties">The id and the name are read, and for an unknown name the time.</param>
+    /// <param name="properties">The id, the name, the trace and the correlation id are read, and for an unknown name the time.</param>
     /// <param name="body">The body.</param>
     /// <param name="session">Where it came from.</param>
     /// <param name="settlement">For null: what to tell the broker.</param>
@@ -430,6 +437,9 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
         }
         if (!_free.TryDequeue(out var delivery)) delivery = new();
         (delivery.MessageId, delivery.Route, delivery.Session) = (id, route, session);
+        // Also null, because the object had another message before.
+        delivery.TraceParent = properties.Headers?.TryGetValue("traceparent", out var trace) == true ? trace as byte[] : null;
+        delivery.CorrelationId = Guid.TryParse(properties.CorrelationId, out var correlation) && correlation != Guid.Empty ? correlation : null;
         if (_budget?.TryTake(session) == false) return delivery;
         delivery.Rented = _bodies.Rent(body.Length);
         body.CopyTo(delivery.Rented);
@@ -481,6 +491,8 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
     /// <summary>One worker for its whole life. When a handler is left behind, it goes on with another processor and settles the group.</summary>
     private async Task KeepWorkingAsync(GroupProcessor processor)
     {
+        // What was current at the start of the host would be the trace of every event.
+        Activity.Current = null;
         while (true)
         {
             var group = new List<Delivery>(_options.GroupSize);
@@ -556,7 +568,7 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
     {
         ReturnBody(delivery);
         // The list of a lost session is not taken apart, so the neighbours can still be set.
-        (delivery.Session, delivery.Original, delivery.Failure, delivery.Previous, delivery.Next) = (null!, null, null, null, null);
+        (delivery.Session, delivery.Original, delivery.Failure, delivery.TraceParent, delivery.Previous, delivery.Next) = (null!, null, null, null, null, null);
         _free.Enqueue(delivery);
     }
 
