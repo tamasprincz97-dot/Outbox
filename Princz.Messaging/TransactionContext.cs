@@ -104,9 +104,13 @@ public sealed class TransactionContext
     {
         try
         {
-            return await statement;
+            var result = await statement;
+            // A successful statement proves that a previously aborted transaction was recovered.
+            ScheduleError = null;
+            return result;
         }
-        catch (PostgresException e)
+        // An aborted transaction says only that an earlier statement failed, and that one can be the handler's.
+        catch (PostgresException e) when (e.SqlState != PostgresErrorCodes.InFailedSqlTransaction)
         {
             ScheduleError = e;
             throw;

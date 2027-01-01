@@ -524,12 +524,56 @@ public sealed partial class TransactionHandlerTests(TestDbInDockerFixture fixtur
             await processor.ProcessAsync(wrong, default);
             AssertSettled(wrong, Settlement.Reject);
 
+            if (right == "INSERT" && caught)
+            {
+                PostgresException? schedulingFailure = null;
+                bool? cancelled = null;
+                using var recovered = Processor(source, async (job, context, ct) =>
+                {
+                    await WriteAsync(job, context, ct);
+                    await context.Transaction.SaveAsync("before_schedule", ct);
+                    try { await context.ScheduleAsync(new JobDone(context.MessageId), DateTimeOffset.MaxValue, ct: ct); }
+                    catch (PostgresException error)
+                    {
+                        schedulingFailure = error;
+                        await context.Transaction.RollbackAsync("before_schedule", ct);
+                    }
+                    cancelled = await context.CancelScheduledAsync(Guid.NewGuid(), ct);
+                    try { await SqlAsync(context, "SELECT 1 / 0", ct); }
+                    catch (PostgresException) { }
+                }, new() { Outage = TimeSpan.FromMilliseconds(1) });
+                var recoveredGroup = Group(1);
+                await recovered.ProcessAsync(recoveredGroup, default);
+                Assert.Equal(PostgresErrorCodes.InsufficientPrivilege, schedulingFailure?.SqlState);
+                Assert.False(cancelled);
+                AssertSettled(recoveredGroup, Settlement.Reject);
+                await AssertStoredAsync(recoveredGroup, 0);
+            }
+
             await ExecuteAsync($"GRANT {right} ON {table} TO {role}");
             await processor.ProcessAsync(group, default);
             AssertSettled(group, Settlement.Acknowledge);
             await AssertStoredAsync(group, 1);
         }
         await ExecuteAsync($"DROP OWNED BY {role}; DROP ROLE {role};");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ScheduleAfterAnSqlErrorThatTheHandlerCaught_IsAFailureOfTheMessage(bool cancel)
+    {
+        await using var source = Source();
+        using var processor = Processor(source, async (_, context, ct) =>
+        {
+            try { await SqlAsync(context, "SELECT 1 / 0", ct); }
+            catch (PostgresException) { }
+            if (cancel) await context.CancelScheduledAsync(Guid.NewGuid(), ct);
+            else await context.ScheduleAsync(new JobDone(context.MessageId), DateTimeOffset.MaxValue, ct: ct);
+        }, new() { Outage = TimeSpan.FromMilliseconds(1) });
+        var group = Group(1);
+        await processor.ProcessAsync(group, default);
+        AssertSettled(group, Settlement.Reject);
     }
 
     [Fact]

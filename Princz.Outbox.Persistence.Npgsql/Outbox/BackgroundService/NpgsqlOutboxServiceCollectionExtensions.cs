@@ -283,6 +283,8 @@ public static class NpgsqlOutboxServiceCollectionExtensions
     /// and at the time of the next message that it knows.</para>
     /// <para>Messages that fall due together enter the outbox in parts: a part fills it up to 500 waiting messages, so that other
     /// messages do not wait behind all of them. While the outbox stays fuller than that, 50 of them enter each second.</para>
+    /// <para>It uses the data source of the dispatcher, with one more connection at a time. Its role also needs <c>SELECT</c>,
+    /// <c>UPDATE</c> and <c>DELETE</c> on <c>scheduled_messages</c> and <c>INSERT</c> on the tables of the outbox.</para>
     /// </remarks>
     public static IServiceCollection AddOutboxScheduleService(this IServiceCollection services)
     {
