@@ -1,5 +1,6 @@
 # Reviewer Guide — `Send` and `Faulted<T>` (`feat/messaging-send-and-faulted`)
 
+Pull Request: https://github.com/tamasprincz97-dot/Outbox/pull/126
 Base: `origin/main` (`0d754986`, after squash-merging PR 125).
 Branch: `feat/messaging-send-and-faulted` (`583bd7d`) — clean cherry-pick of `wip/messaging-send` + `wip/messaging-faulted` + review fixes + combined tests + recovery-host stdout race fix.
 
