@@ -24,7 +24,7 @@ A transactional outbox and inbox for .NET 10 on PostgreSQL. Messages are written
 
 - Your database is not PostgreSQL.
 - You need messages for one entity delivered in order. Batches run concurrently and retries take a separate lane.
-- You need scheduled delivery. The only delay is per type, on the AMQP 1.0 publisher with quorum queues on RabbitMQ 4.4.
+- You need recurring messages. [One message at a later time](docs/guide.md#a-message-that-goes-out-later) is supported.
 - You need request and response, or messages that expire. [Headers of your own](docs/guide.md#message-headers) and [an id from outside](docs/guide.md#a-message-id-from-outside) are sent.
 - You need Azure Service Bus, Amazon SQS or another broker not listed above.
 - You want a service bus: sagas, handler routing, a dead-letter UI. Dead letters are reached through `IOutboxStore.GetDeadLettersAsync` and `ReplayAsync`, or for many at once `CountDeadLettersAsync` and `ReplayManyAsync` ([how](docs/guide.md#sending-many-dead-letters-again)). Liveness and readiness checks come from `Princz.Outbox.Diagnostics.HealthChecks` ([health checks](docs/guide.md#health-checks)).

@@ -174,8 +174,10 @@ internal sealed partial class GroupProcessor
         if (ct.IsCancellationRequested) GoBack(error, outage: false);
         else if (answer is not null && IsConflict(answer)) return error;
         else if (NpgsqlOutage.IsDatabaseAway(error) || answer?.SqlState.StartsWith("53", StringComparison.Ordinal) == true) GoBack(error, outage: true);
-        // As for the insert of the events below: the handler did not write this statement.
-        else if (answer is not null && ReferenceEquals(answer, _transactional.ScheduleError) && IsDeploymentFault(answer)) GoBack(error, outage: true);
+        // As for the insert of the events below: the handler did not write this statement. Also when it caught the error, which aborted
+        // the transaction.
+        else if (answer is not null && _transactional.ScheduleError is { } own && IsDeploymentFault(own)
+            && (ReferenceEquals(answer, own) || answer.SqlState == PostgresErrorCodes.InFailedSqlTransaction)) GoBack(error, outage: true);
         else if (step == Step.Handle) delivery.Failure = error;
         // It has only ids: it waited too long, or the inbox table itself is the problem.
         else if (step == Step.Claim) GoBack(error, outage: error is not PostgresException { SqlState: PostgresErrorCodes.LockNotAvailable });

@@ -90,7 +90,7 @@ public sealed partial class NpgsqlOutboxWriter
         var id = EventId(message, options?.EventId);
         OutboxMessageIds.EnsureTimeOrdered(id, timeProvider.GetUtcNow(), _maxIdClockSkew, maxIdAge);
         var typeSerializer = serializer.For(type);
-        var metadata = OutboxMetadata.WithMessageId(OutboxEventId.MetadataOf(message, typeSerializer, options), id);
+        var metadata = OutboxEventId.MetadataOf(message, typeSerializer, options, id);
         correlationId = OutboxEventId.CorrelationOf(message, typeSerializer, options) ?? correlationId;
         var encoding = typeof(T) == type ? typeSerializer.Serialize(message, buffer.Payload) : typeSerializer.Serialize(message, type, buffer.Payload);
         parameters.Add(new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = id });
@@ -101,7 +101,7 @@ public sealed partial class NpgsqlOutboxWriter
         parameters.Add(new NpgsqlParameter<Guid?> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = correlationId });
         parameters.Add(new NpgsqlParameter<string?> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = traceParent });
         parameters.Add(new NpgsqlParameter<ReadOnlyMemory<byte>> { NpgsqlDbType = NpgsqlDbType.Bytea, TypedValue = buffer.Payload.WrittenMemory });
-        parameters.Add(new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = metadata });
+        parameters.Add(new NpgsqlParameter<string?> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = metadata });
         return id;
     }
 

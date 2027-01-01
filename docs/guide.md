@@ -1298,7 +1298,7 @@ if (!await outbox.For(connection, transaction).CancelScheduledAsync(timeout, ct)
 - **The answer of a cancel** counts when your transaction commits. `false` also means an unknown id. While the message is being moved, the call
   waits for the end of the move. In a transaction above `READ COMMITTED` it can then fail with `40001`: roll back and try again.
 - **Many at once.** The service keeps at most about 500 scheduled messages waiting in the outbox, so that other messages do not wait behind
-  all that are due. While the outbox stays fuller than that, 50 of them move each second.
+  all that are due. While the outbox stays fuller than that, 50 of them move about every second.
 - **The message is serialized when you schedule it.** A dispatcher must still know its type and format when it is sent.
 - **The table** `scheduled_messages` comes with the migrations of the library and with `outbox.sql` and `outbox-split.sql`. With your own
   `DbContext`, run `migrationBuilder.Sql(OutboxSchema.ScheduledMessagesSql())` in a migration. A process with

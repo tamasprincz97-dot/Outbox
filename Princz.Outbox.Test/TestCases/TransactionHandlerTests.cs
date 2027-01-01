@@ -490,9 +490,10 @@ public sealed partial class TransactionHandlerTests(TestDbInDockerFixture fixtur
     }
 
     [Theory]
-    [InlineData("INSERT")]
-    [InlineData("DELETE")]
-    public async Task ScheduleTableThatCannotBeWritten_ReturnsTheMessage_ButAnErrorOfTheHandlerCounts(string right)
+    [InlineData("INSERT", false)]
+    [InlineData("DELETE", false)]
+    [InlineData("INSERT", true)]
+    public async Task ScheduleTableThatCannotBeWritten_ReturnsTheMessage_ButAnErrorOfTheHandlerCounts(string right, bool caught)
     {
         var role = "tx_consumer_" + Guid.NewGuid().ToString("N");
         var (schema, table) = (TestSchema.Current, TestSchema.In("outbox.scheduled_messages"));
@@ -508,7 +509,8 @@ public sealed partial class TransactionHandlerTests(TestDbInDockerFixture fixtur
             {
                 await WriteAsync(job, context, ct);
                 if (job.Number == 1) await SqlAsync(context, "SELECT * FROM tx_missing", ct);
-                await context.CancelScheduledAsync(await context.ScheduleAsync(new JobDone(context.MessageId), DateTimeOffset.MaxValue, ct: ct), ct);
+                try { await context.CancelScheduledAsync(await context.ScheduleAsync(new JobDone(context.MessageId), DateTimeOffset.MaxValue, ct: ct), ct); }
+                catch (PostgresException) when (caught) { }
             }, new() { Outage = TimeSpan.FromMilliseconds(1) });
             var group = Group(1);
             for (var delivery = 0; delivery < 6; delivery++)

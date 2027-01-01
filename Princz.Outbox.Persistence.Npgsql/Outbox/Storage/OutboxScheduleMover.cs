@@ -45,7 +45,8 @@ internal sealed class OutboxScheduleMover(NpgsqlOutboxStore store)
         // SKIP LOCKED works only here, whatever the default of the database is.
         await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
         int pending;
-        await using (var enter = new NpgsqlCommand(_sql.Enter, connection, transaction)
+        var bound = store.FreshBound;
+        await using (var enter = new NpgsqlCommand(bound is null ? _sql.Enter : _sql.EnterFrom, connection, transaction)
         {
             Parameters =
             {
@@ -54,6 +55,7 @@ internal sealed class OutboxScheduleMover(NpgsqlOutboxStore store)
             },
         })
         {
+            if (bound is { } lowest) enter.Parameters.Add(new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = lowest });
             // ! The statement always returns one number.
             pending = (int)(await enter.ExecuteScalarAsync(ct))!;
         }

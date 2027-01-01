@@ -283,8 +283,10 @@ public sealed class OutboxFreshClaimBoundTests(TestDbInDockerFixture fixture) : 
         Assert.DoesNotContain(hidden, claimed);
     }
 
-    [Fact]
-    public async Task BoundedClaim_ReadsFewPagesOfTheFreshIndex_PastTheCompletedRows()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BoundedClaim_ReadsFewPagesOfTheFreshIndex_PastTheCompletedRows(bool scheduleCount)
     {
         await TruncateAsync();
         // 4,900 completed rows leave dead entries at the start of the fresh index; the statistics see them completed.
@@ -295,8 +297,11 @@ public sealed class OutboxFreshClaimBoundTests(TestDbInDockerFixture fixture) : 
         await using var source = Source();
         await using var connection = await source.OpenConnectionAsync();
         await using var transaction = await connection.BeginTransactionAsync();
-        await using var command = new NpgsqlCommand("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + OutboxLayoutSql.For(TestLayout.Current, TestSchema.Current).FreshReadFrom,
+        // The count before a move of scheduled messages walks the same index.
+        var sql = OutboxLayoutSql.For(TestLayout.Current, TestSchema.Current);
+        await using var command = new NpgsqlCommand("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + (scheduleCount ? sql.Schedule.EnterFrom : sql.FreshReadFrom),
             connection, transaction);
+        if (scheduleCount) command.Parameters.Add(new NpgsqlParameter<long> { TypedValue = 1 });
         command.Parameters.Add(new NpgsqlParameter<int> { TypedValue = 100 });
         command.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = FreshClaimBound.LowestId(OutboxMessageIds.GetUnixMilliseconds(ids[4900])) });
         using var plan = JsonDocument.Parse((string)(await command.ExecuteScalarAsync())!);

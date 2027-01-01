@@ -16,7 +16,8 @@ internal sealed class OutboxScheduleService(
     IOptions<OutboxOptions> options,
     ILogger<OutboxScheduleService> logger) : Microsoft.Extensions.Hosting.BackgroundService
 {
-    /// <summary>Between two moves while more is due: the dispatcher makes room in that time, and a move stays worth its commit.</summary>
+    /// <summary>Between two moves while more is due: the dispatcher makes room in that time, and a move stays worth its commit.
+    /// Without room it doubles each time, up to 16 times.</summary>
     private static readonly TimeSpan Pace = TimeSpan.FromMilliseconds(20);
 
     /// <summary>After this time without room, <see cref="OutboxScheduleMover.Floor"/> messages move all the same.</summary>
@@ -32,11 +33,13 @@ internal sealed class OutboxScheduleService(
         var errors = 0;
         long? lastMove = null;
         var more = false;
+        var full = 0;
         while (!stoppingToken.IsCancellationRequested)
         {
             TimeSpan wait;
             try
             {
+                var asked = !more;
                 wait = more ? TimeSpan.Zero : await mover.NextDueAsync(poll, stoppingToken);
                 if (wait <= TimeSpan.Zero)
                 {
@@ -48,8 +51,9 @@ internal sealed class OutboxScheduleService(
                         OutboxInstrumentation.CountEnqueued(moved);
                         Signal();
                     }
-                    // Nothing moved and nothing to come: another process moves, or a cancellation holds the rows that are due.
-                    wait = more ? Pace : moved > 0 ? TimeSpan.Zero : poll;
+                    full = more && moved == 0 ? Math.Min(full + 1, 4) : 0;
+                    // Nothing moved although one is due: another process moves, or a cancellation holds the rows.
+                    wait = more ? Pace * (1 << full) : moved > 0 || !asked ? TimeSpan.Zero : poll;
                 }
                 errors = 0;
             }

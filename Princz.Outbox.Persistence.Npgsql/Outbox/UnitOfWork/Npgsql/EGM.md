@@ -151,7 +151,7 @@ the dispatcher after its commit.
   batch with only its own commands, unprepared, and, after a session, without a connection. [NpgsqlOutboxWriter.cs:ExecuteBatchAsync]
 - `ScheduleAsync` and `CancelScheduledAsync` (internal) serve `TransactionOutbox` too, with one plain statement on
   `scheduled_messages` each. The metadata gets the message id that goes out, and nothing is counted or signalled before the move.
-  [NpgsqlOutboxWriter.Schedule.cs:WithMessageId]
+  [NpgsqlOutboxWriter.Schedule.cs:MetadataOf]
 - `StoreStandaloneAsync` (internal) serves `StandaloneOutbox`: one prepared insert with `ON CONFLICT (id) DO NOTHING` outside
   any transaction, which PostgreSQL commits by itself. `Stored` needs a row count above 0 after the whole answer;
   `AlreadyStored` needs a comparison with the stored row, and only `IsStoredAsync` says what is compared: type, format,

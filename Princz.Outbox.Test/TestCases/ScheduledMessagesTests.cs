@@ -533,6 +533,50 @@ public sealed class ScheduledMessagesTests(LayoutDatabases databases, ITestOutpu
         await Polling.WaitUntil(() => sent.Count > 0, "the message is sent without a poll", 10);
     }
 
+    /// <summary>The service asks once an hour here, so it must look for the next message also after a move that ended at its limit.</summary>
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public async Task AMoveAtItsLimit_DoesNotHideTheNextMessage(OutboxStorageLayout layout)
+    {
+        await using var source = await CleanAsync(layout);
+        await SeedAsync(source, OutboxScheduleMover.Cap, "interval '-1 minute'");
+        await SeedAsync(source, 1, "interval '5 seconds'");
+        var sent = new Capture();
+        await using var host = await StartAsync(source, layout, sent, static o => o.RetryPollInterval = TimeSpan.FromHours(1));
+        await Polling.WaitUntil(() => sent.Count > OutboxScheduleMover.Cap, "the message after the full move", 20);
+    }
+
+    /// <summary>A full outbox, as while the broker is away: each look costs a transaction, so the looks become rare.</summary>
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public async Task AFullOutbox_IsAskedLessAndLessOften(OutboxStorageLayout layout)
+    {
+        await using var source = await CleanAsync(layout);
+        using var store = Store(source, layout);
+        var time = new RecordingTime();
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton<TimeProvider>(time).AddSingleton<IOutboxStore>(store).AddOutboxScheduleService();
+        // Nothing dispatches, so the first move fills the outbox for good.
+        await SeedAsync(source, 2 * OutboxScheduleMover.Cap, "interval '-1 minute'");
+        await using var host = await StartAsync(services);
+        await Polling.WaitUntil(() => time.Waits.Count >= 6, "the waits of a full outbox", 20);
+        Assert.Equal([20, 40, 80, 160, 320, 320], time.Waits.Take(6).Select(static w => w.TotalMilliseconds));
+        // A little moves all the same.
+        await Polling.WaitUntil(() => time.Waits.Skip(1).Contains(TimeSpan.FromMilliseconds(20)), "the small move of a full outbox", 20);
+    }
+
+    private sealed class RecordingTime : TimeProvider
+    {
+        public System.Collections.Concurrent.ConcurrentQueue<TimeSpan> Waits { get; } = new();
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            if (dueTime > TimeSpan.Zero) Waits.Enqueue(dueTime);
+            return base.CreateTimer(callback, state, dueTime, period);
+        }
+    }
+
     /// <summary>The host of an application with EF Core: the store takes its connections from the context.</summary>
     [Theory]
     [MemberData(nameof(Layouts))]

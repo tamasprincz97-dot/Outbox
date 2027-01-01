@@ -29,9 +29,14 @@ internal sealed class OutboxScheduleSql(OutboxLayoutSql sql)
     /// Takes the lock $1 until the transaction ends and counts the fresh messages of the outbox, at most $2; -1 when another
     /// process has the lock. The order makes the count use the index of the claims.
     /// </summary>
-    internal string Enter => field ??= $"""
+    internal string Enter => field ??= EnterSql("");
+
+    /// <summary>Enter from the lower id bound $3, as <see cref="OutboxLayoutSql.FreshReadFrom"/>.</summary>
+    internal string EnterFrom => field ??= EnterSql(" AND id >= (SELECT $3::uuid)");
+
+    private string EnterSql(string bound) => $"""
         SELECT CASE WHEN pg_try_advisory_xact_lock($1) THEN (SELECT count(*)::int FROM (
-            SELECT FROM {sql.Prefix}{sql.Tables[^1]} WHERE {OutboxSchema.FreshFilter} ORDER BY id LIMIT $2) pending) ELSE -1 END
+            SELECT FROM {sql.Prefix}{sql.Tables[^1]} WHERE {OutboxSchema.FreshFilter}{bound} ORDER BY id LIMIT $2) pending) ELSE -1 END
         """;
 
     /// <summary>
