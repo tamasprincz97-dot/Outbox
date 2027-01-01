@@ -85,23 +85,26 @@ internal static class OutboxEventId
     }
 
     /// <summary>
-    /// The row's metadata: the outside id and the headers of the publishing call, and what the message takes over from the one that
+    /// The row's metadata: the outside id, the queue and the headers of the publishing call, and what the message takes over from the one that
     /// a MassTransit consumer handles now (<see cref="OutboxConsumedMessage"/>). Null when there is none of it, and nothing is
     /// allocated then. Every write path calls this, so all of them store the same bytes.
     /// </summary>
     /// <param name="message">The message. An <see cref="IOutboxEvent"/> refuses an outside id, because its own id is the message id.</param>
     /// <param name="serializer">The serializer of the message's type.</param>
     /// <param name="options">What the call sets; null for a call without options.</param>
+    /// <param name="unlistedQueues">See <see cref="OutboxQueues.EnsureAllowed"/>.</param>
     /// <param name="ownId">The message id to store when the call sets none, for a row that gets a new id before it is sent.</param>
-    internal static string? MetadataOf<T>(T message, IOutboxSerializer serializer, OutboxPublishOptions? options = null, Guid? ownId = null) where T : notnull
+    internal static string? MetadataOf<T>(T message, IOutboxSerializer serializer, OutboxPublishOptions? options = null,
+        bool unlistedQueues = false, Guid? ownId = null) where T : notnull
     {
+        if (options?.Queue is { } queue) OutboxQueues.EnsureAllowed(queue, unlistedQueues);
         if (options?.MessageId is { } id) EnsureOutsideId(message, id);
         var messageId = options?.MessageId ?? ownId;
         var consumed = OutboxConsumedMessage.For(serializer);
-        return consumed is null && options?.Headers is null
+        return consumed is null && options?.Headers is null && options?.Queue is null
             ? messageId is { } only ? OutboxMetadata.Format(only) : null
             : OutboxMetadata.Format(messageId, consumed?.ConversationId, consumed?.InitiatorId,
-                OutboxHeaders.Collect(options?.Headers, consumed?.Headers));
+                OutboxHeaders.Collect(options?.Headers, consumed?.Headers), options?.Queue);
     }
 
     private static void EnsureOutsideId<T>(T message, Guid id) where T : notnull

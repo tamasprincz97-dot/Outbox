@@ -26,12 +26,15 @@ The rules below are documented obligations unless they say that the code enforce
   returns an `OutboxPublishResult`. [IOutboxPublisher.cs:PublishAsync]
 - `IOutboxPublisher.PublishAloneAsync` republishes a message that another message interrupted. Its default
   implementation calls `PublishAsync`. [IOutboxPublisher.cs:PublishAloneAsync]
+- `IOutboxPublisher.SendsToQueues` is false by default: the dispatcher then never hands over a row that names a queue. A
+  publisher that returns true must send such a row to `OutboxStoredMessage.ReadQueue()` and nowhere else, `PublishBatchAsync`
+  included. [IOutboxPublisher.cs:SendsToQueues]
 - `IOutboxBatchPublisher` extends `IOutboxPublisher` with `PublishBatchAsync(messages, results, maxInFlight, ct)`, which
   sends a whole batch in one call. [IOutboxPublisher.cs:PublishBatchAsync]
 - `OutboxPublishStatus` has the values `Failed` = 0, `Published` = 1, `Rejected` = 2, `Unavailable` = 3, `Outage` = 4,
   `Interrupted` = 5, `NotSent` = 6, `UnknownType` = 7 and `NoAnswer` = 8. [IOutboxPublisher.cs:OutboxPublishStatus]
-- `IOutboxIsolatingPublisher` extends `IOutboxPublisher` with `GetDestination(typeId)` and `PublishWithinAsync(message, limit,
-  ct)`, the only call that may return `NoAnswer`. Its remarks state what the publisher does at the limit.
+- `IOutboxIsolatingPublisher` extends `IOutboxPublisher` with `GetDestination(typeId)`, `GetDestination(queue)`
+  (`queue <name>` by default) and `PublishWithinAsync(message, limit, ct)`, the only call that may return `NoAnswer`. Its remarks state what the publisher does at the limit.
   [IOutboxIsolatingPublisher.cs:PublishWithinAsync]
 - `OutboxPublishResult(Status, Error, RetryAfter)` is the outcome of one message. It has a static property or factory
   method for each status. [IOutboxPublisher.cs:OutboxPublishResult]

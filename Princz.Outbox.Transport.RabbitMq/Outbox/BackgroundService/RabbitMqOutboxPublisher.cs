@@ -104,6 +104,11 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
     // Null keeps every path as without wire formats; checked once per send.
     private readonly OutboxWireCache<RabbitMqWireFormat>? _wire;
     OutboxWireFormats? IOutboxWireFormatsPublisher.WireFormats => _wire?.Formats;
+    // For messages that name a queue: at most one for each type and queue that the process knows.
+    private readonly ConcurrentDictionary<(int TypeId, string Queue), RabbitMqWireFormat> _toQueues = new();
+    /// <summary>True: such a message goes through the default exchange with the queue as its routing key, always <c>mandatory</c>. A queue
+    /// that does not exist is <see cref="OutboxPublishResult.MissingDestination"/>.</summary>
+    public bool SendsToQueues => true;
     // Format exchanges the broker reported missing, by name, until a TickCount64 deadline.
     private readonly ConcurrentDictionary<string, long> _missingUntil = new(StringComparer.Ordinal);
     // Set once a mark was ever written, so a confirmed send looks for a mark to clear only then.
@@ -720,14 +725,20 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
 
     /// <summary>
     /// The message's wire format (null: the publisher's own), or false with the outcome when it must not be sent: its type id
-    /// is not registered, the row cannot take the format, or the format's exchange is marked missing.
+    /// or its queue is not registered, the row cannot take the format, or the format's exchange is marked missing.
     /// </summary>
     private bool TryWire(in OutboxStoredMessage message, out RabbitMqWireFormat? wire, out OutboxPublishResult outcome)
     {
         outcome = default;
         wire = null;
-        if (_wire is null) return true;
-        if (!_wire.TryGet(message, out wire, out outcome)) return false;
+        if (_wire is not null && !_wire.TryGet(message, out wire, out outcome)) return false;
+        if (!OutboxQueues.TryRead(message, out var queue))
+        {
+            outcome = OutboxPublishResult.UnknownType;
+            return false;
+        }
+        if (queue is not null)
+            wire = _toQueues.TryGetValue((message.TypeId, queue), out var known) ? known : _toQueues.GetOrAdd((message.TypeId, queue), new RabbitMqWireFormat(wire, queue));
         return wire is null || !IsMarked(wire, out outcome);
     }
 

@@ -43,6 +43,7 @@ public sealed class RabbitMqIsolatingOutboxPublisher : IOutboxIsolatingPublisher
     private readonly ILogger _logger;
     private readonly RabbitMqIsolationTimes _times;
     private readonly ConcurrentDictionary<int, string> _names = new();
+    private readonly ConcurrentDictionary<string, string> _queueNames = new(StringComparer.Ordinal);
     // Destinations that had messages on a replaced path and have not answered since: they go over the side connection.
     private readonly ConcurrentDictionary<string, byte> _suspects = new(StringComparer.Ordinal);
     private readonly ConcurrentBag<RabbitMqHandOver> _handOvers = [];
@@ -152,6 +153,9 @@ public sealed class RabbitMqIsolatingOutboxPublisher : IOutboxIsolatingPublisher
 
     OutboxWireFormats? IOutboxWireFormatsPublisher.WireFormats => _wire?.Formats;
 
+    /// <inheritdoc cref="RabbitMqOutboxPublisher.SendsToQueues"/>
+    public bool SendsToQueues => true;
+
     /// <summary>For tests: the destinations that go over the side connection, and the connections in use.</summary>
     internal ICollection<string> Suspects => _suspects.Keys;
     internal IConnection MainConnection => _main.Connection;
@@ -161,6 +165,11 @@ public sealed class RabbitMqIsolatingOutboxPublisher : IOutboxIsolatingPublisher
 
     /// <summary>The exchange and the routing key of the type's messages.</summary>
     public string GetDestination(int typeId) => _names.TryGetValue(typeId, out var name) ? name : _names.GetOrAdd(typeId, NameOf(_options, _wire, typeId));
+
+    /// <summary>The destination of the queue that the message names, or else of its type. Without a string for each message.</summary>
+    private string DestinationOf(in OutboxStoredMessage message) => OutboxQueues.TryRead(message, out var queue) && queue is not null
+        ? _queueNames.GetOrAdd(queue, static (queue, publisher) => ((IOutboxIsolatingPublisher)publisher).GetDestination(queue), this)
+        : GetDestination(message.TypeId);
 
     internal static string NameOf(RabbitMqOutboxPublisherOptions options, OutboxWireCache<RabbitMqWireFormat>? wire, int typeId)
     {
@@ -178,7 +187,7 @@ public sealed class RabbitMqIsolatingOutboxPublisher : IOutboxIsolatingPublisher
     public async ValueTask<OutboxPublishResult> PublishAloneAsync(OutboxStoredMessage message, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
-        var watch = new RabbitMqWatch(new OutboxSendLimit(new TimeSpan(Volatile.Read(ref _limitTicks))), GetDestination(message.TypeId));
+        var watch = new RabbitMqWatch(new OutboxSendLimit(new TimeSpan(Volatile.Read(ref _limitTicks))), DestinationOf(message));
         BeginSend();
         try { return await SendOnSideAsync(message, watch, alone: true, ct); }
         finally { Interlocked.Decrement(ref _sending); }
@@ -189,7 +198,7 @@ public sealed class RabbitMqIsolatingOutboxPublisher : IOutboxIsolatingPublisher
     public async ValueTask<OutboxPublishResult> PublishWithinAsync(OutboxStoredMessage message, OutboxSendLimit limit, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
-        var watch = new RabbitMqWatch(limit, GetDestination(message.TypeId));
+        var watch = new RabbitMqWatch(limit, DestinationOf(message));
         BeginSend();
         try
         {

@@ -11,7 +11,7 @@ internal enum Way { Answers, Hangs, BrokerSilent, Missing, Full, TooLarge }
 /// </summary>
 internal sealed class ImitatedBroker : IOutboxIsolatingPublisher
 {
-    internal sealed record Sent(Guid Id, int TypeId, bool IsProbe, TimeSpan Limit, DateTime At);
+    internal sealed record Sent(Guid Id, int TypeId, bool IsProbe, TimeSpan Limit, DateTime At, string? Queue);
 
     private static readonly TimeSpan Grace = TimeSpan.FromMilliseconds(50);
     private readonly ConcurrentDictionary<int, Way> _ways = new();
@@ -19,6 +19,9 @@ internal sealed class ImitatedBroker : IOutboxIsolatingPublisher
 
     /// <summary>One message that behaves differently from its destination.</summary>
     internal ConcurrentDictionary<Guid, Way> Messages { get; } = new();
+    /// <summary>What a queue does with the messages that name it. Without an entry it answers, whatever the type does.</summary>
+    internal ConcurrentDictionary<string, Way> Queues { get; } = new(StringComparer.Ordinal);
+    public bool SendsToQueues { get; init; } = true;
     internal ConcurrentQueue<Sent> Sends { get; } = new();
     /// <summary>What the broker holds, once per copy; also confirmations that came too late.</summary>
     internal ConcurrentQueue<Guid> Taken { get; } = new();
@@ -33,7 +36,8 @@ internal sealed class ImitatedBroker : IOutboxIsolatingPublisher
     internal int SentTo(int typeId, bool probes) => Sends.Count(s => s.TypeId == typeId && s.IsProbe == probes);
 
     private Way WayOf(in OutboxStoredMessage message) => Everything != Way.Answers ? Everything
-        : Messages.TryGetValue(message.Id, out var own) ? own : _ways.GetValueOrDefault(message.TypeId);
+        : Messages.TryGetValue(message.Id, out var own) ? own
+        : message.ReadQueue() is { } queue ? Queues.GetValueOrDefault(queue) : _ways.GetValueOrDefault(message.TypeId);
 
     public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) =>
         SendAsync(message, new OutboxSendLimit(Timeout.InfiniteTimeSpan), ct);
@@ -43,7 +47,7 @@ internal sealed class ImitatedBroker : IOutboxIsolatingPublisher
 
     private async ValueTask<OutboxPublishResult> SendAsync(OutboxStoredMessage message, OutboxSendLimit limit, CancellationToken ct)
     {
-        Sends.Enqueue(new Sent(message.Id, message.TypeId, limit.IsProbe, limit.Timeout, DateTime.UtcNow));
+        Sends.Enqueue(new Sent(message.Id, message.TypeId, limit.IsProbe, limit.Timeout, DateTime.UtcNow, message.ReadQueue()));
         switch (WayOf(message))
         {
             case Way.Missing: return OutboxPublishResult.MissingDestination("no route");

@@ -532,6 +532,56 @@ public sealed class OutboxIsolationTests
         Assert.All(store.Batches, static b => Assert.True(b.Failures is null or { Length: 0 }));
     }
 
+    private static OutboxStoredMessage RowFor(string? queue) =>
+        queue is null ? Row(Healthy) : Row(Healthy).WithMetadata(OutboxMetadata.Format(null, null, null, null, queue)!);
+
+    /// <summary>One type, two queues and its subscribers: only the rows of the queue that hangs are put off, as often as they are read.</summary>
+    [Fact]
+    public async Task HangingQueue_PausesItsOwnRows_AndNoOtherRowsOfTheType()
+    {
+        const string Sick = "isolation.sick", Well = "isolation.well";
+        OutboxQueues.Add(Sick, Well);
+        var broker = new ImitatedBroker();
+        broker.Queues[Sick] = Way.Hangs;
+        OutboxStoredMessage[] rows = [.. Enumerable.Range(0, 60).Select(i => RowFor(i % 3 == 0 ? Sick : i % 3 == 1 ? Well : null))];
+        var store = new EarlyStore(rows);
+        var dispatcher = Dispatcher(store, broker);
+
+        var result = await dispatcher.DispatchAsync();
+
+        Assert.Equal((40, 20, 20), (result.Acknowledged, result.Retried, result.PutOff));
+        Assert.Equal(rows.Where((_, i) => i % 3 != 0).Select(row => row.Id).Order(), broker.Taken.Order());
+        Assert.Equal(rows.Where((_, i) => i % 3 == 0).Select(row => row.Id).Order(), store.Batches[0].Failures!.Select(failure => failure.Id).Order());
+        Assert.All(store.Batches[0].Failures!, failure => Assert.Equal($"Paused: queue {Sick}", failure.Error));
+        var isolation = dispatcher.Isolation!;
+        Assert.Equal((true, false, false), (isolation.Of(Healthy, Sick).IsPaused, isolation.Of(Healthy, Well).IsPaused, isolation.Of(Healthy).IsPaused));
+        // The queue is the destination, whatever the type of the message.
+        Assert.Same(isolation.Of(Healthy, Sick), isolation.Of(Hung, Sick));
+
+        var tried = broker.Sends.Count(sent => sent.Queue == Sick);
+        result = await dispatcher.DispatchAsync();
+        Assert.Equal((40, 20), (result.Acknowledged, result.PutOff));
+        Assert.Equal(tried, broker.Sends.Count(sent => sent.Queue == Sick));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RowThatCannotReachItsQueue_IsNotSent_AndAddsNoDestination(bool sendsToQueues)
+    {
+        OutboxQueues.Add("isolation.known");
+        var broker = new ImitatedBroker { SendsToQueues = sendsToQueues };
+        var store = new EarlyStore(RowFor(sendsToQueues ? "isolation.unknown" : "isolation.known"), RowFor(null), RowFor(null));
+        var dispatcher = Dispatcher(store, broker);
+
+        var result = await dispatcher.DispatchAsync();
+
+        Assert.Equal((2, 0, 0, false), (result.Acknowledged, result.Retried, result.PutOff, result.PublisherUnavailable));
+        Assert.Equal(2, broker.Sends.Count);
+        Assert.All(broker.Sends, sent => Assert.Null(sent.Queue));
+        Assert.Equal([$"type {Healthy}"], dispatcher.Isolation!.Names);
+    }
+
     private static readonly TimeSpan Limit = TimeSpan.FromMilliseconds(200);
     private static readonly OutboxIsolationTimes Times = new() { ProbeLimit = Limit, Questions = TimeSpan.FromMilliseconds(300) };
 

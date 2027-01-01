@@ -138,6 +138,13 @@ public readonly record struct OutboxStoredMessage(Guid Id, int TypeId, ReadOnlyM
     public IReadOnlyList<KeyValuePair<string, object>> ReadHeaders() =>
         Metadata.IsEmpty ? [] : OutboxMetadata.ReadHeaders(ReadMetadata().Headers);
 
+    /// <summary>
+    /// The queue that the message must go to (<see cref="OutboxPublishOptions.Queue"/>); null for a message to the subscribers of its
+    /// type. For a publisher with <see cref="IOutboxPublisher.SendsToQueues"/>. Each call reads <see cref="Metadata"/> again.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The metadata is invalid or of a newer version.</exception>
+    public string? ReadQueue() => ReadMetadata().Queue is { IsEmpty: false } queue ? System.Text.Encoding.UTF8.GetString(queue) : null;
+
     /// <summary>All of the metadata, in slices of <see cref="Metadata"/>; empty for a row without any.</summary>
     internal OutboxMetadataContent ReadMetadata() => Metadata.IsEmpty ? default
         : OutboxMetadata.ReadAll(Metadata.Span, out OutboxMetadataContent content) == OutboxMetadataState.Readable ? content

@@ -25,6 +25,25 @@ internal sealed class RabbitMqWireFormat
             new Header(h.Name, h.Value, h.Value == OutboxWireValue.Constant ? Encoding.UTF8.GetBytes(h.Constant!) : null));
     }
 
+    /// <summary>For messages of a type that name a queue: the same message, to another destination.</summary>
+    /// <param name="type">The format of the type, or null without one.</param>
+    /// <param name="queue">The queue.</param>
+    public RabbitMqWireFormat(RabbitMqWireFormat? type, string queue)
+    {
+        ExchangeName = "";
+        Exchange = new CachedString("");
+        RoutingKey = new CachedString(queue);
+        TypeName = type?.TypeName;
+        ContentType = type?.ContentType;
+        // Known limit: a MassTransit envelope keeps the destinationAddress of a publish; MassTransit's consumers do not route by it.
+        Envelope = type?.Envelope;
+        Headers = type?.Headers ?? [];
+        _ofMessage = true;
+    }
+
+    // The destination comes from the message and not from the format of its type.
+    private readonly bool _ofMessage;
+
     /// <summary>Null: the publisher's own exchange and routing key. Non-null (also <c>""</c>, a queue through the default
     /// exchange) marks the destination as one a wire format chose.</summary>
     public string? ExchangeName { get; }
@@ -36,8 +55,9 @@ internal sealed class RabbitMqWireFormat
     public TimeSpan? RetryAfter { get; }
     public Header[] Headers { get; }
 
-    /// <summary>A missing destination of this format: charged and retried, after the format's own delay when it has one.</summary>
-    public OutboxPublishResult Missing(string error) => OutboxPublishResult.Failed(error, RetryAfter);
+    /// <summary>A missing destination. One of this format: charged and retried, after the format's own delay when it has one. A queue that
+    /// the message named: the dispatcher decides, because the queue can come later and the broker works.</summary>
+    public OutboxPublishResult Missing(string error) => _ofMessage ? OutboxPublishResult.MissingDestination(error) : OutboxPublishResult.Failed(error, RetryAfter);
 }
 
 /// <summary>

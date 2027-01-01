@@ -57,6 +57,28 @@ public sealed class RabbitMqIsolatingPublisherTests
         Assert.True(await observer.Late.Task.WaitAsync(TimeSpan.FromSeconds(10)) >= Limit);
     }
 
+    // The type has a third destination of its own, which neither message may touch.
+    [Fact]
+    public async Task MessagesOfOneType_ForTwoQueues_HaveTwoDestinations()
+    {
+        OutboxQueues.Add("isolating.sick", "isolating.well");
+        var broker = new ScriptedRabbitMq { HungQueuesHoldTheChannel = true };
+        broker.Hang("isolating.sick");
+        await using var publisher = await CreateAsync(broker);
+        Task<OutboxPublishResult> To(string queue) => publisher.PublishWithinAsync(Message(Sick).WithMetadata(OutboxMetadata.Format(null, null, null, null, queue)!),
+            new OutboxSendLimit(Limit, IsProbe: false)).AsTask().WaitAsync(TimeSpan.FromSeconds(30));
+        var sick = To("isolating.sick");
+        await Polling.WaitUntil(() => broker.SentTo("isolating.sick").Length == 1, "the queue holds the channel");
+
+        Assert.Equal(OutboxPublishStatus.Published, (await To("isolating.well")).Status);
+        Assert.Equal(OutboxPublishStatus.NoAnswer, (await sick).Status);
+        Assert.Equal([((IOutboxIsolatingPublisher)publisher).GetDestination("isolating.sick")], publisher.Suspects);
+        Assert.Equal(["queue isolating.sick"], publisher.Suspects);
+        Assert.Empty(broker.SentTo("sick"));
+        Assert.Equal(OutboxPublishStatus.UnknownType, (await To("isolating.unknown")).Status);
+        Assert.Empty(broker.SentTo("isolating.unknown"));
+    }
+
     [Fact]
     public async Task MessageOfTheRetryLane_WhoseDestinationAnswersLaterOnes_WaitsForTheWholeBatch()
     {

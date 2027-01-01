@@ -20,6 +20,13 @@ public interface IOutboxPublisher
     ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default);
 
     /// <summary>
+    /// Whether this publisher sends a message that names a queue (<see cref="OutboxStoredMessage.ReadQueue"/>) to that queue and nowhere
+    /// else. False by default: the dispatcher then leaves such a message waiting and never hands it over. A publisher that wraps
+    /// another one passes its answer on.
+    /// </summary>
+    bool SendsToQueues => false;
+
+    /// <summary>
     /// Republishes a message that another message interrupted. A failure here is charged to this message (an
     /// <see cref="OutboxPublishStatus.Interrupted"/> result too), so no other send of this publisher, from any batch, may be
     /// able to cause it: hold the others back until this one finishes. A message held back until the deadline and never sent

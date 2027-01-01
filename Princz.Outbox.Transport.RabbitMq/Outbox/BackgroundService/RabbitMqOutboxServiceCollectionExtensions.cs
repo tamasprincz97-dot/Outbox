@@ -100,6 +100,8 @@ internal sealed class RabbitMqConnectingPublisher : IOutboxBatchPublisher, IOutb
 
     OutboxWireFormats? IOutboxWireFormatsPublisher.WireFormats => _options.WireFormats;
 
+    public bool SendsToQueues => true;
+
     public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) =>
         _publisher is { } publisher ? publisher.PublishAsync(message, ct) : PublishConnectingAsync(message, alone: false, ct);
 
