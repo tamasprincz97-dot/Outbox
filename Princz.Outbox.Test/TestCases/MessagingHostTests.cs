@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -196,6 +197,55 @@ public sealed class MessagingHostTests(TestDbInDockerFixture fixture, RabbitMqPu
         // A scope for each message.
         Assert.Equal(_seen.Calls.Count, _seen.Calls.Select(call => call.Unit).Distinct().Count());
         Assert.Empty(_seen.Calls.Select(call => (object)call.Unit!).Except(_seen.Disposed));
+    }
+
+    public sealed class Effect
+    {
+        public Guid OrderId { get; init; }
+
+        public string What { get; set; } = "";
+    }
+
+    public sealed class EffectsDb(DbContextOptions<EffectsDb> options) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder) => modelBuilder.Entity<Effect>(effect =>
+        {
+            effect.ToTable("host_effects").HasKey(row => row.OrderId);
+            effect.Property(row => row.OrderId).HasColumnName("order_id");
+            effect.Property(row => row.What).HasColumnName("what");
+        });
+    }
+
+    public sealed class CountWithEntities(EffectsDb injected, Seen seen) : IHandleInTransaction<Placed>
+    {
+        public async ValueTask HandleAsync(Placed message, TransactionContext context, CancellationToken ct)
+        {
+            var db = context.Db<EffectsDb>();
+            seen.Calls.Enqueue((ReferenceEquals(db, injected), null));
+            var row = await db.Set<Effect>().FromSql($"SELECT * FROM host_effects WHERE order_id = {Guid.Empty} FOR UPDATE").SingleAsync(ct);
+            row.What = $"{int.Parse(row.What, System.Globalization.CultureInfo.InvariantCulture) + 1}";
+            context.Publish(new Shipped(message.Order));
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task HandlerWithAContextOfEfCore_LosesNoUpdateBesideOthers_AndItsEventReachesTheNext(bool pooled)
+    {
+        await ScalarAsync($"INSERT INTO host_effects VALUES ('{Guid.Empty}', '0')");
+        void Configure(DbContextOptionsBuilder options) => NpgsqlDbContextOptionsBuilderExtensions.UseNpgsql(options, TestDbContextFactory.ConnectionString);
+        using var host = Host(m => m.UseEntityFramework<EffectsDb>().AddHandler<CountWithEntities>().AddHandler<TellCustomer>(),
+            after: services => _ = pooled ? services.AddDbContextPool<EffectsDb>(Configure) : services.AddDbContext<EffectsDb>(Configure));
+        await host.StartAsync();
+        var orders = await PublishAsync(host, 40);
+
+        await EffectsAsync("told", 40);
+        await host.StopAsync();
+
+        Assert.Equal("40", await ScalarAsync($"SELECT what FROM host_effects WHERE order_id = '{Guid.Empty}'"));
+        Assert.Equal(orders.Order(), (await OrdersAsync("told")).Order());
+        Assert.All(_seen.Calls, call => Assert.Equal(true, call.Handler));
     }
 
     // A context that has cached the row would answer the second read from its cache.

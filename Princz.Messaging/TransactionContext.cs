@@ -13,8 +13,21 @@ public sealed class TransactionContext
     private NpgsqlConnection? _connection;
     private NpgsqlTransaction? _transaction;
     private NpgsqlArrayWriteBuffer? _events;
+    private readonly TransactionEnlistment[] _enlistments;
+    private readonly Func<IServiceProvider>? _openScope;
+    // For each enlistment, or null while the handler has not asked for it.
+    private readonly Enlisted?[] _enlisted;
 
-    internal TransactionContext(NpgsqlOutboxWriter writer) => _writer = writer;
+    /// <param name="writer">Serializes the events.</param>
+    /// <param name="enlistments">What else can join the transaction.</param>
+    /// <param name="openScope">Begins the scope of a handler that has none.</param>
+    internal TransactionContext(NpgsqlOutboxWriter writer, TransactionEnlistment[] enlistments, Func<IServiceProvider>? openScope)
+    {
+        _writer = writer;
+        _enlistments = enlistments;
+        _openScope = openScope;
+        _enlisted = enlistments.Length == 0 ? [] : new Enlisted?[enlistments.Length];
+    }
 
     /// <summary>The id of the message, the same at every delivery.</summary>
     public Guid MessageId
@@ -60,6 +73,62 @@ public sealed class TransactionContext
 
     /// <summary>The handler can do nothing more with it.</summary>
     internal void Close() => (_connection, _transaction) = (null, null);
+
+    /// <summary>The unit of work of this type, in the transaction.</summary>
+    /// <param name="service">Its type.</param>
+    /// <param name="advice">How to register it, for the error.</param>
+    internal object Enlist(Type service, string advice)
+    {
+        _ = Transaction;
+        for (var i = 0; i < _enlistments.Length; i++)
+            if (_enlistments[i].Service == service) return Enlist(i).Service;
+        return ThrowHelper.ThrowInvalidOperationException<object>($"{service} is not known to the messaging library. {advice}");
+    }
+
+    /// <summary>Before the services of the scope are made: one of them can write with a unit of work that the handler does not see.</summary>
+    internal void EnlistAll()
+    {
+        for (var i = 0; i < _enlistments.Length; i++) Enlist(i);
+    }
+
+    private Enlisted Enlist(int index) =>
+        _enlisted[index] ??= _enlistments[index].Enlist(Services ??= _openScope!(), _connection!, _transaction!);
+
+    internal bool HasEnlisted
+    {
+        get
+        {
+            foreach (var enlisted in _enlisted)
+                if (enlisted is not null) return true;
+            return false;
+        }
+    }
+
+    internal async ValueTask SaveEnlistedAsync(CancellationToken ct)
+    {
+        foreach (var enlisted in _enlisted)
+            if (enlisted is not null) await enlisted.SaveAsync(ct);
+    }
+
+    /// <summary>Whether one of them stored events.</summary>
+    internal bool TakeStoredEvents()
+    {
+        var stored = false;
+        foreach (var enlisted in _enlisted) stored |= enlisted?.TakeStoredEvents() == true;
+        return stored;
+    }
+
+    /// <summary>Nothing is used any more. An error changes nothing for the message.</summary>
+    internal void EndEnlisted()
+    {
+        for (var i = 0; i < _enlisted.Length; i++)
+        {
+            if (_enlisted[i] is not { } enlisted) continue;
+            _enlisted[i] = null;
+            try { enlisted.End(); }
+            catch (Exception) { /* For example a context that the handler disposed. */ }
+        }
+    }
 
     /// <summary>The events of the handler, or null. They belong to the caller now.</summary>
     internal NpgsqlArrayWriteBuffer? TakeEvents()

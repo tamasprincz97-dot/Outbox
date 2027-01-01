@@ -244,6 +244,20 @@ public sealed partial class OutboxSaveChangesInterceptor
             Signal(notifier);
     }
 
+    /// <summary>For a transaction that is committed outside EF: whether saves of the context stored events in it. The caller then wakes the
+    /// dispatcher after the commit. True once.</summary>
+    internal static bool TakeDue(DbContext context, DbTransaction transaction)
+    {
+        var due = StagedDues.TryGetValue(transaction, out var staged) && Interlocked.Exchange(ref staged.Notifier, null) is not null;
+        if (!Contexts.TryGetValue(context, out var state)) return due;
+        lock (state)
+        {
+            due |= state.SavedIn is not null;
+            state.SavedIn = null;
+        }
+        return due;
+    }
+
     // A rollback drops a due signal, and so does a new transaction on the same object, which Npgsql uses again.
     private static void DropStagedDue(DbTransaction transaction)
     {

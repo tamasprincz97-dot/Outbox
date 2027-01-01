@@ -73,8 +73,9 @@ internal sealed partial class GroupProcessor : IDisposable
     /// <param name="time">The clock.</param>
     /// <param name="logger">Gets each failed message and each returned group.</param>
     /// <param name="scopes">For handlers that need a scope: one for each group, and a new one when a message is tried alone.</param>
+    /// <param name="enlistments">What can join the transaction of <see cref="IHandleInTransaction{T}"/>.</param>
     internal GroupProcessor(NpgsqlDataSource source, NpgsqlOutboxWriter writer, int consumerId, GroupLimits? limits, TimeProvider time, ILogger logger,
-        IServiceScopeFactory? scopes = null)
+        IServiceScopeFactory? scopes = null, TransactionEnlistments? enlistments = null)
     {
         EnsureNamesFailedCommands(source, nameof(source));
         _scopes = scopes;
@@ -86,7 +87,7 @@ internal sealed partial class GroupProcessor : IDisposable
         var markerWait = checked((int)_limits.MarkerWait.TotalMilliseconds);
         _batch = new(writer, consumerId, markerWait);
         _context = new(_batch, _pool);
-        _transactional = new(writer);
+        _transactional = new(writer, enlistments?.All ?? [], enlistments is null ? null : () => BeginScope(enlistments.Scopes));
         // PostgreSQL ends the transaction of a handler that was left behind.
         _claim = new(writer.Schema, consumerId, markerWait, _limits.HandlerTimeout == Timeout.InfiniteTimeSpan ? null
             : (int)Math.Min(int.MaxValue, (_limits.HandlerTimeout + _limits.HandlerAbort).TotalMilliseconds));

@@ -24,6 +24,7 @@ internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvi
     private const int MaxQueueBytes = 255 - 13;
 
     private readonly Dictionary<Type, object> _instances = [];
+    private readonly TransactionEnlistment[] _enlistments = [.. services.GetServices<TransactionEnlistment>()];
     private HandlerEndpoint[]? _all;
 
     internal IReadOnlyList<HandlerEndpoint> All => _all ??= Create();
@@ -31,6 +32,11 @@ internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvi
     /// <summary>Makes each handler once: a service that is missing must fail the start, and not each message.</summary>
     internal async Task CheckHandlersAsync()
     {
+        if (All.Any(static endpoint => MessagingBuilder.IsInTransaction(endpoint.Handler)))
+        {
+            await using var scope = services.CreateAsyncScope();
+            foreach (var enlistment in _enlistments) enlistment.Check(scope.ServiceProvider, services.GetRequiredService<MessagingDataSource>().Source);
+        }
         foreach (var endpoint in All)
         {
             // Those that are one instance exist already. By the exact type: a handler can derive from another one.
@@ -77,9 +83,10 @@ internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvi
         var writer = services.GetRequiredService<NpgsqlOutboxWriter>();
         var logger = services.GetRequiredService<ILoggerFactory>().CreateLogger(handler);
         var scopes = instance is null ? services.GetRequiredService<IServiceScopeFactory>() : null;
+        var enlistments = _enlistments.Length > 0 && MessagingBuilder.IsInTransaction(handler) ? new TransactionEnlistments(_enlistments, services.GetRequiredService<IServiceScopeFactory>()) : null;
         var time = services.GetRequiredService<TimeProvider>();
         return new(handler, Checked(handler, settings.Queue ?? QueueOf(handler)), consumerId, GroupSizeOf(handler, settings), settings.Concurrency, (ushort)settings.Prefetch, routes, settings.OwnTimeout,
-            limits => new GroupProcessor(source, writer, consumerId, limits, time, logger, scopes));
+            limits => new GroupProcessor(source, writer, consumerId, limits, time, logger, scopes, enlistments));
     }
 
     private string QueueOf(Type handler)

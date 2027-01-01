@@ -42,7 +42,8 @@ and 2,019 B in groups of up to 16**; MassTransit with this library's inbox takes
 public sealed record OrderPlaced(Guid OrderId, string Customer);
 
 builder.Services.AddMessaging(m => m
-    .UseNpgsql(dataSource)                         // or .UseEntityFramework<ShippingDbContext>()
+    .UseNpgsql(dataSource)
+    .UseEntityFramework<StockContext>()            // only for handlers that save with EF Core
     .UseRabbitMq("amqp://rabbit")
     .AddHandlers(typeof(Program).Assembly));       // queues, exchanges, bindings and dead letters follow
 
@@ -89,7 +90,7 @@ public sealed class ReserveLocked : IHandleInTransaction<OrderPlaced>
 | Cost of a duplicate | One `SELECT` and one more batch | None, it claims first |
 | Cost of a bad message for its group | None if the handler throws; one more batch if its SQL fails | None: each message has its own transaction |
 
-`IHandleInTransaction<T>` is built, without `Db<TContext>()`, which comes with the EF Core package. What the runtime does for it:
+`IHandleInTransaction<T>` is built. What the runtime does for it:
 
 - It opens the connection, begins the transaction (`[Handler(IsolationLevel = …)]`, `READ COMMITTED` by default), claims the marker, writes
   the events after the handler, and commits. The group size is always 1.
@@ -99,6 +100,22 @@ public sealed class ReserveLocked : IHandleInTransaction<OrderPlaced>
   so a repeated delivery would be acknowledged and hide the loss.
 - PostgreSQL ends the transaction of a handler that was left behind, after the time limit and 5 s without a statement
   (`idle_in_transaction_session_timeout`, for this transaction only). Until then a repeated delivery goes back uncounted.
+
+**EF Core** (built, `Princz.Messaging.EntityFrameworkCore`, not published yet). `UseEntityFramework<TContext>()` brings a context that the
+application registered with `AddDbContextPool` or `AddDbContext` into that transaction:
+
+- The runtime puts the context on the connection of the message, saves it when the handler returns, and commits it with the marker and the
+  events. Afterwards the context gets its own connection string and command timeout back, so a pool can give it to anybody.
+- A handler with scoped services gets the context in the transaction already, also inside a repository. Without the call, or from an
+  `IDbContextFactory`, a context has a connection of its own and commits apart from the message.
+- A save that fails, is caught or was answered by an interceptor without storing anything rejects the message. Nothing is saved for a
+  handler that ended the transaction.
+- A retrying execution strategy (`EnableRetryOnFailure`) is off inside the handler. It refuses a transaction that it did not begin, and
+  the runtime repeats the whole message with a new context.
+- Events of `outbox.For(db)` and `AddPendingMessage` are stored by the save, and the dispatcher is woken once after the commit.
+- The runtime commits, not EF, so an interceptor for `TransactionCommitted` is not called. Enums, NodaTime and other mappings of a data
+  source must be set on the one of the messaging library.
+- The start fails for a context that is missing, not scoped, not on Npgsql, on another database, or with a model that EF refuses.
 
 **A rule for a single update.** `context.ExecuteOne($"UPDATE …")` demands exactly one changed row. The answer comes after the commit,
 so the check runs in PostgreSQL: for any other count it casts a fixed text to a number, and the error quotes that text (built). So the
@@ -382,7 +399,7 @@ complete the packages are previews.
 | Step | Content | Changes in the present code | Done when |
 |---|---|---|---|
 | **M1a**, built | The parts of the present packages, internal until M1b uses them | **Persistence.Npgsql:** `NpgsqlRecordedBatch` sends markers without `ON CONFLICT`, recorded statements and events in one round trip, and takes a failed or processed message out; the public `NpgsqlOutage.IsDatabaseAway` replaces the copies in the guide, the README and the samples. **Core:** `OutboxWireFormats.Named` takes the message name, the exchange and the type id from `[Message]`. **Inbox metrics:** `InboxProcessor.CountRecordedGroup`. | Their own tests; `OutboxDispatcherAllocationTests` unchanged |
-| **M1b**, begun: group processing and `AddMessaging` (`Princz.Messaging`), the receiver and `UseRabbitMq` (`Princz.Messaging.RabbitMq`) are built, not published yet | Handlers, conventions, recorded batch, `IHandleInTransaction<T>`, failure rules, clean stop, reconnect, `HandlerTest`. `IHandleInTransaction<T>` and `HandlerTest` are built. Still missing: EF Core, activities, compressed content, packages. | `InternalsVisibleTo` for the new packages, `[Message]` public, and `Directory.Build.targets` and `ci/pack-release.sh` also for `Princz.Messaging*` | The tests and gates of section 8 for M1 (M1a and M1b). |
+| **M1b**, begun: group processing and `AddMessaging` (`Princz.Messaging`), the receiver and `UseRabbitMq` (`Princz.Messaging.RabbitMq`) are built, not published yet | Handlers, conventions, recorded batch, `IHandleInTransaction<T>`, failure rules, clean stop, reconnect, `HandlerTest`. `IHandleInTransaction<T>`, EF Core and `HandlerTest` are built. Still missing: activities, compressed content, packages. | `InternalsVisibleTo` for the new packages, `[Message]` public, and `Directory.Build.targets` and `ci/pack-release.sh` also for `Princz.Messaging*` | The tests and gates of section 8 for M1 (M1a and M1b). |
 | **M0**, later | Repair the guide's clean stop as in [section 5](#5-when-something-fails) | `docs/guide.md`, `ConsumerOutageTests.cs` | More clean stops than the delivery limit, and no dead letter |
 | **M2** | Send, `Faulted<T>`, filters, order by key, group handlers, harness in memory, MassTransit guide | `OutboxMetadata` version 3, `OutboxDispatcher`, the isolating publisher | Both directions of a move under load without a lost or doubled effect |
 | **M3** | Schedule, recurring messages | One table in `outbox.sql` and a migration | 100,000 messages due in one second do not break the latency limits of normal traffic |
@@ -534,7 +551,7 @@ the rows of the own receiver and the 8 KiB rows are two rounds.
 - The MassTransit row uses this library's inbox and one message at a time. MassTransit's own inbox, outbox and batch consumers
   were not measured, nor was Wolverine.
 - The prototype has no logs, metrics, activities, scopes or reconnect. The library will need more; the gates leave room for it.
-- Not tried: EF Core, sagas, schedule, requests, a killed process and a database outage on the new path. All
+- Not measured: EF Core. Not tried: sagas, schedule, requests, a killed process and a database outage on the new path. All
   figures above are for handlers that write without reading.
 - The prototype in the repository still claims first after a duplicate and runs handlers again. The loop of section 4 and the rule for
   `ExecuteOne` ran in a changed copy that is not in the repository, in single short runs; the `ExecuteOne` runs were made twice for each

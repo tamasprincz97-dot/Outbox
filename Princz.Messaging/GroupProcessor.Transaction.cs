@@ -86,7 +86,7 @@ internal sealed partial class GroupProcessor
             step = Step.Commit;
             await NpgsqlOutboxCommit.CommitAsync(transaction, ct);
             delivery.Settlement = Settlement.Acknowledge;
-            if (events > 0) _writer.NotifyCommitted();
+            if (_transactional.TakeStoredEvents() || events > 0) _writer.NotifyCommitted();
             return null;
         }
         catch (Exception e)
@@ -96,6 +96,7 @@ internal sealed partial class GroupProcessor
         finally
         {
             if (_transactional.TakeEvents() is { } unused) _writer.ReturnBuffer(unused);
+            _transactional.EndEnlisted();
             // First the services, which can use the connection. What did not commit is rolled back before the message is settled.
             if (_scope is not null) await EndScopeAsync();
             await EndAsync(transaction);
@@ -122,11 +123,15 @@ internal sealed partial class GroupProcessor
         {
             if (_scopes is not null)
             {
-                var scope = _scopes.CreateAsyncScope();
-                _scope = scope;
-                _transactional.Services = scope.ServiceProvider;
+                _transactional.Services = BeginScope(_scopes);
+                _transactional.EnlistAll();
             }
             await ((TransactionRoute)delivery.Route).HandleAsync(delivery.Body.Span, _transactional, handling);
+            // Its own mistake, and Npgsql would refuse the commit in a way that looks like a fault of the connection.
+            if ((connection.FullState & (ConnectionState.Executing | ConnectionState.Fetching)) != 0)
+                throw new InvalidOperationException("The handler returned while a command or a reader of its transaction was still open. Await and dispose everything that uses the connection.");
+            // Without the transaction, each statement of the save would commit by itself.
+            if (_transactional.HasEnlisted && !IsEnded(connection, transaction)) await _transactional.SaveEnlistedAsync(handling);
         }
         catch (Exception e)
         {
@@ -139,10 +144,14 @@ internal sealed partial class GroupProcessor
             return null;
         }
         if (canceled && !NpgsqlOutage.IsDatabaseAway(error)) return OverTime(error);
-        // Its own mistake, and Npgsql would refuse the commit in a way that looks like a fault of the connection.
-        if (error is null && (connection.FullState & (ConnectionState.Executing | ConnectionState.Fetching)) != 0)
-            return new InvalidOperationException("The handler returned while a command or a reader of its transaction was still open. Await and dispose everything that uses the connection.");
         return error;
+    }
+
+    private IServiceProvider BeginScope(IServiceScopeFactory scopes)
+    {
+        var scope = scopes.CreateAsyncScope();
+        _scope = scope;
+        return scope.ServiceProvider;
     }
 
     // A broken connection ended it as well, and that is no mistake of the handler.
