@@ -771,7 +771,7 @@ The rule in an item wins over this table. The pair is the sample, not the messag
 | A special path for an acknowledgement on a closed channel | It fails, `SettleAsync` catches it, and the message comes again and meets its marker. A check for 0 is a tidy-up |
 | `AllowSynchronousContinuations = false`, or a copy of the `ConnectionFactory` | The first is the default of the channel; each receiver has a factory of its own already |
 | No lock limit for the markers | A marker in another open transaction could then hold a worker. For its cost see PG-8 |
-| A version 5 UUID for `Faulted<T>` | The inbox reads a time from the id. Derive it as in KFK-1, which keeps the time bits |
+| A version 5 UUID for `Faulted<T>` | The inbox reads a time from the id. Derive it as in KFK-1, which keeps the time bits (built: `GroupProcessor.FaultId`) |
 | Skip the checked commit, or the savepoint, on Npgsql 11 | **Events and business rows would be lost without an error.** `CommitAsync` after a failed and swallowed statement returned normally on 10.0.3 and on 11.0.0, and no row was kept (MEASURED). Open upstream as [npgsql 6775](https://github.com/npgsql/npgsql/issues/6775). Only a released version that passes this test on every supported version could change it |
 | `return` in `AnswerAsync` when no tag is open | `Remove` gives 0 only after the session was closed. Then each acknowledgement goes alone, fails on a dead channel, and is caught. On a channel that still lives it is right to send it |
 | Time gates on hosted runners | They measure the runner |

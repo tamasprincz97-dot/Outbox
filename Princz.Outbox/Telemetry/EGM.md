@@ -60,6 +60,8 @@ cached gauge values are internal, and so is `TraceParentUtf8`.
   ahead record nothing, which skips almost all random ids (about 0.08% of UUIDv4 ids still record a meaningless age).
   The inbox overloads that take a sent time measure from it and never from the id.
   [OutboxInstrumentation.cs:InboxMessagesProcessed] [OutboxInstrumentation.cs:InboxMessageAgeAtHandler]
+- `inbox.faults_not_stored` counts the dead letters of `Princz.Messaging` whose `Faulted<T>` the database refused, tagged with the queue.
+  [OutboxInstrumentation.cs:InboxFaultsNotStored] [Princz.Messaging/GroupProcessor.Faults.cs:CountNotStored]
 - `inbox.message_age_unknown` counts the new messages that record no age: no sent time, a time more than a minute
   ahead, or an id without a time. [OutboxInstrumentation.cs:InboxMessageAgeUnknown]
 - The histograms `outbox.read_duration`, `outbox.publish_duration`, `outbox.save_duration`, `outbox.rollback_duration`

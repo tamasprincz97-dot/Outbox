@@ -152,7 +152,7 @@ the dispatcher after its commit.
 - `ScheduleAsync` and `CancelScheduledAsync` (internal) serve `TransactionOutbox` too, with one plain statement on
   `scheduled_messages` each. The metadata gets the message id that goes out, and nothing is counted or signalled before the move.
   [NpgsqlOutboxWriter.Schedule.cs:WithMessageId]
-- `StoreStandaloneAsync` (internal) serves `StandaloneOutbox`: one prepared insert with `ON CONFLICT (id) DO NOTHING` outside
+- `StoreStandaloneAsync` (internal) serves `StandaloneOutbox` and the faults of `Princz.Messaging`: one prepared insert with `ON CONFLICT (id) DO NOTHING` outside
   any transaction, which PostgreSQL commits by itself. `Stored` needs a row count above 0 after the whole answer;
   `AlreadyStored` needs a comparison with the stored row, and only `IsStoredAsync` says what is compared: type, format,
   content before compression, and the metadata with the outside message id. When the row is gone by then, the insert runs again, at most `MaxStandaloneInserts` times.

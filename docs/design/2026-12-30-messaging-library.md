@@ -152,7 +152,7 @@ Assert.Equal(new ShipmentRequested(orderId), result.Events[0].Read<ShipmentReque
 | `Batch<T>` | Groups work without any change to the handler. `IHandleGroup<T>` for SQL over a whole group. | M1, M2 |
 | Test harness | `HandlerTest`: call the handler, then look at the recorded statements and events. No container, no waiting (built, [section 2](#2-how-it-looks)). Later a harness in memory for whole flows. | M1, M2 |
 | `ISendEndpoint` | `context.Send(message, "queue")` | M2 |
-| `Fault<T>` | `IHandle<Faulted<T>>`, published when a message becomes a dead letter | M2 |
+| `Fault<T>` | `IHandle<Faulted<T>>`, stored before a message becomes a dead letter, on request of the service that fails: `PublishFaults()` | M2, built |
 | Filters | `m.Use(...)`, composed at the start; no cost when absent | M2 |
 | `UsePartitioner` | `q.InOrderOf<OrderPlaced>(m => m.OrderId)`: messages with one key run one after another in a process | M2 |
 | Message scheduler, Quartz, Hangfire | `context.Schedule(message, dueAt)`, `context.CancelScheduled(id)`, and recurring messages, all in PostgreSQL | M3; all but recurring messages is built |
@@ -267,6 +267,9 @@ service. Sending from memory after the commit stays retired
 | Unknown message name on an older event or one with a wrong timestamp, without a timestamp on an id that is not time-ordered, or no name at all | Reject with requeue; the broker delays it and dead-letters it at the limit (built). Not a dead letter at once: after a long backlog a healthy message can be a day old when it arrives. | yes |
 | Clean stop | Cancel, wait for the last callback, finish the running groups, nack the last received tag with `multiple: true, requeue: true`, close. Closing alone counts, and a nack of tag 0 does nothing (run). | no |
 | Lost connection or killed process | The broker delivers again. Tags of a channel that was replaced are never acknowledged on its successor. | yes |
+| A failure at the last attempt | The library ends the message itself: with `PublishFaults()` it commits the `Faulted<T>` first, then it rejects without requeue (built). | the last one |
+| Lost connection or killed process at the last attempt | One spare delivery follows, and no handler runs for it. With a marker it is acknowledged, otherwise it ends as above, with the reason `ConnectionLost` (built). A second loss at the spare delivery makes a dead letter without a fault. | yes |
+| The fault cannot be stored | The database is away, or a right, table or partition is missing: the spare delivery waits uncounted until it can. Refused for its content: a dead letter without a fault, a log line and `inbox.faults_not_stored` (built). | no |
 | A marker waits longer than its limit | Nack the group; it comes again. A message whose handler threw is still rejected and counted (built). | no |
 | The marker insert fails for another reason | It holds only ids, so the inbox table is the problem and no message. Wait 1 s, return the group (built). | no |
 | The outbox insert fails for a reason that no event can cause: a missing right, table, column or partition, a lock, a read-only server | Every message that publishes meets it. Wait 1 s, return the group (built). | no |
@@ -342,15 +345,31 @@ From 4.3 `basic.reject` with requeue counts and `basic.nack` with requeue does n
 rejects a bad message and nacks everything else. The receiver reads the broker's version and does not start on an older one (built).
 
 **Rules for the queue** come from [the broker trials](../archive/2026-12-30-rabbitmq-inbox-host.md#34-the-queue): a quorum queue,
-delivery limit 5,
+delivery limit 5 and one more for the spare delivery (`x-delivery-limit` 6, built),
 delayed retry from 1 s to 30 s, dead letters `at-least-once` together with `reject-publish`, and **no** length limit, because a full
 queue would cost healthy events their attempts. The dead-letter queue is a quorum queue without a delivery limit, because a tool that looks at a
 dead letter and closes counts as a delivery, and the default limit of 20 would delete the message (built). A queue that exists with other arguments fails the start.
 
+**`Faulted<T>`** (built). `messaging.PublishFaults()` in the service that fails, `IHandle<Faulted<T>>` in any service.
+
+- **Contents:** the original id and JSON, the queue, a reason (`Failed`, `TimedOut`, `Unreadable`, `TransactionEnded`, `ConnectionLost`), the type of
+  the exception and never its text, the attempts and the time. Its name is that of `T` with `.faulted`, so that of `T` has at most 119 bytes.
+- **Its id** is the same when one round stores it twice, and another one for each queue and after each replay: the 48 time bits of the original, and 74
+  bits of a hash over original id, queue name and round. The round is the sum of the counts and the latest time of this queue in `x-death`, because
+  the broker keeps one entry for each reason. The time has whole seconds, so two rounds within one second can have one id. The outbox row has a fresh id.
+- **The count** is the smaller one of `x-delivery-count` and `x-acquired-count`, and 0 for a first delivery. RabbitMQ 4.4.2 replaces the first header
+  only once something counted, so a number that a message brought along stays until then (run).
+- **After a replay there is no spare delivery:** the handler runs. A shovel with the protocol `local` takes the count of the broker along, and its message
+  would otherwise never reach the handler; it gets one attempt. "Move messages" of the management interface uses `amqp091`, and its message gets all
+  attempts (run). Its old number can end the rounds early, after one failure, when it goes back uncounted more often than the limit before that. A
+  process that ends at the last attempt of a replay can leave a dead letter without a further fault.
+- **No fault** for a message that is too large, damaged or without an id, for an unknown name, for a message that expires, and for a failed `Faulted<T>`.
+  A handler that ended its transaction makes a dead letter at once also when its fault cannot be stored: its marker would hide a further delivery.
+
 **A deployment with a new message name** (run). The new instance binds its exchange to the queue that the old ones still receive from, so
 they get messages that they do not know. When those attempts counted, 1,000 messages with a delivery limit of 5 made 0 dead letters with one
 old instance for three new ones, 16 and 17 with one for one, and 173 and 180 with three for one; returned uncounted, none. That is what chance
-gives: a message is lost when all six deliveries reach an old instance, so 1,000 × 0.5⁶ = 16 and 1,000 × 0.75⁶ = 178 (calculated). A name
+gives: a message was lost when all six deliveries reached an old instance, so 1,000 × 0.5⁶ = 16 and 1,000 × 0.75⁶ = 178 (calculated). A name
 that nobody handles costs one delivery for each delay, at most one a second, until its message is a day old. An instance whose
 queue has other arguments fails its start and changes nothing for the old one (built). So changed arguments need a new queue. Nothing removes
 the binding of a name that no handler takes any more: remove it by hand, or its messages end as dead letters.
@@ -451,7 +470,7 @@ complete the packages are previews.
 | **M1a**, built | The parts of the present packages, internal until M1b uses them | **Persistence.Npgsql:** `NpgsqlRecordedBatch` sends markers without `ON CONFLICT`, recorded statements and events in one round trip, and takes a failed or processed message out; the public `NpgsqlOutage.IsDatabaseAway` replaces the copies in the guide, the README and the samples. **Core:** `OutboxWireFormats.Named` takes the message name, the exchange and the type id from `[Message]`. **Inbox metrics:** `InboxProcessor.CountRecordedGroup`. | Their own tests; `OutboxDispatcherAllocationTests` unchanged |
 | **M1b**, begun: group processing and `AddMessaging` (`Princz.Messaging`), the receiver and `UseRabbitMq` (`Princz.Messaging.RabbitMq`) are built, not published yet | Handlers, conventions, recorded batch, `IHandleInTransaction<T>`, failure rules, clean stop, reconnect, `HandlerTest`. `IHandleInTransaction<T>`, EF Core, `HandlerTest`, activities and compressed messages are built. Still missing: packages. | `InternalsVisibleTo` for the new packages, `[Message]` public, and `Directory.Build.targets` and `ci/pack-release.sh` also for `Princz.Messaging*` | The tests and gates of section 8 for M1 (M1a and M1b). |
 | **M0**, later | Repair the guide's clean stop as in [section 5](#5-when-something-fails) | `docs/guide.md`, `ConsumerOutageTests.cs` | More clean stops than the delivery limit, and no dead letter |
-| **M2** | Send, `Faulted<T>`, filters, order by key, group handlers, harness in memory, MassTransit guide | `OutboxMetadata` version 3, `OutboxDispatcher`, the isolating publisher | Both directions of a move under load without a lost or doubled effect |
+| **M2** | Send, `Faulted<T>` (built), filters, order by key, group handlers, harness in memory, MassTransit guide | `OutboxMetadata` version 3, `OutboxDispatcher`, the isolating publisher | Both directions of a move under load without a lost or doubled effect |
 | **M3**, begun: scheduling, cancelling and the move are built, also for handlers | Schedule, recurring messages. Still missing: recurring messages. | One table in `outbox.sql` and a migration | 100,000 messages due in one second do not break the latency limits of normal traffic |
 | **M4** | Sagas | One table for each saga type | No deadlock and no lost message with 1,000 sagas and with one hot one |
 | **M5** | Request and reply | none | Timeout, reconnect, late and doubled reply |
@@ -523,8 +542,7 @@ rule that decides each item. Built from this table are MSG-1, FIX-1 to FIX-6 and
 
 | Step | To decide before it is built |
 |---|---|
-| M2 | The id of a `Faulted<T>` is derived from the original one, and must keep its time, because the inbox reads the age from it. Proposed: a version 7 layout with the 48 time bits of the original and 74 bits of a hash over original id, consumer and purpose. A version 5 id has no time |
-| M2 | `Faulted<T>` is published when the broker makes the dead letter, so a process that ends in between loses it or sends it twice |
+| M2 | `Faulted<T>` commits once for each dead letter. One insert for all faults of a group is possible when many at once matter |
 | M3 | The id of one occurrence of a recurring message, so that two hosts create it once |
 | M3, M4 | LZ4 for a new table is set as for the outbox's `content` (`OutboxSchema`): not at all on a server built without it, instead of a `CREATE TABLE` that fails there |
 | M4 | One lock order for markers and saga rows; a purge must not remove the row of a completed saga before its last marker |
