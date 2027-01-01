@@ -231,6 +231,8 @@ public sealed class RabbitMqReceiverTests(TestDbInDockerFixture fixture, RabbitM
         var ids = await PublishAsync([0, 1]);
         await CommittedAsync(ids);
         Assert.Same(session, old.Session);
+        // Also acknowledged: else the broker delivers again after a delay, maybe when the receiver has stopped.
+        await AssertQueuesAsync(waiting: 0, dead: 0);
 
         await session.Channel.BasicAckAsync(999, multiple: false);
         await Polling.WaitUntil(() => old.Session is { } again && !ReferenceEquals(again, session));
@@ -893,6 +895,8 @@ public sealed class RabbitMqReceiverTests(TestDbInDockerFixture fixture, RabbitM
         await PublishRawAsync("no id", _name, "{}"u8.ToArray());
         var ids = await PublishAsync([0, 1]);
         await CommittedAsync(ids);
+        // The acknowledgement follows the commit. Without it the broker delivers again after a delay, maybe when the receiver has stopped.
+        await AssertQueuesAsync(waiting: 0, dead: 1);
         var old = receiver.Session!;
         await old.Channel.BasicAckAsync(999, multiple: false);
         await Polling.WaitUntil(() => receiver.Session is { } session && !ReferenceEquals(session, old));
