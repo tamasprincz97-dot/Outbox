@@ -84,7 +84,7 @@ public sealed class ReserveLocked : IHandleInTransaction<OrderPlaced>
 
 | | `IHandle<T>` | `IHandleInTransaction<T>` |
 |---|---|---|
-| Round trips (calculated) | 1 for the group, and the handler's own reads | 3, and those of the handler |
+| Round trips | 1 for the group, and the handler's own reads | 3 with one handler statement and zero, one or three events (measured in a warm transaction); additional handler statements can add round trips |
 | Can read the database | Yes, without locks, through an injected data source or `DbContext` | Yes: `Connection`, `Transaction`, `Db<TContext>()` |
 | Default group size | 16 | 1 |
 | Cost of a duplicate | One `SELECT` and one more batch | None, it claims first |
@@ -153,8 +153,8 @@ Assert.Equal(new ShipmentRequested(orderId), result.Events[0].Read<ShipmentReque
 | Test harness | `HandlerTest`: call the handler, then look at the recorded statements and events. No container, no waiting (built, [section 2](#2-how-it-looks)). Later a harness in memory for whole flows. | M1, M2 |
 | `ISendEndpoint` | `context.Send(message, "queue")` (built, [section 6](#6-the-larger-features)) | M2, built |
 | `Fault<T>` | `IHandle<Faulted<T>>`, stored before a message becomes a dead letter, on request of the service that fails: `PublishFaults()` | M2, built |
-| Filters | `m.Use(...)`, composed at the start; no cost when absent | M2 |
-| `UsePartitioner` | `q.InOrderOf<OrderPlaced>(m => m.OrderId)`: messages with one key run one after another in a process | M2 |
+| Filters | `m.Use(...)`, composed at the start; no cost when absent. A filter cannot turn a failed handler into a successful commit | M2 |
+| `UsePartitioner` | `q.InOrderOf<OrderPlaced>(m => m.OrderId)`: messages with one key run one after another in a process; order across hosts and after failure needs a separate guarantee | M2 |
 | Message scheduler, Quartz, Hangfire | `context.Schedule(message, dueAt)`, `context.CancelScheduled(id)`, and recurring messages, all in PostgreSQL | M3; all but recurring messages is built |
 | Saga state machines | `Saga<TState>`: one method for each message, state as `jsonb` | M4 |
 | `IRequestClient<T>` | `IRequestClient.RequestAsync<TReply>(request)`, `context.Respond` | M5 |
@@ -401,6 +401,9 @@ them and inserts them into the outbox, and the dispatcher is woken after the com
   the marker. A recorded cancel runs after the handler and cannot answer. `TransactionContext.ScheduleAsync` and `CancelScheduledAsync` run
   at once, one round trip each, and the cancel says whether it was in time. The message inherits trace and correlation id as an event does.
 - **A missing table or grant** is no fault of a message: the delivery goes back uncounted, as when the outbox cannot be written.
+  In a transactional handler, let such errors escape. If a handler recovers from a scheduling error by rolling back to a savepoint,
+  a successful schedule or cancel clears the remembered error. A later aborted transaction after raw handler SQL alone cannot
+  be attributed with certainty, because the context does not observe the handler's direct savepoint rollback.
 - **Cancelling** deletes the row by its id and waits for a move that holds it, so its answer is true. A `SKIP LOCKED` there would say
   "too late" about a move that then rolls back.
 - **The database clock** decides what is due, for every process alike.
@@ -527,13 +530,13 @@ never given to another message. A test registers them in two orders with a regis
 ### Performance work in each step
 
 The [performance guide](../performance/messaging-performance-guide-2026-12-31.md) has the findings, the changes, the measurements and the
-rule that decides each item. Built from this table are MSG-1, FIX-1 to FIX-6 and GC-1.
+rule that decides each item. Built from this table are MSG-1, FIX-1 to FIX-6, GC-1 and GC-2.
 
 | Step | Performance work | Decision of the owner |
 |---|---|---|
 | **M1b**, before the registration is merged | The age of an unknown name from the AMQP timestamp and not from the id (FIX-1); a failed start that ends (FIX-2); one database for handlers and dispatcher (FIX-3); ownership of the pool and the check of handlers (FIX-4). All built | |
 | **M1b**, before the packages are published | Old messages leave memory at a reconnect (FIX-5, built). A handler that does not return is ended and counted (FIX-6, built). A scope ends when a handler throws (MSG-1, built). Short consumer tag (RMQ-1), a bound for the pool of statements (GC-2), tight allocation limits and counted round trips in CI (MEA-3, MEA-4), prepared statements by default (DB-1), wake one worker (RMQ-2), a bound for the bytes that a receiver holds (GC-1, built), the pool against the handlers (DB-2). With the open features: a pooled `DbContext` (DB-3), the last insert with the commit (DB-4), one activity for each group (MSG-5) | DB-1, DB-2, DB-3, MSG-5; the leaders of the queues (RMQ-3) and one bad queue (OUT-3) |
-| **M2** | The destination from the row and not from the type (OUT-2, built); a key at most once in a group (MSG-3); filters and group handlers without a cost when unused (MSG-10) | Order after a failure and over instances (RMQ-9); its queue argument is needed before the first release |
+| **M2** | The destination from the row and not from the type (OUT-2, built); a key at most once in a group (MSG-3); filters and group handlers without a cost when unused (MSG-10) | Order after a failure and over instances (RMQ-9); a change to the default queue argument must be decided before the first release |
 | **M3** | A paced move of due rows, or 100,000 of them hold up normal traffic for seconds (OUT-1); the table and its ids (PG-4) | |
 | **M4** | HOT updates, the state outside the row and one lock order (PG-5) | |
 | **M6** | The own receiver in five stages (RMQ-4), only after a gain at 4 to 8 KiB is shown | Whether to carry an implementation of AMQP |
@@ -541,6 +544,18 @@ rule that decides each item. Built from this table are MSG-1, FIX-1 to FIX-6 and
 | **The harness**, beside the steps | Server GC and a failing control in the comparison (MEA-1, MEA-9), then the arms of this library (MEA-2) | |
 
 ### Open points of the later steps
+
+**M2 filters.** Compose once. A continuation may run at most once; a repeated invocation fails the message. A caught inner handler exception still fails the message and discards its recording. Define a deliberate suppression of the handler as a separate observable outcome before implementing it. A filter's work after the handler is still before the commit.
+
+**M2 ordering.** Count queued key-lane deliveries against prefetch and the receiver's byte limit. Bound waiting work, define the outcome when a hot key fills the prefetch, return carried messages at stop, and release lost-session bodies before reconnect. Evaluate extracting a key from an existing application header or a single deserialization; a new metadata version needs a dispatcher-first rollout. Local key ordering cannot guarantee order across replicas or after a failure.
+
+**M2 group handlers.** Keep a reusable group view owned by its handler until it finishes, including a handler left behind by its timeout. Identify the originating message of an event so correlation and trace remain correct. If a failed group is retried one message at a time, external calls may repeat; the inbox covers durable database effects. Provide individual failure attribution where possible.
+
+**M2 harness.** First simulate the broker around the actual processor and disposable PostgreSQL. Run shared settlement tests against this and the real RabbitMQ receiver. HandlerTest remains the fast recording-only test.
+
+**M3 recurrence.** Start with fixed intervals. Choose misfire/catch-up semantics and durable unique occurrence identity. Define which version owns a registration during rolling deployment, and how a removed schedule is explicitly retired, before implementing the recurring generator.
+
+**M5 request/reply.** Refuse awaiting a request in a handler whose outgoing messages are committed only after its return. The request would otherwise wait for itself. An explicitly nontransactional request has a separate side-effect contract.
 
 | Step | To decide before it is built |
 |---|---|
@@ -590,7 +605,7 @@ does not end; an error that names no statement; recovery after a 60 s database o
 | 1% bad messages | At least 80% of the healthy rate |
 | 10 minutes of overload | Memory inside a limit set before; recovery measured to the last business commit |
 | A service without the new packages | No change: `OutboxDispatcherAllocationTests` |
-| Round trips for each message, counted as `Sync` messages of the client, not timed (proposed; the text said `ReadyForQuery`, of which a warm group gets two, because the session reset of the pool answers too) | `IHandle<T>`: 1 for each group. `IHandleInTransaction<T>`: 3, and those of the handler. Counts are results on any host. |
+| Round trips for each message, counted as `Sync` messages of the client, not timed (the session reset of the pool can also answer separately) | `IHandle<T>`: 1 for each group. `IHandleInTransaction<T>`: exactly 3 for the warm path with one handler insert and zero, one or three events, including the handler insert. Additional handler statements can add round trips. Counts are results on any host. |
 | GC at full load, Server GC with its default adaptation and Workstation GC, reported beside the bytes | Below 3 % of the time in GC pauses; bytes promoted from generation 0 do not grow over 10 minutes |
 
 A missed rule proves no absence of a gain. A new attempt needs a new rule, written down before its run, and the owner decides
