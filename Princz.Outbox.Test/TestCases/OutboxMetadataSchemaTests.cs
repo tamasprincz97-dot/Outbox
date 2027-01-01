@@ -88,9 +88,10 @@ public sealed class OutboxMetadataSchemaTests(TestDbInDockerFixture fixture) : T
     private static Task<List<string>> TablesAsync(NpgsqlDataSource source, OutboxStorageLayout layout, string? schema = null) =>
         ListAsync(source, $"SELECT relname::text FROM pg_class WHERE relnamespace = '{schema ?? TestSchema.Current}'::regnamespace AND relkind IN ('r', 'p') AND relname ~ '^{Table(layout)}(_p[0-9]+)?$' ORDER BY 1");
 
+    // Without the table of the scheduled messages, which a later migration creates with such a column.
     private static Task<List<string>> WithColumnAsync(NpgsqlDataSource source, string? schema = null) =>
         ListAsync(source, "SELECT c.relname::text FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relkind IN ('r', 'p') " +
-            $"AND c.relnamespace = '{schema ?? TestSchema.Current}'::regnamespace AND a.attname = 'metadata' AND a.atttypid = 'text'::regtype AND NOT a.attnotnull ORDER BY 1");
+            $"AND c.relnamespace = '{schema ?? TestSchema.Current}'::regnamespace AND c.relname <> 'scheduled_messages' AND a.attname = 'metadata' AND a.atttypid = 'text'::regtype AND NOT a.attnotnull ORDER BY 1");
 
     private static Task<List<string>> PartitionsAsync(NpgsqlDataSource source, OutboxStorageLayout layout) =>
         ListAsync(source, TestSchema.In($"SELECT inhrelid::regclass::text FROM pg_inherits WHERE inhparent = 'outbox.{Table(layout)}'::regclass ORDER BY 1"));

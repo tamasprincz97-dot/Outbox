@@ -271,3 +271,63 @@ BEGIN
 END $EF$;
 COMMIT;
 
+START TRANSACTION;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20270101000000_OutboxScheduledMessages') THEN
+    CREATE TABLE IF NOT EXISTS outbox.scheduled_messages (
+        id uuid NOT NULL,
+        due_at timestamptz NOT NULL,
+        type_id integer NOT NULL,
+        content_format smallint NOT NULL,
+        content_encoding smallint NOT NULL,
+        correlation_id uuid,
+        traceparent text,
+        content bytea NOT NULL,
+        metadata text,
+        CONSTRAINT "PK_scheduled_messages" PRIMARY KEY (id) WITH (fillfactor = 100),
+        CONSTRAINT "CK_scheduled_messages_id_not_empty" CHECK (id <> '00000000-0000-0000-0000-000000000000'),
+        CONSTRAINT "CK_scheduled_messages_traceparent" CHECK (traceparent IS NULL OR octet_length(traceparent) = 55)
+    ) WITH (vacuum_truncate = off, autovacuum_vacuum_scale_factor = 0, autovacuum_vacuum_threshold = 1000, autovacuum_vacuum_insert_scale_factor = 0, autovacuum_vacuum_insert_threshold = 1000, autovacuum_vacuum_cost_delay = 0, autovacuum_analyze_scale_factor = 0, autovacuum_analyze_threshold = 1000);
+    CREATE INDEX IF NOT EXISTS "IX_scheduled_messages_due" ON outbox.scheduled_messages (due_at, id);
+    DO $lz4$
+    DECLARE
+        v_table regclass := 'outbox.scheduled_messages'::regclass;
+        v_lock_timeout text := current_setting('lock_timeout');
+        -- One limit for the whole block, as the parent stays locked while each partition waits: 5 s, or the caller's
+        -- lock_timeout when that is shorter.
+        v_limit_ms int := (SELECT CASE WHEN setting::int BETWEEN 1 AND 5000 THEN setting::int ELSE 5000 END
+            FROM pg_catalog.pg_settings WHERE name = 'lock_timeout');
+        v_start timestamptz := clock_timestamp();
+        v_part regclass;
+    BEGIN
+        IF NOT (SELECT 'lz4' = ANY (enumvals) FROM pg_catalog.pg_settings WHERE name = 'default_toast_compression')
+           OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a WHERE a.attname = 'content' AND a.attcompression <> 'l'
+               AND (a.attrelid = v_table
+                    OR a.attrelid IN (SELECT inhrelid FROM pg_catalog.pg_inherits WHERE inhparent = v_table))) THEN
+            RETURN;
+        END IF;
+        PERFORM set_config('lock_timeout', v_limit_ms::text, true);
+        ALTER TABLE outbox.scheduled_messages ALTER COLUMN content SET COMPRESSION lz4;
+        FOR v_part IN SELECT inhrelid FROM pg_catalog.pg_inherits WHERE inhparent = v_table LOOP
+            PERFORM set_config('lock_timeout',
+                greatest(1, v_limit_ms - (extract(epoch FROM clock_timestamp() - v_start) * 1000)::int)::text, true);
+            EXECUTE format('ALTER TABLE %s ALTER COLUMN content SET COMPRESSION lz4', v_part);
+        END LOOP;
+        PERFORM set_config('lock_timeout', v_lock_timeout, true);
+    END
+    $lz4$;
+
+    END IF;
+END $EF$;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20270101000000_OutboxScheduledMessages') THEN
+    INSERT INTO "__EFMigrationsHistory" ("MigrationId", "ProductVersion")
+    VALUES ('20270101000000_OutboxScheduledMessages', '10.0.8');
+    END IF;
+END $EF$;
+COMMIT;
+

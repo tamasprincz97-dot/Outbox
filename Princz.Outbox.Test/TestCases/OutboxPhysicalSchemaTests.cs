@@ -124,10 +124,10 @@ public sealed class OutboxPhysicalSchemaTests(TestDbInDockerFixture fixture) : T
             // Only the primary keys and the indexes this design names: no FK-convention index, no processed index.
             string[] expected = split
                 ? ["IX_inbox_messages_processed", "IX_outbox_message_state_dead_letters", "IX_outbox_message_state_due",
-                   "IX_outbox_message_state_fresh", "PK_inbox_messages", "PK_outbox_message_records", "PK_outbox_message_state",
-                   "PK_outbox_message_types"]
+                   "IX_outbox_message_state_fresh", "IX_scheduled_messages_due", "PK_inbox_messages", "PK_outbox_message_records", "PK_outbox_message_state",
+                   "PK_outbox_message_types", "PK_scheduled_messages"]
                 : ["IX_inbox_messages_processed", "IX_outbox_messages_dead_letters", "IX_outbox_messages_due", "IX_outbox_messages_fresh",
-                   "PK_inbox_messages", "PK_outbox_message_types", "PK_outbox_messages"];
+                   "IX_scheduled_messages_due", "PK_inbox_messages", "PK_outbox_message_types", "PK_outbox_messages", "PK_scheduled_messages"];
             Assert.Equal(expected, await ListAsync(db, TestSchema.In("SELECT indexname::text FROM pg_indexes WHERE schemaname = 'outbox' " +
                 "AND tablename <> '__EFMigrationsHistory' ORDER BY indexname COLLATE \"C\"")));
             // The fresh index: (id) with the lane predicate, on the churn table.

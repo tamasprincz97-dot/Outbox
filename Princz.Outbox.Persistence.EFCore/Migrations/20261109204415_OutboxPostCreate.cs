@@ -16,11 +16,12 @@ namespace Princz.Outbox.Persistence.EFCore.Migrations
     public sealed class OutboxPostCreate : Migration
     {
         protected override void Up(MigrationBuilder migrationBuilder) =>
-            migrationBuilder.Sql(OutboxSchema.PostCreateSql(OutboxStorageLayout.SingleTable));
+            migrationBuilder.Sql(OutboxSchema.FirstPostCreateSql(OutboxStorageLayout.SingleTable));
 
         protected override void Down(MigrationBuilder migrationBuilder) =>
             migrationBuilder.Sql("""
                 ALTER INDEX outbox."PK_outbox_messages" RESET (fillfactor);
+                DROP TABLE IF EXISTS outbox.scheduled_messages;
                 DROP FUNCTION IF EXISTS outbox.id_upper_bound(timestamptz);
                 DROP FUNCTION IF EXISTS outbox.message_time(uuid);
                 """);
