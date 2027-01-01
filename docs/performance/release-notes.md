@@ -300,7 +300,8 @@ delivery arrived. The 32 days for inbox markers make a later replay safer, but t
   `CancelScheduledAsync(id)` takes it back and says whether that was in time, and `AddOutboxScheduleService()` sends what is due
   ([A message that goes out later](../guide.md#a-message-that-goes-out-later)). The table `scheduled_messages` comes with the migrations
   `OutboxScheduledMessages` and `OutboxSplitScheduledMessages` and with the scripts; an application with its own `DbContext` runs
-  `OutboxSchema.ScheduledMessagesSql(schema)`. Only these calls need it. Tests: `ScheduledMessagesTests`, `ScheduledMessagesSchemaTests`.
+  `OutboxSchema.ScheduledMessagesSql(schema)`. Only these calls need it. Handlers of `Princz.Messaging` (not published yet) have the same calls on
+  their context. Tests: `ScheduledMessagesTests`, `ScheduledMessagesSchemaTests`, and `GroupProcessorTests` and `TransactionHandlerTests` for handlers.
 - Added: `OutboxSchema.MetadataColumnSql(layout, schema)`, the statement that adds the column within 5 s or changes nothing.
   The start of a dispatcher checks for the column.
 - Added: `OutboxStoredMessage.Metadata` and `OutboxStoredMessage.WireId`. A publisher of your own sends `WireId` as the message

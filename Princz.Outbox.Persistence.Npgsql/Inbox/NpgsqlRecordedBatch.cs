@@ -65,8 +65,13 @@ internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consume
         ids.AddRange(_messages);
     }
 
-    /// <summary>What is recorded, for a test of a handler. The events are copies; the commands belong to the recording.</summary>
-    internal (NpgsqlBatchCommand[] Commands, NpgsqlArrayWriteBuffer.Row[] Events) Snapshot() => ([.. _commands], _events.CopyRows());
+    /// <summary>What is recorded, for a test of a handler. The messages are copies; the commands belong to the recording.</summary>
+    internal (NpgsqlBatchCommand[] Commands, NpgsqlArrayWriteBuffer.Row[] Events, (DateTime DueAt, NpgsqlArrayWriteBuffer.Row Row)[] Scheduled, Guid[] Cancelled)
+        Snapshot() => (
+            [.. _commands.Where(command => !writer.IsScheduleInsert(command) && !writer.IsScheduleCancel(command))],
+            _events.CopyRows(),
+            [.. _commands.Where(writer.IsScheduleInsert).Select(NpgsqlOutboxWriter.ReadScheduled)],
+            [.. _commands.Where(writer.IsScheduleCancel).Select(static command => ((NpgsqlParameter<Guid>)command.Parameters[0]).TypedValue)]);
 
     /// <summary>Whether the last <see cref="SendAsync"/> got a connection. Without one its error is no message's fault.</summary>
     internal bool Connected { get; private set; }
@@ -107,6 +112,17 @@ internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consume
     /// <summary>As above, with the trace and, for an event without a correlation id, the correlation id of the present message.</summary>
     internal Guid Publish<T>(T message, Guid? eventId, OutboxPublishOptions? options, string? traceParent, Guid? correlationId) where T : notnull =>
         writer.Append(_events, message, eventId, options, nameof(Publish) + " one by one", traceParent, correlationId);
+
+    /// <summary>Records a scheduled message of the present message, in the order of its statements, and returns its id.</summary>
+    internal Guid Schedule<T>(T message, DateTimeOffset dueAt, OutboxPublishOptions? options, string? traceParent, Guid? correlationId) where T : notnull
+    {
+        var (id, insert) = writer.RecordScheduled(message, dueAt, options, traceParent, correlationId);
+        _commands.Add(insert);
+        return id;
+    }
+
+    /// <summary>Records that a scheduled message is cancelled if it is still there.</summary>
+    internal void CancelScheduled(Guid id) => _commands.Add(writer.RecordCancelScheduled(id));
 
     /// <summary>The handler of <paramref name="messageId"/> has returned: what was recorded since the last message belongs to it.</summary>
     /// <exception cref="ArgumentException">The id is empty, or was kept before: its marker would fail every send.</exception>
@@ -243,8 +259,10 @@ internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consume
     /// <summary>Whether the marker insert failed, for any reason. Only its ids come from the messages.</summary>
     internal bool IsMarkerError(PostgresException error) => error.BatchCommand is { } failed && ReferenceEquals(failed, _markers);
 
-    /// <summary>Whether the insert of the events failed. It holds those of the whole group, so the error names no message.</summary>
-    internal bool IsOutboxError(PostgresException error) => error.BatchCommand is { } failed && ReferenceEquals(failed, _outbox);
+    /// <summary>Whether a statement of the library on an outbox table failed. The insert of the events holds those of the whole group, so
+    /// its error names no message; <see cref="OwnerOf"/> finds the one of a scheduled message.</summary>
+    internal bool IsOutboxError(PostgresException error) => error.BatchCommand is NpgsqlBatchCommand failed
+        && (ReferenceEquals(failed, _outbox) || writer.IsScheduleInsert(failed) || writer.IsScheduleCancel(failed));
 
     /// <summary>The position of the message whose statement failed, or -1 when the error names none.</summary>
     internal int OwnerOf(PostgresException error)

@@ -1303,6 +1303,9 @@ if (!await outbox.For(connection, transaction).CancelScheduledAsync(timeout, ct)
 - **The table** `scheduled_messages` comes with the migrations of the library and with `outbox.sql` and `outbox-split.sql`. With your own
   `DbContext`, run `migrationBuilder.Sql(OutboxSchema.ScheduledMessagesSql())` in a migration. A process with
   `AddOutboxScheduleService` does not start without the table. In another one the first `ScheduleAsync` fails with `42P01`.
+- **In a handler of `Princz.Messaging`** (not published yet) use the context: `context.Schedule(message, dueAt)` and
+  `context.CancelScheduled(id)` in an `IHandle<T>`, where nothing says whether a cancel was in time, or `await context.ScheduleAsync(...)` and
+  `await context.CancelScheduledAsync(id)` in an `IHandleInTransaction<T>`, which does.
 - **The rest is as for `InsertAsync`**, also in an inbox handler with `outbox.For(session)`. Cleanup does not touch scheduled messages.
 
 ### One message without business data

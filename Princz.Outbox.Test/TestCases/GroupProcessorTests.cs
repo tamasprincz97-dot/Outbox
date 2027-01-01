@@ -417,6 +417,86 @@ public sealed partial class GroupProcessorTests(TestDbInDockerFixture fixture, I
         await ExecuteAsync($"DROP OWNED BY {role}; DROP ROLE {role};");
     }
 
+    [Fact]
+    public async Task ScheduledMessages_BelongToTheirMessage_AndInheritItsCorrelation()
+    {
+        await using var source = Source();
+        var due = new DateTimeOffset(2099, 1, 2, 3, 4, 5, TimeSpan.Zero);
+        var (kept, dropped, earlier) = (new Guid[3], Guid.Empty, Guid.Empty);
+        using var processor = Processor(source, (work, context) =>
+        {
+            Record(work, context);
+            kept[work.Number] = context.Schedule(new WorkDone(context.MessageId, work.Number), due);
+            if (work.Number == 1) context.Execute($"SELECT 1 / {0}");
+            if (work.Number != 2) return;
+            dropped = context.Schedule(new WorkDone(context.MessageId, work.Number), due);
+            context.CancelScheduled(dropped);
+            context.CancelScheduled(Guid.NewGuid());
+            if (earlier != Guid.Empty) context.CancelScheduled(earlier);
+        });
+        var group = Group(3);
+        group[0].CorrelationId = Guid.NewGuid();
+        await processor.ProcessAsync(group, default);
+        AssertSettled(group, Settlement.Acknowledge, Settlement.Reject, Settlement.Acknowledge);
+        await AssertStoredAsync(group, 0, 2);
+        Assert.Equal([$"{kept[0]} {group[0].CorrelationId} {due.ToUnixTimeSeconds()}", $"{kept[2]}  {due.ToUnixTimeSeconds()}"], await ScheduledAsync([.. kept, dropped]));
+
+        earlier = kept[0];
+        group = [Group(1, 2)[0]];
+        await processor.ProcessAsync(group, default);
+        AssertSettled(group, Settlement.Acknowledge);
+        Assert.Empty(await ScheduledAsync([earlier, dropped]));
+        Assert.Single(await ScheduledAsync([kept[2]]));
+    }
+
+    private async Task<List<string>> ScheduledAsync(Guid[] ids)
+    {
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        await using var command = source.CreateCommand(TestSchema.In(
+            "SELECT concat(id, ' ', correlation_id, ' ', extract(epoch FROM due_at)::bigint) FROM outbox.scheduled_messages WHERE id = ANY($1) ORDER BY array_position($1, id)"));
+        command.Parameters.Add(new NpgsqlParameter<Guid[]> { TypedValue = ids });
+        var rows = new List<string>();
+        await using var reader = await command.ExecuteReaderAsync();
+        while (await reader.ReadAsync()) rows.Add(reader.GetString(0));
+        return rows;
+    }
+
+    // As the outbox that cannot be written: the migration or the grant is missing, and no message is to blame.
+    [Theory]
+    [InlineData("INSERT")]
+    [InlineData("DELETE")]
+    public async Task ScheduleTableThatCannotBeWritten_ReturnsTheGroup(string right)
+    {
+        var role = "group_consumer_" + Guid.NewGuid().ToString("N");
+        var (schema, table) = (TestSchema.Current, TestSchema.In("outbox.scheduled_messages"));
+        await ExecuteAsync($"""
+            CREATE ROLE {role} LOGIN PASSWORD 'consumer';
+            GRANT USAGE ON SCHEMA {schema}, public TO {role};
+            GRANT SELECT, INSERT, DELETE ON ALL TABLES IN SCHEMA {schema}, public TO {role};
+            REVOKE {right} ON {table} FROM {role};
+            """);
+        await using (var source = Source(user: role))
+        {
+            using var processor = Processor(source, (work, context) =>
+            {
+                Record(work, context);
+                context.CancelScheduled(context.Schedule(new WorkDone(context.MessageId, work.Number), DateTimeOffset.MaxValue));
+            }, new() { Outage = TimeSpan.FromMilliseconds(1) });
+            var group = Group(3);
+            for (var delivery = 0; delivery < 6; delivery++)
+            {
+                await processor.ProcessAsync(group, default);
+                AssertSettled(group, Settlement.Return, Settlement.Return, Settlement.Return);
+            }
+            await AssertStoredAsync(group);
+            await ExecuteAsync($"GRANT {right} ON {table} TO {role}");
+            await processor.ProcessAsync(group, default);
+            AssertSettled(group, Settlement.Acknowledge, Settlement.Acknowledge, Settlement.Acknowledge);
+            await AssertStoredAsync(group, 0, 1, 2);
+        }
+        await ExecuteAsync($"DROP OWNED BY {role}; DROP ROLE {role};");
+    }
+
     // The outbox insert fails here as well, but because of what one message publishes.
     [Fact]
     public async Task EventThatTheOutboxRefuses_CountsForItsMessageOnly()

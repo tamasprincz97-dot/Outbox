@@ -155,7 +155,7 @@ Assert.Equal(new ShipmentRequested(orderId), result.Events[0].Read<ShipmentReque
 | `Fault<T>` | `IHandle<Faulted<T>>`, published when a message becomes a dead letter | M2 |
 | Filters | `m.Use(...)`, composed at the start; no cost when absent | M2 |
 | `UsePartitioner` | `q.InOrderOf<OrderPlaced>(m => m.OrderId)`: messages with one key run one after another in a process | M2 |
-| Message scheduler, Quartz, Hangfire | `context.Schedule(message, dueTime)`, a cancel call, and recurring messages, all in PostgreSQL | M3; `outbox.For(...).ScheduleAsync` and `CancelScheduledAsync` are built |
+| Message scheduler, Quartz, Hangfire | `context.Schedule(message, dueAt)`, `context.CancelScheduled(id)`, and recurring messages, all in PostgreSQL | M3; all but recurring messages is built |
 | Saga state machines | `Saga<TState>`: one method for each message, state as `jsonb` | M4 |
 | `IRequestClient<T>` | `IRequestClient.RequestAsync<TReply>(request)`, `context.Respond` | M5 |
 | OpenTelemetry, health checks | The present metrics, activities and health package, and a check for the receivers (built) | M1 |
@@ -366,7 +366,7 @@ row waiting. Only queues that are
 named at the start are allowed. Such a message is always `mandatory`. The pause of step 6 uses the row's destination when it has
 one.
 
-**Schedule** (built for a transaction of your own; `context.Schedule` and recurring messages are missing). A table of its own,
+**Schedule** (built; recurring messages are missing). A table of its own,
 `scheduled_messages`, the same in both layouts. `ScheduleAsync` writes the row in the business transaction.
 `AddOutboxScheduleService` asks each second, and earlier when the next message is due. When rows are due, one statement deletes
 them and inserts them into the outbox, and the dispatcher is woken after the commit.
@@ -376,6 +376,10 @@ them and inserts them into the outbox, and the dispatcher is woken after the com
 - **Paced.** Claims take the lowest ids first, so a normal message waits behind everything that has moved. A move counts the waiting
   messages up to 500 and fills only the rest. Without room, 50 messages move each second. More follow after 20 ms while messages are due.
 - **One mover at a time,** through an advisory lock with the schema in its key. `SKIP LOCKED` keeps two moves apart also without it.
+- **In a handler.** `MessageContext.Schedule` and `CancelScheduled` are statements of the recording, so they cost no round trip and commit with
+  the marker. A recorded cancel runs after the handler and cannot answer. `TransactionContext.ScheduleAsync` and `CancelScheduledAsync` run
+  at once, one round trip each, and the cancel says whether it was in time. The message inherits trace and correlation id as an event does.
+- **A missing table or grant** is no fault of a message: the delivery goes back uncounted, as when the outbox cannot be written.
 - **Cancelling** deletes the row by its id and waits for a move that holds it, so its answer is true. A `SKIP LOCKED` there would say
   "too late" about a move that then rolls back.
 - **The database clock** decides what is due, for every process alike.
@@ -448,7 +452,7 @@ complete the packages are previews.
 | **M1b**, begun: group processing and `AddMessaging` (`Princz.Messaging`), the receiver and `UseRabbitMq` (`Princz.Messaging.RabbitMq`) are built, not published yet | Handlers, conventions, recorded batch, `IHandleInTransaction<T>`, failure rules, clean stop, reconnect, `HandlerTest`. `IHandleInTransaction<T>`, EF Core, `HandlerTest`, activities and compressed messages are built. Still missing: packages. | `InternalsVisibleTo` for the new packages, `[Message]` public, and `Directory.Build.targets` and `ci/pack-release.sh` also for `Princz.Messaging*` | The tests and gates of section 8 for M1 (M1a and M1b). |
 | **M0**, later | Repair the guide's clean stop as in [section 5](#5-when-something-fails) | `docs/guide.md`, `ConsumerOutageTests.cs` | More clean stops than the delivery limit, and no dead letter |
 | **M2** | Send, `Faulted<T>`, filters, order by key, group handlers, harness in memory, MassTransit guide | `OutboxMetadata` version 3, `OutboxDispatcher`, the isolating publisher | Both directions of a move under load without a lost or doubled effect |
-| **M3**, begun: `ScheduleAsync`, `CancelScheduledAsync` and the move are built | Schedule, recurring messages. Still missing: `context.Schedule` in handlers, recurring messages. | One table in `outbox.sql` and a migration | 100,000 messages due in one second do not break the latency limits of normal traffic |
+| **M3**, begun: scheduling, cancelling and the move are built, also for handlers | Schedule, recurring messages. Still missing: recurring messages. | One table in `outbox.sql` and a migration | 100,000 messages due in one second do not break the latency limits of normal traffic |
 | **M4** | Sagas | One table for each saga type | No deadlock and no lost message with 1,000 sagas and with one hot one |
 | **M5** | Request and reply | none | Timeout, reconnect, late and doubled reply |
 | **M6** | Own receiver | none | The same tests as M1, broken frames, at most 50 B for each delivery, the allocation gate of section 8 |
