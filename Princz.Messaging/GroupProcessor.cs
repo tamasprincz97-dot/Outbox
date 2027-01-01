@@ -456,7 +456,10 @@ internal sealed partial class GroupProcessor : IDisposable
         || (error.SqlState == PostgresErrorCodes.CheckViolation && error.ConstraintName is null);
 
     private static bool IsConflict(PostgresException error) =>
-        error.SqlState is PostgresErrorCodes.DeadlockDetected or PostgresErrorCodes.SerializationFailure;
+        error.SqlState is PostgresErrorCodes.DeadlockDetected or PostgresErrorCodes.SerializationFailure
+        // "Cached plan must not change result type": a migration changed a table after this connection prepared the statement. Npgsql
+        // forgets the statement, so the next try succeeds. The text is translated, and the code alone stands for other errors too.
+        || (error.SqlState == PostgresErrorCodes.FeatureNotSupported && error.Routine == "RevalidateCachedQuery");
 
     private void GoBack(Exception? reason, bool outage)
     {

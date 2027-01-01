@@ -3,6 +3,7 @@ using System.Reflection;
 using System.Runtime.Loader;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Npgsql;
 using Princz.Messaging;
 using Princz.Messaging.RabbitMq;
@@ -121,6 +122,78 @@ public sealed class MessagingRegistrationTests
         Assert.Equal((1, 2), (endpoints[1].GroupSize, endpoints[1].Concurrency));
         Assert.Equal([null, TimeSpan.FromSeconds(90)], endpoints.Select(e => e.Timeout));
         Assert.Equal([0, 7], endpoints.Select(e => (int)e.Prefetch));
+    }
+
+    // What the caller writes wins, in every spelling that Npgsql knows.
+    [Theory]
+    [InlineData("", 50, 2)]
+    [InlineData(";Max Auto Prepare=0", 0, 2)]
+    [InlineData(";maxautoprepare=0", 0, 2)]
+    [InlineData(";MAX AUTO PREPARE=7", 7, 2)]
+    [InlineData(";Auto Prepare Min Usages=9", 50, 9)]
+    [InlineData(";AutoPrepareMinUsages=9;MaxAutoPrepare=8", 8, 9)]
+    public async Task ConnectionString_PreparesTheStatements_UnlessItSaysOtherwise(string more, int prepared, int usages)
+    {
+        await using var services = Build(m => m.ForService("s").UseNpgsql(Database + more).UseRabbitMq("amqp://nowhere"));
+        var settings = new Npgsql.NpgsqlConnectionStringBuilder(services.GetRequiredService<Npgsql.NpgsqlDataSource>().ConnectionString);
+        Assert.Equal((prepared, usages, true), (settings.MaxAutoPrepare, settings.AutoPrepareMinUsages, settings.IncludeFailedBatchedCommand));
+    }
+
+    // ShipOrder runs 8 at a time and the dispatcher needs 4. Strict has a transaction and can read beside it, so it counts twice.
+    [Theory]
+    [InlineData(typeof(ShipOrder), ";Maximum Pool Size=11", true)]
+    [InlineData(typeof(ShipOrder), ";Maximum Pool Size=12", false)]
+    [InlineData(typeof(Strict), ";Maximum Pool Size=19", true)]
+    [InlineData(typeof(Strict), ";Maximum Pool Size=20", false)]
+    [InlineData(typeof(ShipOrder), ";Maximum Pool Size=1;Pooling=false", false)]
+    [InlineData(typeof(ShipOrder), "", false)]
+    public async Task PoolThatIsSmallerThanTheHandlersNeed_IsInTheLog(Type handler, string more, bool warns)
+    {
+        var lines = await LinesOfTheStartAsync(m => typeof(MessagingBuilder).GetMethod(nameof(MessagingBuilder.AddHandler), 1, [])!.MakeGenericMethod(handler).Invoke(m.UseNpgsql(Nowhere + more), null));
+        Assert.Equal(warns ? 1 : 0, lines.Count(static line => line.Contains("Maximum Pool Size", StringComparison.Ordinal)));
+    }
+
+    // Who passes a data source sets it up. Who writes 0 into the string means it.
+    [Theory]
+    [InlineData(true, "", true)]
+    [InlineData(true, ";Max Auto Prepare=5", false)]
+    [InlineData(false, "", false)]
+    [InlineData(false, ";Max Auto Prepare=0", false)]
+    public async Task DataSourceThatPreparesNothing_IsInTheLog(bool given, string more, bool logs)
+    {
+        await using var source = Npgsql.NpgsqlDataSource.Create(Nowhere + more + ";Include Failed Batched Command=true");
+        var lines = await LinesOfTheStartAsync(m => _ = given ? m.UseNpgsql(source) : m.UseNpgsql(Nowhere + more));
+        Assert.Equal(logs ? 1 : 0, lines.Count(static line => line.Contains("Max Auto Prepare", StringComparison.Ordinal)));
+    }
+
+    // Nobody listens there, and the check goes on without an answer.
+    private const string Nowhere = "Host=127.0.0.1;Port=1;Database=none;Username=none;Timeout=1";
+
+    private static async Task<IReadOnlyCollection<string>> LinesOfTheStartAsync(Action<MessagingBuilder> configure)
+    {
+        var services = new ServiceCollection();
+        var lines = new Lines();
+        services.AddLogging(logging => logging.AddProvider(lines));
+        services.AddMessaging(m => configure(m.ForService("s").UseRabbitMq("amqp://nowhere")));
+        await using var provider = services.BuildServiceProvider();
+        // Twice, as the host does.
+        for (var i = 0; i < 2; i++) await provider.GetRequiredService<MessagingStorage>().CheckAsync(default);
+        return lines.All;
+    }
+
+    private sealed class Lines : ILoggerProvider, ILogger
+    {
+        internal System.Collections.Concurrent.ConcurrentQueue<string> All { get; } = new();
+
+        public ILogger CreateLogger(string categoryName) => this;
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) => All.Enqueue(formatter(state, exception));
+
+        public void Dispose() { }
     }
 
     [Fact]

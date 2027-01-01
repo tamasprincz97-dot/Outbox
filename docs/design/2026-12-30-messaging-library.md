@@ -255,6 +255,7 @@ service. Sending from memory after the commit stays retired
 | A handler throws while recording | Forget what it recorded. The group goes on without it. Reject it with requeue. | yes |
 | A statement fails | Npgsql names the failing command, the runtime knows its message. Take it out and send the rest again. | yes, that one only |
 | Deadlock or serialization failure | Repeat the group, at most three times | no |
+| A migration changed a table, and the server refuses the plan that a connection had prepared | As a deadlock (built) | no |
 | A local error of the batch: a timeout, a cancellation, a value that Npgsql cannot send | The recording is empty and the connection has ended (built), because Npgsql 10.0.3 leaves its commands and statements half prepared. Run the handlers again, one message at a time. | Only a message that then fails alone |
 | A handler throws, and its message was processed before | Look for its marker before the attempt is counted or the message becomes a dead letter. If there is one, acknowledge. | no |
 | No connection can be opened, also with too many connections (53300) | As for a database that is away. The recording stays complete (built). | no |
@@ -476,6 +477,10 @@ never given to another message. A test registers them in two orders with a regis
   other arguments, is one error in the log and an unhealthy check, and that is not tried again until the host is started again. A limit of
   connections is no refusal, because a deployment reaches it for a moment.
 - **Pool (built):** that of a connection string ends with the host. One that the application passed, or registered itself, stays its own.
+  The start warns when it has fewer connections than the handlers and the dispatcher can use at the same time.
+- **Prepared statements (built):** a connection string gets `Max Auto Prepare=50` and `Auto Prepare Min Usages=2` unless it says otherwise. A warm
+  group then sends no Parse message. Write `Max Auto Prepare=0` for a PgBouncer in transaction mode that cannot keep prepared statements. A
+  data source that the application passed keeps its settings; the start writes one line when it prepares nothing.
 - **Keys (built):** a registration of a handler with a key is for whoever asks with that key. The receivers use the one without, and add it
   when it is missing.
 - **Scope:** a handler is one instance only when each constructor argument is registered as a singleton. A transient service counts as
