@@ -18,18 +18,12 @@ few allocations.
 | Branch | Head | State |
 |---|---|---|
 | `main` | `0d754986` | Everything up to [PR 125](https://github.com/tamasprincz97-dot/Outbox/pull/125): handlers, receiver, transactions, EF Core, `HandlerTest`, traces, compression, scheduled messages |
-| `wip/messaging-send` | `34b9c2ce` | Messages for one named queue, and OUT-2. Finished by its author, **not reviewed**. No pull request |
-| `wip/messaging-faulted` | see 2.3 | `Faulted<T>`. **Not reviewed**. No pull request |
-| `wip/messaging-handover` | this page | Documents only. Delete the branch when the work is taken over |
+| `feat/messaging-send-and-faulted` | `ef10661` (+ review fixes in progress) | Combined branch on `0d754986`: cherry-picks of `wip/messaging-send` and `wip/messaging-faulted` with conflicts resolved. Release build passed (0 warnings, 0 errors). Applying review fixes, combined tests, and full test runs before opening the PR |
+| `wip/messaging-send` | `34b9c2ce` | Cherry-picked into `feat/messaging-send-and-faulted`. Delete once the combined PR merges |
+| `wip/messaging-faulted` | `80acb606` | Cherry-picked into `feat/messaging-send-and-faulted`. Delete once the combined PR merges |
+| `wip/messaging-handover` | this page | Documents only. Updated at each milestone; delete once the combined PR merges |
 
-Both feature branches start at `2f24be21`, a commit of PR 125 **before** its squash. So do not merge `main` into them: move only their own commits.
-
-```bash
-git rebase --onto origin/main 2f24be21 <branch>
-```
-
-Tried without compiling: `wip/messaging-send` conflicts in the two files of 2.2, `wip/messaging-faulted` only in
-`Princz.Outbox.Persistence.Npgsql/Outbox/UnitOfWork/Npgsql/EGM.md`. CI runs only for pull requests, so neither branch has been through it.
+`feat/messaging-send-and-faulted` was created from `origin/main` (`0d754986`) by cherry-picking the three commits of `wip/messaging-send` and the three commits of `wip/messaging-faulted` (skipping the pre-squash PR 125 commits). Conflicts in `OutboxEventId.cs`, `NpgsqlOutboxWriter.Schedule.cs`, `MessagingHostTests.cs`, `Npgsql/EGM.md`, and `docs/design/2026-12-30-messaging-library.md` are resolved; no `WithMessageId` remains.
 
 Nothing of the messaging library is published (`IsPackable=false`). Names, queue arguments and public types can still change for free. After
 the first package they cannot.
