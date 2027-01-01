@@ -151,7 +151,7 @@ Assert.Equal(new ShipmentRequested(orderId), result.Events[0].Read<ShipmentReque
 | `_error` and `_skipped` queues | One dead-letter queue for each queue. RabbitMQ's shovel moves messages back. | M1 |
 | `Batch<T>` | Groups work without any change to the handler. `IHandleGroup<T>` for SQL over a whole group. | M1, M2 |
 | Test harness | `HandlerTest`: call the handler, then look at the recorded statements and events. No container, no waiting (built, [section 2](#2-how-it-looks)). Later a harness in memory for whole flows. | M1, M2 |
-| `ISendEndpoint` | `context.Send(message, "queue")` | M2 |
+| `ISendEndpoint` | `context.Send(message, "queue")` (built, [section 6](#6-the-larger-features)) | M2 |
 | `Fault<T>` | `IHandle<Faulted<T>>`, published when a message becomes a dead letter | M2 |
 | Filters | `m.Use(...)`, composed at the start; no cost when absent | M2 |
 | `UsePartitioner` | `q.InOrderOf<OrderPlaced>(m => m.OrderId)`: messages with one key run one after another in a process | M2 |
@@ -361,10 +361,12 @@ can repeat, also with groups of one.
 
 ## 6. The larger features
 
-**Send to a queue.** The destination goes into the row's `metadata`, whose version rises to 3, so an older dispatcher leaves the
-row waiting. Only queues that are
-named at the start are allowed. Such a message is always `mandatory`. The pause of step 6 uses the row's destination when it has
-one.
+**Send to a queue** (built). The destination goes into the row's `metadata`, whose version rises to 3, so an older dispatcher leaves the
+row waiting; a row without a queue keeps its bytes. Only queues that are
+named at the start are allowed: `m.SendsTo("payment.take-payment")`, or `OutboxQueues.Add` without the messaging library. Such a message
+goes through the default exchange and is always `mandatory`. The pause of step 6 uses the row's destination when it has
+one. A publisher must declare that it can send to a queue (`IOutboxPublisher.SendsToQueues`); with any other, and in a process that does
+not know the name, the row waits. A queue that does not exist is a missing destination. Deploy the dispatchers first.
 
 **Schedule** (built; recurring messages are missing). A table of its own,
 `scheduled_messages`, the same in both layouts. `ScheduleAsync` writes the row in the business transaction.
@@ -451,7 +453,7 @@ complete the packages are previews.
 | **M1a**, built | The parts of the present packages, internal until M1b uses them | **Persistence.Npgsql:** `NpgsqlRecordedBatch` sends markers without `ON CONFLICT`, recorded statements and events in one round trip, and takes a failed or processed message out; the public `NpgsqlOutage.IsDatabaseAway` replaces the copies in the guide, the README and the samples. **Core:** `OutboxWireFormats.Named` takes the message name, the exchange and the type id from `[Message]`. **Inbox metrics:** `InboxProcessor.CountRecordedGroup`. | Their own tests; `OutboxDispatcherAllocationTests` unchanged |
 | **M1b**, begun: group processing and `AddMessaging` (`Princz.Messaging`), the receiver and `UseRabbitMq` (`Princz.Messaging.RabbitMq`) are built, not published yet | Handlers, conventions, recorded batch, `IHandleInTransaction<T>`, failure rules, clean stop, reconnect, `HandlerTest`. `IHandleInTransaction<T>`, EF Core, `HandlerTest`, activities and compressed messages are built. Still missing: packages. | `InternalsVisibleTo` for the new packages, `[Message]` public, and `Directory.Build.targets` and `ci/pack-release.sh` also for `Princz.Messaging*` | The tests and gates of section 8 for M1 (M1a and M1b). |
 | **M0**, later | Repair the guide's clean stop as in [section 5](#5-when-something-fails) | `docs/guide.md`, `ConsumerOutageTests.cs` | More clean stops than the delivery limit, and no dead letter |
-| **M2** | Send, `Faulted<T>`, filters, order by key, group handlers, harness in memory, MassTransit guide | `OutboxMetadata` version 3, `OutboxDispatcher`, the isolating publisher | Both directions of a move under load without a lost or doubled effect |
+| **M2**, begun: `Send` is built | Send, `Faulted<T>`, filters, order by key, group handlers, harness in memory, MassTransit guide | `OutboxMetadata` version 3, `OutboxDispatcher`, the isolating publisher | Both directions of a move under load without a lost or doubled effect |
 | **M3**, begun: scheduling, cancelling and the move are built, also for handlers | Schedule, recurring messages. Still missing: recurring messages. | One table in `outbox.sql` and a migration | 100,000 messages due in one second do not break the latency limits of normal traffic |
 | **M4** | Sagas | One table for each saga type | No deadlock and no lost message with 1,000 sagas and with one hot one |
 | **M5** | Request and reply | none | Timeout, reconnect, late and doubled reply |
@@ -512,7 +514,7 @@ rule that decides each item. Built from this table are MSG-1, FIX-1 to FIX-6 and
 |---|---|---|
 | **M1b**, before the registration is merged | The age of an unknown name from the AMQP timestamp and not from the id (FIX-1); a failed start that ends (FIX-2); one database for handlers and dispatcher (FIX-3); ownership of the pool and the check of handlers (FIX-4). All built | |
 | **M1b**, before the packages are published | Old messages leave memory at a reconnect (FIX-5, built). A handler that does not return is ended and counted (FIX-6, built). A scope ends when a handler throws (MSG-1, built). Short consumer tag (RMQ-1), a bound for the pool of statements (GC-2), tight allocation limits and counted round trips in CI (MEA-3, MEA-4), prepared statements by default (DB-1), wake one worker (RMQ-2), a bound for the bytes that a receiver holds (GC-1, built), the pool against the handlers (DB-2). With the open features: a pooled `DbContext` (DB-3), the last insert with the commit (DB-4), one activity for each group (MSG-5) | DB-1, DB-2, DB-3, MSG-5; the leaders of the queues (RMQ-3) and one bad queue (OUT-3) |
-| **M2** | The destination from the row and not from the type (OUT-2), before the API is fixed; a key at most once in a group (MSG-3); filters and group handlers without a cost when unused (MSG-10) | Order after a failure and over instances (RMQ-9); its queue argument is needed before the first release |
+| **M2** | The destination from the row and not from the type (OUT-2, built); a key at most once in a group (MSG-3); filters and group handlers without a cost when unused (MSG-10) | Order after a failure and over instances (RMQ-9); its queue argument is needed before the first release |
 | **M3** | A paced move of due rows, or 100,000 of them hold up normal traffic for seconds (OUT-1); the table and its ids (PG-4) | |
 | **M4** | HOT updates, the state outside the row and one lock order (PG-5) | |
 | **M6** | The own receiver in five stages (RMQ-4), only after a gain at 4 to 8 KiB is shown | Whether to carry an implementation of AMQP |

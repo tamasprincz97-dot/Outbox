@@ -121,6 +121,36 @@ await outbox.For(connection, transaction).InsertAsync(message, options: new()
 Headers are stored in the column `metadata` with version 2. Every dispatcher must know that version before the first such message
 ([Upgrading the database](performance/release-notes.md#upgrading-the-database)).
 
+### Send to one queue
+
+A message normally goes to everyone who subscribes to its type. A command for one receiver names its queue instead:
+
+```csharp
+// At the start, in every process that writes or dispatches such a message:
+OutboxQueues.Add("payment.take-payment");
+
+await outbox.For(connection, transaction).InsertAsync(new TakePayment(orderId), options: new() { Queue = "payment.take-payment" }, ct);
+```
+
+- **Only names given to `OutboxQueues.Add`** can be used. Any other is refused at the call, before anything is stored, so a wrong name
+  cannot leave a message without a receiver. A name has 1 to 255 bytes in UTF-8, no control character, and does not begin with `amq.`.
+- **Only that queue gets it.** The message goes through the default exchange with the same body and headers as a published one, so a handler of
+  that queue reads it as usual. No binding is needed, and the exchange of the type gets nothing.
+- **A queue that does not exist** loses nothing, also for a type with `AllowNoSubscribers`: the message waits and is tried again. It is a
+  missing destination, so it costs an attempt when other messages of its batch were published
+  ([Rows that cannot be sent](monitoring.md#rows-that-cannot-be-sent)) and can become a dead letter when the queue never comes.
+- **Transports:** the RabbitMQ publishers over AMQP 0.9.1. With any other publisher the row waits, costs no attempt and is counted in
+  `outbox.unknown_type`. It is never sent to the subscribers. A publisher of your own declares `SendsToQueues` and reads
+  `OutboxStoredMessage.ReadQueue()`.
+- **With `DestinationTimeout`** each queue is a destination of its own. `DestinationForType` is not asked for such a message.
+- **Scheduled messages** and `PublishInNewTransactionAsync` take the option too. A repeated call that names another queue is another message and fails.
+- **In a handler of `Princz.Messaging`** (not published yet) write `context.Send(message, "payment.take-payment")`, and name the queue in
+  `AddMessaging` with `m.SendsTo("payment.take-payment")`.
+
+The name is stored in the column `metadata` with version 3. **Deploy the dispatchers first:** they must know this version and the name.
+A dispatcher that knows only version 2, or not the name, leaves the row waiting. Version 0.2.0 does not read the column and sends the message to the
+subscribers ([Upgrading the database](performance/release-notes.md#upgrading-the-database)).
+
 ## Register message types
 
 Every event type needs a stable integer id, stored in each row. Register each type once at startup, in every process
@@ -530,7 +560,7 @@ A row whose payload encoding this version does not know is never handed to a pub
 `UnknownType`: released or deferred, never charged, and counted in `outbox.unknown_type`. A newer version that knows the
 encoding sends it. The encoding numbers belong to the library, so a serializer of your own must not store a number that
 `OutboxContentEncoding` does not name. A row whose `metadata` names a higher format version than this process knows waits in
-the same way. A row whose `metadata` cannot be read at all is a dead letter at once: no version could send it.
+the same way, and so does a row for a [queue](#send-to-one-queue) that its publisher or this process cannot send to. A row whose `metadata` cannot be read at all is a dead letter at once: no version could send it.
 
 On the retry lane a batch has no fresh message to prove the broker reachable, so its `Unavailable`
 messages, publish timeouts included, are charged unless a fresh batch of this process met an outage
@@ -2850,7 +2880,8 @@ services.Configure<OutboxOptions>(o =>
 - **Leave it off when normal confirmations take longer than half of `PublishBatchTimeout`.**
 - **RabbitMQ: `connect` is called more than once.** The publisher opens a second connection when a destination hangs for the first
   time, and replaces a connection that stands still. Return a new connection each time. A destination is an exchange with its
-  routing key, so give the keys of one queue one name with `DestinationForType`.
+  routing key, so give the keys of one queue one name with `DestinationForType`. A message that [names a queue](#send-to-one-queue) belongs
+  to the destination `queue <name>`.
 - **RabbitMQ: at most 31 messages without an answer on one channel.** More of them for one queue can stop the whole connection. The
   4 channels of the default carry 124 messages at a time; raise `ChannelCount` when `PublishParallelism` times the concurrent
   batches is higher.

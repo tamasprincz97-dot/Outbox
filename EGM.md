@@ -114,6 +114,9 @@ Payloads and diagnostics:
   again. Only writes that share the marker's transaction commit atomically with it.
   [Princz.Outbox/Inbox/InboxProcessor.cs:ProcessAsync]
   [Princz.Outbox.Abstractions/Inbox/Repository/IInboxRepository.cs:ExecuteProcessingAsync]
+- A message that names a queue goes nowhere else: a dispatcher leaves the row waiting unless its publisher declares
+  `SendsToQueues` and `OutboxQueues.Add` gave this process the name. Deploy dispatchers before writers.
+  [Princz.Outbox/Outbox/BackgroundService/OutboxDispatcher.cs:CanSend] [Princz.Outbox/Utils/OutboxQueues.cs:Add]
 - All packages have the same version, because they use each other's internal members. A project reference is packed as an
   exact version. The project versions listed in these contracts are build defaults, not the latest release. Release
   packaging supplies one version for all projects. [Princz.Outbox/Global.cs:InternalsVisibleTo]
