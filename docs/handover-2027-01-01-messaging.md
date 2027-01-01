@@ -104,8 +104,12 @@ rest of the suite in the default layout.
 
 ### 2.3 Finish `wip/messaging-faulted` and join it
 
-**State of this page:** the code, the tests and the documents are written, and its last test runs were still going. The head was `a5c0ec0e`. Newer commits on the
-branch, if there are any, come from the same author. **Its test results are not known here: run everything again.**
+**State:** finished by its author, **not reviewed**. Head `80acb606`: `98def4d6` (code and tests), `4dea62d2` (documents), `80acb606`
+(keeps `System.TimeoutException` as the `error.type` of the span).
+
+**Reported runs** (RabbitMQ 4.4, PostgreSQL 17.11): default 563 of 564, Split 378 of 379. The one failure was the same tracing test, which `80acb606`
+fixes; after it only the tracing and fault-reason tests ran again, 36 of 36 in each layout. The large runs were not repeated, and the full suite, RabbitMQ 4.3,
+PostgreSQL 18 and Npgsql 11 were not run.
 
 **What it does.** The specification is [the design](design/2027-01-01-faulted-messages.md), sections 2 (A+), 3, 4 and 7:
 
@@ -120,15 +124,29 @@ branch, if there are any, come from the same author. **Its test results are not 
 `MessagingBuilder.cs`, `MessagingNames.cs`; `RabbitMqReceiver`, `RabbitMqSession`, `RabbitMqQueue` and the options; `OutboxWireFormats.cs`; tests in
 `GroupProcessorTests.Faults.cs`, `RabbitMqReceiverTests.Faults.cs` and `MessagingHostTests.Faults.cs`.
 
+**Departures from the design. Review these first**
+
+1. No extra delivery once `x-death` exists: a `local` shovel carries the count along, so a replayed message would never reach its handler. The cost:
+   a process that dies at the last attempt of a replay can leave a dead letter without a new fault.
+2. The round in the id is the sum of the counts plus the latest time in `x-death`. Times are whole seconds, so two rounds in one second can share an id.
+3. A handler that ended its transaction, and whose fault cannot be stored, becomes a dead letter without a fault, logged and counted in
+   `inbox.faults_not_stored`. A requeue would acknowledge it through its marker and hide the loss.
+4. An unreadable message whose fault cannot be stored now goes back uncounted.
+
 **To do**
 
-1. Compare the tests with the 17 rows in section 5 of the design, and write those that are missing. The ones that matter most: 2 (the process ends in the handler at the last
-   attempt), 4 (lost answer of the insert), 9 (two copies with different counts), 10 (a foreign `x-delivery-count`) and 11 (replay, which decides whether the round
-   can come from `x-death`).
-2. Run them with RabbitMQ 4.3 and 4.4. Several facts about the headers are only read in the broker's source.
-3. Check that a healthy message costs nothing more: both allocation gates and the round trips, with faults on.
-4. The reason in `x-death` is now `rejected` instead of `delivery_limit` for a failed handler. Say so in the release notes and in `docs/monitoring.md`.
-5. Known and to be documented: a connection lost at the last **and** at the extra delivery loses the fault.
+1. Write the missing tests (row numbers of section 5 of the design): a killed process (2), connection lost at the last and at the extra delivery (5), repeated stops
+   at the last attempt and an outage of 60 s (6), a partitioned outbox (12), one message with faults in two queues (13), an old and a new dispatcher (15).
+   Only partly covered: one effect at the subscriber for two copies (3), a fault that fails while it is built (7), a handler left behind after its
+   time with faults on (8). Also untested: compressed bodies in a fault, and source-generated JSON.
+2. Repeat the large runs, also with RabbitMQ 4.3.
+3. Allocations with faults on were measured once by hand: 1,874-1,909 B alone, 787-819 B in groups of 16. The committed gate runs with faults off.
+4. Decide before the release: a `FaultReason` added later cannot be read by older subscribers.
+5. `HandlerTestResult.Name` is null for a `Faulted<T>`. It was left because `wip/messaging-send` edits that file; fix it after the join.
+6. Each fault is its own commit. The comment in `GroupProcessor.Faults.cs` that says so should start with `shortcut:`.
+7. RabbitMQ 4.4.2 keeps a foreign `x-delivery-count` until something counts. Such a message that first goes back uncounted `DeliveryLimit` or more times
+   ends after one failure, and `Attempts` can be too high.
+8. Known: a connection lost at the last **and** at the extra delivery loses the fault. Queues from an earlier build must be deleted, or the host does not start.
 
 ### 2.4 One pull request for both
 
