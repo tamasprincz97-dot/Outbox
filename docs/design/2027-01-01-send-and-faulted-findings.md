@@ -112,7 +112,7 @@ The patch also changes the guide, the monitoring page and the design. Its tests:
 - `ReasonOfANewerSender_CanBeRead`
 
 **Checked with the patch:** 275 of 275 in the default layout (group processor, receiver, host, tracing and `HandlerTest` tests) and 105 of 105 in the Split layout (group
-processor and four groups of receiver tests). **Not checked with it:** the rest of the suite, RabbitMQ 4.3, PostgreSQL 18, Npgsql 11.
+processor and three receiver tests, two cases each). **Not checked with it:** the rest of the suite, RabbitMQ 4.3, PostgreSQL 18, Npgsql 11.
 
 ### Still without a test
 
