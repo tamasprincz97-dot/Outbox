@@ -401,12 +401,16 @@ public sealed partial class RabbitMqReceiverTests(TestDbInDockerFixture fixture,
         await using var receiver = Receiver(source, async (job, context, _) =>
         {
             await Record(job, context);
+            // A worker takes what is there, so the two wait for it together.
+            if (job.Number == 9) await Polling.WaitUntil(() => bodies.Held == 3);
             if (job.Number == 1) await release.Task;
-        }, workers: 1, group: 2, abortWait: TimeSpan.FromMilliseconds(200), timeout: TimeSpan.FromMilliseconds(300), logger: log, queue: queue, bodies: bodies);
+        }, workers: 1, group: 2, prefetch: 3, abortWait: TimeSpan.FromMilliseconds(200), timeout: TimeSpan.FromSeconds(3), logger: log, queue: queue, bodies: bodies);
         try
         {
-            var ids = await PublishAsync([0, 1]);
+            await PublishAsync([9]);
             await receiver.StartAsync(default);
+            await Polling.WaitUntil(() => !_calls.IsEmpty);
+            var ids = await PublishAsync([0, 1]);
             await Polling.WaitUntil(() => log.Lines.Any(line => line.Contains("left behind", StringComparison.Ordinal)));
             // Waits for the settlement, and not for the handler.
             await receiver.StopAsync(default).WaitAsync(Patience);
