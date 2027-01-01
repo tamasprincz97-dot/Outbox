@@ -617,6 +617,8 @@ Keep the offsets in Kafka. An offset row in PostgreSQL adds an update for each g
 
 ### MEA-4. Count round trips in CI
 
+**Built** for PostgreSQL through Npgsql, without an EF Core handler and with the store of the dispatcher, not its loop: 20 warm rounds each have the same number of `Sync` and of `Query` messages, because a separate `COMMIT` of Npgsql is a `Query` without a `Sync`. New group 1, all duplicates 2, some duplicates 3, a failed statement 3, a handler that throws 2, `IHandleInTransaction<T>` 3 with one statement of its handler, claim 1, save 1, save with the next claim 1. The finding below describes the tests before that.
+
 - **Finding:** the gate "one round trip for a group" has no test. The gate counts `ReadyForQuery`, and with the shipped settings a warm group answers with 2 of them, because the session reset of the pool has its own. It is still one round trip (MEASURED). Read literally, the gate fails although the code is right (DB-6).
 - **Change:** a proxy that reads the frames and counts the **`Sync` messages of the client**. 20 fixed groups, straight into `GroupProcessor`, after the warm-up. The same for the claim and save of the dispatcher, a duplicate group and a failed group. One added `SELECT 1` must make the test fail.
 - **Rule:** the same whole number in 20 of 20 runs. **Effort M.** The new wording of the gate is the owner's decision.

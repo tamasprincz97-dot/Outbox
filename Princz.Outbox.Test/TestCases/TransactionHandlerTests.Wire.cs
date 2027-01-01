@@ -33,16 +33,18 @@ public sealed partial class TransactionHandlerTests
         });
         for (var i = 0; i < 4; i++) await processor.ProcessAsync(Group(1), default);
 
-        var (parsed, synced) = (frames['P'], frames['S']);
+        var parsed = frames['P'];
         for (var i = 0; i < Messages; i++)
         {
             var group = Group(1);
+            var before = frames.Sent;
             await processor.ProcessAsync(group, default);
+            // The reset of the pool and BEGIN travel in front of the claim.
+            Assert.Equal(new(Syncs: 3, Queries: 2), frames.Sent - before);
             AssertSettled(group, Settlement.Acknowledge);
             Assert.Equal((1, 1, events), await StoredAsync(group[0]));
         }
         Assert.Equal(0, frames['P'] - parsed);
-        Assert.Equal(3 * Messages, frames['S'] - synced);
     }
 
     [Fact]

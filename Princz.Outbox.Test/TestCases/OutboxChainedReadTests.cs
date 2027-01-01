@@ -123,6 +123,47 @@ public abstract class OutboxChainedReadTests(LayoutDatabases databases, OutboxSt
         if (!lanes) Assert.Equal(0, await BusyAfterBackgroundRollbacksAsync(pool));
     }
 
+    /// <summary>On the wire, warm: a claim is one round trip, a save with its COMMIT is one, and so is a save that also claims.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ClaimAndSave_AreOneRoundTripEach_AndOneTogether(bool lanes)
+    {
+        const int Warm = 4, Batches = 24;
+        await SeedAsync(2 * 2 * (Batches + 1));
+        var frames = new PostgresFrames();
+        var database = new NpgsqlConnectionStringBuilder(TestDbContextFactory.ConnectionString);
+        await using var proxy = PausableTcpProxy.Start(database.Host!, database.Port, frames);
+        (database.Host, database.Port, database.SslMode, database.GssEncryptionMode) = ("127.0.0.1", proxy.Port, SslMode.Disable, GssEncryptionMode.Disable);
+        await using var source = NpgsqlDataSource.Create(database.ConnectionString);
+        using var store = Store(source, lanes);
+        for (var i = 0; i < Batches; i++)
+        {
+            var before = frames.Sent;
+            var batch = await store.ReadBatchAsync(2);
+            var claimed = frames.Sent;
+            Assert.Equal(2, (await batch.SaveAsync(IdsOf(batch), default)).Completed);
+            await batch.DisposeAsync();
+            if (i < Warm) continue;
+            // BEGIN travels in front of the claim, and for a pooled connection the reset as well.
+            Assert.Equal(new(Syncs: 1, Queries: lanes ? 1 : 2), claimed - before);
+            Assert.Equal(new(Syncs: 1, Queries: 0), frames.Sent - claimed);
+        }
+
+        var open = await store.ReadBatchAsync(2);
+        for (var i = 0; i < Batches; i++)
+        {
+            var before = frames.Sent;
+            var (saved, next) = await open.SaveAndReadNextAsync(IdsOf(open), default, batchSize: 2);
+            await open.DisposeAsync();
+            Assert.Equal(2, saved.Completed);
+            Assert.Equal(2, next!.Messages.Count);
+            open = next;
+            if (i >= Warm) Assert.Equal(new(Syncs: 1, Queries: 0), frames.Sent - before);
+        }
+        await open.DisposeAsync();
+    }
+
     /// <summary>DeleteInline: one chained save deletes the row stored inline and marks the one stored out of line, and the batch
     /// it claims knows which of its own rows are which.</summary>
     [Fact]
