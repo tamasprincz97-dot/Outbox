@@ -477,6 +477,7 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
         // Not after a replay. A shovel inside one broker takes the old count along, and the number of a dead letter can stand for ours until the
         // first failure, so the handler would never run. What ended the process was reported before the first replay.
         delivery.IsSpare = !replayed && delivered == limit + 1 && counted == delivered;
+        delivery.IsReplayed = replayed;
         delivery.Round = replayed ? RoundOf(deaths) : default;
     }
 

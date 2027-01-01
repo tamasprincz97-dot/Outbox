@@ -297,22 +297,28 @@ public sealed partial class GroupProcessorTests
     }
 
     [Fact]
-    public async Task ReplayedLastAttempt_WhenFaultIsRefusedByOutage_ReturnsUncounted()
+    public async Task ReplayedLastAttempts_WhileNoFaultCanBeStored_AreDeadLetters_AndEachIsCounted()
     {
         await using var source = Source();
         using var processor = Processor(source, (_, _) => throw new FormatException(), new() { Outage = TimeSpan.Zero });
-        var group = LastAttempts(1);
-        group[0].Round = (1, 1798814248);
-        await using (await RefuseFaultsAsync("53100"))
-        {
-            await processor.ProcessAsync(group, default);
-            AssertSettled(group, Settlement.Return);
-            Assert.Empty(await FaultsAsync(group));
-        }
-        await processor.ProcessAsync(group, default);
-        AssertSettled(group, Settlement.DeadLetter);
-        var (fault, id, _) = Assert.Single(await FaultsAsync(group));
-        Assert.Equal(FaultReason.Failed, fault.Reason);
-        Assert.Equal(GroupProcessor.FaultId(group[0].MessageId, FaultQueue, group[0].Round).ToString(), id);
+        var group = LastAttempts(2);
+        // One from its own dead-letter queue, and one from that of another queue, which has no round here.
+        (group[0].IsReplayed, group[0].Round, group[1].IsReplayed) = (true, (1, 1798814248), true);
+        var notStored = 0L;
+        using var listener = new System.Diagnostics.Metrics.MeterListener();
+        listener.SetMeasurementEventCallback<long>((_, value, _, _) => Interlocked.Add(ref notStored, value));
+        listener.EnableMeasurementEvents(OutboxInstrumentation.InboxFaultsNotStored);
+        await using (await RefuseFaultsAsync("53100")) await processor.ProcessAsync(group, default);
+        AssertSettled(group, Settlement.DeadLetter, Settlement.DeadLetter);
+        Assert.Equal(2, _calls.Count);
+        Assert.Empty(await FaultsAsync(group));
+        Assert.Equal(2, Interlocked.Read(ref notStored));
     }
+
+    [Theory]
+    [InlineData("TimedOut", FaultReason.TimedOut)]
+    [InlineData("AddedLater", FaultReason.Unknown)]
+    [InlineData("77", FaultReason.Unknown)]
+    public void ReasonOfANewerSender_CanBeRead(string text, FaultReason expected) =>
+        Assert.Equal(expected, JsonSerializer.Deserialize<FaultReason>($"\"{text}\""));
 }

@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace Princz.Messaging;
@@ -47,9 +48,12 @@ public sealed record Faulted<T>
 }
 
 /// <summary>Why a handler gave up on a message. Sent as text.</summary>
-[JsonConverter(typeof(JsonStringEnumConverter<FaultReason>))]
+[JsonConverter(typeof(FaultReasonConverter))]
 public enum FaultReason
 {
+    /// <summary>A reason that this version does not know: the sender is newer.</summary>
+    Unknown = 0,
+
     /// <summary>The handler, or a statement that it recorded, failed at the last attempt.</summary>
     Failed = 1,
 
@@ -62,6 +66,20 @@ public enum FaultReason
     /// <summary>The handler ended the transaction of the runtime, so its data may be committed.</summary>
     TransactionEnded,
 
-    /// <summary>The process or its connection to the broker ended during the last attempt. Nobody knows an error.</summary>
+    /// <summary>The message came once more after its last attempt. The process or its connection to the broker ended during that attempt, or the
+    /// handler failed and its fault could not be stored then. The error is not known any more.</summary>
     ConnectionLost,
+}
+
+/// <summary>Writes a <see cref="FaultReason"/> as text, and reads one that it does not know as <see cref="FaultReason.Unknown"/>.</summary>
+/// <remarks>Public, because source generated JSON of an application names it.</remarks>
+public sealed class FaultReasonConverter : JsonConverter<FaultReason>
+{
+    /// <inheritdoc />
+    public override FaultReason Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
+        reader.TokenType != JsonTokenType.String ? throw new JsonException()
+            : Enum.TryParse<FaultReason>(reader.GetString(), out var reason) && Enum.IsDefined(reason) ? reason : FaultReason.Unknown;
+
+    /// <inheritdoc />
+    public override void Write(Utf8JsonWriter writer, FaultReason value, JsonSerializerOptions options) => writer.WriteStringValue(value.ToString());
 }

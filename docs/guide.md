@@ -1361,7 +1361,9 @@ public sealed class CancelOrder : IHandle<Faulted<OrderPlaced>>         // order
   queue. If it fails again, another `Faulted<T>` follows. Use `FaultedMessageId` as the key where you must act once.
 - **`Message` is null** when the body is no `T` (`Reason` is `Unreadable`). `ExceptionType` names the error; its text is never sent.
 - **It can be sent twice with one message id**, which the inbox of the subscriber removes. It is missing, with a line in the log and a count in `inbox.faults_not_stored`,
-  when the database refuses it, and without either when two connections or processes in a row end during the last attempts.
+  when the database refuses it, or when a message that was sent again from a dead-letter queue fails while no fault can be stored. It is missing without
+  either when two connections or processes in a row end during the last attempts. `ConnectionLost` also stands for a handler that failed while no fault
+  could be stored.
 - **There is none** for a message that is too large, damaged, without an id or with an unknown name, and none when a handler of a `Faulted<T>` fails.
 - **Cost:** nothing for a message that succeeds. A dead letter costs one commit and one row with the message and about 400 bytes, so a
   subscriber with `MaxMessageBytes` needs room for that. The name of `T` has at most 119 bytes.
