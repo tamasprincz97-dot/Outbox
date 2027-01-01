@@ -79,7 +79,7 @@ public sealed class EntityFrameworkHandlerTests(TestDbInDockerFixture fixture) :
         public void Add(Guid message, int number) => db.Add(new Effect { MessageId = message, Number = number });
     }
 
-    private const int ConsumerId = 7_913, DoneTypeId = 9878, PendingTypeId = 9879;
+    private const int ConsumerId = 7_914, DoneTypeId = 9880, PendingTypeId = 9881;
     private static readonly TimeSpan Patience = TimeSpan.FromSeconds(20);
     private static readonly SystemTextJsonOutboxSerializer Serializer = new(new());
     private readonly Notifier _notifier = new();

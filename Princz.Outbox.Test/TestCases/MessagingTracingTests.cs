@@ -4,12 +4,15 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using Princz.Messaging;
+using Princz.Messaging.EntityFrameworkCore;
 using Princz.Messaging.RabbitMq;
+using Princz.Outbox.Persistence.EFCore;
 using Princz.Outbox.Persistence.Npgsql;
 using Princz.Outbox.Test.TestUtils;
 using Princz.Outbox.Test.TestUtils.PostgreSql;
@@ -160,6 +163,34 @@ public sealed class MessagingTracingTests(TestDbInDockerFixture fixture, RabbitM
 
         Assert.Empty(_spans);
         Assert.Equal(parents.Select(parent => parent.Header), await TraceParentsOfEventsAsync(group));
+    }
+
+    // The save stores them without the message at hand, so they have only what is current.
+    [Theory]
+    [InlineData(ActivitySamplingResult.AllDataAndRecorded)]
+    [InlineData(ActivitySamplingResult.None)]
+    public async Task EventOfAContextOfEfCore_ContinuesTheSpan_AndHasNoTraceWithoutOne(ActivitySamplingResult sampling)
+    {
+        var writer = new NpgsqlOutboxWriter(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, layout: TestLayout.Current, schema: TestSchema.Current);
+        await using var services = new ServiceCollection().AddDbContextPool<EntityFrameworkHandlerTests.JobsDb>(options => NpgsqlDbContextOptionsBuilderExtensions
+            .UseNpgsql(options, TestDbContextFactory.ConnectionString)
+            .AddInterceptors(new OutboxSaveChangesInterceptor(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System))).BuildServiceProvider();
+        using var listener = Listen(sampling);
+        await using var source = Source();
+        using var processor = new GroupProcessor(source, writer, ConsumerId, null, TimeProvider.System, NullLogger.Instance, null,
+            new([new DbContextEnlistment<EntityFrameworkHandlerTests.JobsDb>()], services.GetRequiredService<IServiceScopeFactory>()));
+        var route = new TransactionRoute<Placed>(new HandlerInTransaction((placed, context, _) =>
+        {
+            new OutboxService().For(context.Db<EntityFrameworkHandlerTests.JobsDb>()).Stage(new Traced(context.MessageId, placed.Number));
+            return ValueTask.CompletedTask;
+        }), Json, IsolationLevel.ReadCommitted);
+        List<Delivery> group = [new() { MessageId = OutboxMessageIds.New(), Route = route, Body = "{\"Number\":1}"u8.ToArray(), TraceParent = System.Text.Encoding.ASCII.GetBytes(NewParent().Header) }];
+
+        await processor.ProcessAsync(group, default);
+
+        Assert.Equal(Settlement.Acknowledge, group[0].Settlement);
+        Assert.Equal(_spans.SingleOrDefault()?.Id, await TraceParentOfEventAsync(group[0]));
+        Assert.Equal(sampling == ActivitySamplingResult.None ? 0 : 1, _spans.Count);
     }
 
     // As a sampler that follows its parent answers. The next service must hear of the decision, or it would begin half a trace.

@@ -112,7 +112,8 @@ application registered with `AddDbContextPool` or `AddDbContext` into that trans
   handler that ended the transaction.
 - A retrying execution strategy (`EnableRetryOnFailure`) is off inside the handler. It refuses a transaction that it did not begin, and
   the runtime repeats the whole message with a new context.
-- Events of `outbox.For(db)` and `AddPendingMessage` are stored by the save, and the dispatcher is woken once after the commit.
+- Events of `outbox.For(db)` and `AddPendingMessage` are stored by the save, and the dispatcher is woken once after the commit. They continue
+  the span of the message, but get neither its correlation id nor, when the sampler dropped the span, its trace. `context.Publish` has both.
 - The runtime commits, not EF, so an interceptor for `TransactionCommitted` is not called. Enums, NodaTime and other mappings of a data
   source must be set on the one of the messaging library.
 - The start fails for a context that is missing, not scoped, not on Npgsql, on another database, or with a model that EF refuses.
@@ -420,7 +421,7 @@ complete the packages are previews.
 | Step | Content | Changes in the present code | Done when |
 |---|---|---|---|
 | **M1a**, built | The parts of the present packages, internal until M1b uses them | **Persistence.Npgsql:** `NpgsqlRecordedBatch` sends markers without `ON CONFLICT`, recorded statements and events in one round trip, and takes a failed or processed message out; the public `NpgsqlOutage.IsDatabaseAway` replaces the copies in the guide, the README and the samples. **Core:** `OutboxWireFormats.Named` takes the message name, the exchange and the type id from `[Message]`. **Inbox metrics:** `InboxProcessor.CountRecordedGroup`. | Their own tests; `OutboxDispatcherAllocationTests` unchanged |
-| **M1b**, begun: group processing and `AddMessaging` (`Princz.Messaging`), the receiver and `UseRabbitMq` (`Princz.Messaging.RabbitMq`) are built, not published yet | Handlers, conventions, recorded batch, `IHandleInTransaction<T>`, failure rules, clean stop, reconnect, `HandlerTest`. `IHandleInTransaction<T>`, EF Core and `HandlerTest` are built. Still missing: activities, compressed content, packages. | `InternalsVisibleTo` for the new packages, `[Message]` public, and `Directory.Build.targets` and `ci/pack-release.sh` also for `Princz.Messaging*` | The tests and gates of section 8 for M1 (M1a and M1b). |
+| **M1b**, begun: group processing and `AddMessaging` (`Princz.Messaging`), the receiver and `UseRabbitMq` (`Princz.Messaging.RabbitMq`) are built, not published yet | Handlers, conventions, recorded batch, `IHandleInTransaction<T>`, failure rules, clean stop, reconnect, `HandlerTest`. `IHandleInTransaction<T>`, EF Core, `HandlerTest` and activities are built. Still missing: compressed content, packages. | `InternalsVisibleTo` for the new packages, `[Message]` public, and `Directory.Build.targets` and `ci/pack-release.sh` also for `Princz.Messaging*` | The tests and gates of section 8 for M1 (M1a and M1b). |
 | **M0**, later | Repair the guide's clean stop as in [section 5](#5-when-something-fails) | `docs/guide.md`, `ConsumerOutageTests.cs` | More clean stops than the delivery limit, and no dead letter |
 | **M2** | Send, `Faulted<T>`, filters, order by key, group handlers, harness in memory, MassTransit guide | `OutboxMetadata` version 3, `OutboxDispatcher`, the isolating publisher | Both directions of a move under load without a lost or doubled effect |
 | **M3** | Schedule, recurring messages | One table in `outbox.sql` and a migration | 100,000 messages due in one second do not break the latency limits of normal traffic |
