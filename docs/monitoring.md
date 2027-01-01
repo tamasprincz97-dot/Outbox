@@ -5,7 +5,7 @@ Everything here is optional. The library never calls an extension, and the queri
 ## 0. What the library reports itself
 
 - `outbox.oldest_pending_age` (seconds): age of the oldest message that could be dispatched now, meaning fresh rows plus retries already due. Rows still waiting for a retry delay do not count. The gauge computes age from the last observed row timestamp, so it can keep growing through a database refresh failure. A successful refresh of an empty backlog reports zero.
-- `outbox.unknown_type` (counter): rows this process could not publish because it does not know their type id, the encoding of their payload, or the version of their metadata (the log names each once). They are released or deferred without spending a retry and stay pending for a process (for example a newer version) that knows the type. See [Rows that cannot be sent](#rows-that-cannot-be-sent).
+- `outbox.unknown_type` (counter): rows this process could not publish because it does not know their type id, the encoding of their payload, the version of their metadata, or the queue that they name (the log names each once). They are released or deferred without spending a retry and stay pending for a process (for example a newer version) that knows the type. See [Rows that cannot be sent](#rows-that-cannot-be-sent).
 - `outbox.messages_deferred` (counter, tagged `outbox.type_id`): rows put off for one to fifteen minutes without spending a retry, because this process cannot send them now (an unknown type id, or a destination the transport reports missing). A retry-lane row without a spent attempt whose send was `Unavailable` (a publish timeout, say) is deferred and counted here too. Counted after the save. A steady rate means such rows are waiting; see [Rows that cannot be sent](#rows-that-cannot-be-sent).
 - `outbox.dead_letters` (gauge): dead-lettered rows still stored, refreshed by the same query as the oldest-pending age (an index-only count over the dead-letter index). No sample is emitted before the worker has a count, after a failed refresh, or when the store does not count dead letters. Alert separately on absent samples if your deployment expects this count.
 - `outbox.messages_enqueued` and `outbox.messages_published` (counters): inflow and outflow. A gap that keeps widening means dispatch is falling behind. The units of work count after their commit. `NpgsqlOutboxWriter` counts at its insert, before the caller commits, and the EF interceptor at `SaveChanges` inside an enclosing transaction, so with those two a rolled-back transaction leaves its messages counted. An event of `outbox.For(db).Stage` can also be counted once too often after a failed save that is given up with `AcceptAllChanges`, or a save that another interceptor answered.
@@ -285,12 +285,12 @@ answer.
 
 Two kinds of row cannot be sent by a process even though the broker works: a row whose type id the process does not
 know (`outbox.unknown_type`; the RabbitMQ, Kafka and NATS publishers report it only with `WireFormats`, and without it
-send every type id), and a row whose destination the transport reports missing, such as a queue or exchange that does
+send every type id; a row for a [queue](guide.md#send-to-one-queue) that the publisher or the process does not know counts here too), and a row whose destination the transport reports missing, such as a queue or exchange that does
 not exist, a topic that does not exist or is closed to the client, or a subject no stream captures. The second kind is
 reported only by publishers with more than one destination: RabbitMQ AMQP 1.0 with `RoutingKeyForType`, the Confluent and
-Dekaf Kafka publishers with `TopicForType`, NATS with `SubjectForType`, each of them with `WireFormats`, and the Wolverine
-bus publisher for a missing exchange (reply code 404). With one destination nothing behind such a row could be sent
-either, so it counts as an outage. A RabbitMQ message that reaches its exchange but no queue is neither: the broker
+Dekaf Kafka publishers with `TopicForType`, NATS with `SubjectForType`, each of them with `WireFormats`, the RabbitMQ publishers over AMQP 0.9.1 for a message that names a
+queue, and the Wolverine bus publisher for a missing exchange (reply code 404). With one destination nothing behind such a row could be sent
+either, so it counts as an outage. A published RabbitMQ message that reaches its exchange but no queue is neither: the broker
 answered, so it is `Failed`, charged and a dead letter after its last retry, unless its type has
 `MessageTypeHelper.AllowNoSubscribers` ([guide](guide.md#events-that-nobody-reads-yet)).
 
