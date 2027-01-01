@@ -170,7 +170,7 @@ Effort: S is up to a day, M some days, L more than a week for one engineer.
 | **0b. Before the registration is merged** | FIX-3, FIX-1, FIX-2, FIX-4, in this order | FIX-3: events are never sent. FIX-1: dead letters of healthy messages. FIX-2: a start that hangs |
 | **1. Before M1b is published, any host** | FIX-5, FIX-6, GC-1, RMQ-1, RMQ-2, DB-1 (all built; the time part of DB-1 is in phase 4), DB-2 (the warning is built), then GC-2, MEA-3 with MSG-6, MEA-4 with DB-6 | Small, or they set defaults and public names that are hard to change later |
 | **1. Decide before M1b is published** | RMQ-3, the queue argument of RMQ-9, OUT-3 | The arguments of a queue cannot change afterwards |
-| **2. With the open parts of M1b** | DB-3 (EF Core), DB-4 (`IHandleInTransaction<T>`), MSG-5 (activities), the rules for compressed bodies in MSG-10, MSG-7, GC-4 | Part of those features |
+| **2. With the open parts of M1b** | DB-3 (EF Core), DB-4 (built), MSG-5 (activities), the rules for compressed bodies in MSG-10, MSG-7, GC-4 | Part of those features |
 | **3. The harness** | MEA-1 and MEA-9 first, then MEA-2, MEA-6, MEA-8, MEA-10, GC-5 | Nothing about time can be decided before |
 | **4. Quiet host** | The time part of DB-1; MSG-4, RMQ-6, OUT-3 (b), GC-6 | Needs the host |
 | **5. M2** | OUT-2, MSG-3, RMQ-9, MSG-10 | Rules of the milestone |
@@ -421,6 +421,11 @@ differ by more than that gain.
 - **Effort M.** Owner decision: pooled by default.
 
 ### DB-4. `IHandleInTransaction<T>`: the last insert travels with the commit
+
+**Built for the events that a handler publishes.** The insert takes the place of the check in front of the `COMMIT`, because it fails in an
+aborted transaction as well. Counted on the wire, a warm message whose handler runs one statement takes 3 round trips with 0, 1 and 3 events; with events
+it took 4. In one run the array insert with a round trip of its own allocated 2,778 B for each message with one event, and now 1,427 B (lowest of nine rounds).
+A refused commit still counts its message, and a missing grant on the outbox still does not. Events that a handler adds to a context of EF Core are tracked rows as before.
 
 - **Where:** planned. Reuse `NpgsqlInboxInsert`, `NpgsqlCheckedCommit`, `NpgsqlArrayWriteBuffer.BindRecorded` and `EFCoreCheckedSave`.
 - **Finding:** the gate is 3 round trips and those of the handler. As tracked rows of EF Core, one event costs 21.1 KB and five cost 62.0 KB, against 11.6 KB with the array insert; that insert needed one more round trip in the unit of work and was undone (RECORDED, [EF commit](ef-commit-2026-12-24.md)). Here the runtime owns the transaction and the events, so the insert and `COMMIT` can share one batch.
@@ -798,7 +803,7 @@ Sorted by when they are needed.
 - **The three reviews** of section 12 read and calculated; none ran anything. Read again in the code for this page: MSG-1, DB-1, GC-2, RMQ-1 to RMQ-3, OUT-2, OUT-4, MEA-1, MEA-3, MEA-9 and the throw of GC-3. The other items rest on one reading.
 - The whole path with a scoped handler, with our publisher's headers, or on Npgsql 11 with these changes. The figures by part come from Npgsql 10.0.3.
 - The fix of RMQ-2, the stall of DB-2 and the endless claim of GC-3. All three are findings from a part or from reading.
-- DB-4 with 1 and 5 events; the SQL of GC-3, PG-4 and PG-5; PG-3 with autovacuum on; PG-6 with several sessions.
+- The SQL of GC-3, PG-4 and PG-5; PG-3 with autovacuum on; PG-6 with several sessions.
 - Acknowledgement frames with 8 workers, writes for each publish, and memory for each connection and channel (RMQ-5, 7, 8).
 - Kafka: the bytes of both publishers and both consumers, a rebalance, and whether derived ids fit the age rules of the inbox. NATS: a real server.
 - PostgreSQL 18, a cluster of RabbitMQ, TLS, PgBouncer and a comparison of the GC settings.

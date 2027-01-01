@@ -495,15 +495,22 @@ public sealed partial class NpgsqlOutboxWriter(
     /// <summary>An empty buffer outside the pool, for a <see cref="NpgsqlRecordedBatch"/>, which keeps it.</summary>
     internal NpgsqlArrayWriteBuffer CreateBuffer() => new(_sql);
 
-    /// <summary>A pooled buffer for <see cref="Append"/>. It ends with <see cref="InsertAsync(NpgsqlConnection, NpgsqlTransaction, NpgsqlArrayWriteBuffer, CancellationToken)"/>
+    /// <summary>A pooled buffer for <see cref="Append"/>. It ends with <see cref="InsertAndCommitAsync"/>
     /// or <see cref="ReturnBuffer"/>.</summary>
     internal NpgsqlArrayWriteBuffer RentBuffer() => _buffers.Get();
 
     internal void ReturnBuffer(NpgsqlArrayWriteBuffer buffer) => _buffers.Return(buffer);
 
-    /// <summary>Inserts the events of <paramref name="buffer"/>, at least one, and takes the buffer back whatever the outcome.</summary>
-    internal ValueTask<int> InsertAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, NpgsqlArrayWriteBuffer buffer, CancellationToken ct) =>
-        SendAsync(connection, transaction, buffer, null, buffer.Count, ct);
+    /// <summary>Inserts the events of <paramref name="buffer"/>, at least one, and commits, in one round trip. Takes the buffer back whatever
+    /// the outcome. Errors as for <see cref="NpgsqlOutboxCommit.CommitAsync"/>.</summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    internal async ValueTask InsertAndCommitAsync(NpgsqlTransaction transaction, NpgsqlArrayWriteBuffer buffer, CancellationToken ct)
+    {
+        var count = buffer.Count;
+        try { await NpgsqlOutboxCommit.CommitAsync(transaction, ct, buffer.BindRecorded()); }
+        finally { _buffers.Return(buffer); }
+        OutboxInstrumentation.CountEnqueued(count);
+    }
 
     internal string Schema => schema;
 

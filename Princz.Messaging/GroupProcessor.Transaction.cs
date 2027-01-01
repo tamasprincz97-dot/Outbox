@@ -18,6 +18,7 @@ internal sealed partial class GroupProcessor
     {
         Claim,
         Handle,
+        // The insert of the events and the commit, in one batch.
         Insert,
         Commit,
     }
@@ -76,17 +77,12 @@ internal sealed partial class GroupProcessor
             }
             if (error is not null) return Decide(delivery, step, error, connection, ct);
 
-            step = Step.Insert;
-            var events = 0;
-            if (_transactional.TakeEvents() is { } recorded)
-            {
-                events = recorded.Count;
-                await _writer.InsertAsync(connection, transaction, recorded, ct);
-            }
-            step = Step.Commit;
-            await NpgsqlOutboxCommit.CommitAsync(transaction, ct);
+            var events = _transactional.TakeEvents();
+            step = events is null ? Step.Commit : Step.Insert;
+            if (events is null) await NpgsqlOutboxCommit.CommitAsync(transaction, ct);
+            else await _writer.InsertAndCommitAsync(transaction, events, ct);
             delivery.Settlement = Settlement.Acknowledge;
-            if (_transactional.TakeStoredEvents() || events > 0) _writer.NotifyCommitted();
+            if (_transactional.TakeStoredEvents() || events is not null) _writer.NotifyCommitted();
             return null;
         }
         catch (Exception e)
@@ -184,7 +180,7 @@ internal sealed partial class GroupProcessor
         else if (error is PostgresException { SqlState: PostgresErrorCodes.InFailedSqlTransaction } aborted) delivery.Failure = NpgsqlCheckedCommit.Aborted(aborted);
         else if ((connection!.FullState & ConnectionState.Broken) != 0) GoBack(error, outage: true);
         // The insert of the events has a fixed text, so these come from the deployment.
-        else if (step == Step.Insert && error is PostgresException fault && IsDeploymentFault(fault)) GoBack(error, outage: true);
+        else if (step == Step.Insert && error is PostgresException fault && fault.BatchCommand?.CommandText != NpgsqlCheckedCommit.CommitSql && IsDeploymentFault(fault)) GoBack(error, outage: true);
         // A value that is refused, a constraint that is checked at the commit, or a transaction that was aborted.
         else if (error is PostgresException or InvalidOperationException) delivery.Failure = error;
         // Also an OutboxCommitUnknownException: the marker knows.
