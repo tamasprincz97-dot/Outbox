@@ -293,6 +293,15 @@ public sealed class MessagingRegistrationTests
     }
 
     [Fact]
+    public void SendsTo_NamesTheQueuesOfTheHost_AndRefusesAWrongNameAtOnce()
+    {
+        using var services = Build(m => Complete(m).SendsTo("registration.a", "registration.b").SendsTo("registration.c"));
+        foreach (var queue in new[] { "registration.a", "registration.b", "registration.c" })
+            Assert.True(OutboxQueues.TryGet(System.Text.Encoding.UTF8.GetBytes(queue), out _));
+        Assert.Contains("amq.", Assert.Throws<ArgumentException>(() => Build(m => Complete(m).SendsTo("amq.orders"))).Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task TransactionalHandler_GetsGroupsOfOne_AndItsIsolationLevel()
     {
         await using var services = Build(m => Complete(m).AddHandler<Transactional>().AddHandler<Strict>());

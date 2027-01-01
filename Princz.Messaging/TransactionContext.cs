@@ -67,6 +67,14 @@ public sealed class TransactionContext
             _delivery is { } delivery ? delivery.EventTraceParent() : OutboxEventId.CurrentTraceParent(), _delivery?.CorrelationId);
     }
 
+    /// <summary>Adds a message for one queue, which is written when the handler returns and sent after the commit, and returns its id. The
+    /// subscribers of its type do not get it.</summary>
+    /// <param name="message">A message with a registered type.</param>
+    /// <param name="queue">A queue that this host named with <c>SendsTo</c>.</param>
+    /// <param name="options">What else to set, or null. To send it later, give <see cref="OutboxPublishOptions.Queue"/> to <see cref="ScheduleAsync"/>.</param>
+    /// <exception cref="ArgumentException">The host did not name the queue, or the options name another one.</exception>
+    public Guid Send<T>(T message, string queue, OutboxPublishOptions? options = null) where T : notnull => Publish(message, OutboxPublishOptions.To(queue, options));
+
     /// <summary>
     /// Stores a message in the transaction that is sent at <paramref name="dueAt"/> or soon after, never before, and returns its id for
     /// <see cref="CancelScheduledAsync"/>. A process of the service must run <c>AddOutboxScheduleService</c>.
