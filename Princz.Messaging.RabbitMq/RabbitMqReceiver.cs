@@ -94,6 +94,8 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
     private readonly List<Task> _endings = [];
     // One step at a time: a stop waits for the preparation or activation that it canceled.
     private readonly SemaphoreSlim _step = new(1, 1);
+    // Who has it waits for the next message.
+    private readonly SemaphoreSlim _turn = new(1, 1);
     private readonly List<GroupProcessor> _processors = [];
     private Task? _workers, _running;
     private volatile RabbitMqReceiverState _state;
@@ -582,14 +584,8 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
     private async Task WorkAsync(GroupProcessor processor, List<Delivery> group, Task settled)
     {
         using var _ = processor;
-        var reader = _buffer.Reader;
-        while (await reader.WaitToReadAsync(CancellationToken.None))
+        while (await TakeAsync(group))
         {
-            while (group.Count < _options.GroupSize && reader.TryRead(out var delivery))
-            {
-                if (delivery.Session.TryTake()) group.Add(delivery);
-                else ReturnBody(delivery);
-            }
             if (group.Count == 0) continue;
             if (!await processor.ProcessAsync(group, _abort.Token))
             {
@@ -604,6 +600,30 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
             await SettleAsync(group);
             foreach (var delivery in group) Release((RabbitMqDelivery)delivery);
             group.Clear();
+        }
+    }
+
+    /// <summary>Waits for a message and takes what is there, up to one group. A message wakes everyone who waits for the buffer, so only one
+    /// worker does, and passes the turn on before its handlers begin.</summary>
+    /// <returns>False when the buffer has ended.</returns>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<bool> TakeAsync(List<Delivery> group)
+    {
+        var reader = _buffer.Reader;
+        await _turn.WaitAsync(CancellationToken.None);
+        try
+        {
+            if (!await reader.WaitToReadAsync(CancellationToken.None)) return false;
+            while (group.Count < _options.GroupSize && reader.TryRead(out var delivery))
+            {
+                if (delivery.Session.TryTake()) group.Add(delivery);
+                else ReturnBody(delivery);
+            }
+            return true;
+        }
+        finally
+        {
+            _turn.Release();
         }
     }
 

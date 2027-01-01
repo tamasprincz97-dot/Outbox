@@ -1011,6 +1011,51 @@ public sealed partial class RabbitMqReceiverTests(TestDbInDockerFixture fixture,
         Assert.InRange(allocated, 0, gate);
     }
 
+    // Messages that come one by one find all workers waiting. Only one of them is woken, so more workers cost next to nothing.
+    [Fact]
+    public async Task MessagesThatComeOneByOne_WakeOneWorkerEach()
+    {
+        const int First = 300, Messages = 500;
+        await using var source = Source(maxAutoPrepare: 20);
+        await DeclareAsync();
+        var one = await MeasureAsync(1);
+        var eight = await MeasureAsync(8);
+        output.WriteLine($"{one:F0} B for each message with one worker, {eight:F0} B with eight");
+        // One wake-up is about 95 B. It was seven more for each message, 660 B.
+        Assert.InRange(eight - one, double.NegativeInfinity, 250);
+
+        async Task<double> MeasureAsync(int workers)
+        {
+            var handled = 0;
+            await using var receiver = Receiver(source, (_, _, _) =>
+            {
+                Interlocked.Increment(ref handled);
+                return ValueTask.CompletedTask;
+            }, workers, group: 1);
+            await receiver.StartAsync(default);
+            await PublishAsync(First);
+            var least = double.MaxValue;
+            for (var round = 0; round < 3; round++)
+            {
+                var before = GC.GetTotalAllocatedBytes(precise: true);
+                await PublishAsync(Messages);
+                least = Math.Min(least, (GC.GetTotalAllocatedBytes(precise: true) - before) / (double)Messages);
+            }
+            await receiver.StopAsync(default);
+            return least;
+
+            async Task PublishAsync(int count)
+            {
+                for (var i = 0; i < count; i++)
+                {
+                    var before = Volatile.Read(ref handled);
+                    await PublishRawAsync(OutboxMessageIds.New().ToString("D"), _name, "{\"Number\":1}"u8.ToArray());
+                    while (Volatile.Read(ref handled) == before || receiver.Session!.OutstandingCount != 0) await Task.Yield();
+                }
+            }
+        }
+    }
+
     public sealed record Padded(int Number, string Text);
 
     private static readonly JsonTypeInfo<Padded> PaddedJson = (JsonTypeInfo<Padded>)JsonSerializerOptions.Default.GetTypeInfo(typeof(Padded));
