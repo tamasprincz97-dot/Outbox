@@ -329,6 +329,8 @@ public sealed class StandaloneOutboxTests(LayoutDatabases databases) : IClassFix
 
         var id = Assert.Single(ex.EventIds);
         Assert.NotNull(ex.InnerException);
+        // The first byte can be the answer to the pool's reset, which goes in front of the insert. Then the server still runs the insert.
+        for (var wait = 0; await CountAsync(layout, id) == 0 && wait < 1_000; wait++) await Task.Delay(10);
         Assert.Equal((1L, 1), (await CountAsync(layout, id), host.Woken));
         Assert.Equal(new(id, OutboxStoreResult.AlreadyStored), await host.Outbox.PublishInNewTransactionAsync(message, id));
         Assert.Equal(2, host.Woken);

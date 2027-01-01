@@ -26,9 +26,12 @@ internal sealed class PausableTcpProxy : IAsyncDisposable
 
     private PausableTcpProxy(string host, int port) => (_host, _port) = (host, port);
 
-    public static PausableTcpProxy Start(string host, int port)
+    /// <summary>Counts the messages of a PostgreSQL client by their first letter when it is set before the first connection.</summary>
+    public PostgresFrames? Frames { get; init; }
+
+    public static PausableTcpProxy Start(string host, int port, PostgresFrames? frames = null)
     {
-        var proxy = new PausableTcpProxy(host, port);
+        var proxy = new PausableTcpProxy(host, port) { Frames = frames };
         // Accepted sockets inherit it. While paused, the proxy then takes little of what the client sends, so a stall
         // does not depend on how far this machine lets a loopback receive buffer grow.
         proxy._listener.Server.ReceiveBufferSize = 64 * 1024;
@@ -121,7 +124,8 @@ internal sealed class PausableTcpProxy : IAsyncDisposable
         }
         catch (OperationCanceledException) { }
         catch (SocketException) { }
-        catch (ObjectDisposedException) { }
+        // Disposed, or stopped between two connections.
+        catch (InvalidOperationException) { }
     }
 
     private async Task ServeAsync(TcpClient client)
@@ -145,6 +149,7 @@ internal sealed class PausableTcpProxy : IAsyncDisposable
     private async Task PumpAsync(NetworkStream from, NetworkStream to, bool pausable)
     {
         var buffer = new byte[64 * 1024];
+        var frames = pausable ? Frames?.ForConnection() : null;
         try
         {
             while (true)
@@ -152,6 +157,7 @@ internal sealed class PausableTcpProxy : IAsyncDisposable
                 if (pausable && _paused is { } paused) await paused.Task.WaitAsync(_stop.Token);
                 var read = await from.ReadAsync(buffer, _stop.Token);
                 if (read == 0) return;
+                frames?.Read(buffer.AsSpan(0, read));
                 if (pausable && _holdAt is { } pattern && buffer.AsSpan(0, read).IndexOf(pattern) >= 0)
                 {
                     _holdAt = null;
