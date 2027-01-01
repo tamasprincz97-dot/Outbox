@@ -49,10 +49,14 @@ public sealed class OutboxWireFormats
     /// where one registers a number, all do, before this call.</remarks>
     /// <exception cref="InvalidOperationException">The type has no <see cref="MessageAttribute"/>, or another type has the same
     /// name, or a name with the same id.</exception>
-    internal OutboxWireFormats Named(Type type)
+    internal OutboxWireFormats Named(Type type) => Named(type, NameOf(type));
+
+    internal static string NameOf(Type type) => type.GetCustomAttribute<MessageAttribute>(inherit: false)?.Name
+        ?? ThrowHelper.ThrowInvalidOperationException<string>($"{type} has no name on the wire. Add [Message(\"orders.placed.v1\")] with a name that never changes.");
+
+    /// <summary>As above, for a type whose name does not stand in an attribute of its own.</summary>
+    internal OutboxWireFormats Named(Type type, string name)
     {
-        var name = type.GetCustomAttribute<MessageAttribute>(inherit: false)?.Name
-            ?? ThrowHelper.ThrowInvalidOperationException<string>($"{type} has no name on the wire. Add [Message(\"orders.placed.v1\")] with a name that never changes.");
         lock (_gate)
         {
             // Apart from the ids, which two types with one name can both have already.

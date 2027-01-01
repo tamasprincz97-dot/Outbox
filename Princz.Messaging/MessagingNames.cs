@@ -1,9 +1,27 @@
 using System.Text;
+using CommunityToolkit.Diagnostics;
+using Princz.Outbox;
 
 namespace Princz.Messaging;
 
 internal static class MessagingNames
 {
+    /// <summary>The name of a message on the wire: that of its <see cref="MessageAttribute"/>, and <c>orders.placed.v1.faulted</c> for a
+    /// <see cref="Faulted{T}"/>.</summary>
+    /// <exception cref="InvalidOperationException">It has none, or none that fits.</exception>
+    internal static string Of(Type message)
+    {
+        if (!IsFault(message)) return OutboxWireFormats.NameOf(message);
+        var failed = message.GenericTypeArguments[0];
+        if (IsFault(failed)) ThrowHelper.ThrowInvalidOperationException($"{message} is never sent: a handler of a Faulted<T> that gives up causes no further one.");
+        var name = Of(failed) + ".faulted";
+        // As for the attribute.
+        return Encoding.UTF8.GetByteCount(name) <= 127 ? name
+            : ThrowHelper.ThrowInvalidOperationException<string>($"The name '{name}' of the faults of {failed} has more than 127 bytes. Give {failed} a name of at most 119 bytes.");
+    }
+
+    internal static bool IsFault(Type message) => message.IsGenericType && message.GetGenericTypeDefinition() == typeof(Faulted<>);
+
     /// <summary><c>ShipOrder</c> becomes <c>ship-order</c>, and <c>Shipping.Service</c> becomes <c>shipping-service</c>. The names of queues
     /// come from it, so its answers must never change.</summary>
     internal static string Kebab(string name)

@@ -4,6 +4,7 @@ using System.Collections.Frozen;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
+using System.Text;
 using System.Threading.Channels;
 using Microsoft.Extensions.Logging;
 using Princz.Outbox;
@@ -106,6 +107,7 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
     private readonly UnknownNameLog _tooLargeLog = new();
     private readonly BodyBudget? _budget;
     private readonly KeyValuePair<string, object?> _queueTag;
+    private readonly byte[] _queueName;
     private long _returnedUnknown;
 
     /// <summary>Creates a receiver, which connects in <see cref="PrepareAsync"/>.</summary>
@@ -135,6 +137,7 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
             _budget = new(most, Prefetch);
         }
         _queueTag = new("messaging.destination.name", Queue);
+        _queueName = Encoding.UTF8.GetBytes(Queue);
         _routes = routes.ToFrozenDictionary(StringComparer.Ordinal);
         KeyValuePair<string, object?>[] tags = [new("messaging.system.name", "rabbitmq"), _queueTag];
         _createProcessor = () =>
@@ -419,11 +422,12 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
 
     /// <summary>Copies a message, whose body is valid only during the callback. Null when no handler can see it.</summary>
     /// <param name="properties">The id, the name, the trace and the correlation id are read, and for an unknown name the time.</param>
+    /// <param name="redelivered">What the broker says about it.</param>
     /// <param name="body">The body.</param>
     /// <param name="session">Where it came from.</param>
     /// <param name="settlement">For null: what to tell the broker.</param>
     /// <returns>Without an array when there is no room for one.</returns>
-    internal RabbitMqDelivery? Read(IReadOnlyBasicProperties properties, ReadOnlyMemory<byte> body, RabbitMqSession session, out Settlement settlement)
+    internal RabbitMqDelivery? Read(IReadOnlyBasicProperties properties, bool redelivered, ReadOnlyMemory<byte> body, RabbitMqSession session, out Settlement settlement)
     {
         settlement = Settlement.DeadLetter;
         if (!Guid.TryParse(properties.MessageId, out var id) || id == Guid.Empty)
@@ -450,11 +454,47 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
         delivery.TraceParent = properties.Headers?.TryGetValue("traceparent", out var trace) == true ? trace as byte[] : null;
         delivery.CorrelationId = Guid.TryParse(properties.CorrelationId, out var correlation) && correlation != Guid.Empty ? correlation : null;
         delivery.DecodedBytes = decodedBytes;
+        ReadCount(delivery, redelivered, properties.Headers);
         if (_budget?.TryTake(session) == false) return delivery;
         delivery.Rented = _bodies.Rent(body.Length);
         body.CopyTo(delivery.Rented);
         delivery.Body = delivery.Rented.AsMemory(0, body.Length);
         return delivery;
+    }
+
+    /// <summary>Which attempt this is. Sets everything, because the object had another message before.</summary>
+    /// <remarks>The broker replaces <c>x-acquired-count</c> at each redelivery, but <c>x-delivery-count</c> only once something counted. Until
+    /// then a message that came from somewhere else, such as a dead-letter queue, still has the number that it brought along.</remarks>
+    private void ReadCount(RabbitMqDelivery delivery, bool redelivered, IDictionary<string, object?>? headers)
+    {
+        var limit = _options.Queue.DeliveryLimit;
+        object? deaths = null;
+        var replayed = headers?.TryGetValue("x-death", out deaths) == true;
+        var delivered = redelivered ? CountOf(headers, "x-delivery-count") : 0;
+        var counted = Math.Min(delivered, redelivered ? CountOf(headers, "x-acquired-count") : 0);
+        delivery.Counted = (int)Math.Clamp(counted, 0, int.MaxValue - 1);
+        delivery.IsLast = counted >= limit;
+        // Not after a replay. A shovel inside one broker takes the old count along, and the number of a dead letter can stand for ours until the
+        // first failure, so the handler would never run. What ended the process was reported before the first replay.
+        delivery.IsSpare = !replayed && delivered == limit + 1 && counted == delivered;
+        delivery.Round = replayed ? RoundOf(deaths) : default;
+    }
+
+    private static long CountOf(IDictionary<string, object?>? headers, string name) =>
+        headers?.TryGetValue(name, out var value) == true ? value switch { long number => number, int number => number, _ => 0 } : 0;
+
+    // Not every way back raises the count, and not every way changes the time. There is an entry for each reason.
+    private (long Count, long Time) RoundOf(object? deaths)
+    {
+        var round = (Count: 0L, Time: 0L);
+        if (deaths is not System.Collections.IEnumerable entries) return round;
+        foreach (var entry in entries)
+        {
+            if (entry is not IDictionary<string, object?> death || !death.TryGetValue("queue", out var queue) || queue is not byte[] name || !name.AsSpan().SequenceEqual(_queueName)) continue;
+            round.Count = unchecked(round.Count + CountOf(death, "count"));
+            if (death.TryGetValue("time", out var time) && time is AmqpTimestamp at) round.Time = Math.Max(round.Time, at.UnixTime);
+        }
+        return round;
     }
 
     // Other systems name the character set here, or say that there is nothing to undo.

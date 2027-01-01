@@ -315,6 +315,49 @@ public sealed class MessagingRegistrationTests
         Assert.Equal([IsolationLevel.ReadCommitted, IsolationLevel.Serializable], routes.Select(route => ((TransactionRoute)route).IsolationLevel));
     }
 
+    private const string Name119 = "registration.longest.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    [Message(Name119)] public sealed record LongestName;
+
+    [Message(Name119 + "a")] public sealed record TooLongName;
+
+    public sealed class HandlesLongestAndAFault : IHandle<LongestName>, IHandle<Faulted<SecondRegistered>>
+    {
+        public ValueTask HandleAsync(LongestName message, MessageContext context, CancellationToken ct) => ValueTask.CompletedTask;
+
+        public ValueTask HandleAsync(Faulted<SecondRegistered> message, MessageContext context, CancellationToken ct) => ValueTask.CompletedTask;
+    }
+
+    // Who sends faults needs an exchange for each message that it handles, and none for the faults of faults.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Faults_AreRegisteredForEachHandledMessage_OnlyOnRequest(bool faults)
+    {
+        Assert.Equal(119, System.Text.Encoding.UTF8.GetByteCount(Name119));
+        try
+        {
+            using var services = Build(m =>
+            {
+                if (faults) m.PublishFaults();
+                Complete(m).AddHandler<HandlesLongestAndAFault>();
+            });
+            var builder = services.GetRequiredService<MessagingBuilder>();
+            var second = MessagingNames.Of(typeof(SecondRegistered)) + ".faulted";
+            string[] expected = faults ? [Name119, Name119 + ".faulted", second] : [Name119, second];
+            Assert.Equal(expected.Order(StringComparer.Ordinal), builder.Messages.Select(MessagingNames.Of).Order(StringComparer.Ordinal));
+            var endpoint = Assert.Single(services.GetRequiredService<HandlerEndpoints>().All);
+            Assert.Equal(faults ? new(MessageTypeHelper.GetIdFromType<Faulted<LongestName>>(), endpoint.Queue) : null, endpoint.Routes[Name119].Fault);
+            Assert.Null(endpoint.Routes[second].Fault);
+            Assert.True(MessageTypeHelper.AllowsNoSubscribers(MessageTypeHelper.GetIdFromType<Faulted<SecondRegistered>>()));
+            Assert.Equal(InboxConsumerId.Of(second), MessageTypeHelper.GetIdFromType<Faulted<SecondRegistered>>());
+        }
+        finally
+        {
+            MessageTypeHelper.ForgetNoSubscribers();
+        }
+    }
+
     [Fact]
     public void WhatIsMissingOrWrong_FailsTheRegistration_WithTheRemedy()
     {
@@ -333,6 +376,10 @@ public sealed class MessagingRegistrationTests
         Assert.Contains("UseRabbitMq", Refused(m => m.UseNpgsql(Database)), StringComparison.Ordinal);
         Assert.Contains("UseNpgsql", Refused(m => Complete(m).UseNpgsql(Database)), StringComparison.Ordinal);
         Assert.Contains("Host", Refused(m => m.UseNpgsql("Database=none").UseRabbitMq("amqp://nowhere")), StringComparison.Ordinal);
+        Assert.Contains("[Message(", Refused(m => Complete(m).AddMessage<Faulted<string>>()), StringComparison.Ordinal);
+        Assert.Contains("no further one", Refused(m => Complete(m).AddMessage<Faulted<Faulted<LongestName>>>()), StringComparison.Ordinal);
+        Assert.Contains("119 bytes", Refused(m => Complete(m).AddMessage<Faulted<TooLongName>>()), StringComparison.Ordinal);
+        Assert.Contains("DeliveryLimit", Refused(m => m.UseRabbitMq(new Uri("amqp://nowhere"), options => options.DeliveryLimit = int.MaxValue)), StringComparison.Ordinal);
         using var plain = NpgsqlDataSource.Create(Database);
         Assert.Contains("Include Failed Batched Command", Refused(m => m.UseNpgsql(plain).UseRabbitMq("amqp://nowhere")), StringComparison.Ordinal);
 

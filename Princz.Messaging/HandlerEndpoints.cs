@@ -77,8 +77,8 @@ internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvi
     {
         var settings = SettingsOf(handler);
         var instance = InstanceOf(handler);
-        var routes = MessagingBuilder.MessagesOf(handler).ToDictionary(message => message.GetCustomAttribute<MessageAttribute>(inherit: false)!.Name,
-            message => Route(handler, message, instance, settings), StringComparer.Ordinal);
+        var queue = Checked(handler, settings.Queue ?? QueueOf(handler));
+        var routes = MessagingBuilder.MessagesOf(handler).ToDictionary(MessagingNames.Of, message => Route(handler, message, instance, settings, queue), StringComparer.Ordinal);
         var consumerId = settings.OwnConsumerId ?? InboxConsumerId.Of(handler);
         var source = services.GetRequiredService<MessagingDataSource>().Source;
         var writer = services.GetRequiredService<NpgsqlOutboxWriter>();
@@ -86,7 +86,7 @@ internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvi
         var scopes = instance is null ? services.GetRequiredService<IServiceScopeFactory>() : null;
         var enlistments = _enlistments.Length > 0 && MessagingBuilder.IsInTransaction(handler) ? new TransactionEnlistments(_enlistments, services.GetRequiredService<IServiceScopeFactory>()) : null;
         var time = services.GetRequiredService<TimeProvider>();
-        return new(handler, Checked(handler, settings.Queue ?? QueueOf(handler)), consumerId, GroupSizeOf(handler, settings), settings.Concurrency, (ushort)settings.Prefetch, routes, settings.OwnTimeout,
+        return new(handler, queue, consumerId, GroupSizeOf(handler, settings), settings.Concurrency, (ushort)settings.Prefetch, routes, settings.OwnTimeout,
             limits => new GroupProcessor(source, writer, consumerId, limits, time, logger, scopes, enlistments));
     }
 
@@ -98,7 +98,7 @@ internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvi
         return $"{MessagingNames.Kebab(service)}.{MessagingNames.Kebab(handler.Name)}";
     }
 
-    private HandlerRoute Route(Type handler, Type message, object? instance, HandlerAttribute settings)
+    private HandlerRoute Route(Type handler, Type message, object? instance, HandlerAttribute settings, string queue)
     {
         var serializer = services.GetRequiredService<IOutboxSerializer>().For(message);
         var decoder = serializer as IOutboxContentDecoder;
@@ -113,6 +113,7 @@ internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvi
                 ? Activator.CreateInstance(typeof(ScopedHandlerRoute<>).MakeGenericType(message), handler, info)
                 : Activator.CreateInstance(typeof(HandlerRoute<>).MakeGenericType(message), instance, info))!;
         route.Decoder = decoder;
+        if (messaging.SendsFaults && !MessagingNames.IsFault(message)) route.Fault = new(MessageTypeHelper.GetIdFromType(typeof(Faulted<>).MakeGenericType(message)), queue);
         return route;
     }
 

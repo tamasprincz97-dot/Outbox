@@ -451,6 +451,14 @@ public static class OutboxInstrumentation
             description: "Deliveries that were dead-lettered because of their size.");
 
     /// <summary>
+    /// Dead letters whose <c>Faulted&lt;T&gt;</c> could not be stored, so that no subscriber is told. Tagged with the queue as
+    /// <c>messaging.destination.name</c>. Only the receivers of Princz.Messaging record this. Instrument name: <c>inbox.faults_not_stored</c>.
+    /// </summary>
+    public static readonly Counter<long> InboxFaultsNotStored =
+        Meter.CreateCounter<long>("inbox.faults_not_stored", unit: MessagesUnit,
+            description: "Dead letters whose fault event could not be stored.");
+
+    /// <summary>
     /// Handlers that ignored their cancellation and still run. Tagged with the queue as <c>messaging.destination.name</c>. At eight the queue is no
     /// longer received from. Only the receivers of Princz.Messaging record this. Instrument name: <c>inbox.handlers_left_behind</c>.
     /// </summary>
