@@ -1,7 +1,7 @@
 # `Send` and `Faulted<T>`: what they do, what is wrong, and how to fix it
 
-State: [PR 126](https://github.com/tamasprincz97-dot/Outbox/pull/126) at `583bd7d2`, not merged, all seven CI jobs green. The fixes below are **not** in its code.
-They are in [one patch](2027-01-01-send-and-faulted-fixes.patch) beside this page. The decisions behind `Faulted<T>` are in [its design](2027-01-01-faulted-messages.md).
+The review read [PR 126](https://github.com/tamasprincz97-dot/Outbox/pull/126) at `583bd7d2`. **Findings 1 to 4 are fixed in that pull request** by `1dc8dc71`, and
+section 2 describes the code before it. The decisions behind `Faulted<T>` are in [its design](2027-01-01-faulted-messages.md).
 
 ## 1. The feature
 
@@ -23,7 +23,7 @@ to a queue leaves the row waiting.
 | The handler fails | The library stores a `Faulted<T>` in the outbox, then rejects the message, which becomes a dead letter |
 | The process or connection ends | The broker delivers once more, the *spare delivery*. No handler runs. The fault is stored with the reason `ConnectionLost` |
 | The handler fails and no fault can be stored now | The message is rejected and counted, which leads to the spare delivery. That one waits until the fault can be stored |
-| Any of these, for a message that was a dead letter before (a *replay*) | There is no spare delivery. **Findings 1 and 2 are here** |
+| Any of these, for a message that was a dead letter before (a *replay*) | There is no spare delivery. Findings 1 and 2 were here |
 
 ## 2. The faults
 
@@ -79,49 +79,31 @@ The 101 comes from the short pauses of the test (1 ms and 100 ms). With the defa
 | 3 | The description of the value and the guide name both causes. The behaviour stays |
 | 4 | `FaultReason.Unknown = 0` and a `FaultReasonConverter` that reads any unknown text as that. It is public, because source generated JSON of an application names it |
 
-**One choice belongs to the owner.** For a replay during an outage there are three ways:
+**The choice for a replay during an outage.** The owner agreed to the third way:
 
 | Way | Advantage | Disadvantage |
 |---|---|---|
-| Return it (now) | The fault is stored in the end | The handler runs without a limit |
+| Return it (before) | The fault is stored in the end | The handler runs without a limit |
 | Reject it with a count | Ends by itself | One more run of the handler, and the broker ends it without a count or a true log line |
-| Dead letter at once, counted (in the patch) | The handler keeps its limit; the loss can be seen and alerted on | The subscribers hear nothing of this round |
+| Dead letter at once, counted (built) | The handler keeps its limit; the loss can be seen and alerted on | The subscribers hear nothing of this round |
 
-Recommended is the third: the message is safe in the dead-letter queue and can be sent again, while a repeated payment cannot be taken back.
+The reason: the message is safe in the dead-letter queue and can be sent again, while a repeated payment cannot be taken back.
 
-### Apply and check
-
-On `feat/messaging-send-and-faulted`, with these files present:
-
-```bash
-git apply docs/design/2027-01-01-send-and-faulted-fixes.patch
-```
-
-```bash
-dotnet build Princz.Outbox.Test -c Release -nodeReuse:false
-```
-
-```bash
-dotnet test Princz.Outbox.Test -c Release --no-build --filter "FullyQualifiedName~GroupProcessorTests|FullyQualifiedName~RabbitMqReceiverTests|FullyQualifiedName~MessagingHostTests"
-```
-
-The patch also changes the guide, the monitoring page and the design. Its tests:
+### Tests
 
 - `ReplayWhileNoFaultCanBeStored_EndsAfterItsLastAttempt`: a real broker, `x-death` of the own and of another queue
 - `ReplayedLastAttempts_WhileNoFaultCanBeStored_AreDeadLetters_AndEachIsCounted`: replaces the test that expected the return
 - `ReasonOfANewerSender_CanBeRead`
 
-**Checked with the patch:** 275 of 275 in the default layout (group processor, receiver, host, tracing and `HandlerTest` tests) and 105 of 105 in the Split layout (group
-processor and three receiver tests, two cases each). **Not checked with it:** the rest of the suite, RabbitMQ 4.3, PostgreSQL 18, Npgsql 11.
+**Checked:** 275 of 275 in the default layout (group processor, receiver, host, tracing and `HandlerTest` tests); in the Split layout the group processor
+and host tests and three receiver tests; on RabbitMQ 4.3 the tests of replay, spare delivery and foreign count, 7 of 7. CI of PR 126 runs the rest.
 
 ### Still without a test
 
 A process that is killed at the last attempt; a connection lost at the last and at the spare delivery; many clean stops and a 60 s outage at the last
 attempt; a partitioned outbox; an old and a new dispatcher together; the allocation gate with `PublishFaults()`; a queue that really hangs.
 
-## 4. Work that can start beside this
-
-The fixes touch `Princz.Messaging` (`Delivery`, `Faulted`, `GroupProcessor.Faults`), `RabbitMqReceiver`, their `…Faults.cs` tests and three pages.
+## 4. Work that can start beside PR 126
 
 | Step | Start from | Why it does not conflict |
 |---|---|---|
@@ -129,7 +111,7 @@ The fixes touch `Princz.Messaging` (`Delivery`, `Faulted`, `GroupProcessor.Fault
 | Guide for moving a service from MassTransit to `Princz.Messaging`, both directions | `main` | A new page |
 | Design of sagas (M4): tables, lock order with the inbox markers, timeouts | `main` | A new page, no code |
 | Prepare the packages: metadata, `ci/pack-release.sh`, a pack check. Publish nothing | `main` | Project files and CI |
-| The missing tests above, in new files | PR 126 | New files only. A test of a replay must wait for the fixes |
+| The missing tests above, in new files | PR 126 | New files only |
 | Recurring messages (M3) | after PR 126 | Schedule code only. First the owner decides: cron texts or only intervals |
 | Harness in memory (M2) | after PR 126 | Mostly new files, small changes in `MessagingBuilder` |
 
