@@ -120,6 +120,64 @@ public sealed class RabbitMqIsolationClusterTests(TestDbInDockerFixture database
         await UntilOpenAsync(0, Sick, SickToo, SickAsWell);
     }
 
+    // The rows that name their queue are sent to it, not to the exchange. Here they all have one type, so only the queue differs.
+    [Fact]
+    public async Task RowsForAQueueWithoutAMajority_HoldBackNoRowsForAnotherQueue_OfTheSameType()
+    {
+        OutboxQueues.Add(_sick, _well);
+        await using var host = await StartAsync();
+        var (firstSick, firstWell) = (await SeedForQueueAsync(_sick, 20), await SeedForQueueAsync(_well, 20));
+        await UntilOpenAsync(0, [.. firstSick, .. firstWell]);
+        await cluster.LoseTheLastNodeAsync();
+        var sick = new List<Guid>();
+        var well = new List<Guid>();
+        for (var i = 0; i < 5; i++)
+        {
+            sick.AddRange(await SeedForQueueAsync(_sick, 20));
+            well.AddRange(await SeedForQueueAsync(_well, 20));
+            await UntilOpenAsync(0, well);
+        }
+        Assert.Equal(sick.Count, await CountAsync($"processed_on_utc IS NULL AND {In(sick)}"));
+        Assert.Equal(0, await CountAsync("retry_count > 0 OR failed_permanently_on_utc IS NOT NULL"));
+
+        await cluster.ReturnTheLastNodeAsync();
+        await UntilOpenAsync(0, sick);
+        Assert.Equal(0, await CountAsync("retry_count > 0 OR failed_permanently_on_utc IS NOT NULL"));
+        await using var connection = await cluster.ConnectAsync();
+        await using var channel = await connection.CreateChannelAsync();
+        Assert.Equal([.. firstSick, .. sick], await IdsInAsync(_sick));
+        Assert.Equal([.. firstWell, .. well], await IdsInAsync(_well));
+
+        // At least once: a send that was not answered when the node went may arrive twice.
+        async Task<HashSet<Guid>> IdsInAsync(string queue)
+        {
+            var ids = new HashSet<Guid>();
+            while (await channel.BasicGetAsync(queue, autoAck: true) is { } message) ids.Add(Guid.Parse(message.BasicProperties.MessageId!));
+            return ids;
+        }
+    }
+
+    private async Task<List<Guid>> SeedForQueueAsync(string queue, int count)
+    {
+        var ids = new List<Guid>(count);
+        await using var db = TestDbContextFactory.CreateDbContext();
+        for (var i = 0; i < count; i++)
+        {
+            ids.Add(OutboxMessageIds.New());
+            db.OutboxMessages.Add(new OutboxMessageEntity
+            {
+                Id = ids[^1], TypeId = Sick, ContentFormat = OutboxContentFormat.Raw, ContentEncoding = OutboxContentEncoding.None, Content = [1],
+                Metadata = OutboxMetadata.Format(null, null, null, null, queue),
+            });
+        }
+        await db.SaveChangesAsync();
+        return ids;
+    }
+
+    private static string In(List<Guid> ids) => $"id IN ({string.Join(',', ids.Select(id => $"'{id}'"))})";
+
+    private Task UntilOpenAsync(long count, List<Guid> ids) => UntilAsync($"processed_on_utc IS NULL AND {In(ids)}", count);
+
     [Fact]
     public async Task ConnectionsAreOpenedForTheSideAndForReplacements_AndAllAreClosedAtTheEnd()
     {

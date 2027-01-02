@@ -13,6 +13,7 @@ internal static class Program
             await TestCases.OutboxWriterPerformanceContractTests.MeasureArrayWriterMovementAsync(connectionString, Enum.Parse<Persistence.Npgsql.OutboxStorageLayout>(layout)),
         [TestCases.RecordedSqlPoolTests.RetentionMode] => TestCases.RecordedSqlPoolTests.MeasureRetention(),
         [RecoveryHost.Mode, var broker, var database, var service, var held] => await RecoveryHost.RunAsync(broker, database, service, held),
+        [RecoveryHost.Mode, var broker, var database, var service, var held, RecoveryHost.Faults] => await RecoveryHost.RunAsync(broker, database, service, held, faults: true),
         _ => 2,
     };
 }
