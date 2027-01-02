@@ -13,7 +13,7 @@ using Xunit.Abstractions;
 namespace Princz.Outbox.Test.TestCases;
 
 /// <summary>A whole host when its process, PostgreSQL or RabbitMQ fails: every published message has its effects once, and none is a dead letter.</summary>
-public sealed class MessagingRecoveryTests(TestDbInDockerFixture fixture, RabbitMqPublisherFixture broker, ITestOutputHelper output)
+public sealed partial class MessagingRecoveryTests(TestDbInDockerFixture fixture, RabbitMqPublisherFixture broker, ITestOutputHelper output)
     : TestDbTestBase(fixture), IClassFixture<RabbitMqPublisherFixture>, IAsyncLifetime
 {
     private const int Messages = 16;
@@ -34,7 +34,7 @@ public sealed class MessagingRecoveryTests(TestDbInDockerFixture fixture, Rabbit
         await using (var channel = await connection.CreateChannelAsync())
         {
             // The queues of the last test would get the messages of this one.
-            foreach (var exchange in new[] { "recovery.recorded.v1", "recovery.transaction.v1", "recovery.done.v1" }) await channel.ExchangeDeleteAsync(exchange);
+            foreach (var exchange in new[] { "recovery.recorded.v1", "recovery.transaction.v1", "recovery.done.v1", "recovery.fragile.v1", "recovery.fragile.v1.faulted" }) await channel.ExchangeDeleteAsync(exchange);
         }
         // Never started: it writes events, and sends none.
         _producer = RecoveryHost.Create(broker.ConnectionString, TestDbContextFactory.ConnectionString, _service, new(), receives: false);
@@ -44,6 +44,8 @@ public sealed class MessagingRecoveryTests(TestDbInDockerFixture fixture, Rabbit
     {
         _producer.Dispose();
         await _database.DisposeAsync();
+        // PublishFaults allows a fault to have no subscriber, which a later test with a publisher would meet.
+        MessageTypeHelper.ForgetNoSubscribers();
     }
 
     [Theory]
@@ -265,9 +267,9 @@ public sealed class MessagingRecoveryTests(TestDbInDockerFixture fixture, Rabbit
         }
     }
 
-    private async Task<IHost> HostAsync(RecoveryHost.Behaviour? behaviour = null, string? database = null)
+    private async Task<IHost> HostAsync(RecoveryHost.Behaviour? behaviour = null, string? database = null, string? brokerUri = null, int? faults = null)
     {
-        var host = RecoveryHost.Create(broker.ConnectionString, database ?? TestDbContextFactory.ConnectionString, _service, behaviour ?? new());
+        var host = RecoveryHost.Create(brokerUri ?? broker.ConnectionString, database ?? TestDbContextFactory.ConnectionString, _service, behaviour ?? new(), faults: faults);
         await host.StartAsync();
         return host;
     }
@@ -355,6 +357,15 @@ public sealed class MessagingRecoveryTests(TestDbInDockerFixture fixture, Rabbit
         {
             var read = await _process.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(60));
             Assert.True(read == line, $"The process said '{read}' and not '{line}'. {(read is null ? await _errors : "")}");
+        }
+
+        /// <summary>A read of the output that must not end in time. The process must outlive it.</summary>
+        public async Task ExpectSilenceAsync(TimeSpan howLong)
+        {
+            string? read;
+            try { read = await _process.StandardOutput.ReadLineAsync().WaitAsync(new CancellationTokenSource(howLong).Token); }
+            catch (OperationCanceledException) { return; }
+            Assert.Fail(read is null ? $"The process ended. {await _errors}" : $"The process said '{read}' and nothing was expected.");
         }
 
         public async Task KillAsync()
