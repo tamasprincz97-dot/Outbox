@@ -54,7 +54,7 @@ internal sealed partial class GroupProcessor : IDisposable
     private readonly ILogger _logger;
     private readonly NpgsqlRecordedBatch _batch;
     private readonly RecordedSqlPool _pool = new();
-    private readonly MessageContext _context;
+    private MessageContext _context;
     private readonly List<Guid> _ids = new(16);
     private readonly IServiceScopeFactory? _scopes;
     private readonly HandlerWatch _watch;
@@ -166,7 +166,7 @@ internal sealed partial class GroupProcessor : IDisposable
         (_returned, _outage) = (false, false);
         _faultStorageOutage = null;
         // From now on the handler gets an error when it uses its context, which may end it.
-        lost._context.Close();
+        lost._context.Abandon();
         lost._transactional.Close();
         lost.Current.Failure = OverTime(null);
         try
@@ -257,6 +257,7 @@ internal sealed partial class GroupProcessor : IDisposable
     private async ValueTask RecordAsync(Delivery delivery, CancellationToken ct)
     {
         _current = delivery;
+        if (MessageContext.Mode >= 3) _context = new(_batch, _pool) { Services = _context.Services };
         _context.Open(delivery.MessageId, delivery);
         var handling = _watch.Begin(ct);
         Exception? error = null;
@@ -274,7 +275,8 @@ internal sealed partial class GroupProcessor : IDisposable
         {
             error = e;
         }
-        _context.Close();
+        // A call that is still running ends first. One that never does is left behind with its handler.
+        while (!_context.TryClose() && !LeftBehind.IsCompleted) await Task.Delay(1, CancellationToken.None);
         if (!_watch.End(out var canceled))
         {
             // The delivery is settled, and may serve another message.

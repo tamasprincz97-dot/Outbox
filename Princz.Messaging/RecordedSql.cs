@@ -11,6 +11,8 @@ namespace Princz.Messaging;
 public ref struct RecordedSql
 {
     private readonly RecordedSqlPool _pool;
+    private readonly MessageContext _context;
+    internal readonly int Run;
     private readonly int _literalLength;
     private readonly int _holes;
     private RecordedSqlPool.Shape? _shape;
@@ -25,6 +27,7 @@ public ref struct RecordedSql
     {
         ArgumentNullException.ThrowIfNull(context);
         _pool = context.Pool;
+        (_context, Run) = (context, context.Run);
         _literalLength = literalLength;
         _holes = formattedCount;
     }
@@ -33,9 +36,14 @@ public ref struct RecordedSql
     {
         if (_shape is null)
         {
-            _shape = _pool.ShapeOf(value, _literalLength, _holes);
-            _pooled = _shape.Rent();
-            _text = _shape.Texts.Count > 0 ? _shape.Texts[0] : null;
+            _context.Enter();
+            try
+            {
+                _shape = _pool.ShapeOf(value, _literalLength, _holes);
+                _pooled = _shape.Rent();
+                _text = _shape.Texts.Count > 0 ? _shape.Texts[0] : null;
+            }
+            finally { _context.Exit(); }
             if (_text is null) _parts = [];
         }
         Next(value);
