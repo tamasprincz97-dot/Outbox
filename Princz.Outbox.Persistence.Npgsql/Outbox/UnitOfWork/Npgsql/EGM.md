@@ -44,7 +44,7 @@ the dispatcher after its commit.
 - `NpgsqlOutboxWriter` (public, public constructor) takes the serializer, clock, optional notifier, table layout and the
   two id-time limits. `AddNpgsqlOutboxServices` registers it as a singleton. [NpgsqlOutboxWriter.cs:NpgsqlOutboxWriter]
 - `InsertAsync(connection, transaction, messages, ct)` serializes the messages, of any types, and inserts them in the caller's
-  transaction with one Array statement, whatever `OutboxWriterMode` is registered. An empty collection sends nothing.
+  transaction with one Array statement, or a plain insert for one message, whatever `OutboxWriterMode` is registered. An empty collection sends nothing.
   [NpgsqlOutboxWriter.cs:InsertAsync]
 - `InsertAsync(batch, messages, ct)` sends the batch's commands with the insert appended last in one round trip, prepared,
   with `ExecuteNonQueryAsync`, in the batch's connection and transaction. It never commits; the caller reads each command's
@@ -151,6 +151,7 @@ the dispatcher after its commit.
   batch with only its own commands, unprepared, and, after a session, without a connection. [NpgsqlOutboxWriter.cs:ExecuteBatchAsync]
 - `ScheduleAsync` and `CancelScheduledAsync` (internal) serve `TransactionOutbox` too, with one plain statement on
   `scheduled_messages` each. The metadata gets the message id that goes out, and nothing is counted or signalled before the move.
+  The commands stay in the pooled buffer, which drops them after an error.
   [NpgsqlOutboxWriter.Schedule.cs:MetadataOf]
 - `StoreStandaloneAsync` (internal) serves `StandaloneOutbox` and the faults of `Princz.Messaging`: one prepared insert with `ON CONFLICT (id) DO NOTHING` outside
   any transaction, which PostgreSQL commits by itself. `Stored` needs a row count above 0 after the whole answer;

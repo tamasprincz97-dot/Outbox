@@ -48,12 +48,18 @@ internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consume
     private readonly List<(int Commands, int Events)> _ends = new(16);
     private readonly List<NpgsqlBatchCommand> _commands = new(16);
     private readonly NpgsqlBatch _batch = new();
+    // The inserts and deletes of scheduled messages, of which the recording uses the first ones. An insert with its nine parameters takes 2 KB.
+    private readonly List<NpgsqlBatchCommand> _schedules = [], _cancels = [];
+    private int _scheduled, _cancelled;
     private NpgsqlArrayWriteBuffer _events = writer.CreateBuffer();
     private readonly NpgsqlParameter<Guid> _oneMarkerId = new();
     private NpgsqlBatchCommand? _manyMarkers, _oneMarker;
     // The one of them that was sent last.
     private NpgsqlBatchCommand? _markers;
     private NpgsqlBatchCommand? _limit, _restore, _outbox;
+
+    // As many as the statements of a handler (RecordedSqlPool).
+    private const int MaxIdle = 256;
 
     /// <summary>The messages that were kept and have not left.</summary>
     internal int Count => _messages.Count;
@@ -116,13 +122,21 @@ internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consume
     /// <summary>Records a scheduled message of the present message, in the order of its statements, and returns its id.</summary>
     internal Guid Schedule<T>(T message, DateTimeOffset dueAt, OutboxPublishOptions? options, string? traceParent, Guid? correlationId) where T : notnull
     {
-        var (id, insert) = writer.RecordScheduled(message, dueAt, options, traceParent, correlationId);
+        if (_scheduled == _schedules.Count) _schedules.Add(new(writer.Sql.Schedule.Insert));
+        var insert = _schedules[_scheduled];
+        var id = writer.RecordScheduled(insert, message, dueAt, options, traceParent, correlationId);
+        _scheduled++;
         _commands.Add(insert);
         return id;
     }
 
     /// <summary>Records that a scheduled message is cancelled if it is still there.</summary>
-    internal void CancelScheduled(Guid id) => _commands.Add(writer.RecordCancelScheduled(id));
+    internal void CancelScheduled(Guid id)
+    {
+        if (_cancelled == _cancels.Count) _cancels.Add(writer.RecordCancelScheduled(id));
+        else ((NpgsqlParameter<Guid>)_cancels[_cancelled].Parameters[0]).TypedValue = id;
+        _commands.Add(_cancels[_cancelled++]);
+    }
 
     /// <summary>The handler of <paramref name="messageId"/> has returned: what was recorded since the last message belongs to it.</summary>
     /// <exception cref="ArgumentException">The id is empty, or was kept before: its marker would fail every send.</exception>
@@ -234,6 +248,8 @@ internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consume
     private async Task RetireAsync(NpgsqlDataSource source, NpgsqlConnection connection)
     {
         Clear();
+        _schedules.Clear();
+        _cancels.Clear();
         _events.Dispose();
         _events = writer.CreateBuffer();
         _oneMarker?.Parameters.Clear(); // The next one takes the parameter of the id.
@@ -312,6 +328,10 @@ internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consume
         _messages.Clear();
         _ends.Clear();
         _commands.Clear();
+        for (; _scheduled > 0; _scheduled--) NpgsqlOutboxWriter.ReleaseScheduled(_schedules[_scheduled - 1].Parameters);
+        _cancelled = 0;
+        foreach (var idle in (ReadOnlySpan<List<NpgsqlBatchCommand>>)[_schedules, _cancels])
+            if (idle.Count > MaxIdle) idle.RemoveRange(MaxIdle, idle.Count - MaxIdle);
         if (_events.TryReset()) return;
         // Grown by one huge group.
         _events.Dispose();

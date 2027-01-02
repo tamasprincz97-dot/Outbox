@@ -42,10 +42,17 @@ internal sealed class NpgsqlBatchWriteBuffer(OutboxLayoutSql sql) : IPooledReset
         internal readonly NpgsqlParameter<string?> Metadata = new() { NpgsqlDbType = NpgsqlDbType.Text };
         internal readonly NpgsqlBatchCommand Command;
 
-        internal Insert(string text) => Command = new(text)
+        internal Insert(string text) : this(new NpgsqlBatchCommand(text)) { }
+
+        private Insert(NpgsqlBatchCommand command) : this(command.Parameters) => Command = command;
+
+        /// <summary>For a command of another kind, which <see cref="Command"/> does not hold.</summary>
+        internal Insert(NpgsqlParameterCollection parameters)
         {
-            Parameters = { Id, Type, Format, Encoding, Correlation, TraceParent, Content, Metadata },
-        };
+            Command = null!;
+            foreach (var parameter in (ReadOnlySpan<NpgsqlParameter>)[Id, Type, Format, Encoding, Correlation, TraceParent, Content, Metadata])
+                parameters.Add(parameter);
+        }
 
         /// <summary>Releases the payload slice and the strings.</summary>
         internal void Clear()

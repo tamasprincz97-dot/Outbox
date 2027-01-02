@@ -35,11 +35,13 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
     private NpgsqlCommand? _insert, _insertAndEnd, _insertFormats, _insertFormatsAndEnd;
     // The one-line call's insert, which commits by itself and leaves a stored id alone.
     private NpgsqlCommand? _insertIfAbsent;
+    private NpgsqlCommand? _schedule, _cancel;
     private NpgsqlCommand? _bound;
     // The insert of a recorded batch, which drops its prepared statement before every send (NpgsqlRecordedBatch).
     private NpgsqlBatchCommand? _recorded, _recordedFormats;
     // For one row: Npgsql allocates about 90 B for each array that it writes, 0.6 KB for this insert.
-    private NpgsqlBatchWriteBuffer.Insert? _recordedRow;
+    private NpgsqlBatchWriteBuffer.Insert? _recordedRow, _row;
+    private NpgsqlCommand? _insertRow; // with the parameters of _row
 
     internal int Count => _ids.Count;
 
@@ -84,10 +86,16 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
 
     /// <summary>
     /// Binds the insert to this unit's connection and payloads. With <paramref name="end"/>, one Sync covers the insert and
-    /// the COMMIT, so a failed insert skips the COMMIT.
+    /// the COMMIT, so a failed insert skips the COMMIT. One row without it has a statement of its own.
     /// </summary>
     internal NpgsqlCommand Bind(NpgsqlConnection connection, NpgsqlTransaction transaction, ReadOnlyMemory<byte> content, bool end)
     {
+        if (Count == 1 && !end)
+        {
+            _bound = _insertRow ??= new(sql.Insert);
+            FillRow(_row ??= new(_bound.Parameters), content);
+            return _bound.Bind(connection, transaction);
+        }
         if (!Fill(content))
         {
             _bound = end
@@ -115,6 +123,30 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
         Renew(_bound.Parameters);
         return _bound.Bind(connection, null);
     }
+
+    /// <summary>The insert of a scheduled message, without its values.</summary>
+    internal NpgsqlCommand BindSchedule(NpgsqlConnection connection, NpgsqlTransaction transaction) =>
+        BindUnprepared(_schedule ??= new(sql.Schedule.Insert), connection, transaction);
+
+    /// <summary>The delete of a scheduled message.</summary>
+    internal NpgsqlCommand BindCancel(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid id)
+    {
+        NpgsqlOutboxWriter.Set((_cancel ??= new(sql.Schedule.Cancel)).Parameters, 0, NpgsqlDbType.Uuid, id);
+        return BindUnprepared(_cancel, connection, transaction);
+    }
+
+    // The library does not prepare these, but Npgsql may. Setting the text again makes it look for the statement on this connection, as
+    // for a new command.
+    private NpgsqlCommand BindUnprepared(NpgsqlCommand command, NpgsqlConnection connection, NpgsqlTransaction transaction)
+    {
+#pragma warning disable S1656 // Deliberate: the setter is what drops the prepared statement.
+        command.CommandText = command.CommandText;
+#pragma warning restore S1656
+        return _bound = command.Bind(connection, transaction);
+    }
+
+    /// <summary>After an error: Npgsql can leave the command marked as being prepared (<see cref="NpgsqlRecordedBatch"/>).</summary>
+    internal void DropSchedule() => _schedule = _cancel = null;
 
     /// <summary>The columns of the buffer's one message that the one-line call compares with a stored row.</summary>
     internal (int TypeId, OutboxContentFormat Format, OutboxContentEncoding Encoding, ReadOnlyMemory<byte> Content, string? Metadata) Single =>
@@ -148,6 +180,12 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
     private NpgsqlBatchCommand BindRecordedRow()
     {
         var row = _recordedRow ??= new(sql.Insert);
+        FillRow(row, Payload.WrittenMemory);
+        return row.Command;
+    }
+
+    private void FillRow(in NpgsqlBatchWriteBuffer.Insert row, ReadOnlyMemory<byte> content)
+    {
         var (offset, length) = _positions[0];
         row.Id.TypedValue = _ids[0];
         row.Type.TypedValue = _types[0];
@@ -155,9 +193,8 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
         row.Encoding.TypedValue = _encodings[0];
         row.Correlation.TypedValue = _correlations[0];
         row.TraceParent.TypedValue = _traceParents[0];
-        row.Content.TypedValue = Payload.WrittenMemory.Slice(offset, length);
+        row.Content.TypedValue = content.Slice(offset, length);
         row.Metadata.TypedValue = _metadata[0];
-        return row.Command;
     }
 
     private NpgsqlBatchCommand CreateBatchCommand(bool perRowFormat)
@@ -224,6 +261,8 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
         _positions.Clear();
         _contents.Clear(); // List.Clear releases every retained payload slice.
         _recordedRow?.Clear();
+        _row?.Clear();
+        if (_bound is not null && _bound == _schedule) NpgsqlOutboxWriter.ReleaseScheduled(_schedule.Parameters);
         _bound?.Unbind();
         _bound = null;
         Payload.Clear(); // after the slices and the command let go of it
@@ -236,10 +275,13 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
     {
         TryReset();
         _insert?.Dispose();
+        _insertRow?.Dispose();
         _insertAndEnd?.Dispose();
         _insertFormats?.Dispose();
         _insertFormatsAndEnd?.Dispose();
         _insertIfAbsent?.Dispose();
+        _schedule?.Dispose();
+        _cancel?.Dispose();
         Payload.Dispose();
     }
 }

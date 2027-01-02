@@ -1,6 +1,7 @@
 using System.Diagnostics.Metrics;
 using System.Text;
 using System.Text.Json;
+using Princz.Outbox.Test.TestUtils;
 using Xunit;
 
 namespace Princz.Outbox.Test.TestCases;
@@ -135,6 +136,73 @@ public sealed class OutboxHeadersTests
         IEnumerable<KeyValuePair<string, object>> Once() { while (once.TryDequeue(out var header)) yield return header; }
         Assert.Equal("own", Assert.Single(OutboxHeaders.Collect(Once(), copied)!).Key);
         Assert.Throws<ArgumentException>("Headers", () => OutboxHeaders.Collect([H("own", new string('x', 33_000))], copied));
+    }
+
+    // The limit counts the bytes of the stored text. Its size is asked only for headers that could be above it, so characters and
+    // values that take the most room must still be refused at the same byte.
+    [Theory]
+    [InlineData("x")]
+    [InlineData("\"")]
+    [InlineData("\u0001")]
+    [InlineData("\u007f")]
+    [InlineData("\u00e9")]
+    [InlineData("\u20ac")]
+    [InlineData("\ud83d\ude00")]
+    public void TheLimit_IsTheSameToTheByte_ForEveryText(string fill)
+    {
+        static int Size(params KeyValuePair<string, object>[] headers) =>
+            Encoding.UTF8.GetByteCount(OutboxMetadata.Format(null, null, null, new(headers.ToDictionary()))!);
+        static KeyValuePair<string, object>[] Copied(params KeyValuePair<string, object>[] headers) => [.. OutboxHeaders.Copy(headers) ?? []];
+
+        var other = H("b", "c" + fill);
+        string Filled(int room)
+        {
+            var times = Math.DivRem(room, Size(H("a", fill)) - Size(H("a", "")), out var rest);
+            return string.Concat(Enumerable.Repeat(fill, times)) + new string('x', rest);
+        }
+        var full = Filled(OutboxHeaders.MaxBytes - Size(H("a", "")));
+        var shared = Filled(OutboxHeaders.MaxBytes - Size(H("a", ""), other));
+        Assert.Equal(OutboxHeaders.MaxBytes, Size(H("a", full)));
+        Assert.Equal(OutboxHeaders.MaxBytes, Size(H("a", shared), other));
+
+        Assert.Equal(full, Assert.Single(OutboxHeaders.Collect([H("a", full)], null)!).Value);
+        Assert.Contains("32768", Assert.Throws<ArgumentException>("Headers", () => OutboxHeaders.Collect([H("a", full + "x")], null)).Message);
+        Assert.Single(Copied(H("a", full)));
+        Assert.Empty(Copied(H("a", full + "x")));
+        // A copied header goes along only when both fit.
+        Assert.Equal(2, OutboxHeaders.Collect([H("a", shared)], new(new[] { other }.ToDictionary()))!.Count);
+        Assert.Single(OutboxHeaders.Collect([H("a", shared + "x")], new(new[] { other }.ToDictionary()))!);
+    }
+
+    [Fact]
+    public void TheLimit_IsTheSame_ForManySmallHeaders()
+    {
+        object[] values = ["", "\u0001", long.MinValue, -double.MaxValue, false, Id, new DateTimeOffset(9999, 12, 31, 23, 59, 59, TimeSpan.FromMinutes(61)).AddTicks(9_999_999)];
+        foreach (var value in values)
+        {
+            KeyValuePair<string, object>[] Headers(int count) => [.. Enumerable.Range(0, count).Select(i => H($"{i:D4}", value))];
+            int Size(int count) => Encoding.UTF8.GetByteCount(OutboxMetadata.Format(null, null, null, new(Headers(count).ToDictionary()))!);
+            var fits = 1 + ((OutboxHeaders.MaxBytes - Size(1)) / (Size(2) - Size(1)));
+            Assert.InRange(Size(fits), 0, OutboxHeaders.MaxBytes);
+            Assert.Equal(fits, OutboxHeaders.Collect(Headers(fits), null)!.Count);
+            Assert.Throws<ArgumentException>("Headers", () => OutboxHeaders.Collect(Headers(fits + 1), null));
+        }
+    }
+
+    // 312 B, which is the sorted dictionary. With the text that only measured the size it was 632 B.
+    [Fact]
+    public async Task AFewHeaders_AreCollectedWithoutTheirText()
+    {
+        KeyValuePair<string, object>[] headers = [H("tenant", "north"), H("attempt", 7L), H("trace-note", "a short text of forty characters or so..")];
+        const int Limit = 450;
+        var allocated = await WarmAllocation.MeasureAsync(() =>
+        {
+            for (var i = 0; i < 200; i++) OutboxHeaders.Collect(headers, null);
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            for (var i = 0; i < 200; i++) OutboxHeaders.Collect(headers, null);
+            return Task.FromResult((GC.GetAllocatedBytesForCurrentThread() - before) / 200.0);
+        }, Limit);
+        Assert.True(allocated < Limit, $"Three headers allocated {allocated:F0} B.");
     }
 
     [Fact]
@@ -300,7 +368,8 @@ public sealed class OutboxHeadersTests
     [InlineData(true, 128)]
     public void TextOfARow_ReusesItsBuffer_OnAWarmThread(bool withHeaders, int allowance)
     {
-        Guid? conversation = withHeaders ? Guid.NewGuid() : null;
+        // Always one, because a text with nothing but a queue is kept as it is (OutboxQueueTests).
+        var conversation = Guid.NewGuid();
         var headers = withHeaders ? new SortedDictionary<string, object> { ["tenant-id"] = new string('t', 100) } : null;
         string Text() => OutboxMetadata.Format(null, conversation, conversation, headers, "allocation.queue")!;
         var text = "";

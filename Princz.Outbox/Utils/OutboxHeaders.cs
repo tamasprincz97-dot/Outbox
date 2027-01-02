@@ -59,6 +59,7 @@ internal static class OutboxHeaders
     {
         if (given is null) return copied;
         var headers = New();
+        var most = AroundHeaders;
         foreach (var (name, value) in given)
         {
             if (NameError(name) is { } nameError) ThrowHelper.ThrowArgumentException(nameof(OutboxPublishOptions.Headers), nameError);
@@ -72,15 +73,20 @@ internal static class OutboxHeaders
             if (ValueError(value) is { } valueError)
                 ThrowHelper.ThrowArgumentException(nameof(OutboxPublishOptions.Headers), $"The header '{name}' cannot be stored: {valueError}.");
             headers[name] = value;
+            most += MostBytes(name, value);
         }
-        if (Size(headers) > MaxBytes)
+        if (most > MaxBytes && Size(headers) > MaxBytes)
             ThrowHelper.ThrowArgumentException(nameof(OutboxPublishOptions.Headers), $"The headers take more than {MaxBytes} bytes together. "
                 + "Put large values into the message.");
         if (copied is not null)
         {
             var all = new SortedDictionary<string, object>(headers, StringComparer.OrdinalIgnoreCase);
-            foreach (var (name, value) in copied) all.TryAdd(name, value);
-            if (Size(all) <= MaxBytes) return all;
+            foreach (var (name, value) in copied)
+            {
+                all.TryAdd(name, value);
+                most += MostBytes(name, value);
+            }
+            if (most <= MaxBytes || Size(all) <= MaxBytes) return all;
             // The copied ones never make a call fail.
             OutboxInstrumentation.CopiedHeadersDropped.Add(copied.Count);
         }
@@ -95,6 +101,7 @@ internal static class OutboxHeaders
     {
         SortedDictionary<string, object>? headers = null;
         var dropped = 0;
+        var most = AroundHeaders;
         foreach (var (name, value) in consumed)
         {
             if (name is not null && (IsOwned(name) || s_transport.Contains(name))) continue;
@@ -107,10 +114,14 @@ internal static class OutboxHeaders
                 JsonElement json => FromJson(json),
                 _ => value,
             };
-            if (NameError(name) is null && ValueError(stored) is null) (headers ??= New())[name!] = stored!;
+            if (NameError(name) is null && ValueError(stored) is null)
+            {
+                (headers ??= New())[name!] = stored!;
+                most += MostBytes(name!, stored!);
+            }
             else dropped++;
         }
-        if (headers is not null && Size(headers) > MaxBytes)
+        if (headers is not null && most > MaxBytes && Size(headers) > MaxBytes)
         {
             dropped += headers.Count;
             headers = null;
@@ -137,6 +148,12 @@ internal static class OutboxHeaders
     }
 
     private static SortedDictionary<string, object> New() => new(StringComparer.OrdinalIgnoreCase);
+
+    // Size makes the whole text, so it is asked only when this sum is above the limit. JSON writes a char as at most 6 bytes, and the
+    // rest of a header, also a value that is not text, takes less than 64.
+    private const long AroundHeaders = 64;
+
+    private static long MostBytes(string name, object value) => 64 + (6L * (name.Length + ((value as string)?.Length ?? 0)));
 
     private static int Size(SortedDictionary<string, object> headers) =>
         Encoding.UTF8.GetByteCount(OutboxMetadata.Format(null, null, null, headers) ?? "");

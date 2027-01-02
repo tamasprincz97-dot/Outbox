@@ -1056,7 +1056,7 @@ Limits:
   `outbox.commit_duration` has no value for your commit.
 - The collection is your allocation, and struct events are boxed in it. The payloads are serialized into a pooled buffer
   before the insert is sent.
-- It writes with the Array statement whatever `OutboxWriterMode` is registered.
+- It writes with the Array statement, or a plain insert for one message, whatever `OutboxWriterMode` is registered.
 
 #### Your statements in the insert's round trip
 

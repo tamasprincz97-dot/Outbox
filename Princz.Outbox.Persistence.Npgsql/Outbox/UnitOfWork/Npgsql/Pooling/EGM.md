@@ -4,7 +4,7 @@
 
 This directory holds the two reusable write buffers behind the PostgreSQL outbox writers. `NpgsqlArrayWriteBuffer`
 serves the Array writer mode: it collects one value list per column and sends a whole unit of work as one
-`INSERT ... SELECT FROM unnest(...)`. `NpgsqlBatchWriteBuffer` serves the Batch writer mode: it keeps one prepared insert
+`INSERT ... SELECT FROM unnest(...)`, or as a plain `INSERT` when it has one row and no `COMMIT`. `NpgsqlBatchWriteBuffer` serves the Batch writer mode: it keeps one prepared insert
 command per message inside one `NpgsqlBatch`. The Copy writer mode uses neither.
 
 Each provider owns one pool of each buffer, and each `NpgsqlOutboxWriter` one pool of the Array buffer. A buffer follows the cycle rent, fill, `Bind`, (the caller prepares and
@@ -32,6 +32,8 @@ Both types are internal. This directory declares no public type.
 - `BindInsertIfAbsent(connection)` on the Array buffer binds the insert of the one-line call without a transaction, for one
   message. `Single` gives the columns of that message for the comparison with a stored row.
   [NpgsqlArrayWriteBuffer.cs:BindInsertIfAbsent]
+- `BindSchedule` and `BindCancel` on the Array buffer bind the statements of a scheduled message, which the library does not
+  prepare. `DropSchedule` lets go of both commands after an error. [NpgsqlArrayWriteBuffer.cs:BindSchedule]
 - `NpgsqlBatchWriteBuffer(OutboxLayoutSql sql)` holds the Batch writer's reusable `NpgsqlBatch`. `NpgsqlOutboxUnitOfWork`
   rents one only for the duration of a commit. [NpgsqlBatchWriteBuffer.cs:NpgsqlBatchWriteBuffer]
 - `Bind(connection, transaction, rows, content, end)` on the Batch buffer fills one insert per `OutboxContentMetadata`

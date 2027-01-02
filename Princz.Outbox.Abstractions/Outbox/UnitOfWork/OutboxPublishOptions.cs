@@ -59,12 +59,15 @@ public sealed class OutboxPublishOptions
     /// </remarks>
     public string? Queue { get; init; }
 
+    // The last options of a call that gave only a queue. Nothing can change them, so a thread uses them again.
+    [ThreadStatic] private static OutboxPublishOptions? t_toQueue;
+
     /// <summary><paramref name="options"/> with <paramref name="queue"/>.</summary>
     /// <exception cref="ArgumentException">The options name another queue.</exception>
     internal static OutboxPublishOptions To(string queue, OutboxPublishOptions? options)
     {
         ArgumentNullException.ThrowIfNull(queue);
-        if (options is null) return new() { Queue = queue };
+        if (options is null) return t_toQueue is { } last && last.Queue == queue ? last : t_toQueue = new() { Queue = queue };
         if (options.Queue == queue) return options;
         if (options.Queue is { } other) throw new ArgumentException($"The message goes to the queue '{queue}', but its options name '{other}'.", nameof(options));
         // Every property above.

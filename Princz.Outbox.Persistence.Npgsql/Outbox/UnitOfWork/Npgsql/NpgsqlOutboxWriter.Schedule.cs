@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using CommunityToolkit.Diagnostics;
 using Npgsql;
 using NpgsqlTypes;
@@ -28,7 +29,7 @@ public sealed partial class NpgsqlOutboxWriter
         Guid id;
         try
         {
-            command = new NpgsqlCommand(_sql.Schedule.Insert, connection, transaction);
+            command = buffer.BindSchedule(connection, transaction);
             id = BindScheduled(command.Parameters, buffer, message, dueAt, options, traceParent, correlationId);
         }
         catch
@@ -36,34 +37,44 @@ public sealed partial class NpgsqlOutboxWriter
             _buffers.Return(buffer);
             throw;
         }
-        return SendAsync();
+        return SendScheduledAsync(command, buffer, id, ct);
+    }
 
-        async ValueTask<Guid> SendAsync()
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<Guid> SendScheduledAsync(NpgsqlCommand command, NpgsqlArrayWriteBuffer buffer, Guid id, CancellationToken ct)
+    {
+        await ExecuteScheduleAsync(command, buffer, ct);
+        return id;
+    }
+
+    /// <summary>Runs a command of <paramref name="buffer"/>, takes the buffer back whatever the outcome, and returns the number of rows.</summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<int> ExecuteScheduleAsync(NpgsqlCommand command, NpgsqlArrayWriteBuffer buffer, CancellationToken ct)
+    {
+        try { return await command.ExecuteNonQueryAsync(ct); }
+        catch
         {
-            try
-            {
-                await using (command) await command.ExecuteNonQueryAsync(ct);
-            }
-            finally
-            {
-                _buffers.Return(buffer);
-            }
-            return id;
+            buffer.DropSchedule();
+            throw;
+        }
+        finally
+        {
+            _buffers.Return(buffer);
         }
     }
 
-    /// <summary>The same insert for a <see cref="NpgsqlRecordedBatch"/>, which sends it later. The command owns its content.</summary>
-    internal (Guid Id, NpgsqlBatchCommand Insert) RecordScheduled<T>(T message, DateTimeOffset dueAt, OutboxPublishOptions? options,
+    /// <summary>The same insert for a <see cref="NpgsqlRecordedBatch"/>, which sends <paramref name="insert"/> later. The command owns its
+    /// content. It may have been used before.</summary>
+    internal Guid RecordScheduled<T>(NpgsqlBatchCommand insert, T message, DateTimeOffset dueAt, OutboxPublishOptions? options,
         string? traceParent, Guid? correlationId) where T : notnull
     {
         if (message is null) ThrowHelper.ThrowArgumentNullException(nameof(message));
         var buffer = _buffers.Get();
         try
         {
-            var command = new NpgsqlBatchCommand(_sql.Schedule.Insert);
-            var id = BindScheduled(command.Parameters, buffer, message, dueAt, options, traceParent, correlationId);
-            ((NpgsqlParameter<ReadOnlyMemory<byte>>)command.Parameters[ContentIndex]).TypedValue = buffer.Payload.WrittenMemory.ToArray();
-            return (id, command);
+            var id = BindScheduled(insert.Parameters, buffer, message, dueAt, options, traceParent, correlationId);
+            Set<ReadOnlyMemory<byte>>(insert.Parameters, ContentIndex, NpgsqlDbType.Bytea, buffer.Payload.WrittenMemory.ToArray());
+            return id;
         }
         finally
         {
@@ -80,7 +91,7 @@ public sealed partial class NpgsqlOutboxWriter
 
     internal bool IsScheduleCancel(NpgsqlBatchCommand command) => command.CommandText == _sql.Schedule.Cancel;
 
-    private const int ContentIndex = 7;
+    private const int TraceParentIndex = 6, ContentIndex = 7, MetadataIndex = 8;
 
     private Guid BindScheduled<T>(NpgsqlParameterCollection parameters, NpgsqlArrayWriteBuffer buffer, T message, DateTimeOffset dueAt,
         OutboxPublishOptions? options, string? traceParent, Guid? correlationId) where T : notnull
@@ -93,16 +104,33 @@ public sealed partial class NpgsqlOutboxWriter
         var metadata = OutboxEventId.MetadataOf(message, typeSerializer, options, RegistersNamedMessages, id);
         correlationId = OutboxEventId.CorrelationOf(message, typeSerializer, options) ?? correlationId;
         var encoding = typeof(T) == type ? typeSerializer.Serialize(message, buffer.Payload) : typeSerializer.Serialize(message, type, buffer.Payload);
-        parameters.Add(new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = id });
-        parameters.Add(new NpgsqlParameter<DateTime> { NpgsqlDbType = NpgsqlDbType.TimestampTz, TypedValue = dueAt.UtcDateTime });
-        parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = MessageTypeHelper.GetIdFromType(type) });
-        parameters.Add(new NpgsqlParameter<short> { NpgsqlDbType = NpgsqlDbType.Smallint, TypedValue = (short)typeSerializer.Format });
-        parameters.Add(new NpgsqlParameter<short> { NpgsqlDbType = NpgsqlDbType.Smallint, TypedValue = (short)encoding });
-        parameters.Add(new NpgsqlParameter<Guid?> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = correlationId });
-        parameters.Add(new NpgsqlParameter<string?> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = traceParent });
-        parameters.Add(new NpgsqlParameter<ReadOnlyMemory<byte>> { NpgsqlDbType = NpgsqlDbType.Bytea, TypedValue = buffer.Payload.WrittenMemory });
-        parameters.Add(new NpgsqlParameter<string?> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = metadata });
+        Set(parameters, 0, NpgsqlDbType.Uuid, id);
+        Set(parameters, 1, NpgsqlDbType.TimestampTz, dueAt.UtcDateTime);
+        Set(parameters, 2, NpgsqlDbType.Integer, MessageTypeHelper.GetIdFromType(type));
+        Set(parameters, 3, NpgsqlDbType.Smallint, (short)typeSerializer.Format);
+        Set(parameters, 4, NpgsqlDbType.Smallint, (short)encoding);
+        Set(parameters, 5, NpgsqlDbType.Uuid, correlationId);
+        Set(parameters, TraceParentIndex, NpgsqlDbType.Text, traceParent);
+        Set(parameters, ContentIndex, NpgsqlDbType.Bytea, buffer.Payload.WrittenMemory);
+        Set(parameters, MetadataIndex, NpgsqlDbType.Text, metadata);
         return id;
+    }
+
+    // A parameter for each position at the first use of the command, and its next value after that.
+    internal static void Set<T>(NpgsqlParameterCollection parameters, int index, NpgsqlDbType type, T value)
+    {
+        if (index < parameters.Count) ((NpgsqlParameter<T>)parameters[index]).TypedValue = value;
+        else parameters.Add(new NpgsqlParameter<T> { NpgsqlDbType = type, TypedValue = value });
+    }
+
+    /// <summary>Lets go of the message in an insert that is kept for another one.</summary>
+    internal static void ReleaseScheduled(NpgsqlParameterCollection parameters)
+    {
+        // Empty when the first use failed before it was bound.
+        if (parameters.Count == 0) return;
+        Set<string?>(parameters, TraceParentIndex, NpgsqlDbType.Text, null);
+        Set<ReadOnlyMemory<byte>>(parameters, ContentIndex, NpgsqlDbType.Bytea, default);
+        Set<string?>(parameters, MetadataIndex, NpgsqlDbType.Text, null);
     }
 
     /// <summary>What <see cref="RecordScheduled{T}"/> recorded, for a test of a handler.</summary>
@@ -110,7 +138,7 @@ public sealed partial class NpgsqlOutboxWriter
     {
         var parameters = insert.Parameters;
         return (Value<DateTime>(1), new(Value<Guid>(0), Value<int>(2), (OutboxContentFormat)Value<short>(3), (OutboxContentEncoding)Value<short>(4),
-            Value<Guid?>(5), Value<string>(8), Value<ReadOnlyMemory<byte>>(ContentIndex).ToArray()));
+            Value<Guid?>(5), Value<string>(MetadataIndex), Value<ReadOnlyMemory<byte>>(ContentIndex).ToArray()));
 
         T? Value<T>(int index) => ((NpgsqlParameter<T>)parameters[index]).TypedValue;
     }
@@ -119,15 +147,11 @@ public sealed partial class NpgsqlOutboxWriter
     internal ValueTask<bool> CancelScheduledAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid id, CancellationToken ct)
     {
         EnsureActive(connection, transaction);
-        return DeleteAsync();
-
-        async ValueTask<bool> DeleteAsync()
-        {
-            await using var command = new NpgsqlCommand(_sql.Schedule.Cancel, connection, transaction)
-            {
-                Parameters = { new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = id } },
-            };
-            return await command.ExecuteNonQueryAsync(ct) == 1;
-        }
+        var buffer = _buffers.Get();
+        return DeleteAsync(buffer.BindCancel(connection, transaction, id), buffer, ct);
     }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<bool> DeleteAsync(NpgsqlCommand command, NpgsqlArrayWriteBuffer buffer, CancellationToken ct) =>
+        await ExecuteScheduleAsync(command, buffer, ct) == 1;
 }

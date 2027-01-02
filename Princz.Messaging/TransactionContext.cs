@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using CommunityToolkit.Diagnostics;
 using Npgsql;
 using Princz.Outbox;
@@ -79,7 +80,7 @@ public sealed class TransactionContext
     /// Stores a message in the transaction that is sent at <paramref name="dueAt"/> or soon after, never before, and returns its id for
     /// <see cref="CancelScheduledAsync"/>. A process of the service must run <c>AddOutboxScheduleService</c>.
     /// </summary>
-    /// <remarks>The clock of the database decides when it is due. A time in the past sends it as soon as possible.</remarks>
+    /// <remarks>The clock of the database decides when it is due. A time in the past sends it as soon as possible. Await the result once.</remarks>
     /// <param name="message">A message with a registered type.</param>
     /// <param name="dueAt">The earliest time at which it is sent.</param>
     /// <param name="options">What else to set, or null.</param>
@@ -91,6 +92,7 @@ public sealed class TransactionContext
     /// <summary>
     /// Cancels a scheduled message in the transaction. True: it was in time, and the message is never sent if the transaction commits.
     /// False: too late, or the id is not known. When the message is on its way at this moment, the call waits for the result.
+    /// Await the result once.
     /// </summary>
     /// <param name="id">What <see cref="ScheduleAsync"/> returned.</param>
     /// <param name="ct">Cancels the statement, which then fails the message.</param>
@@ -100,6 +102,7 @@ public sealed class TransactionContext
     /// <summary>The error of the last statement of the library that failed here, which can come from the deployment and not from the message.</summary>
     internal PostgresException? ScheduleError { get; private set; }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<T> WatchAsync<T>(ValueTask<T> statement)
     {
         try

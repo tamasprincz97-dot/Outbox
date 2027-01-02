@@ -75,6 +75,31 @@ public sealed class OutboxQueueTests
         });
     }
 
+    // A Send that gives only its queue: 192 B without the options and the text that the thread keeps.
+    [Fact]
+    public void SendsToOneQueue_MakeTheirOptionsAndTheirTextOnce()
+    {
+        static string? Text(string queue) => OutboxMetadata.Format(null, null, null, null, OutboxPublishOptions.To(queue, null).Queue);
+        var id = Guid.NewGuid();
+        for (var i = 0; i < 2; i++)
+        {
+            foreach (var queue in new[] { Pay, Ship })
+            {
+                Assert.Equal($$"""{"v":3,"queue":"{{queue}}"}""", Text(queue));
+                // What has more than the queue is never the kept one.
+                Assert.Contains(id.ToString(), OutboxMetadata.Format(id, null, null, null, queue), StringComparison.Ordinal);
+                Assert.Contains(id.ToString(), OutboxMetadata.Format(null, id, null, null, queue), StringComparison.Ordinal);
+                Assert.Contains(id.ToString(), OutboxMetadata.Format(null, null, id, null, queue), StringComparison.Ordinal);
+                Assert.Contains("north", OutboxMetadata.Format(null, null, null, new() { ["tenant"] = "north" }, queue), StringComparison.Ordinal);
+            }
+        }
+        // An equal name in another string, as a caller may build it.
+        var again = new string(Ship);
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < 100; i++) Text(again);
+        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+    }
+
     [Message("queue-tests.order.v1")]
     public sealed record Order(int Number);
 

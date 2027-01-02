@@ -23,6 +23,8 @@ internal sealed class OutboxScheduleMover(NpgsqlOutboxStore store)
 
     private readonly OutboxScheduleSql _sql = store.Sql.Schedule;
     private readonly long _lockKey = OutboxSchemaName.ScheduleLockKey(store.Schema);
+    // Used again by every move: 8 KB for a full one.
+    private readonly List<Guid> _ids = new(Cap);
 
     /// <summary>The time until the next message is due by the clock of the database: zero when one is, at most <paramref name="limit"/>.</summary>
     internal async ValueTask<TimeSpan> NextDueAsync(TimeSpan limit, CancellationToken ct)
@@ -70,20 +72,21 @@ internal sealed class OutboxScheduleMover(NpgsqlOutboxStore store)
         return (moved, moved == limit);
     }
 
-    /// <summary>The move of at most <paramref name="limit"/> messages, with ids of this moment.</summary>
+    /// <summary>The move of at most <paramref name="limit"/> messages, with ids of this moment. Run it before the next one is
+    /// made, which takes over the list of the ids.</summary>
     internal NpgsqlCommand CreateMove(NpgsqlConnection connection, NpgsqlTransaction transaction, int limit)
     {
         var now = store.TimeProvider.GetUtcNow();
-        var ids = new Guid[limit];
-        for (var i = 0; i < ids.Length; i++) ids[i] = OutboxMessageIds.New(now);
+        _ids.Clear();
+        for (var i = 0; i < limit; i++) _ids.Add(OutboxMessageIds.New(now));
         // Guid.CompareTo compares the fields unsigned, which is the order of PostgreSQL, so the first due gets the lowest id.
-        Array.Sort(ids);
+        _ids.Sort();
         return new NpgsqlCommand(_sql.Move, connection, transaction)
         {
             Parameters =
             {
                 new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = limit },
-                new NpgsqlParameter<Guid[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid, TypedValue = ids },
+                new NpgsqlParameter<List<Guid>> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid, TypedValue = _ids },
             },
         };
     }

@@ -52,6 +52,9 @@ internal static class OutboxMetadata
     // A buffer and its writer for each thread, so that a Send makes only the string. Taken while in use.
     [ThreadStatic] private static (ArrayBufferWriter<byte> Buffer, Utf8JsonWriter Writer) t_parked;
 
+    // The last text with nothing but a queue, which is the same for every message to that queue.
+    [ThreadStatic] private static (string? Queue, string? Text) t_ofQueue;
+
     // Above 4352 bytes, the size after the first time the writer needs more room: a few headers are enough for that.
     // A rare row with larger headers does not stay with its thread.
     private const int MaxParkedBytes = 8192;
@@ -70,6 +73,8 @@ internal static class OutboxMetadata
         if (headers is { Count: 0 }) headers = null;
         if (conversationId is null && initiatorId is null && headers is null && queue is null)
             return messageId is { } only ? Format(only) : null;
+        var onlyQueue = messageId is null && conversationId is null && initiatorId is null && headers is null;
+        if (onlyQueue && t_ofQueue.Queue == queue) return t_ofQueue.Text;
         var (buffer, writer) = t_parked;
         t_parked = default;
         if (buffer is null) writer = new Utf8JsonWriter(buffer = new ArrayBufferWriter<byte>(256), s_writer);
@@ -95,6 +100,7 @@ internal static class OutboxMetadata
             writer.Reset();
             t_parked = (buffer, writer);
         }
+        if (onlyQueue) t_ofQueue = (queue, text);
         return text;
     }
 
