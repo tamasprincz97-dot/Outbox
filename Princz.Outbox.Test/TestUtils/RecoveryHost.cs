@@ -57,7 +57,7 @@ internal static class RecoveryHost
         /// <summary>Called when a handler begins to hold.</summary>
         public Action OnHold { get; init; } = static () => { };
 
-        /// <summary>The first delivery of each message with a number below this fails.</summary>
+        /// <summary>The first delivery of each message with a number below this fails, of the held kind if one is named.</summary>
         public int FailsOnce { get; init; }
 
         /// <summary>The message with the number 0 fails each time.</summary>
@@ -81,7 +81,7 @@ internal static class RecoveryHost
             Report(kind);
             var run = _runs.AddOrUpdate(order, 1, static (_, before) => before + 1);
             await Gate.WaitAsync(ct);
-            if (run == 1 && number < FailsOnce) throw new FormatException("The first delivery fails.");
+            if (run == 1 && number < FailsOnce && (string.IsNullOrEmpty(Held) || Held == Both || Held == kind)) throw new FormatException("The first delivery fails.");
             if (run > 1) await SecondGate.WaitAsync(ct);
             if (number == 0 && FailsAlways) throw new FormatException("It always fails.");
             if (number == 0 && (Held == kind || Held == Both))

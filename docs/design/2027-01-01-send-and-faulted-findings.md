@@ -100,13 +100,14 @@ and host tests and three receiver tests; on RabbitMQ 4.3 the tests of replay, sp
 
 ### Tests of a lost process and a database that is away
 
-In `MessagingRecoveryTests.Faults.cs`, with whole hosts and processes that are killed: a process killed in the last attempt; one killed also at the spare
-delivery, with the fault stored and not stored; 60 s without a database at the last attempt while six of seven hosts stop.
+With whole hosts and processes that are killed, in `MessagingRecoveryTests.Faults.cs` and `MessagingRecoveryTests.LastAttempt.cs`: a process killed in
+the last attempt, before and after the fault is stored, and also at the spare delivery; a lost answer of the fault insert; a lost broker connection at
+both attempts; hosts that stop while the database is away. `MessagingHostTests.Partitioned.cs` has `Send`, schedule and `Faulted<T>` with a partitioned
+outbox, and `RabbitMqIsolationClusterTests` a hanging queue for rows that name their queue.
 
 ### Still without a test
 
-`Send`, schedule and `Faulted<T>` with a partitioned outbox; an old and a new dispatcher together; a queue that really hangs, for rows that name their
-queue (`RabbitMqIsolationClusterTests` has it for rows that are routed by type).
+An old and a new dispatcher together.
 
 ## 4. Work that can start beside PR 126
 

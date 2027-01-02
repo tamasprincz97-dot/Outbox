@@ -1,5 +1,4 @@
 using System.Buffers.Binary;
-using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
@@ -18,7 +17,8 @@ namespace Princz.Outbox.Test.TestCases;
 // and what is left of it.
 public sealed partial class MessagingRecoveryTests
 {
-    private static readonly int FaultTypeId = MessageTypeHelper.GetIdFromType<Faulted<RecoveryHost.FragileWork>>();
+    // Read when needed: only a host with faults registers the type, and a test without one must be able to run alone.
+    private static int FaultTypeId => MessageTypeHelper.GetIdFromType<Faulted<RecoveryHost.FragileWork>>();
 
     private string FailQueue => $"{_service}.{RecoveryHost.FailQueue}";
 
@@ -137,7 +137,12 @@ public sealed partial class MessagingRecoveryTests
 
         await ended.WaitAsync(TimeSpan.FromSeconds(30));
         await WaitAsync(async () => (await FaultsAsync(id)).Count == 1, "the fault of the spare delivery is committed");
-        if (againAtTheSpare) toBroker.Cut();
+        if (againAtTheSpare)
+        {
+            toBroker.Cut();
+            // What was held is gone with the connection; the process connects again.
+            toBroker.Resume();
+        }
         await child.ExpectSilenceAsync(TimeSpan.FromSeconds(3));
         await child.KillAsync();
 
@@ -146,55 +151,46 @@ public sealed partial class MessagingRecoveryTests
         Assert.Equal(("delivery_limit", 0), (await ReasonOfDeadLetterAsync(), behaviour.Calls));
     }
 
-    // The database is away for a long time while a message waits at its last attempt, or at the delivery after it. The host stops cleanly
-    // more often than the limit meanwhile. Nothing counts, nothing is a dead letter, and afterwards the fault is stored once.
-    [Theory]
-    [InlineData(false, 60)]
-    [InlineData(true, 20)]
-    public async Task CleanStopsDuringADatabaseOutage_AtTheLastAttempt_OrAtTheDeliveryAfterIt_CostNoAttempt_AndTheFaultComesAfterwards(bool atTheSpare, int seconds)
+    // The database is away while a message waits at the delivery after its last attempt, for which no handler runs. The hosts that consume
+    // stop one after another meanwhile. Nothing counts, nothing is a dead letter, and afterwards the fault is stored once.
+    [Fact]
+    public async Task HostsThatStop_WhileTheDeliveryAfterTheLastAttemptWaitsForTheDatabase_CostNoAttempt()
     {
+        const int seconds = 20, hosts = 4;
         await using var database = ToDatabase();
         await using var toBroker = ToBroker();
         var id = OutboxMessageIds.New();
         await PublishFragileAsync([id]);
         _held = 0;
-        var firstBehaviour = Holding();
-        using var first = await HostAsync(firstBehaviour, Through(database), BrokerThrough(toBroker), faults: true);
+        using var first = await HostAsync(Holding(), Through(database), BrokerThrough(toBroker), faults: true);
         await Polling.WaitUntil(() => Volatile.Read(ref _held) == 1, "the handler holds the last attempt");
-        Assert.Equal(2, firstBehaviour.Calls);
-        if (atTheSpare)
+        var waiting = new List<(IHost Host, RecoveryHost.Behaviour Behaviour)>();
+        try
         {
-            // The broker counts the delivery whose connection ended. The one that follows runs no handler.
+            // They start while the database answers: a host that starts without one receives nothing.
+            for (var i = 0; i < hosts; i++)
+            {
+                var behaviour = new RecoveryHost.Behaviour();
+                waiting.Add((await HostAsync(behaviour, Through(database), faults: true), behaviour));
+            }
+            database.Cut(refuseFor: TimeSpan.FromSeconds(seconds));
+            // The broker counts the delivery whose connection ends. The one that follows goes to a host that cannot reach its database.
             toBroker.Cut();
+            using (var grace = new CancellationTokenSource(TimeSpan.FromMilliseconds(200))) await first.StopAsync(grace.Token);
+            for (var i = 0; i < hosts - 1; i++)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(seconds / (double)hosts));
+                await StillUndecidedAsync(id);
+                using var grace = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+                await waiting[i].Host.StopAsync(grace.Token);
+            }
+            await EndedAsync(waiting[^1].Host, id, FaultReason.ConnectionLost);
+            Assert.All(waiting, one => Assert.Equal(0, one.Behaviour.Calls));
         }
-        database.Cut(refuseFor: TimeSpan.FromSeconds(seconds));
-        await first.StopAsync(new CancellationTokenSource(TimeSpan.FromMilliseconds(200)).Token);
-        await StillUndecidedAsync(id);
-
-        var outage = Stopwatch.StartNew();
-        var stops = 0;
-        while (outage.Elapsed < TimeSpan.FromSeconds(seconds - 5))
+        finally
         {
-            _held = 0;
-            var behaviour = Holding(fromCall: 1);
-            using var host = await HostAsync(behaviour, Through(database), BrokerThrough(toBroker), faults: true);
-            await Task.Delay(TimeSpan.FromSeconds(2));
-            await host.StopAsync(new CancellationTokenSource(TimeSpan.FromMilliseconds(200)).Token);
-            // Without the database the marker of the inbox cannot be read, so no handler runs and the last attempt stays unspent.
-            Assert.Equal(0, behaviour.Calls);
-            await WaitAsync(async () => await CountAsync(FailQueue) == 1, "the message is back in its queue", 30);
-            stops++;
-            await StillUndecidedAsync(id);
+            foreach (var one in waiting) one.Host.Dispose();
         }
-        Assert.True(stops >= seconds / 8, $"Only {stops} stops during the outage.");
-        await Task.Delay(TimeSpan.FromSeconds(seconds) - outage.Elapsed);
-
-        _held = 0;
-        // The message is still at its last attempt, and now the handler fails there for good.
-        var lastBehaviour = Holding();
-        using var last = await HostAsync(lastBehaviour, Through(database), BrokerThrough(toBroker), faults: true);
-        await EndedAsync(last, id, atTheSpare ? FaultReason.ConnectionLost : FaultReason.Failed);
-        Assert.Equal(atTheSpare ? 0 : 1, lastBehaviour.Calls);
     }
 
     /// <summary>How often the handler that fails holds a message. Counted again for each host.</summary>
@@ -209,7 +205,8 @@ public sealed partial class MessagingRecoveryTests
     /// <summary>Waits until the message is ended: one dead letter, one fault id, one row at the subscriber and empty queues. Stops <paramref name="host"/>.</summary>
     private async Task EndedAsync(IHost? host, Guid id, FaultReason reason)
     {
-        await WaitAsync(async () => await CountAsync(FailQueue + ".dead-letters") == 1 && await HeardAsync(id) == 1 && (await FaultsAsync(id)).Count >= 1, "the message is ended", 60);
+        await WaitAsync(async () => await CountAsync(FailQueue + ".dead-letters") == 1 && await HeardAsync(id) == 1 && (await FaultsAsync(id)).Count >= 1
+            && await OpenRowsAsync() == 0 && await CountAsync($"{_service}.{RecoveryHost.HearQueue}") == 0, "the message is ended", 60);
         if (host is not null) await host.StopAsync();
         // A message that is not ended comes back when its host is gone.
         Assert.Equal((0L, 0L, 1L), (await CountAsync(FailQueue), await CountAsync($"{_service}.{RecoveryHost.HearQueue}"), await CountAsync(FailQueue + ".dead-letters")));

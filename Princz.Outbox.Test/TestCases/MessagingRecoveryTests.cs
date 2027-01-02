@@ -80,7 +80,8 @@ public sealed partial class MessagingRecoveryTests(TestDbInDockerFixture fixture
             // Only the event has the note, and the event goes with the COMMIT.
             var note = "held " + kind;
             var held = proxy.HoldAt(Encoding.UTF8.GetBytes(note));
-            await PublishAsync(Messages, note);
+            // Only the kind under test has it, so the COMMIT that is held is one of that kind.
+            await PublishAsync(Messages, kind == RecoveryHost.Recorded ? note : "", kind == RecoveryHost.InTransaction ? note : "");
             await held.WaitAsync(TimeSpan.FromSeconds(30));
             await child.KillAsync();
         }
@@ -123,7 +124,8 @@ public sealed partial class MessagingRecoveryTests(TestDbInDockerFixture fixture
     public async Task DatabaseAway_EverythingIsDoneAfterwards(int seconds)
     {
         await using var proxy = ToDatabase();
-        using var host = await HostAsync(new() { DelayMilliseconds = 20 }, database: Through(proxy));
+        var behaviour = new RecoveryHost.Behaviour { DelayMilliseconds = 20 };
+        using var host = await HostAsync(behaviour, database: Through(proxy));
         using var stop = new CancellationTokenSource();
         var producing = ProduceAsync(stop.Token);
         await WaitAsync(async () => await EffectsAsync() > 100, "the host works");
@@ -131,8 +133,11 @@ public sealed partial class MessagingRecoveryTests(TestDbInDockerFixture fixture
         proxy.Cut(refuseFor: TimeSpan.FromSeconds(seconds));
         await Task.Delay(TimeSpan.FromSeconds(1));
         var during = await EffectsAsync();
+        var calls = behaviour.Calls;
         await Task.Delay(TimeSpan.FromSeconds(seconds - 2));
         Assert.Equal(during, await EffectsAsync());
+        // The host still receives: the outage is not one in which nothing was tried.
+        Assert.True(behaviour.Calls > calls, "no handler ran while the database was away");
         // The clock of the server also dates the effects.
         await using var clock = _database.CreateCommand("SELECT clock_timestamp()");
         var end = ((DateTime)(await clock.ExecuteScalarAsync())!).AddSeconds(1);
@@ -216,7 +221,8 @@ public sealed partial class MessagingRecoveryTests(TestDbInDockerFixture fixture
     private async Task AllOnceAsync(params IHost[] hosts)
     {
         var expected = 2 * _published.Count;
-        await WaitAsync(async () => await EffectsAsync() >= expected && await WaitingAsync() == 0, "everything is done", 90);
+        // Also no row left to send: a second copy of an event would still be in the outbox.
+        await WaitAsync(async () => await EffectsAsync() >= expected && await WaitingAsync() == 0 && await OpenRowsAsync() == 0, "everything is done", 90);
         // A message that is not acknowledged comes back when its host is gone.
         foreach (var host in hosts) await host.StopAsync();
         Assert.Equal(0, await WaitingAsync());
@@ -230,7 +236,7 @@ public sealed partial class MessagingRecoveryTests(TestDbInDockerFixture fixture
         Assert.Equal(expected, await ScalarAsync($"SELECT count(*) FROM {inbox}"));
     }
 
-    private async Task PublishAsync(int count, string note = "")
+    private async Task PublishAsync(int count, string note = "", string? transactionNote = null)
     {
         await using var connection = await _database.OpenConnectionAsync();
         await using var transaction = await connection.BeginTransactionAsync();
@@ -240,7 +246,7 @@ public sealed partial class MessagingRecoveryTests(TestDbInDockerFixture fixture
         {
             var (recorded, inTransaction) = ((OutboxMessageIds.New(), Guid.NewGuid()), (OutboxMessageIds.New(), Guid.NewGuid()));
             await outbox.For(connection, transaction).InsertAsync(new RecoveryHost.RecordedWork(recorded.Item2, i, note), recorded.Item1);
-            await outbox.For(connection, transaction).InsertAsync(new RecoveryHost.TransactionWork(inTransaction.Item2, i, note), inTransaction.Item1);
+            await outbox.For(connection, transaction).InsertAsync(new RecoveryHost.TransactionWork(inTransaction.Item2, i, transactionNote ?? note), inTransaction.Item1);
             published.AddRange([recorded, inTransaction]);
         }
         await outbox.CommitAsync(connection, transaction);
@@ -303,6 +309,8 @@ public sealed partial class MessagingRecoveryTests(TestDbInDockerFixture fixture
         foreach (var queue in Queues) waiting += await CountAsync($"{_service}.{queue}");
         return waiting;
     }
+
+    private async Task<long> OpenRowsAsync() => await ScalarAsync($"SELECT count(*) FROM {TestLayout.Tables.State} WHERE processed_on_utc IS NULL");
 
     private async Task<long> CountAsync(string queue)
     {

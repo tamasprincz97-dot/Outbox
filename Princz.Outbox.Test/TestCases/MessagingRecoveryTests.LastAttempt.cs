@@ -28,14 +28,13 @@ public sealed partial class MessagingRecoveryTests
     [InlineData(false)]
     public async Task ProcessKilledAlsoAtTheSpareDelivery_IsOneDeadLetter_WithAFaultOnlyIfThatWasStored(bool arrives)
     {
-        await KillInTheLastAttemptAsync();
+        // One kind only: the fault of one message is on the way when the process is killed, and no other one is.
+        await KillInTheLastAttemptAsync(RecoveryHost.Recorded);
         await using var proxy = ToDatabase();
         var held = proxy.HoldAt(Encoding.UTF8.GetBytes("\"ConnectionLost\""));
         using (var child = await ChildAsync(broker.ConnectionString, Through(proxy), held: "", faults: true))
         {
             await held.WaitAsync(TimeSpan.FromSeconds(30));
-            // The other kind is at the same point, or waits for a connection.
-            await Task.Delay(500);
             await child.KillAsync();
         }
         if (arrives) proxy.Resume();
@@ -43,8 +42,8 @@ public sealed partial class MessagingRecoveryTests
 
         var behaviour = new RecoveryHost.Behaviour();
         using var host = await HostAsync(behaviour, faults: true);
-        await FaultedAsync(host, faults: arrives ? 1 : 0, "ConnectionLost");
-        Assert.All(Firsts, order => Assert.Equal(0, behaviour.RunsOf(order)));
+        await FaultedAsync(host, faults: arrives ? 1 : 0, "ConnectionLost", kinds: 1);
+        Assert.Equal(0, behaviour.RunsOf(Firsts[0]));
     }
 
     // Every message has one attempt left when the database goes. The hosts stop one after another while it is away.
@@ -60,7 +59,8 @@ public sealed partial class MessagingRecoveryTests
         {
             for (var i = 0; i < hosts; i++) running.Add(await HostAsync(behaviour, Through(proxy), faults: true));
             await PublishAsync(Messages);
-            await Polling.WaitUntil(() => _published.Count(one => behaviour.RunsOf(one.Order) > 1) > Messages, "the last attempts run");
+            await Polling.WaitUntil(() => _published.Count(one => behaviour.RunsOf(one.Order) > 1) > Messages && Firsts.All(order => behaviour.RunsOf(order) > 1),
+                "the last attempts run");
 
             proxy.Cut(refuseFor: TimeSpan.FromSeconds(seconds));
             away.SetResult();
@@ -71,7 +71,9 @@ public sealed partial class MessagingRecoveryTests
                 using var grace = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
                 await running[i].StopAsync(grace.Token);
             }
-            await FaultedAsync(running[^1], faults: 1, "ConnectionLost", "Failed");
+            // Nothing counts while the database is away: the handler fails once more when it is back. A counted attempt would end at the
+            // spare delivery, with the reason ConnectionLost.
+            await FaultedAsync(running[^1], faults: 1, "Failed");
         }
         finally
         {
@@ -79,23 +81,26 @@ public sealed partial class MessagingRecoveryTests
         }
     }
 
-    /// <summary>The first message of each kind has failed once and is in its handler for the last time when the process is killed.</summary>
-    private async Task KillInTheLastAttemptAsync()
+    /// <summary>The first message of each held kind has failed once and is in its handler for the last time when the process is killed.</summary>
+    private async Task KillInTheLastAttemptAsync(string held = RecoveryHost.Both)
     {
-        using var child = await ChildAsync(broker.ConnectionString, TestDbContextFactory.ConnectionString, held: RecoveryHost.Both, faults: true);
+        using var child = await ChildAsync(broker.ConnectionString, TestDbContextFactory.ConnectionString, held, faults: true);
         await PublishAsync(Messages);
         await child.ExpectAsync(RecoveryHost.Holding);
-        await child.ExpectAsync(RecoveryHost.Holding);
+        if (held == RecoveryHost.Both) await child.ExpectAsync(RecoveryHost.Holding);
         await child.KillAsync();
     }
 
-    /// <summary>Waits until everything is done and checks it: the first message of each kind is one dead letter and has no effect, and its
-    /// subscriber heard of it this often. All others have their effects once.</summary>
-    private async Task FaultedAsync(Microsoft.Extensions.Hosting.IHost host, int faults, params string[] reasons)
+    /// <summary>Waits until everything is done and checks it: the first message of each failing kind is one dead letter and has no effect, and
+    /// its subscriber heard of it this often. All others have their effects once.</summary>
+    private async Task FaultedAsync(Microsoft.Extensions.Hosting.IHost host, int faults, string reason, int kinds = 2)
     {
         string[] failing = ["record-work", "transact-work"];
-        var expected = (2 * (_published.Count - 2)) + (2 * faults);
-        await WaitAsync(async () => await EffectsAsync() >= expected && await WaitingAsync() == 0 && await DeadLettersAsync() == 2, "everything is done", 120);
+        failing = failing[..kinds];
+        var firsts = Firsts[..kinds];
+        var expected = (2 * (_published.Count - kinds)) + (kinds * faults);
+        await WaitAsync(async () => await EffectsAsync() >= expected && await WaitingAsync() == 0 && await OpenRowsAsync() == 0 && await DeadLettersAsync() == kinds,
+            "everything is done", 120);
         await host.StopAsync();
         Assert.Equal(0, await WaitingAsync());
         foreach (var queue in failing) Assert.Equal(1, await CountAsync($"{_service}.{queue}.dead-letters"));
@@ -103,11 +108,10 @@ public sealed partial class MessagingRecoveryTests
         Assert.Equal(0, await CountAsync($"{_service}.note-fault"));
 
         Assert.Equal(expected, await EffectsAsync());
-        Guid[] others = [.. _published.Skip(2).Select(one => one.Order)];
+        Guid[] others = [.. _published.Select(one => one.Order).Except(firsts)];
         Assert.Equal(others.Length, await ScalarAsync("SELECT count(*) FROM (SELECT order_id FROM recovery_effects WHERE order_id = ANY($1) GROUP BY order_id HAVING count(*) FILTER (WHERE what = 'work') = 1 AND count(*) FILTER (WHERE what = 'done') = 1) once", others));
-        var allowed = string.Join(", ", reasons.Select(reason => $"'fault {reason}'"));
-        Assert.Equal(2 * faults, await ScalarAsync($"SELECT count(*) FROM recovery_effects WHERE order_id = ANY($1) AND what IN ({allowed})", Firsts));
-        if (faults > 0) Assert.Equal(2, await ScalarAsync("SELECT count(DISTINCT order_id) FROM recovery_effects WHERE order_id = ANY($1)", Firsts));
+        Assert.Equal(kinds * faults, await ScalarAsync($"SELECT count(*) FROM recovery_effects WHERE order_id = ANY($1) AND what = 'fault {reason}'", firsts));
+        if (faults > 0) Assert.Equal(kinds, await ScalarAsync("SELECT count(DISTINCT order_id) FROM recovery_effects WHERE order_id = ANY($1)", firsts));
 
         async Task<long> DeadLettersAsync()
         {
