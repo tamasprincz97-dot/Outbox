@@ -641,10 +641,11 @@ public abstract class PooledOutboxStoreContractTests(LayoutDatabases databases, 
             return (GC.GetTotalAllocatedBytes(precise: true) - before) / (double)Batches;
         }
 
-        // The counter is process-wide, so work that other tests left behind can only add to a round. The lowest round of each
-        // side is therefore the closest to its own cost; a median of pairs failed when that work met three of the six.
+        // A round can be far too high (the counter is process-wide, so work that other tests left behind adds to it) or far too
+        // low (several rounds in a row, when the JIT replaces the hot methods), so no lowest round can be trusted. The two
+        // rounds of a pair run next to each other, and the median holds until half of the twenty pairs are disturbed.
         var (stays, moves) = (new List<double>(), new List<double>());
-        for (var round = 0; round < 7; round++)
+        for (var round = 0; round < 21; round++)
         {
             var stay = await RoundAsync(staying, alternates: false);
             var move = await RoundAsync(moving, alternates: true);
@@ -652,9 +653,10 @@ public abstract class PooledOutboxStoreContractTests(LayoutDatabases databases, 
             stays.Add(stay);
             moves.Add(move);
         }
-        var difference = moves.Min() - stays.Min();
+        var differences = moves.Zip(stays, (move, stay) => move - stay).Order().ToArray();
+        var difference = (differences[9] + differences[10]) / 2;
         // The rewrite this guards against cost about 575 B per moved save.
-        Assert.True(difference < 200, $"Per batch, the lowest round moving minus the lowest staying: {difference:F0} B; "
+        Assert.True(difference < 200, $"Per batch, the median of moving minus staying: {difference:F0} B; "
             + $"staying {string.Join(", ", stays.Select(d => d.ToString("F0")))}; moving {string.Join(", ", moves.Select(d => d.ToString("F0")))}.");
     }
 }
