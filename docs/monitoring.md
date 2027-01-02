@@ -324,7 +324,8 @@ The rule, in one place:
   outage, a plain `Unavailable` is neither charged nor deferred: the row is released and the lane pauses.
 
 Rows that are not charged are released, and read again with a later batch, or deferred. They are deferred when they fill
-at least half of a full read, and always on the retry lane. A full read is one that returns `BatchSize` rows, and rows of
+at least half of a full read, and always on the retry lane. A full read is one that returns `BatchSize` rows, or fewer
+because the payloads of more rows do not fit in one array of about 2 GiB. Rows of
 unknown types and missing destinations count together towards the half. Rows of an unknown type are released first, so
 that another version that knows the type can take them. A full read defers them when it brings back such a row (an id
 at or below the newest one that a full read of this process released, which a late commit can also have), or when a missing

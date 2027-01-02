@@ -128,10 +128,12 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
     /// retry worker polls. It looks only at rows: the drain stops on an outage itself. A full batch counts only if it made
     /// progress (published, failed or deferred a row): otherwise the next read would return the same rows, such as a full
     /// read of unknown types released at its first read, so the drain waits for the next signal or poll and leaves them to a
-    /// process that knows them meanwhile.
+    /// process that knows them meanwhile. A batch cut short by the size of its rows counts as full.
     /// </summary>
     internal static bool MayHaveMore(in OutboxDispatchResult result, int batchSize) =>
-        result.Released > 0 || (result.Acquired >= batchSize && result.Acknowledged + result.Retried > 0);
+        result.Released > 0 || (IsFull(result, batchSize) && result.Acknowledged + result.Retried > 0);
+
+    private static bool IsFull(in OutboxDispatchResult result, int batchSize) => result.CutShort || result.Acquired >= batchSize;
 
     private static OutboxDispatchResult Add(in OutboxDispatchResult a, in OutboxDispatchResult b) => new(
         a.Acquired + b.Acquired, a.Acknowledged + b.Acknowledged, a.Retried + b.Retried,
@@ -571,7 +573,7 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
                 _total = Add(_total, result);
                 if (_total.Acquired >= pipeline.DrainRowLimit) _handBack = true;
                 if (progress) _fullWithoutProgress = false;
-                else if (result.Acquired >= _settings.BatchSize) _fullWithoutProgress = true;
+                else if (IsFull(result, _settings.BatchSize)) _fullWithoutProgress = true;
             }
             return MayHaveMore(result, _settings.BatchSize);
         }

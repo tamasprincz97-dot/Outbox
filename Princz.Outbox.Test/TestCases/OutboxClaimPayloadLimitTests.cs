@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Npgsql;
 using Princz.Outbox.Persistence.EFCore;
@@ -16,18 +17,20 @@ public abstract class OutboxClaimPayloadLimitTests(LayoutDatabases databases, Ou
 {
     private const int Limit = 4096;
     private const string Mark = "Paused: big";
+    private readonly WarningLog _log = new();
     // Each fits alone. Together the first claim of ten rows stops at the third, and the largest row fits only alone.
     private static readonly int[] Sizes = [1000, 1500, 4000, 2000, 1000, 10, 10, 3000, 10, 10, 10, 10];
 
-    private async Task<Guid[]> SeedAsync()
+    private async Task<Guid[]> SeedAsync(int[]? sizes = null)
     {
+        sizes ??= Sizes;
         await using var db = TestDbContextFactory.CreateDbContext();
         await db.Database.ExecuteSqlRawAsync(Tables.Truncate);
-        var ids = new Guid[Sizes.Length];
+        var ids = new Guid[sizes.Length];
         for (var i = 0; i < ids.Length; i++)
         {
             ids[i] = OutboxMessageIds.New(DateTimeOffset.UtcNow.AddSeconds(i - ids.Length));
-            var content = new byte[Sizes[i]];
+            var content = new byte[sizes[i]];
             Array.Fill(content, (byte)(i + 1));
             db.OutboxMessages.Add(new OutboxMessageEntity { Id = ids[i], TypeId = 1, ContentFormat = OutboxContentFormat.Raw, ContentEncoding = OutboxContentEncoding.None, Content = content });
         }
@@ -44,38 +47,103 @@ public abstract class OutboxClaimPayloadLimitTests(LayoutDatabases databases, Ou
     }
 
     private NpgsqlOutboxStore Store(NpgsqlDataSource source, bool lanes = false) => lanes
-        ? new NpgsqlLaneOutboxStore(source, lanes: 2) { Schema = TestSchema.Current, Layout = Layout, Completion = OutboxCompletion.MarkProcessed, MaxBatchPayload = Limit }
-        : new NpgsqlPooledOutboxStore(source) { Schema = TestSchema.Current, Layout = Layout, Completion = OutboxCompletion.MarkProcessed, MaxBatchPayload = Limit };
+        ? new NpgsqlLaneOutboxStore(source, lanes: 2) { Schema = TestSchema.Current, Layout = Layout, Completion = OutboxCompletion.MarkProcessed, MaxBatchPayload = Limit, Logger = _log }
+        : new NpgsqlPooledOutboxStore(source) { Schema = TestSchema.Current, Layout = Layout, Completion = OutboxCompletion.MarkProcessed, MaxBatchPayload = Limit, Logger = _log };
+
+    private static ServiceProvider Services(NpgsqlOutboxStore store, IOutboxPublisher publisher) =>
+        new ServiceCollection().AddLogging().AddSingleton<IOutboxStore>(store).AddSingleton(publisher)
+            .AddSingleton(Options.Create(new OutboxOptions { BatchSize = 10, ConcurrentBatches = 1 }))
+            .AddSingleton<OutboxDispatcher>().AddSingleton<OutboxPipeline>().BuildServiceProvider();
 
     private static Guid[] IdsOf(IOutboxReadBatch batch) => batch.Messages.Select(m => m.Id).ToArray();
 
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task Drains_SendEveryRowOnce(bool lanes)
+    public async Task OneDrain_SendsEveryRowOnce(bool lanes)
     {
         var ids = await SeedAsync();
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         using var store = Store(source, lanes);
         var publisher = new RecordingPublisher();
-        var services = new ServiceCollection().AddLogging().AddSingleton<IOutboxStore>(store).AddSingleton<IOutboxPublisher>(publisher)
-            .AddSingleton(Options.Create(new OutboxOptions { BatchSize = 10, ConcurrentBatches = 1 }))
-            .AddSingleton<OutboxDispatcher>().AddSingleton<OutboxPipeline>();
-        await using var provider = services.BuildServiceProvider();
-        var pipeline = provider.GetRequiredService<OutboxPipeline>();
+        await using var provider = Services(store, publisher);
 
-        // A worker drains again at every wake. A drain that takes no row would never end this.
-        for (var left = ids.Length; left > 0;)
-        {
-            var drained = await pipeline.DrainAsync(default);
-            Assert.Null(drained.Error);
-            Assert.True(drained.Result.Acknowledged > 0);
-            left -= drained.Result.Acknowledged;
-        }
+        // One drain: a claim cut short reads again at once, as a full one does, and waits for no wake or poll.
+        var drained = await provider.GetRequiredService<OutboxPipeline>().DrainAsync(default);
 
+        Assert.Null(drained.Error);
+        Assert.Equal(ids.Length, drained.Result.Acknowledged);
         Assert.Equal(ids, publisher.Sent.Keys.Order());
         for (var i = 0; i < ids.Length; i++) Assert.Equal((1, Sizes[i], (byte)(i + 1)), publisher.Sent[ids[i]]);
         Assert.Equal((long)ids.Length, await SqlAsync($"SELECT count(*) FROM {Tables.State} WHERE processed_on_utc IS NOT NULL AND retry_count = 0"));
+    }
+
+    /// <summary>The retry worker reads on while <see cref="OutboxPipeline.MayHaveMore"/> says so, and then waits for its next poll.</summary>
+    [Fact]
+    public async Task OnePollOfTheRetryLane_SendsEveryDueRow()
+    {
+        var ids = await SeedAsync();
+        await SqlAsync($"UPDATE {Tables.State} SET next_retry_at = now() - interval '1 minute'");
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = Store(source);
+        var publisher = new RecordingPublisher();
+        await using var provider = Services(store, publisher);
+        var pipeline = provider.GetRequiredService<OutboxPipeline>();
+
+        while (OutboxPipeline.MayHaveMore(await pipeline.RunBatchAsync(OutboxReadLane.Due, default), 10)) { }
+
+        Assert.Equal(ids, publisher.Sent.Keys.Order());
+    }
+
+    /// <summary>
+    /// Rows at the head that this process cannot send fill every claim by their size, never by their number. They are deferred
+    /// as in a full batch, or the small rows behind them would never be read.
+    /// </summary>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task RowsBehindLargeRowsThatCannotBeSent_AreSent(bool missingDestination, bool lanes)
+    {
+        const int Bad = 10;
+        var ids = await SeedAsync([.. Enumerable.Repeat(1000, Bad), 10, 10, 10, 10, 10]);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = Store(source, lanes);
+        var publisher = new RecordingPublisher
+        {
+            LargeRows = missingDestination ? OutboxPublishResult.MissingDestination("No queue is bound.") : OutboxPublishResult.UnknownType
+        };
+        await using var provider = Services(store, publisher);
+        var pipeline = provider.GetRequiredService<OutboxPipeline>();
+
+        // A claim takes four of the large rows. An unknown type is released at its first read and deferred at its second.
+        for (var i = 0; i < 3; i++) Assert.Null((await pipeline.DrainAsync(default)).Error);
+
+        Assert.Equal(ids[Bad..], publisher.Sent.Keys.Order());
+        Assert.All(publisher.Sent.Values, sent => Assert.Equal(1, sent.Times));
+        // The last two came with the small rows in a batch that was not cut short, so they follow the rules for such a batch.
+        Assert.Equal(8L, await SqlAsync($"SELECT count(*) FROM {Tables.State} WHERE next_retry_at > now() AND retry_count = 0 AND processed_on_utc IS NULL"));
+        Assert.Equal(missingDestination ? 10 : 18, publisher.NotSent);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ClaimCutShort_IsLoggedOncePerStore(bool early)
+    {
+        await SeedAsync();
+        if (early) await SqlAsync($"UPDATE {Tables.State} SET error = '{Mark}', next_retry_at = now() + interval '1 hour'");
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = Store(source);
+
+        for (var i = 0; i < 2; i++)
+        {
+            await using var batch = early ? (await store.ClaimEarlyAsync(10, Mark, [], null)).Batch : await store.ReadBatchAsync(10);
+            Assert.Equal(2, batch.Messages.Count);
+        }
+
+        Assert.Contains("asked for 10 rows and took 2,", Assert.Single(_log.Lines), StringComparison.Ordinal);
     }
 
     [Theory]
@@ -140,13 +208,33 @@ public abstract class OutboxClaimPayloadLimitTests(LayoutDatabases databases, Ou
 
     private sealed class RecordingPublisher : IOutboxPublisher
     {
+        private int _notSent;
         internal ConcurrentDictionary<Guid, (int Times, int Size, byte First)> Sent { get; } = new();
+        /// <summary>The answer for a row of 1,000 bytes or more; null sends it.</summary>
+        internal OutboxPublishResult? LargeRows { get; init; }
+        internal int NotSent => Volatile.Read(ref _notSent);
 
         public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
+            if (LargeRows is { } answer && message.Content.Length >= 1000)
+            {
+                Interlocked.Increment(ref _notSent);
+                return new(answer);
+            }
             var (size, first) = (message.Content.Length, message.Content.Span[0]);
             Sent.AddOrUpdate(message.Id, (1, size, first), (_, seen) => (seen.Times + 1, size, first));
             return new(OutboxPublishResult.Published);
+        }
+    }
+
+    private sealed class WarningLog : ILogger
+    {
+        internal ConcurrentQueue<string> Lines { get; } = new();
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => logLevel >= LogLevel.Warning;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (IsEnabled(logLevel)) Lines.Enqueue(formatter(state, exception));
         }
     }
 }

@@ -2,7 +2,7 @@
 namespace Princz.Outbox.Test.TestUtils;
 
 /// <summary>An in-memory <see cref="IOutboxReadBatch"/> that records what was saved and reports the counts a commit would.</summary>
-internal sealed class FakeOutboxReadBatch(OutboxStoredMessage[] rows, Func<FakeOutboxReadBatch, CancellationToken, ValueTask>? onSave = null) : IOutboxReadBatch
+internal sealed class FakeOutboxReadBatch(OutboxStoredMessage[] rows, Func<FakeOutboxReadBatch, CancellationToken, ValueTask>? onSave = null) : IOutboxReadBatch, IOutboxCutRead
 {
     private readonly OutboxMessageBatch _messages = OutboxMessageBatch.CopyFrom(rows);
     private int _disposed;
@@ -11,6 +11,7 @@ internal sealed class FakeOutboxReadBatch(OutboxStoredMessage[] rows, Func<FakeO
     public Guid[]? Confirmed { get; private set; }
     public OutboxRetry[]? Failures { get; private set; }
     public int SaveCalls { get; private set; }
+    public bool CutShort { get; init; }
     public bool Disposed => Volatile.Read(ref _disposed) != 0;
 
     public async ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures,

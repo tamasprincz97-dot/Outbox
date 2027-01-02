@@ -345,6 +345,13 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPo
 /// <summary>The next payload does not fit: one array holds all payloads of a batch. A store then claims fewer rows.</summary>
 internal sealed class OutboxBatchFullException() : InvalidOperationException("The payloads of this outbox batch do not fit in one array.");
 
+/// <summary>A read batch that knows whether its claim took fewer rows than asked for because their payloads did not fit in one array.</summary>
+internal interface IOutboxCutRead
+{
+    /// <summary>Rows may wait behind this batch, as behind a full one, however few rows it has.</summary>
+    bool CutShort { get; }
+}
+
 /// <summary>A message list that copies its ids in one call, so the dispatcher reads no whole message for an id.</summary>
 internal interface IOutboxBatchIds
 {

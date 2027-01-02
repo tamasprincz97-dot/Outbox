@@ -83,6 +83,9 @@ internal static partial class OutboxLogger
     [LoggerMessage(Level = LogLevel.Information, Message = "Outbox cleanup: {Processed} processed, {Failed} failed, {Inbox} inbox records deleted; {PartitionsCreated} partitions created, {PartitionsDropped} dropped")]
     internal static partial void LogCleanupCompleted(ILogger logger, int processed, int failed, int inbox, int partitionsCreated, int partitionsDropped);
 
+    [LoggerMessage(Level = LogLevel.Warning, Message = "An outbox claim asked for {Asked} rows and took {Fitted}, because the payloads of a batch must fit in one array of about 2 GiB. Such a claim reads its rows twice; lower OutboxOptions.BatchSize (logged once)")]
+    internal static partial void LogClaimCutShort(ILogger logger, int asked, int fitted);
+
     [LoggerMessage(Level = LogLevel.Warning, Message = "The outbox tables are partitioned but this store has no OutboxPartitioning; partitions are maintained with the defaults (Interval {Interval}, Ahead {Ahead}). Call AddOutboxPartitioning with the values EnableSql used")]
     internal static partial void LogPartitioningDefaultsUsed(ILogger logger, TimeSpan interval, int ahead);
 

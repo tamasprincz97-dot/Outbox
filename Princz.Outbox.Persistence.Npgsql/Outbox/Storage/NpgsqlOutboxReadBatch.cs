@@ -18,7 +18,7 @@ namespace Princz.Outbox.Persistence.Npgsql;
 /// </remarks>
 internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlTransaction transaction,
     OutboxMessageBatch messages, bool[]? external, IOutboxDispatchSession session, NpgsqlOutboxStore store, OutboxReadLane lane)
-    : IOutboxReadBatch, IReadOnlyList<OutboxStoredMessage>, IOutboxBatchIds
+    : IOutboxReadBatch, IReadOnlyList<OutboxStoredMessage>, IOutboxBatchIds, IOutboxCutRead
 {
     private const int Open = 0, Finished = 1, Disposed = 2;
     private int _state;
@@ -29,6 +29,9 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlT
 
     /// <summary>Set when the save failed midway, so a held connection is not reused.</summary>
     internal bool Faulted { get; private set; }
+
+    /// <summary>Set by the store before it hands the batch out.</summary>
+    public bool CutShort { get; internal set; }
 
     public IReadOnlyList<OutboxStoredMessage> Messages => this;
 
@@ -265,7 +268,7 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlT
         try { await EndAsync(connection, transaction, session, reusable: true); }
         catch (Exception)
         {
-            // ponytail: not logged, since the store logs only partition maintenance; the next read reports the same fault.
+            // ponytail: not logged, since the store logs only partition maintenance and cut claims; the next read reports the same fault.
         }
     }
 }

@@ -152,6 +152,8 @@ public sealed class OutboxDispatcher(
             await owned.DisposeAsync();
             return default;
         }
+        // A read cut short by the size of its rows leaves rows behind it like a full one.
+        var cutShort = owned is IOutboxCutRead { CutShort: true };
         var saved = false;
         var failedCount = 0;
         long saveEnded = 0;
@@ -168,7 +170,7 @@ public sealed class OutboxDispatcher(
             OutboxInstrumentation.MessagesAcquired.Add(count);
             if (foundByPoll) CountFoundByPoll(batch);
             // Inside the try, so the batch is still disposed if the observer throws.
-            if (count >= _options.BatchSize) fullRead?.OnFullRead();
+            if (cutShort || count >= _options.BatchSize) fullRead?.OnFullRead();
             // publishToken fires on the deadline or a host stop; ct alone tells them apart (a stop releases, a deadline fails).
             var publishToken = deadline.Start(_options.PublishBatchTimeout, ct);
             var batchNumber = Interlocked.Increment(ref _lastBatch);
@@ -255,10 +257,11 @@ public sealed class OutboxDispatcher(
             // types are released first: during a rolling deploy another version takes released rows at once, while a deferral
             // delays them by a minute or more. A full read defers them when it brings back such a row (an id at or below the
             // newest one that such a full read of this dispatcher released, which a late commit can also have) or a missing
-            // destination, and then defers all its rows of unknown types, also those it sees for the first time.
+            // destination, and then defers all its rows of unknown types, also those it sees for the first time. A read cut
+            // short by the size of its rows is a full read of the rows it took.
             var deferFresh = false;
             var noteReleasedUnknown = false;
-            if (lane == OutboxReadLane.Fresh && count >= _options.BatchSize)
+            if (lane == OutboxReadLane.Fresh && (cutShort || count >= _options.BatchSize))
             {
                 var unsendable = 0;
                 var missingDestination = false;
@@ -278,7 +281,7 @@ public sealed class OutboxDispatcher(
                         missingDestination = true;
                     }
                 }
-                if (unsendable >= _options.BatchSize - unsendable)
+                if (unsendable >= Math.Min(count, _options.BatchSize) - unsendable)
                 {
                     deferFresh = missingDestination || readAgain;
                     noteReleasedUnknown = !deferFresh;
@@ -418,7 +421,8 @@ public sealed class OutboxDispatcher(
             try
             {
                 // The drain reads again after a full batch that made progress (OutboxPipeline.MayHaveMore), so that read rides
-                // on this save's round trip. Its rows stay locked from here until the next dispatch publishes them.
+                // on this save's round trip. Its rows stay locked from here until the next dispatch publishes them. Not after a
+                // read cut short: the claim would likely not fit either, and a save throws such a claim away.
                 if (chain is not null and not OutboxEarlyRead && count >= _options.BatchSize && successful + failedCount > 0 && !publisherUnavailable
                     && !ct.IsCancellationRequested)
                 {
@@ -467,7 +471,7 @@ public sealed class OutboxDispatcher(
             // Released rows of an unknown type come straight back on the next read, so they do not count as work left to do;
             // otherwise they would make the drain read them again in a tight loop. Deferred rows are in Retried: the lane
             // moved past them (OutboxPipeline.MayHaveMore).
-            return new OutboxDispatchResult(count, outcome.Completed, outcome.Retried, outcome.Released - releasedUnknownTypes, publisherUnavailable) { PutOff = putOff };
+            return new OutboxDispatchResult(count, outcome.Completed, outcome.Retried, outcome.Released - releasedUnknownTypes, publisherUnavailable) { PutOff = putOff, CutShort = cutShort };
         }
         finally
         {

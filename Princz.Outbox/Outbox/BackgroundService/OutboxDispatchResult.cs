@@ -10,6 +10,10 @@ namespace Princz.Outbox;
 public readonly record struct OutboxDispatchResult(
     int Acquired, int Acknowledged, int Retried, int Released = 0, bool PublisherUnavailable = false)
 {
+    /// <summary>The read took fewer rows than asked for because of their size (<see cref="IOutboxCutRead"/>), so it counts as full.</summary>
+    // Before PutOff: beside the other bool it does not make the struct larger.
+    internal bool CutShort { get; init; }
+
     /// <summary>The part of <see cref="Retried"/> that was put off because its destination is paused
     /// (<see cref="OutboxOptions.DestinationTimeout"/>). These rows say nothing about the broker and are not counted as deferred.</summary>
     public int PutOff { get; init; }

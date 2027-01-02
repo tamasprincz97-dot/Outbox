@@ -679,6 +679,61 @@ public sealed class OutboxDrainAndMetricsTests
         Assert.Equal(expected, OutboxPipeline.MayHaveMore(result, 100));
     }
 
+    /// <summary>A batch cut short by the size of its rows counts as full, with the same limit: no progress, no further read.</summary>
+    [Theory]
+    [InlineData(2, 0, true)]
+    [InlineData(0, 2, true)]
+    [InlineData(0, 0, false)]
+    public void MayHaveMore_AfterABatchCutShort_DependsOnItsProgress(int acknowledged, int retried, bool expected) =>
+        Assert.Equal(expected, OutboxPipeline.MayHaveMore(new OutboxDispatchResult(2, acknowledged, retried) { CutShort = true }, 100));
+
+    /// <summary>
+    /// Reads that are full or cut short start the free lanes, but not after one whose rows were all released: otherwise each
+    /// lane that ends starts another, and the drain reads on for as long as there are such rows.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARelayedDrainOverRowsOfUnknownTypes_EndsAfterAFewReads(bool cutShort)
+    {
+        var store = new UnknownRowsStore(cutShort);
+        var services = new ServiceCollection().AddLogging().AddSingleton<IOutboxStore>(store)
+            .AddSingleton<IOutboxPublisher>(new Publisher { UnknownTypeId = 987654 })
+            .AddSingleton(Options.Create(new OutboxOptions { BatchSize = cutShort ? 10 : 2, ConcurrentBatches = 2 }))
+            .AddSingleton<OutboxDispatcher>().AddSingleton<OutboxPipeline>();
+        await using var provider = services.BuildServiceProvider();
+
+        var drained = await provider.GetRequiredService<OutboxPipeline>().DrainAsync(new OutboxWakeRelay(new OutboxNotifier()), default);
+
+        Assert.Null(drained.Error);
+        Assert.Equal(0, drained.Result.Retried);
+        // One read for each lane, and at most one more for each that was asked for before the first batch ended.
+        Assert.InRange(store.Reads, 1, 4);
+    }
+
+    /// <summary>Two new rows at every read, each full or cut short; none after a hundred reads, so a drain that loops still ends.</summary>
+    private sealed class UnknownRowsStore(bool cutShort) : IOutboxStore
+    {
+        private readonly DateTimeOffset _start = DateTimeOffset.UtcNow.AddMinutes(-5);
+        private int _reads;
+        public int Reads => Volatile.Read(ref _reads);
+
+        public async ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default)
+        {
+            var read = Interlocked.Increment(ref _reads);
+            await Task.Yield();
+            if (read > 100) return new FakeOutboxReadBatch([]);
+            return new FakeOutboxReadBatch([Row(2 * read), Row(2 * read + 1)]) { CutShort = cutShort };
+        }
+
+        private OutboxStoredMessage Row(int position) => new(OutboxMessageIds.New(_start.AddMilliseconds(position)), 1, new byte[1], 0,
+            OutboxContentFormat.Raw, OutboxContentEncoding.None);
+
+        public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) => throw new NotSupportedException();
+        public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => throw new NotSupportedException();
+        public ValueTask<OutboxBacklog> GetBacklogAsync(CancellationToken ct = default) => throw new NotSupportedException();
+    }
+
     // Default intervals [5 s, 30 s, 2 min, 10 min, 30 min]: 5 attempts. The metric and the RetryAfter handed to the store
     // come from one rule, and the last interval is never waited.
     [Theory]

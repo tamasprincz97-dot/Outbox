@@ -145,7 +145,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxEarlyClaimStore, 
     /// (<c>OutboxOptions.ReplayWindow</c>). Default: 30 days.</summary>
     public TimeSpan ReplayWindow { get => _replayWindow; init => _replayWindow = value; }
 
-    /// <summary>Partition maintenance logs here. Default: nothing is logged.</summary>
+    /// <summary>Partition maintenance and a claim cut short by the size of its rows log here. Default: nothing is logged.</summary>
     public ILogger? Logger { get => _logger; init => _logger = value; }
 #pragma warning restore S2292
 
@@ -179,6 +179,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxEarlyClaimStore, 
     // Whether the tables are partitioned, detected once (OutboxPartitioning.Mode).
     private int _mode;
     private int _defaultsLogged;
+    private int _cutClaimLogged;
 
     /// <summary>The statements of this store's layout and schema.</summary>
     internal OutboxLayoutSql Sql => _sql;
@@ -242,7 +243,13 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxEarlyClaimStore, 
                 if (messages is not null) _batches.Return(messages);
                 if (external is not null) ArrayPool<bool>.Shared.Return(external);
             }
-            if (fits > 0) return await ReadBatchAsync(fits, lane, ct);
+            if (fits > 0)
+            {
+                LogCutClaim(batchSize, fits);
+                var cut = await ReadBatchAsync(fits, lane, ct);
+                if (cut is NpgsqlOutboxReadBatch batch) batch.CutShort = true;
+                return cut;
+            }
             throw;
         }
         if (messages is not null) return new NpgsqlOutboxReadBatch(connection, transaction, messages, external, session, this, lane);
@@ -262,6 +269,11 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxEarlyClaimStore, 
     /// always fits: PostgreSQL sends no row above 1 GB.
     /// </summary>
     private static int RowsThatFit(Exception ex, OutboxMessageBatch? messages) => ex is OutboxBatchFullException ? messages?.Count ?? 0 : 0;
+
+    private void LogCutClaim(int asked, int fitted)
+    {
+        if (Interlocked.Exchange(ref _cutClaimLogged, 1) == 0) OutboxLogger.LogClaimCutShort(Log, asked, fitted);
+    }
 
     // The planner prices an ordered walk over many rows above a scan and sort of the whole table, which would read all of it for
     // one row. Without sorting only the lane index gives the order. Back to the default before the second step.
@@ -349,7 +361,12 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxEarlyClaimStore, 
                 if (messages is not null) _batches.Return(messages);
                 if (external is not null) ArrayPool<bool>.Shared.Return(external);
             }
-            if (fits > 0) return await ClaimEarlyAsync(fits, mark, exceptMarks, after, ct);
+            if (fits > 0)
+            {
+                // Its caller walks on from the last row reached, so this batch need not say that it was cut short.
+                LogCutClaim(limit, fits);
+                return await ClaimEarlyAsync(fits, mark, exceptMarks, after, ct);
+            }
             throw;
         }
         if (messages is not null)
