@@ -47,8 +47,9 @@ public sealed class HandlerAttribute : Attribute
     public int Concurrency { get; set; } = 8;
 
     /// <summary>How many messages the broker sends ahead and waits for, from 1 to 65535. By default <see cref="Concurrency"/> times
-    /// <see cref="GroupSize"/>, or times 2 for groups of one. All of them are in memory: a smaller one saves memory with large messages and
-    /// makes smaller groups, a larger one helps when the broker is far away.</summary>
+    /// <see cref="GroupSize"/>, or times 2 for groups of one. For an <see cref="IHandleInTransaction{T}"/> class with a key it is
+    /// <see cref="Concurrency"/> times 16, because messages that wait for a key count too. All of them are in memory: a smaller one saves memory
+    /// with large messages and makes smaller groups, a larger one helps when the broker is far away.</summary>
     public int Prefetch
     {
         get => OwnPrefetch ?? 0;

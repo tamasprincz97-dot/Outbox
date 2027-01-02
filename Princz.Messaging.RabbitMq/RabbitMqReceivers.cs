@@ -154,7 +154,8 @@ internal sealed partial class RabbitMqReceivers(MessagingStorage storage, Handle
             Queue = new(endpoint.Queue) { DeliveryLimit = options.DeliveryLimit, RetryMinimum = options.RetryMinimum, RetryMaximum = options.RetryMaximum },
             Workers = endpoint.Concurrency,
             GroupSize = endpoint.GroupSize,
-            Prefetch = endpoint.Prefetch,
+            // Groups of one would leave little room beside the messages that wait for a key.
+            Prefetch = endpoint is { Prefetch: 0, HasKey: true } && MessagingBuilder.IsInTransaction(endpoint.Handler) ? (ushort)(endpoint.Concurrency * 16) : endpoint.Prefetch,
             MaxMessageBytes = options.MaxMessageBytes,
             MaxBufferedBytes = options.MaxBufferedBytes,
             ReconnectMinimum = options.ReconnectMinimum,

@@ -18,6 +18,12 @@ internal sealed class RabbitMqDelivery : Delivery
     /// <summary>For the <see cref="BodyBudget"/>: the message has its answer, and its handler still reads the array.</summary>
     internal bool IsLeftBehind { get; set; }
 
+    /// <summary>It has its key in <see cref="KeysInWork"/>, so no other delivery with this key goes on.</summary>
+    internal bool HasKey { get; set; }
+
+    /// <summary>The next one that waits for the same key.</summary>
+    internal RabbitMqDelivery? NextOfKey { get; set; }
+
     // The neighbours in the list of the session.
     internal RabbitMqDelivery? Previous { get; set; }
 
@@ -172,6 +178,12 @@ internal sealed class RabbitMqSession : IAsyncBasicConsumer
     internal void StopHandingOut()
     {
         lock (_lock) _ending = true;
+    }
+
+    /// <summary>Whether <see cref="TryTake"/> refuses everything from now on.</summary>
+    internal bool IsEnding
+    {
+        get { lock (_lock) return _closed || _ending; }
     }
 
     /// <summary>Takes a delivery for a group, or refuses it because the broker has it back or gets it back. A refused one is still in the

@@ -139,6 +139,7 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
         _queueTag = new("messaging.destination.name", Queue);
         _queueName = Encoding.UTF8.GetBytes(Queue);
         _routes = routes.ToFrozenDictionary(StringComparer.Ordinal);
+        if (routes.Values.Any(static route => route.KeyOf is not null)) Keys = new(_buffer.Writer);
         KeyValuePair<string, object?>[] tags = [new("messaging.system.name", "rabbitmq"), _queueTag];
         _createProcessor = () =>
         {
@@ -159,6 +160,9 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
 
     /// <summary>How many deliveries went back because their name is unknown here.</summary>
     internal long ReturnedUnknown => Volatile.Read(ref _returnedUnknown);
+
+    /// <summary>Which keys a worker has now, and what waits for them. Null when the handler has no key.</summary>
+    internal KeysInWork? Keys { get; }
 
     internal string Queue => _options.Queue.Name;
 
@@ -346,7 +350,7 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
         if (_session is { } last) _endings.Add(last.EndAsync(_options.AbortWait, _abort.Token));
         await Task.WhenAll(_endings);
         // A handler that never returns can keep every worker from doing it.
-        ReturnBuffered();
+        ReturnWaiting();
         _buffer.Writer.TryComplete();
         if (_workers is null) foreach (var processor in _processors) processor.Dispose();
         else if (await Task.WhenAny(_workers, AfterAbortAsync()) != _workers) LogAbandoned(_logger, Queue);
@@ -357,15 +361,17 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
     private void Retire(RabbitMqSession session)
     {
         session.StopHandingOut();
-        ReturnBuffered();
+        ReturnWaiting();
         _endings.RemoveAll(ending => ending.IsCompleted);
         _endings.Add(session.EndAsync(_options.AbortWait, _abort.Token));
     }
 
     // Only while no session hands anything out: everything in the buffer is then refused. A worker can read beside this, and each delivery
     // reaches one of the two.
-    private void ReturnBuffered()
+    private void ReturnWaiting()
     {
+        // First, or a group that ends beside this could still bring one of them into the buffer.
+        if (Keys is not null) foreach (var delivery in Keys.DropWaiting()) ReturnBody(delivery);
         while (_buffer.Reader.TryRead(out var delivery)) ReturnBody(delivery);
     }
 
@@ -617,6 +623,8 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
             foreach (var delivery in group)
                 if (delivery != lost.Current) ReturnBody((RabbitMqDelivery)delivery);
             await SettleAsync(group);
+            // The handler can commit nothing any more, and one that never ends must not keep its key.
+            Keys?.End((RabbitMqDelivery)lost.Current);
             foreach (var delivery in group)
                 if (delivery != lost.Current) Release((RabbitMqDelivery)delivery);
             settled.SetResult();
@@ -647,7 +655,7 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
 
     /// <summary>Waits for a message and takes what is there, up to one group. A message wakes everyone who waits for the buffer, so only one
     /// worker does, and passes the turn on before its handlers begin.</summary>
-    /// <returns>False when the buffer has ended.</returns>
+    /// <returns>False when the buffer has ended. The group can be empty: everything was refused, or waits for a key.</returns>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<bool> TakeAsync(List<Delivery> group)
     {
@@ -658,6 +666,12 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
             if (!await reader.WaitToReadAsync(CancellationToken.None)) return false;
             while (group.Count < _options.GroupSize && reader.TryRead(out var delivery))
             {
+                if (Keys is not null)
+                {
+                    // One that has waited has its key and its message already.
+                    if (!delivery.HasKey) delivery.Route.ReadKey(delivery);
+                    if (!Keys.TryBegin(delivery)) continue;
+                }
                 if (delivery.Session.TryTake()) group.Add(delivery);
                 else ReturnBody(delivery);
             }
@@ -692,9 +706,16 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
         _free.Enqueue(delivery);
     }
 
-    /// <summary>Gives only the array back, if it is not back yet. The object can still stand in the list of its session, which needs its tag.</summary>
+    /// <summary>Gives only the array and the key back, if they are not back yet. The object can still stand in the list of its session, which needs
+    /// its tag.</summary>
     internal void ReturnBody(RabbitMqDelivery delivery)
     {
+        if (Keys is not null)
+        {
+            // They are left when its handler did not run.
+            (delivery.Message, delivery.KeyFailure) = (null, null);
+            Keys.End(delivery);
+        }
         if (delivery.Rented is not { } rented) return;
         (delivery.Rented, delivery.Body) = (null, default);
         _bodies.Return(rented);
