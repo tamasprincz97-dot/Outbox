@@ -262,7 +262,8 @@ public sealed partial class MessagingRecoveryTests
         return PausableTcpProxy.Start(uri.Host, uri.Port);
     }
 
-    private static string BrokerThrough(PausableTcpProxy proxy) => $"amqp://127.0.0.1:{proxy.Port}";
+    /// <summary>The broker through the proxy, with its user and password.</summary>
+    private string BrokerThrough(PausableTcpProxy proxy) => new UriBuilder(new Uri(broker.ConnectionString)) { Host = "127.0.0.1", Port = proxy.Port }.Uri.ToString();
 
     /// <summary>The start of a Basic.Reject frame as the client sends it on the wire: class 60, method 90, the delivery tag and the requeue flag.</summary>
     private static byte[] RejectOf(ulong tag, bool requeue)
