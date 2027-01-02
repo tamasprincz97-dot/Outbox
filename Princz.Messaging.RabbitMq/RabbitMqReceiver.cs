@@ -104,7 +104,7 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
     private volatile RabbitMqSession? _session;
     private readonly UnknownNameLog _unknownLog = new(), _unknownContentLog = new(), _unreadableContentLog = new();
     private readonly HandlersLeftBehind _leftBehind = new(MostLeftBehind);
-    private readonly UnknownNameLog _tooLargeLog = new();
+    private readonly UnknownNameLog _tooLargeLog = new(), _noIdLog = new();
     private readonly BodyBudget? _budget;
     private readonly KeyValuePair<string, object?> _queueTag;
     private readonly byte[] _queueName;
@@ -432,7 +432,7 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
         settlement = Settlement.DeadLetter;
         if (!Guid.TryParse(properties.MessageId, out var id) || id == Guid.Empty)
         {
-            LogUnreadable(_logger, Queue);
+            if (_noIdLog.Allows(null, counted: true, _time.GetUtcNow())) LogUnreadable(_logger, Queue);
             return null;
         }
         if (properties.Type is not { } name || !_routes.TryGetValue(name, out var route))
@@ -772,7 +772,7 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
     [LoggerMessage(7, LogLevel.Error, "The broker refuses queue {Queue}. This host does not receive from it until it is started again.")]
     private static partial void LogRefused(ILogger logger, Exception exception, string queue);
 
-    [LoggerMessage(3, LogLevel.Warning, "A message in queue {Queue} has no id that is a GUID, so it is a dead letter.")]
+    [LoggerMessage(3, LogLevel.Warning, "A message in queue {Queue} has no id that is a GUID, so it is a dead letter. Others are not logged for a minute.")]
     private static partial void LogUnreadable(ILogger logger, string queue);
 
     [LoggerMessage(4, LogLevel.Warning, "Message {MessageId} is a {MessageName}, which has no handler here. It goes back to queue {Queue}, and the attempt counts. Others of this name are not logged for a minute.")]

@@ -503,7 +503,7 @@ internal sealed partial class GroupProcessor : IDisposable
 
     private void Finish(List<Delivery> group, DateTimeOffset startedAt, long started)
     {
-        Span<Guid> newIds = group.Count <= 16 ? stackalloc Guid[16] : new Guid[group.Count];
+        Span<Guid> newIds = group.Count <= 128 ? stackalloc Guid[group.Count] : new Guid[group.Count];
         var (count, duplicates) = (0, 0);
         foreach (var delivery in group)
         {
