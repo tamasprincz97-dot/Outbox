@@ -126,6 +126,29 @@ public sealed class RabbitMqUnknownNameTests
         Assert.Equal(5, _log.Lines.Count);
     }
 
+    // Without a name in the log: a message without an id says nothing of itself.
+    [Fact]
+    public void MessageWithoutAGuid_IsADeadLetterAndCounted_AndLoggedOnceAMinute()
+    {
+        var measured = Measure("inbox.messages_without_id", out var listener);
+        using var _ = listener;
+        var receiver = Receiver();
+
+        foreach (var id in new[] { null, "order-1", Guid.Empty.ToString() }) Assert.Equal(Settlement.DeadLetter, ReadId(id));
+        Assert.Single(_log.Lines);
+        _clock.Now = Now.AddMinutes(1);
+        ReadId(null);
+
+        Assert.Equal(2, _log.Lines.Count);
+        Assert.Equal(Enumerable.Repeat("inbox.messages_without_id 1 1", 4), measured);
+
+        Settlement ReadId(string? id)
+        {
+            Assert.Null(receiver.Read(new BasicProperties { MessageId = id, Type = "a" }, redelivered: false, default, null!, out var settlement));
+            return settlement;
+        }
+    }
+
     // The names come from outside.
     [Fact]
     public void Log_AndItsMemory_AreBounded_WhenEachMessageHasAnotherName()
@@ -142,19 +165,8 @@ public sealed class RabbitMqUnknownNameTests
     [Fact]
     public void Counters_TellReturnedFromCounted_WithoutTheName()
     {
-        var thread = Environment.CurrentManagedThreadId;
-        var measured = new ConcurrentBag<string>();
-        using var listener = new MeterListener();
-        listener.InstrumentPublished = (instrument, l) =>
-        {
-            if (instrument.Meter.Name == OutboxInstrumentation.MeterName && instrument.Name.StartsWith("inbox.unknown_names", StringComparison.Ordinal)) l.EnableMeasurementEvents(instrument);
-        };
-        listener.SetMeasurementEventCallback<long>((instrument, value, tags, _) =>
-        {
-            // Other tests measure at the same time.
-            if (Environment.CurrentManagedThreadId == thread) measured.Add($"{instrument.Name} {value} {tags.Length}");
-        });
-        listener.Start();
+        var measured = Measure("inbox.unknown_names", out var listener);
+        using var _ = listener;
         var receiver = Receiver();
 
         Read(receiver, IdOf("v4"), Now.ToUnixTimeSeconds());
@@ -162,6 +174,26 @@ public sealed class RabbitMqUnknownNameTests
         Read(receiver, IdOf("v4"), Now.AddDays(-2).ToUnixTimeSeconds());
 
         Assert.Equal(["inbox.unknown_names_counted 1 0", "inbox.unknown_names_returned 1 0", "inbox.unknown_names_returned 1 0"], measured.Order());
+    }
+
+    private static ConcurrentBag<string> Measure(string names, out MeterListener listener)
+    {
+        var thread = Environment.CurrentManagedThreadId;
+        var measured = new ConcurrentBag<string>();
+        listener = new()
+        {
+            InstrumentPublished = (instrument, l) =>
+            {
+                if (instrument.Meter.Name == OutboxInstrumentation.MeterName && instrument.Name.StartsWith(names, StringComparison.Ordinal)) l.EnableMeasurementEvents(instrument);
+            },
+        };
+        listener.SetMeasurementEventCallback<long>((instrument, value, tags, _) =>
+        {
+            // Other tests measure at the same time.
+            if (Environment.CurrentManagedThreadId == thread) measured.Add($"{instrument.Name} {value} {tags.Length}");
+        });
+        listener.Start();
+        return measured;
     }
 }
 

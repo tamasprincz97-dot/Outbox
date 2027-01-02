@@ -451,6 +451,14 @@ public static class OutboxInstrumentation
             description: "Deliveries that were dead-lettered because of their size.");
 
     /// <summary>
+    /// Deliveries whose message id is missing or no GUID. They are dead letters. Tagged with the queue as <c>messaging.destination.name</c>.
+    /// Only the receivers of Princz.Messaging record this. Instrument name: <c>inbox.messages_without_id</c>.
+    /// </summary>
+    public static readonly Counter<long> InboxMessagesWithoutId =
+        Meter.CreateCounter<long>("inbox.messages_without_id", unit: MessagesUnit,
+            description: "Deliveries that were dead-lettered because their message id is no GUID.");
+
+    /// <summary>
     /// Dead letters whose <c>Faulted&lt;T&gt;</c> could not be stored, so that no subscriber is told. Tagged with the queue as
     /// <c>messaging.destination.name</c>. Only the receivers of Princz.Messaging record this. Instrument name: <c>inbox.faults_not_stored</c>.
     /// </summary>

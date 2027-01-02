@@ -62,6 +62,8 @@ cached gauge values are internal, and so is `TraceParentUtf8`.
   [OutboxInstrumentation.cs:InboxMessagesProcessed] [OutboxInstrumentation.cs:InboxMessageAgeAtHandler]
 - `inbox.faults_not_stored` counts the dead letters of `Princz.Messaging` whose `Faulted<T>` the database refused, tagged with the queue.
   [OutboxInstrumentation.cs:InboxFaultsNotStored] [Princz.Messaging/GroupProcessor.Faults.cs:CountNotStored]
+- `inbox.messages_without_id` counts the messages of `Princz.Messaging` whose id is missing or no GUID, tagged with the queue.
+  [OutboxInstrumentation.cs:InboxMessagesWithoutId] [Princz.Messaging.RabbitMq/RabbitMqReceiver.cs:Read]
 - `inbox.messages_skipped` counts the messages of `Princz.Messaging` that a filter left out, tagged with the queue.
   [OutboxInstrumentation.cs:InboxMessagesSkipped] [Princz.Messaging/GroupProcessor.cs:CountSkipped]
 - `inbox.message_age_unknown` counts the new messages that record no age: no sent time, a time more than a minute

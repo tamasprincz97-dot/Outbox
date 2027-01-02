@@ -297,7 +297,7 @@ public sealed class OutboxHeadersTests
     // Its allowance is for the enumerator of the sorted headers.
     [Theory]
     [InlineData(false, 0)]
-    [InlineData(true, 400)]
+    [InlineData(true, 128)]
     public void TextOfARow_ReusesItsBuffer_OnAWarmThread(bool withHeaders, int allowance)
     {
         Guid? conversation = withHeaders ? Guid.NewGuid() : null;

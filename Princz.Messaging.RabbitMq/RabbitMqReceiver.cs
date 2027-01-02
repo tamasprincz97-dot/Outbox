@@ -432,6 +432,7 @@ internal sealed partial class RabbitMqReceiver : IAsyncDisposable
         settlement = Settlement.DeadLetter;
         if (!Guid.TryParse(properties.MessageId, out var id) || id == Guid.Empty)
         {
+            OutboxInstrumentation.InboxMessagesWithoutId.Add(1, _queueTag);
             if (_noIdLog.Allows(null, counted: true, _time.GetUtcNow())) LogUnreadable(_logger, Queue);
             return null;
         }

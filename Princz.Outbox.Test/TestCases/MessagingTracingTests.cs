@@ -121,6 +121,19 @@ public sealed class MessagingTracingTests(TestDbInDockerFixture fixture, RabbitM
         Assert.Null(Activity.Current);
     }
 
+    [Fact]
+    public async Task GroupWithOneOutcome_HasItOnItsSpan()
+    {
+        using var listener = Listen();
+        await using var source = Source();
+        using var processor = Processor(source, inTransaction: false);
+
+        await processor.ProcessAsync(Group(NewParent().Header, null), default);
+
+        var span = Assert.Single(_spans);
+        Assert.Equal((2, "acknowledged"), (span.GetTagItem("messaging.batch.message_count"), span.GetTagItem("inbox.outcome")));
+    }
+
     // The span of the group has a trace of its own. Its events must not get into it, or two unrelated orders would be one trace.
     [Theory]
     [InlineData(false)]
