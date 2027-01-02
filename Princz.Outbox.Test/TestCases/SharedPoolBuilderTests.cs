@@ -399,6 +399,37 @@ public sealed class SharedPoolBuilderTests
         }
     }
 
+    // ---- Without a result ------------------------------------------------------------------------------------------
+
+    [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder))]
+    private static async ValueTask NoResultShared(ControlledValueTaskSource? source, Exception? fault)
+    {
+        if (source is not null) await source.Task;
+        if (fault is not null) throw fault;
+    }
+
+    [Fact]
+    public async Task MethodWithoutAResult_KeepsTheOutcome_AndReusesItsBoxAfterEachRead()
+    {
+        Assert.True(NoResultShared(null, null).IsCompletedSuccessfully);
+        var fault = new InvalidOperationException("fault");
+        Assert.Same(fault, await Assert.ThrowsAsync<InvalidOperationException>(async () => await NoResultShared(null, fault)));
+        Assert.Equal(0, Counters(nameof(NoResultShared)).Rented);
+
+        foreach (var error in new Exception?[] { null, fault, new OperationCanceledException() })
+        {
+            var source = new ControlledValueTaskSource();
+            var task = TestThreads.OnPool(() => NoResultShared(source, error));
+            Assert.False(task.IsCompleted);
+            // Each completion is on a thread of its own, where the cache of the BCL builder would not find the box again.
+            TestThreads.Run("completer", () => source.SetResult(0));
+            Assert.Equal((error is null, error is OperationCanceledException), (task.IsCompletedSuccessfully, task.IsCanceled));
+            Assert.Same(error, await Record.ExceptionAsync(async () => await task));
+        }
+        var counters = Counters(nameof(NoResultShared));
+        Assert.Equal((3L, 1L, 3L), (counters.Rented, counters.Missed, counters.Returned));
+    }
+
     // ---- Stale and premature reads ---------------------------------------------------------------------------------
     // Shared builder only: the BCL box recycles even on a bad read, which would hand a live box to the next rent.
 

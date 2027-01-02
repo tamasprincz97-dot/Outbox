@@ -11,6 +11,7 @@ using Princz.Messaging.RabbitMq;
 using Princz.Outbox.Persistence.Npgsql;
 using Princz.Outbox.Test.TestUtils;
 using Princz.Outbox.Test.TestUtils.PostgreSql;
+using Princz.Outbox.Threading;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Exceptions;
 using Xunit;
@@ -1015,6 +1016,12 @@ public sealed partial class RabbitMqReceiverTests(TestDbInDockerFixture fixture,
         }, gate);
         output.WriteLine($"Npgsql {typeof(NpgsqlConnection).Assembly.GetName().Version}: {allocated:F0} B for each message in groups of up to {size}");
         Assert.InRange(allocated, 0, gate);
+        // Workers resume on any thread, where the caches of .NET miss one box in three.
+        foreach (var method in new[] { "GroupProcessor+<ProcessAsync>", "GroupProcessor+<SendAsync>", "NpgsqlRecordedBatch+<SendAsync>", "NpgsqlRecordedBatch+<ExecuteAsync>" })
+        {
+            var boxes = Assert.Single(BoxPoolDiagnostics.Snapshot().Pools, pool => pool.Name.Contains(method, StringComparison.Ordinal));
+            Assert.InRange(boxes.Missed, 0, boxes.Rented / 10);
+        }
     }
 
     // Messages that come one by one find all workers waiting. Only one of them is woken, so more workers cost next to nothing.

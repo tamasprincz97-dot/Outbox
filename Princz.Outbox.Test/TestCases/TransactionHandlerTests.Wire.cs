@@ -2,6 +2,7 @@ using Npgsql;
 using Princz.Messaging;
 using Princz.Outbox.Test.TestUtils;
 using Princz.Outbox.Test.TestUtils.PostgreSql;
+using Princz.Outbox.Threading;
 using Xunit;
 
 namespace Princz.Outbox.Test.TestCases;
@@ -45,6 +46,9 @@ public sealed partial class TransactionHandlerTests
             Assert.Equal((1, 1, events), await StoredAsync(group[0]));
         }
         Assert.Equal(0, frames['P'] - parsed);
+        // One box for all messages: each of them waits for the claim.
+        var boxes = Assert.Single(BoxPoolDiagnostics.Snapshot().Pools, static pool => pool.Name.Contains("NpgsqlTransactionClaim+<TryClaimAsync>", StringComparison.Ordinal));
+        Assert.True(boxes.Missed < boxes.Rented, $"{boxes.Missed} of {boxes.Rented} boxes were new");
     }
 
     [Fact]

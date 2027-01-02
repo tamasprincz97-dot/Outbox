@@ -5,6 +5,7 @@ using Microsoft.Extensions.Logging;
 using Npgsql;
 using Princz.Outbox;
 using Princz.Outbox.Persistence.Npgsql;
+using Princz.Outbox.Threading;
 
 namespace Princz.Messaging;
 
@@ -112,7 +113,7 @@ internal sealed partial class GroupProcessor : IDisposable
     /// <param name="group">At least one delivery, all of this consumer.</param>
     /// <param name="ct">Canceled when the service no longer waits for its handlers; what is not committed then goes back.</param>
     /// <returns>False when a handler was left behind and has ended now. The group belongs to somebody else since.</returns>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder<>))]
     internal async ValueTask<bool> ProcessAsync(List<Delivery> group, CancellationToken ct)
     {
         _startedAt = _time.GetUtcNow();
@@ -212,7 +213,7 @@ internal sealed partial class GroupProcessor : IDisposable
     private static bool IsOpen(Delivery delivery) =>
         delivery.Settlement == Settlement.Pending && delivery.Original is null && delivery.Failure is null;
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder))]
     private async ValueTask TryTogetherAsync(List<Delivery> group, CancellationToken ct)
     {
         foreach (var delivery in group)
@@ -324,7 +325,7 @@ internal sealed partial class GroupProcessor : IDisposable
     /// <param name="group">The deliveries of the recording, and others.</param>
     /// <param name="ct">Cancels the batch.</param>
     /// <param name="last">Whether a failed <see cref="MessageContext.ExecuteOne"/> now counts as a failed attempt.</param>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder))]
     private async ValueTask SendAsync(List<Delivery> group, CancellationToken ct, bool? last = null)
     {
         var alone = _batch.Count == 1;

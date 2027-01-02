@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using Npgsql;
+using Princz.Outbox.Threading;
 
 namespace Princz.Outbox.Persistence.Npgsql;
 
@@ -30,7 +31,7 @@ internal sealed class NpgsqlTransactionClaim : IDisposable
     }
 
     /// <summary>False when the message is done already.</summary>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder<>))]
     internal async ValueTask<bool> TryClaimAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid messageId, CancellationToken ct)
     {
         _messageId.TypedValue = messageId;

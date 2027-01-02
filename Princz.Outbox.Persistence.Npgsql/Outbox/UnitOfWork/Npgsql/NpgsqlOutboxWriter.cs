@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using CommunityToolkit.Diagnostics;
 using Microsoft.Extensions.ObjectPool;
 using Npgsql;
+using Princz.Outbox.Threading;
 
 namespace Princz.Outbox.Persistence.Npgsql;
 
@@ -503,7 +504,7 @@ public sealed partial class NpgsqlOutboxWriter(
 
     /// <summary>Inserts the events of <paramref name="buffer"/>, at least one, and commits, in one round trip. Takes the buffer back whatever
     /// the outcome. Errors as for <see cref="NpgsqlOutboxCommit.CommitAsync"/>.</summary>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder))]
     internal async ValueTask InsertAndCommitAsync(NpgsqlTransaction transaction, NpgsqlArrayWriteBuffer buffer, CancellationToken ct)
     {
         var count = buffer.Count;

@@ -1,14 +1,15 @@
 # Shared-Pool Async Method Builder
 
 ## Overview
-This directory contains an async method builder for `ValueTask<TResult>` that reuses the objects of suspended methods.
+This directory contains async method builders for `ValueTask<TResult>` and `ValueTask` that reuse the objects of suspended methods.
 The builder of .NET caches these objects per thread and per core. A window of publishes that complete on other threads
 empties those caches, so every publish allocates again. The builder here takes the object, called a box, from one pool
 that all threads share.
 
 Apply it with `[AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder<>))]`. In the library, one publish method in
 each of the Transport.KafkaDekaf, Transport.MassTransit, Transport.Nats, Transport.RabbitMqAmqp10 and
-Transport.Wolverine packages uses it. All types are internal
+Transport.Wolverine packages uses it, and so do the methods of Princz.Messaging and Persistence.Npgsql that every received
+message passes: the group, its batch, and the transaction of an `IHandleInTransaction<T>`. All types are internal
 and are in the namespace `Princz.Outbox.Threading`; other packages reach them through the `InternalsVisibleTo` list in
 the project root.
 
@@ -18,6 +19,8 @@ license. Keep their license headers and the entry in [THIRD-PARTY-NOTICES.md](..
 ## Interface
 - `SharedPoolValueTaskMethodBuilder<TResult>` is the builder. Only compiler-generated code calls its members.
   [SharedPoolValueTaskMethodBuilder.cs:SharedPoolValueTaskMethodBuilder]
+- `SharedPoolValueTaskMethodBuilder` is the same for a method that returns a `ValueTask`. It wraps the builder above with a `bool`
+  that nobody reads. [SharedPoolValueTaskMethodBuilder.cs:TaskWithoutResult]
 - `SharedPoolBox<TResult>` is the `IValueTaskSource<TResult>` behind the returned task, and
   `SharedPoolBox<TResult, TStateMachine>` the pooled box of one state machine type. [SharedPoolBox.cs:SharedPoolBox]
 - `SyncFaultBox<TResult>` holds an exception that was thrown before the method first suspended. It is never pooled.

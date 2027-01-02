@@ -4,6 +4,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Princz.Outbox;
 using Princz.Outbox.Persistence.Npgsql;
+using Princz.Outbox.Threading;
 
 namespace Princz.Messaging;
 
@@ -23,7 +24,7 @@ internal sealed partial class GroupProcessor
         Commit,
     }
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder))]
     private async ValueTask TryInTransactionsAsync(List<Delivery> group, CancellationToken ct)
     {
         var first = true;
@@ -49,7 +50,7 @@ internal sealed partial class GroupProcessor
 
     /// <summary>Handles one message and commits it, or decides why not.</summary>
     /// <returns>The deadlock or serialization failure after which it must be tried again, or null.</returns>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder<>))]
     private async ValueTask<Exception?> TryInTransactionAsync(Delivery delivery, CancellationToken ct)
     {
         _current = delivery;
@@ -109,7 +110,7 @@ internal sealed partial class GroupProcessor
     }
 
     /// <returns>Why the handler failed, or null.</returns>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder<>))]
     private async ValueTask<Exception?> HandleInTransactionAsync(Delivery delivery, NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken ct)
     {
         _transactional.Open(delivery.MessageId, connection, transaction, delivery);

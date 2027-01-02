@@ -17,7 +17,7 @@ namespace Princz.Outbox.Threading;
 /// with the same token are outside it too. A read before completion or with a stale token throws
 /// <see cref="InvalidOperationException"/> and leaves the box alone.
 /// </remarks>
-internal abstract class SharedPoolBox<TResult> : IValueTaskSource<TResult>
+internal abstract class SharedPoolBox<TResult> : IValueTaskSource<TResult>, IValueTaskSource
 {
     /// <summary>A mutable struct, so a field: every call works on this copy.</summary>
     protected ManualResetValueTaskSourceCore<TResult> _core;
@@ -35,6 +35,8 @@ internal abstract class SharedPoolBox<TResult> : IValueTaskSource<TResult>
         _core.OnCompleted(continuation, state, token, flags);
 
     public abstract TResult GetResult(short token);
+
+    void IValueTaskSource.GetResult(short token) => GetResult(token);
 }
 
 /// <summary>Holds an exception thrown before the method's first suspension. Never pooled and never counted.</summary>

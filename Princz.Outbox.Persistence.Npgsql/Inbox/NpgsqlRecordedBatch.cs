@@ -3,6 +3,7 @@ using System.Transactions;
 using CommunityToolkit.Diagnostics;
 using Npgsql;
 using NpgsqlTypes;
+using Princz.Outbox.Threading;
 
 namespace Princz.Outbox.Persistence.Npgsql;
 
@@ -148,7 +149,7 @@ internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consume
     /// known because the connection was lost; then the markers decide at the next delivery.</summary>
     /// <param name="source">Gives the connection. It needs <c>Include Failed Batched Command=true</c>.</param>
     /// <param name="ct">Cancels the batch.</param>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder))]
     internal async ValueTask SendAsync(NpgsqlDataSource source, CancellationToken ct)
     {
         // A statement without a marker would run again at every delivery.
@@ -177,7 +178,7 @@ internal sealed class NpgsqlRecordedBatch(NpgsqlOutboxWriter writer, int consume
         ? source.OpenConnectionAsync(ct)
         : ThrowHelper.ThrowInvalidOperationException<ValueTask<NpgsqlConnection>>("A recorded batch commits by itself and cannot run in a TransactionScope.");
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder))]
     private async ValueTask ExecuteAsync(NpgsqlConnection connection, CancellationToken ct)
     {
         var commands = _batch.BatchCommands;

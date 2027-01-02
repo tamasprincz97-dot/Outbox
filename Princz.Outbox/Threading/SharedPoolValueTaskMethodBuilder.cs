@@ -74,6 +74,9 @@ internal struct SharedPoolValueTaskMethodBuilder<TResult>
         }
     }
 
+    // ! For a method without a result. It has completed or suspended, as in Task, so there is a box.
+    internal ValueTask TaskWithoutResult => _syncDone ? default : new ValueTask(_box!, _box!.Version);
+
     public void AwaitOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine)
         where TAwaiter : INotifyCompletion
         where TStateMachine : IAsyncStateMachine
@@ -134,4 +137,24 @@ internal struct SharedPoolValueTaskMethodBuilder<TResult>
         box.Context = context;
         return box;
     }
+}
+
+/// <summary>As <see cref="SharedPoolValueTaskMethodBuilder{TResult}"/>, for a method that returns a <see cref="ValueTask"/>.</summary>
+[StructLayout(LayoutKind.Auto)]
+internal struct SharedPoolValueTaskMethodBuilder
+{
+    // A mutable struct, so a field that is not readonly: every call works on this copy.
+    private SharedPoolValueTaskMethodBuilder<bool> _inner;
+
+    public ValueTask Task => _inner.TaskWithoutResult;
+
+    public static SharedPoolValueTaskMethodBuilder Create() => default;
+    public void Start<TStateMachine>(ref TStateMachine stateMachine) where TStateMachine : IAsyncStateMachine => _inner.Start(ref stateMachine);
+    public readonly void SetStateMachine(IAsyncStateMachine stateMachine) => _inner.SetStateMachine(stateMachine);
+    public void SetResult() => _inner.SetResult(true);
+    public void SetException(Exception exception) => _inner.SetException(exception);
+    public void AwaitOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine)
+        where TAwaiter : INotifyCompletion where TStateMachine : IAsyncStateMachine => _inner.AwaitOnCompleted(ref awaiter, ref stateMachine);
+    public void AwaitUnsafeOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine)
+        where TAwaiter : ICriticalNotifyCompletion where TStateMachine : IAsyncStateMachine => _inner.AwaitUnsafeOnCompleted(ref awaiter, ref stateMachine);
 }
