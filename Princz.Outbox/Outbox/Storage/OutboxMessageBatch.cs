@@ -30,6 +30,7 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPo
     // The size of a slab that was left to a send's hold, for the first rent of the next batch; 0 otherwise.
     private int _slabHint;
     private int _written;
+    private int _maxPayload = Array.MaxLength;
     private readonly bool _reusable;
     // Live while 0. Any other value ends reads: Ended for a single-use instance, Pooled between a reused instance's
     // batches, and Dropped once its pool lets it go.
@@ -178,9 +179,9 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPo
 
     private void GrowSlab(int length, int pending)
     {
-        var required = checked(_written + length);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(required, Array.MaxLength);
-        var grown = ArrayPool<byte>.Shared.Rent((int)Math.Min(Array.MaxLength,
+        var required = (long)_written + length;
+        if (required > _maxPayload) throw new OutboxBatchFullException();
+        var grown = ArrayPool<byte>.Shared.Rent((int)Math.Min(_maxPayload,
             Math.Max(required, Math.Max(Math.Max(128L, _slabHint), 2L * _slab.Length))));
         _slabHint = 0;
         _slab.AsSpan(0, _written + pending).CopyTo(grown);
@@ -205,10 +206,12 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPo
 
     /// <summary>
     /// Readies a reused instance for a batch of up to <paramref name="capacity"/> messages. With
-    /// <paramref name="strictContentLeases"/> the batch's messages carry a lease of their own, bound to this batch.
+    /// <paramref name="strictContentLeases"/> the batch's messages carry a lease of their own, bound to this batch. Tests
+    /// lower <paramref name="maxPayload"/>.
     /// </summary>
-    internal void Lease(int capacity, bool strictContentLeases = false)
+    internal void Lease(int capacity, bool strictContentLeases = false, int? maxPayload = null)
     {
+        _maxPayload = maxPayload ?? Array.MaxLength;
         if (strictContentLeases) _lease = new StrictLease(this);
         if (_messages.Length < capacity)
         {
@@ -338,6 +341,9 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPo
         public readonly void Dispose() { }
     }
 }
+
+/// <summary>The next payload does not fit: one array holds all payloads of a batch. A store then claims fewer rows.</summary>
+internal sealed class OutboxBatchFullException() : InvalidOperationException("The payloads of this outbox batch do not fit in one array.");
 
 /// <summary>A message list that copies its ids in one call, so the dispatcher reads no whole message for an id.</summary>
 internal interface IOutboxBatchIds

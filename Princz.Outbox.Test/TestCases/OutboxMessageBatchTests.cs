@@ -54,6 +54,20 @@ public sealed class OutboxMessageBatchTests
         ((IPooledResettable)batch).TryReset();
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(1_000_000)] // The sum passes int.MaxValue too.
+    public void Payload_ThatPassesTheLargestArray_SaysThatTheBatchIsFull(int length)
+    {
+        using var batch = new OutboxMessageBatch(capacity: 1, reusable: true);
+        batch.Lease(2);
+        batch.Add(Guid.NewGuid(), 1, Array.MaxLength, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None);
+
+        Assert.Throws<OutboxBatchFullException>(() => batch.ReservePayload(length));
+
+        ((IPooledResettable)batch).TryReset();
+    }
+
     [Fact]
     public void CopyFrom_GrowsItsSlab_AndKeepsEveryPayloadInOrder()
     {

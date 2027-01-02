@@ -85,6 +85,9 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxEarlyClaimStore, 
     /// </summary>
     internal CommandBehavior ReadBehavior { get; init; } = CommandBehavior.SequentialAccess;
 
+    /// <summary>Tests: how many payload bytes fit in one batch, instead of the largest array.</summary>
+    internal int? MaxBatchPayload { get; init; }
+
     /// <summary>
     /// DeleteInline takes a content whose stored size (pg_column_size) is above this as stored out of line, and marks its row
     /// instead of deleting it. ponytail: PostgreSQL's default toast_tuple_target (2032 B per row) keeps an inline content below
@@ -222,15 +225,16 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxEarlyClaimStore, 
                 {
                     // Buffers are rented only once a row arrives, so an empty read rents none.
                     messages = _batches.Get();
-                    messages.Lease(batchSize, StrictContentLeases);
+                    messages.Lease(batchSize, StrictContentLeases, MaxBatchPayload);
                     if (Completion == OutboxCompletion.DeleteInline) external = ArrayPool<bool>.Shared.Rent(batchSize);
                     await ReadMessagesAsync(reader, messages, ct, onRow: true, external);
                 }
             }
             finally { session.ReturnRead(read); }
         }
-        catch
+        catch (Exception ex)
         {
+            var fits = RowsThatFit(ex, messages);
             // The read may have stopped mid-statement, so the connection is not reused.
             try { await NpgsqlOutboxReadBatch.EndAsync(connection, transaction, session, reusable: false); }
             finally
@@ -238,6 +242,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxEarlyClaimStore, 
                 if (messages is not null) _batches.Return(messages);
                 if (external is not null) ArrayPool<bool>.Shared.Return(external);
             }
+            if (fits > 0) return await ReadBatchAsync(fits, lane, ct);
             throw;
         }
         if (messages is not null) return new NpgsqlOutboxReadBatch(connection, transaction, messages, external, session, this, lane);
@@ -249,6 +254,14 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxEarlyClaimStore, 
         else await NpgsqlOutboxReadBatch.EndAsync(connection, transaction, session, reusable: true);
         return EmptyOutboxReadBatch.Instance;
     }
+
+    /// <summary>
+    /// How many rows to claim instead after a claim whose payloads did not fit in one array; 0 when it failed for another
+    /// reason. Without it, every later claim would take the same rows and fail again. The failed claim's transaction ends
+    /// first, so the rows left out are free for another dispatcher. Each claim is smaller than the one before, and one row
+    /// always fits: PostgreSQL sends no row above 1 GB.
+    /// </summary>
+    private static int RowsThatFit(Exception ex, OutboxMessageBatch? messages) => ex is OutboxBatchFullException ? messages?.Count ?? 0 : 0;
 
     // The planner prices an ordered walk over many rows above a scan and sort of the whole table, which would read all of it for
     // one row. Without sorting only the lane index gives the order. Back to the default before the second step.
@@ -320,21 +333,23 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxEarlyClaimStore, 
                 if (await reader.ReadAsync(ct))
                 {
                     messages = _batches.Get();
-                    messages.Lease(limit, StrictContentLeases);
+                    messages.Lease(limit, StrictContentLeases, MaxBatchPayload);
                     if (Completion == OutboxCompletion.DeleteInline) external = ArrayPool<bool>.Shared.Rent(limit);
                     await ReadMessagesAsync(reader, messages, ct, onRow: true, external);
                 }
             }
         }
-        catch
+        catch (Exception ex)
         {
             // As in ReadBatchAsync.
+            var fits = RowsThatFit(ex, messages);
             try { await NpgsqlOutboxReadBatch.EndAsync(connection, transaction, session, reusable: false); }
             finally
             {
                 if (messages is not null) _batches.Return(messages);
                 if (external is not null) ArrayPool<bool>.Shared.Return(external);
             }
+            if (fits > 0) return await ClaimEarlyAsync(fits, mark, exceptMarks, after, ct);
             throw;
         }
         if (messages is not null)

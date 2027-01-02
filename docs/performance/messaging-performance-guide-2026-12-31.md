@@ -334,9 +334,10 @@ pool beyond the error of Npgsql.
 
 ### GC-3. Bound the bytes of a claimed batch
 
-- **Where:** `OutboxMessageBatch.cs:179-190, 229-232`.
-- **Finding:** a claim is limited by rows. 100 rows of 1 MiB need at least 100 MiB, and while the buffer doubles, the old and the new one live together: about 192 MiB for a moment (ESTIMATE). Above `Array.MaxLength`, about 2 GiB, line 182 throws. From reading, the same rows would then be claimed and fail again, without an end. That needs rows of 21 MB on average at 100 rows, or 2.1 MB at 1,000.
-- **First:** a test for that loop, with a small limit injected instead of 2 GiB. If it is real, the fix is a correctness fix and does not wait for the rule below. Also record the size of the buffer (`outbox.batch.payload_bytes`).
+- **Where:** `OutboxMessageBatch.GrowSlab`, `NpgsqlOutboxStore.ReadBatchAsync`.
+- **Endless claim: real, and fixed.** MEASURED with PostgreSQL 17 and a limit of 4 KB instead of 2 GiB, in both table layouts: every drain failed on the same rows, sent nothing, charged no retry and released all rows, so small rows behind the large ones waited as well. The store now ends the transaction of such a claim and claims again only as many rows as fitted, at least one, so a second dispatcher gets all the others (`OutboxClaimPayloadLimitTests`). Two limits stay: the second claim reads its rows again, and a claim cut short counts as a partial batch, so the next one waits for a wake or the poll (5 s by default). Both reads share `BatchReadTimeout`, and the failed one first receives all its rows, so a claim far above 2 GiB or a slow network can still time out again and again (REASONED); lower `BatchSize` then.
+- **Finding:** a claim is limited by rows. 100 rows of 1 MiB need at least 100 MiB, and while the buffer doubles, the old and the new one live together: about 192 MiB for a moment (ESTIMATE). The endless claim above `Array.MaxLength`, about 2 GiB, needs rows of 21 MB on average at 100 rows, or 2.1 MB at 1,000.
+- **Still open:** record the size of the buffer (`outbox.batch.payload_bytes`).
 - **Then, by the rule:** an optional `MaxBatchBytes`. The claim stops at the row that passes the limit and always takes at least one. PostgreSQL allows no window function beside `FOR UPDATE`, so the sum must stand over a CTE with the locked rows:
   ```sql
   WITH locked AS MATERIALIZED (SELECT id, octet_length(content) AS size, … ORDER BY id LIMIT $1 FOR NO KEY UPDATE SKIP LOCKED)
@@ -809,7 +810,7 @@ Sorted by when they are needed.
 - **No time was decided.** Every time and CPU figure here is a lead or recorded elsewhere.
 - **The three reviews** of section 12 read and calculated; none ran anything. Read again in the code for this page: MSG-1, DB-1, GC-2, RMQ-1 to RMQ-3, OUT-2, OUT-4, MEA-1, MEA-3, MEA-9 and the throw of GC-3. The other items rest on one reading.
 - The whole path with a scoped handler, with our publisher's headers, or on Npgsql 11 with these changes. The figures by part come from Npgsql 10.0.3.
-- The fix of RMQ-2, the stall of DB-2 and the endless claim of GC-3. All three are findings from a part or from reading.
+- The fix of RMQ-2 and the stall of DB-2. Both are findings from a part or from reading.
 - The SQL of GC-3, PG-4 and PG-5; PG-3 with autovacuum on; PG-6 with several sessions.
 - Acknowledgement frames with 8 workers, writes for each publish, and memory for each connection and channel (RMQ-5, 7, 8).
 - Kafka: the bytes of both publishers and both consumers, a rebalance, and whether derived ids fit the age rules of the inbox. NATS: a real server.
