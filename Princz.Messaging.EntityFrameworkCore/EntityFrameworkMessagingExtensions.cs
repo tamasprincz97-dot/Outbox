@@ -42,6 +42,12 @@ public static class EntityFrameworkMessagingExtensions
     public static TContext Db<TContext>(this TransactionContext context) where TContext : DbContext
     {
         ArgumentNullException.ThrowIfNull(context);
-        return (TContext)context.Enlist(typeof(TContext), $"Call {nameof(UseEntityFramework)}<{typeof(TContext).Name}>() in AddMessaging.");
+        return (TContext)context.Enlist(typeof(TContext), Advice<TContext>.Text);
+    }
+
+    // For the error of Db, made once for each context: a handler asks for its context with each message.
+    private static class Advice<TContext>
+    {
+        internal static readonly string Text = $"Call {nameof(UseEntityFramework)}<{typeof(TContext).Name}>() in AddMessaging.";
     }
 }

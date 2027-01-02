@@ -70,8 +70,11 @@ internal sealed partial class GroupProcessor
         if (group.Count == 1) activity.SetTag("messaging.message.id", group[0].MessageId.ToString());
         else activity.SetTag("messaging.batch.message_count", group.Count);
 
+        // A loop and not TrueForAll, which would make a closure for each span.
         var first = OutcomeOf(group[0]);
-        if (group.TrueForAll(delivery => OutcomeOf(delivery) == first))
+        var same = 1;
+        while (same < group.Count && OutcomeOf(group[same]) == first) same++;
+        if (same == group.Count)
         {
             activity.SetTag("inbox.outcome", first);
         }

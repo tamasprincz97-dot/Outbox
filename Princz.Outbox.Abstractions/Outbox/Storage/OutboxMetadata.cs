@@ -49,6 +49,13 @@ internal static class OutboxMetadata
     // The text goes into a text column and into message bodies, never into HTML.
     private static readonly JsonWriterOptions s_writer = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
+    // A buffer and its writer for each thread, so that a Send makes only the string. Taken while in use.
+    [ThreadStatic] private static (ArrayBufferWriter<byte> Buffer, Utf8JsonWriter Writer) t_parked;
+
+    // Above 4352 bytes, the size after the first time the writer needs more room: a few headers are enough for that.
+    // A rare row with larger headers does not stay with its thread.
+    private const int MaxParkedBytes = 8192;
+
     /// <summary>The stored text for an outside message id alone. Every write path uses it, so the bytes are the same.</summary>
     internal static string Format(Guid messageId) => $$"""{"v":1,"messageId":"{{messageId:D}}"}""";
 
@@ -63,24 +70,32 @@ internal static class OutboxMetadata
         if (headers is { Count: 0 }) headers = null;
         if (conversationId is null && initiatorId is null && headers is null && queue is null)
             return messageId is { } only ? Format(only) : null;
-        var buffer = new ArrayBufferWriter<byte>(256);
-        using (var writer = new Utf8JsonWriter(buffer, s_writer))
+        var (buffer, writer) = t_parked;
+        t_parked = default;
+        if (buffer is null) writer = new Utf8JsonWriter(buffer = new ArrayBufferWriter<byte>(256), s_writer);
+        writer.WriteStartObject();
+        writer.WriteNumber("v"u8, queue is null ? 2 : 3);
+        if (messageId is { } message) writer.WriteString("messageId"u8, message);
+        if (conversationId is { } conversation) writer.WriteString("conversationId"u8, conversation);
+        if (initiatorId is { } initiator) writer.WriteString("initiatorId"u8, initiator);
+        if (queue is not null) writer.WriteString("queue"u8, queue);
+        if (headers is not null)
         {
-            writer.WriteStartObject();
-            writer.WriteNumber("v"u8, queue is null ? 2 : 3);
-            if (messageId is { } message) writer.WriteString("messageId"u8, message);
-            if (conversationId is { } conversation) writer.WriteString("conversationId"u8, conversation);
-            if (initiatorId is { } initiator) writer.WriteString("initiatorId"u8, initiator);
-            if (queue is not null) writer.WriteString("queue"u8, queue);
-            if (headers is not null)
-            {
-                writer.WriteStartObject("headers"u8);
-                foreach (var (name, value) in headers) WriteHeader(writer, name, value);
-                writer.WriteEndObject();
-            }
+            writer.WriteStartObject("headers"u8);
+            foreach (var (name, value) in headers) WriteHeader(writer, name, value);
             writer.WriteEndObject();
         }
-        return Encoding.UTF8.GetString(buffer.WrittenSpan);
+        writer.WriteEndObject();
+        writer.Flush();
+        var text = Encoding.UTF8.GetString(buffer.WrittenSpan);
+        // Not after an exception above: that buffer and writer are dropped.
+        if (buffer.Capacity <= MaxParkedBytes)
+        {
+            buffer.ResetWrittenCount();
+            writer.Reset();
+            t_parked = (buffer, writer);
+        }
+        return text;
     }
 
     private static void WriteHeader(Utf8JsonWriter writer, string name, object value)

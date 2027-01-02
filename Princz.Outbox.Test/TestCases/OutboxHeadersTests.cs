@@ -292,4 +292,26 @@ public sealed class OutboxHeadersTests
         end.SetResult();
         await late;
     }
+
+    // The writer reserves three bytes for each char of a header, so the second case outgrows the first 256 bytes of the buffer.
+    // Its allowance is for the enumerator of the sorted headers.
+    [Theory]
+    [InlineData(false, 0)]
+    [InlineData(true, 128)]
+    public void TextOfARow_ReusesItsBuffer_OnAWarmThread(bool withHeaders, int allowance)
+    {
+        Guid? conversation = withHeaders ? Guid.NewGuid() : null;
+        var headers = withHeaders ? new SortedDictionary<string, object> { ["tenant-id"] = new string('t', 100) } : null;
+        string Text() => OutboxMetadata.Format(null, conversation, conversation, headers, "allocation.queue")!;
+        var text = "";
+        for (var i = 0; i < 50; i++) text = Text();
+        // A string of n chars takes 22 + 2n bytes, rounded up to 8.
+        var stringBytes = (22 + (2 * text.Length) + 7) / 8 * 8;
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < 200; i++) Text();
+        var perText = (GC.GetAllocatedBytesForCurrentThread() - before) / 200.0;
+
+        Assert.True(perText <= stringBytes + allowance, $"A warm text allocated {perText:F1} bytes, and the string takes {stringBytes}.");
+    }
 }

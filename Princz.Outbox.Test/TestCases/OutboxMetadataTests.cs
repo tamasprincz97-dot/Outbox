@@ -88,6 +88,23 @@ public sealed class OutboxMetadataTests
         Assert.Null(Row().WithOutsideId(id).ReadQueue());
     }
 
+    // The buffer stays with its thread. A longer text, one too long to keep and a header that fails leave nothing in the next text.
+    [Fact]
+    public void Format_AfterAnotherText_OnTheSameThread_HasNothingOfIt()
+    {
+        static string? Headers(object value) => OutboxMetadata.Format(null, null, null, new() { ["a"] = value }, "q");
+        for (var i = 0; i < 2; i++)
+        {
+            foreach (var length in new[] { 1000, 20_000 })
+            {
+                var text = new string('x', length);
+                Assert.Equal($$$"""{"v":3,"queue":"q","headers":{"a":"{{{text}}}"}}""", Headers(text));
+                Assert.Equal("""{"v":3,"queue":"q","headers":{"a":1}}""", Headers(1L));
+            }
+            Assert.Throws<InvalidOperationException>(() => Headers(new object()));
+        }
+    }
+
     [Theory]
     [InlineData("a \"quoted\" \\ name")]
     [InlineData("árvíz-\U0001F4E6")]
