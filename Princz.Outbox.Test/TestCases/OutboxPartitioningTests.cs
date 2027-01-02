@@ -1063,7 +1063,8 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
         var dropped = results.Sum(r => r.PartitionsDropped);
         // A loser of a race skips (55000/42P01/55P03); whatever it skipped the next cycle finishes.
         dropped += (await a.PurgeAsync(processedBefore, t0.AddDays(-30), t0.AddDays(-30), 1000)).PartitionsDropped;
-        Assert.Equal(eligible, dropped);
+        // In Split a partition is two tables. When each store drops one of them, both count it; no table is dropped twice.
+        Assert.InRange(dropped, eligible, eligible * db.Sql.Tables.Length);
         foreach (var table in db.Sql.Tables)
             Assert.All(await PartsAsync(db, table), x => Assert.True(x.Attached && !x.Pending && x.HiTime > processedBefore));
     }
