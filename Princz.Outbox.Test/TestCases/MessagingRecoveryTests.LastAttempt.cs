@@ -62,15 +62,17 @@ public sealed partial class MessagingRecoveryTests
             await Polling.WaitUntil(() => _published.Count(one => behaviour.RunsOf(one.Order) > 1) > Messages && Firsts.All(order => behaviour.RunsOf(order) > 1),
                 "the last attempts run");
 
-            proxy.Cut(refuseFor: TimeSpan.FromSeconds(seconds));
+            // Until the last check has run, however long the stops take.
+            proxy.Cut(refuseFor: TimeSpan.FromMinutes(5));
             away.SetResult();
             for (var i = 0; i < hosts - 1; i++)
             {
-                await Task.Delay(TimeSpan.FromSeconds(seconds / (double)hosts));
+                await Task.Delay(TimeSpan.FromSeconds(seconds / (double)(hosts - 1)));
                 Assert.Equal(0, await EffectsAsync());
                 using var grace = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
                 await running[i].StopAsync(grace.Token);
             }
+            proxy.RefuseNewConnections(TimeSpan.Zero);
             // Nothing counts while the database is away: the handler fails once more when it is back. A counted attempt would end at the
             // spare delivery, with the reason ConnectionLost.
             await FaultedAsync(running[^1], faults: 1, "Failed");

@@ -130,17 +130,19 @@ public sealed partial class MessagingRecoveryTests(TestDbInDockerFixture fixture
         var producing = ProduceAsync(stop.Token);
         await WaitAsync(async () => await EffectsAsync() > 100, "the host works");
 
-        proxy.Cut(refuseFor: TimeSpan.FromSeconds(seconds));
+        // Until the checks have run, however late they come.
+        proxy.Cut(refuseFor: TimeSpan.FromMinutes(5));
         await Task.Delay(TimeSpan.FromSeconds(1));
         var during = await EffectsAsync();
         var calls = behaviour.Calls;
-        await Task.Delay(TimeSpan.FromSeconds(seconds - 2));
+        await Task.Delay(TimeSpan.FromSeconds(seconds - 1));
         Assert.Equal(during, await EffectsAsync());
         // The host still receives: the outage is not one in which nothing was tried.
         Assert.True(behaviour.Calls > calls, "no handler ran while the database was away");
         // The clock of the server also dates the effects.
         await using var clock = _database.CreateCommand("SELECT clock_timestamp()");
-        var end = ((DateTime)(await clock.ExecuteScalarAsync())!).AddSeconds(1);
+        var end = (DateTime)(await clock.ExecuteScalarAsync())!;
+        proxy.RefuseNewConnections(TimeSpan.Zero);
         await stop.CancelAsync();
         await producing;
         var waiting = 2 * _published.Count - during;

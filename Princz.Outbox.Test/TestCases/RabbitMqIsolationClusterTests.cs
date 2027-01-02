@@ -126,9 +126,8 @@ public sealed class RabbitMqIsolationClusterTests(TestDbInDockerFixture database
     {
         OutboxQueues.Add(_sick, _well);
         await using var host = await StartAsync();
-        var first = await SeedForQueueAsync(_sick, 20);
-        first.AddRange(await SeedForQueueAsync(_well, 20));
-        await UntilOpenAsync(0, first);
+        var (firstSick, firstWell) = (await SeedForQueueAsync(_sick, 20), await SeedForQueueAsync(_well, 20));
+        await UntilOpenAsync(0, [.. firstSick, .. firstWell]);
         await cluster.LoseTheLastNodeAsync();
         var sick = new List<Guid>();
         var well = new List<Guid>();
@@ -146,9 +145,16 @@ public sealed class RabbitMqIsolationClusterTests(TestDbInDockerFixture database
         Assert.Equal(0, await CountAsync("retry_count > 0 OR failed_permanently_on_utc IS NOT NULL"));
         await using var connection = await cluster.ConnectAsync();
         await using var channel = await connection.CreateChannelAsync();
+        Assert.Equal([.. firstSick, .. sick], await IdsInAsync(_sick));
+        Assert.Equal([.. firstWell, .. well], await IdsInAsync(_well));
+
         // At least once: a send that was not answered when the node went may arrive twice.
-        Assert.True(await channel.MessageCountAsync(_sick) >= 120, "a row for the sick queue is not there");
-        Assert.True(await channel.MessageCountAsync(_well) >= 120, "a row for the well queue is not there");
+        async Task<HashSet<Guid>> IdsInAsync(string queue)
+        {
+            var ids = new HashSet<Guid>();
+            while (await channel.BasicGetAsync(queue, autoAck: true) is { } message) ids.Add(Guid.Parse(message.BasicProperties.MessageId!));
+            return ids;
+        }
     }
 
     private async Task<List<Guid>> SeedForQueueAsync(string queue, int count)

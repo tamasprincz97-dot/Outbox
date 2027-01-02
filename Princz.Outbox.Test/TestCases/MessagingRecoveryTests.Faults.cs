@@ -57,14 +57,13 @@ public sealed partial class MessagingRecoveryTests
     [Fact]
     public async Task ProcessKilledAtTheLastAttempt_AfterTheFaultIsStored_TheNextDeliveryStoresItAgain_UnderOneId()
     {
-        await using var database = ToDatabase();
         var id = OutboxMessageIds.New();
         await using var toBroker = ToBroker();
         // The second delivery of the queue ends here: Basic.Reject of tag 2 without a requeue. The first one, a reject with a requeue, goes through.
         var rejected = toBroker.HoldAt(RejectOf(2, requeue: false));
         var behaviour = new RecoveryHost.Behaviour();
         using var host = NewHost(behaviour);
-        using (var child = await FailingChildAsync(BrokerThrough(toBroker), Through(database)))
+        using (var child = await FailingChildAsync(BrokerThrough(toBroker), TestDbContextFactory.ConnectionString))
         {
             await DeliverAsync(id);
             await child.ExpectAsync(RecoveryHost.Failing);
@@ -81,7 +80,7 @@ public sealed partial class MessagingRecoveryTests
         Assert.Equal(0, behaviour.Calls);
         var faults = await FaultsAsync(id);
         Assert.Equal([("ConnectionLost", 2), ("Failed", 2)], faults.Select(fault => (fault.Reason, fault.Attempts)).Order());
-        Assert.Equal(1, faults.Select(fault => fault.MessageId).Distinct().Count());
+        Assert.Single(faults.Select(fault => fault.MessageId).Distinct());
         Assert.Equal(1, await HeardAsync(id));
     }
 
@@ -94,11 +93,8 @@ public sealed partial class MessagingRecoveryTests
         var id = OutboxMessageIds.New();
         var insert = database.HoldAt(Encoding.UTF8.GetBytes("\"reason\":\"Failed\""));
         var behaviour = new RecoveryHost.Behaviour();
-        using var host = NewHost(behaviour);
-        using var child = await FailingChildAsync(broker.ConnectionString, Through(database));
+        using var host = await HostAsync(behaviour, Through(database), faults: true);
         await DeliverAsync(id);
-        await child.ExpectAsync(RecoveryHost.Failing);
-        await child.ExpectAsync(RecoveryHost.Failing);
         await insert.WaitAsync(TimeSpan.FromSeconds(30));
         // The insert stays before the server. Then it goes on, and nothing of what the server answers comes back.
         database.HoldAnswers();
@@ -107,10 +103,11 @@ public sealed partial class MessagingRecoveryTests
         database.Cut();
         database.ReleaseAnswers();
 
-        await EndedAsync(null, id, FaultReason.ConnectionLost);
+        await EndedAsync(host, id, FaultReason.ConnectionLost);
+        Assert.Equal(2, behaviour.Calls);
         var faults = await FaultsAsync(id);
         Assert.Equal([("ConnectionLost", 2), ("Failed", 2)], faults.Select(fault => (fault.Reason, fault.Attempts)).Order());
-        Assert.Equal(1, faults.Select(fault => fault.MessageId).Distinct().Count());
+        Assert.Single(faults.Select(fault => fault.MessageId).Distinct());
         Assert.Equal(1, await HeardAsync(id));
         Assert.Equal(0L, await ScalarAsync("SELECT count(*) FROM recovery_effects WHERE what <> 'fault'"));
     }
@@ -175,17 +172,19 @@ public sealed partial class MessagingRecoveryTests
                 var behaviour = new RecoveryHost.Behaviour();
                 waiting.Add((await HostAsync(behaviour, Through(database), faults: true), behaviour));
             }
-            database.Cut(refuseFor: TimeSpan.FromSeconds(seconds));
+            // Until the last check has run, however long the stops take.
+            database.Cut(refuseFor: TimeSpan.FromMinutes(5));
             // The broker counts the delivery whose connection ends. The one that follows goes to a host that cannot reach its database.
             toBroker.Cut();
             using (var grace = new CancellationTokenSource(TimeSpan.FromMilliseconds(200))) await first.StopAsync(grace.Token);
             for (var i = 0; i < hosts - 1; i++)
             {
-                await Task.Delay(TimeSpan.FromSeconds(seconds / (double)hosts));
+                await Task.Delay(TimeSpan.FromSeconds(seconds / (double)(hosts - 1)));
                 await StillUndecidedAsync(id);
                 using var grace = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
                 await waiting[i].Host.StopAsync(grace.Token);
             }
+            database.RefuseNewConnections(TimeSpan.Zero);
             await EndedAsync(waiting[^1].Host, id, FaultReason.ConnectionLost);
             Assert.All(waiting, one => Assert.Equal(0, one.Behaviour.Calls));
         }
@@ -205,17 +204,17 @@ public sealed partial class MessagingRecoveryTests
     };
 
     /// <summary>Waits until the message is ended: one dead letter, one fault id, one row at the subscriber and empty queues. Stops <paramref name="host"/>.</summary>
-    private async Task EndedAsync(IHost? host, Guid id, FaultReason reason)
+    private async Task EndedAsync(IHost host, Guid id, FaultReason reason)
     {
         await WaitAsync(async () => await CountAsync(FailQueue + ".dead-letters") == 1 && await HeardAsync(id) == 1 && (await FaultsAsync(id)).Count >= 1
             && await OpenRowsAsync() == 0 && await CountAsync($"{_service}.{RecoveryHost.HearQueue}") == 0, "the message is ended", 60);
-        if (host is not null) await host.StopAsync();
+        await host.StopAsync();
         // A message that is not ended comes back when its host is gone.
         Assert.Equal((0L, 0L, 1L), (await CountAsync(FailQueue), await CountAsync($"{_service}.{RecoveryHost.HearQueue}"), await CountAsync(FailQueue + ".dead-letters")));
         var faults = await FaultsAsync(id);
         Assert.Equal(reason.ToString(), faults[^1].Reason);
         Assert.All(faults, fault => Assert.Equal(2, fault.Attempts));
-        Assert.Equal(1, faults.Select(fault => fault.MessageId).Distinct().Count());
+        Assert.Single(faults.Select(fault => fault.MessageId).Distinct());
         Assert.Equal(1, await HeardAsync(id));
     }
 

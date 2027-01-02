@@ -53,7 +53,7 @@ internal sealed class PausableTcpProxy : IAsyncDisposable
         Pause();
     }
 
-    /// <summary>Holds the client's bytes from the first read on that has this pattern: a request that is known to be sent and not to have
+    /// <summary>Holds the client's bytes from the read on that completes this pattern: a request that is known to be sent and not to have
     /// reached the server. The task ends when that happens. <see cref="Resume"/> lets it go. Once for each proxy.</summary>
     public Task HoldAt(params byte[] pattern)
     {
@@ -150,6 +150,7 @@ internal sealed class PausableTcpProxy : IAsyncDisposable
     {
         var buffer = new byte[64 * 1024];
         var frames = pausable ? Frames?.ForConnection() : null;
+        byte[] before = [];
         try
         {
             while (true)
@@ -158,11 +159,17 @@ internal sealed class PausableTcpProxy : IAsyncDisposable
                 var read = await from.ReadAsync(buffer, _stop.Token);
                 if (read == 0) return;
                 frames?.Read(buffer.AsSpan(0, read));
-                if (pausable && _holdAt is { } pattern && buffer.AsSpan(0, read).IndexOf(pattern) >= 0)
+                if (pausable && _holdAt is { } pattern)
                 {
-                    _holdAt = null;
-                    PauseAtOnce();
-                    _reached.TrySetResult();
+                    // A pattern can begin in one read and end in the next.
+                    byte[] seen = [.. before, .. buffer.AsSpan(0, read)];
+                    before = seen[^Math.Min(seen.Length, pattern.Length - 1)..];
+                    if (seen.AsSpan().IndexOf(pattern) >= 0)
+                    {
+                        _holdAt = null;
+                        PauseAtOnce();
+                        _reached.TrySetResult();
+                    }
                 }
                 if (pausable && _atOnce && _paused is { } later) await later.Task.WaitAsync(_stop.Token);
                 if (!pausable && _held is { } held) await held.Task.WaitAsync(_stop.Token);
