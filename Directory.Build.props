@@ -4,12 +4,12 @@
     <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
   </PropertyGroup>
 
-  <!-- NuGet metadata shared by the sixteen Princz.Outbox.* packages. Each csproj keeps its own PackageId, Version,
-       Description and PackageTags. The repository URL is set here. The license is set per csproj, not here: MIT
-       in twelve packages; Compression.Zstd, Serialization.MemoryPack, Serialization.MessagePack and
-       Diagnostics.HealthChecks declare none, by the owner's decision.
+  <!-- NuGet metadata shared by the sixteen Princz.Outbox.* packages, and by Princz.Messaging.*, which has no package yet.
+       Each csproj keeps its own PackageId, Version, Description and PackageTags. The repository URL is set here. The
+       license is set per csproj, not here: MIT in twelve packages; Compression.Zstd, Serialization.MemoryPack,
+       Serialization.MessagePack and Diagnostics.HealthChecks declare none, by the owner's decision.
        Directory.Build.targets packs the README and turns sibling project references into exact dependencies. -->
-  <PropertyGroup Condition="$(MSBuildProjectName.StartsWith('Princz.Outbox')) and '$(MSBuildProjectName)' != 'Princz.Outbox.Test' and '$(MSBuildProjectName)' != 'Princz.Outbox.Benchmark'">
+  <PropertyGroup Condition="($(MSBuildProjectName.StartsWith('Princz.Outbox')) or $(MSBuildProjectName.StartsWith('Princz.Messaging'))) and '$(MSBuildProjectName)' != 'Princz.Outbox.Test' and '$(MSBuildProjectName)' != 'Princz.Outbox.Benchmark'">
     <Authors>Tamás Princz</Authors>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <IncludeSymbols>true</IncludeSymbols>

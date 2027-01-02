@@ -5,13 +5,16 @@
     <None Include="$(MSBuildThisFileDirectory)README.md" Condition="!Exists('$(MSBuildProjectDirectory)/README.md')" Link="README.md" Visible="false" Pack="true" PackagePath="\" />
   </ItemGroup>
 
-  <!-- The packages are built, versioned and released together and use each other's internals (InternalsVisibleTo in
-       Princz.Outbox/Global.cs), so a Princz.Outbox.* project reference packs as an exact dependency, [version], instead of
-       NuGet's default minimum (>= version). A mixed-version install then fails at restore, not at run time with
-       MissingMethodException. ci/pack-release.sh checks every packed nuspec for it. -->
+  <!-- The packages are built, versioned and released together and use each other's internals (InternalsVisibleTo in their
+       Global.cs), so a Princz.Outbox.* or Princz.Messaging.* project reference packs as an exact dependency, [version], instead
+       of NuGet's default minimum (>= version). Mixed versions then show at restore, not only at run time with
+       MissingMethodException: as an error (NU1107, NU1605), or as the warning NU1608 when the application itself references
+       the higher version. ci/pack-release.sh checks every packed nuspec for the Princz.Outbox.* ones; Princz.Messaging.* has
+       no package yet. -->
   <Target Name="PinSiblingPackageVersions" AfterTargets="_GetProjectReferenceVersions">
     <ItemGroup>
-      <_ProjectReferencesWithVersions Condition="'%(Filename)' == 'Princz.Outbox' or $([System.String]::Copy('%(Filename)').StartsWith('Princz.Outbox.'))">
+      <_ProjectReferencesWithVersions Condition="'%(Filename)' == 'Princz.Outbox' or $([System.String]::Copy('%(Filename)').StartsWith('Princz.Outbox.'))
+                                                or '%(Filename)' == 'Princz.Messaging' or $([System.String]::Copy('%(Filename)').StartsWith('Princz.Messaging.'))">
         <ProjectVersion>[%(ProjectVersion)]</ProjectVersion>
       </_ProjectReferencesWithVersions>
     </ItemGroup>
