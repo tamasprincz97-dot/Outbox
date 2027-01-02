@@ -135,10 +135,15 @@ public sealed partial class MessagingRecoveryTests(TestDbInDockerFixture fixture
         await Task.Delay(TimeSpan.FromSeconds(1));
         var during = await EffectsAsync();
         var calls = behaviour.Calls;
+        // The outage is not one in which nothing was tried. The outbox of the host is away too, so its queues can be empty: another host fills them.
+        using (var sender = RecoveryHost.Create(broker.ConnectionString, TestDbContextFactory.ConnectionString, _service, new(), receives: false))
+        {
+            await sender.StartAsync();
+            await WaitAsync(() => Task.FromResult(behaviour.Calls > calls), "a handler runs while the database is away");
+            await sender.StopAsync();
+        }
         await Task.Delay(TimeSpan.FromSeconds(seconds - 1));
         Assert.Equal(during, await EffectsAsync());
-        // The host still receives: the outage is not one in which nothing was tried.
-        Assert.True(behaviour.Calls > calls, "no handler ran while the database was away");
         // The clock of the server also dates the effects.
         await using var clock = _database.CreateCommand("SELECT clock_timestamp()");
         var end = (DateTime)(await clock.ExecuteScalarAsync())!;
