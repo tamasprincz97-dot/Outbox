@@ -73,6 +73,15 @@ internal class Delivery
     /// <summary>Why the message failed, until its marker was looked for.</summary>
     internal Exception? Failure { get; set; }
 
+    /// <summary>The hash of the key, or null for a message that waits for no other. Two keys with one hash wait for each other.</summary>
+    internal int? Key { get; set; }
+
+    /// <summary>The message, decoded for its key. For the first run of the handler only.</summary>
+    internal object? Message { get; set; }
+
+    /// <summary>Why there is no key. Each run of the handler fails with it.</summary>
+    internal Exception? KeyFailure { get; set; }
+
     /// <summary>Why a filter left the message out the last time that its handler was to run, or null.</summary>
     internal string? SkipReason { get; set; }
 

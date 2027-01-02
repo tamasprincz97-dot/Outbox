@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Data;
 using System.Diagnostics;
+using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 using Microsoft.Extensions.DependencyInjection;
@@ -22,6 +23,29 @@ internal abstract class HandlerRoute
 
     /// <summary>What runs around the handler. Null when there is nothing.</summary>
     internal HandlerFilters? Filters { get; set; }
+
+    /// <summary>The hash of the key of a message, or null for one that waits for no other. Null when the class has no key.</summary>
+    internal Func<object, int?>? KeyOf { get; set; }
+
+    /// <summary>Decodes the message for its key. The first run of the handler gets this object, and a later one decodes again.</summary>
+    internal void ReadKey(Delivery delivery)
+    {
+        (delivery.Key, delivery.Message, delivery.KeyFailure) = (null, null, null);
+        // Nothing of a spare one runs: it may be what ended the process.
+        if (KeyOf is null || delivery.IsSpare) return;
+        try
+        {
+            var message = Decode(delivery);
+            delivery.Key = KeyOf(message);
+            delivery.Message = message;
+        }
+        // The message fails with it when its handler is to run.
+        catch (Exception e) { delivery.KeyFailure = e; }
+    }
+
+    /// <summary>Decodes the body of <paramref name="delivery"/>.</summary>
+    /// <exception cref="UnreadableMessageException">The body is not the JSON of the message.</exception>
+    protected abstract object Decode(Delivery delivery);
 
     /// <summary>Decodes the body of <paramref name="delivery"/> before it returns; the handler never sees the buffer.</summary>
     /// <exception cref="UnreadableMessageException">The body is not the JSON of the message.</exception>
@@ -71,6 +95,16 @@ internal abstract class HandlerRoute
         }
     }
 
+    /// <summary>The message for one run of the handler.</summary>
+    protected T Take<T>(Delivery delivery, JsonTypeInfo<T> json)
+    {
+        if (delivery.KeyFailure is { } failure) ExceptionDispatchInfo.Throw(failure);
+        if (delivery.Message is not { } message) return Decode(delivery, json);
+        // The handler can change it, so a later run gets another one.
+        delivery.Message = null;
+        return (T)message;
+    }
+
     protected T Decode<T>(Delivery delivery, JsonTypeInfo<T> json)
     {
         if (delivery.DecodedBytes == 0) return Parse(delivery.Body.Span, json);
@@ -100,9 +134,11 @@ internal abstract class RecordingRoute<T>(JsonTypeInfo<T> json) : HandlerRoute
 {
     protected abstract ValueTask CallAsync(T message, MessageContext context, CancellationToken ct);
 
+    protected sealed override object Decode(Delivery delivery) => Decode(delivery, json)!;
+
     internal sealed override ValueTask HandleAsync(Delivery delivery, MessageContext context, CancellationToken ct)
     {
-        var message = Decode(delivery, json);
+        var message = Take(delivery, json);
         return Filters is null ? CallAsync(message, context, ct) : context.Filtering.RunAsync(this, message!, ct);
     }
 
@@ -142,9 +178,11 @@ internal abstract class ClaimedRoute<T>(JsonTypeInfo<T> json, IsolationLevel iso
 {
     protected abstract ValueTask CallAsync(T message, TransactionContext context, CancellationToken ct);
 
+    protected sealed override object Decode(Delivery delivery) => Decode(delivery, json)!;
+
     internal sealed override ValueTask HandleAsync(Delivery delivery, TransactionContext context, CancellationToken ct)
     {
-        var message = Decode(delivery, json);
+        var message = Take(delivery, json);
         return Filters is null ? CallAsync(message, context, ct) : context.Filtering.RunAsync(this, message!, ct);
     }
 

@@ -143,17 +143,24 @@ internal sealed partial class RabbitMqReceivers(MessagingStorage storage, Handle
 
     public async ValueTask DisposeAsync() => await StopAsync(CancellationToken.None);
 
-    private RabbitMqReceiver Create(HandlerEndpoint endpoint) => new(connection(endpoint.Queue), new()
+    private RabbitMqReceiver Create(HandlerEndpoint endpoint)
     {
-        Queue = new(endpoint.Queue) { DeliveryLimit = options.DeliveryLimit, RetryMinimum = options.RetryMinimum, RetryMaximum = options.RetryMaximum },
-        Workers = endpoint.Concurrency,
-        GroupSize = endpoint.GroupSize,
-        Prefetch = endpoint.Prefetch,
-        MaxMessageBytes = options.MaxMessageBytes,
-        MaxBufferedBytes = options.MaxBufferedBytes,
-        ReconnectMinimum = options.ReconnectMinimum,
-        UnknownNameWait = options.UnknownNameWait,
-    }, endpoint.Routes, () => endpoint.CreateProcessor(new() { HandlerTimeout = endpoint.Timeout ?? options.HandlerTimeout }), time, _logger);
+        var timeout = endpoint.Timeout ?? options.HandlerTimeout;
+        // A handler that hangs would never free its key, and the messages of that key would fill the prefetch.
+        if (endpoint.HasKey && timeout == Timeout.InfiniteTimeSpan)
+            throw new InvalidOperationException($"{endpoint.Handler} has IHandleByKey<T, TKey> and no time limit. Give it [Handler(TimeoutSeconds = …)], or the host a {nameof(RabbitMqMessagingOptions.HandlerTimeout)}.");
+        return new(connection(endpoint.Queue), new()
+        {
+            Queue = new(endpoint.Queue) { DeliveryLimit = options.DeliveryLimit, RetryMinimum = options.RetryMinimum, RetryMaximum = options.RetryMaximum },
+            Workers = endpoint.Concurrency,
+            GroupSize = endpoint.GroupSize,
+            Prefetch = endpoint.Prefetch,
+            MaxMessageBytes = options.MaxMessageBytes,
+            MaxBufferedBytes = options.MaxBufferedBytes,
+            ReconnectMinimum = options.ReconnectMinimum,
+            UnknownNameWait = options.UnknownNameWait,
+        }, endpoint.Routes, () => endpoint.CreateProcessor(new() { HandlerTimeout = timeout }), time, _logger);
+    }
 
     [LoggerMessage(10, LogLevel.Information, "{Handler} receives from queue {Queue} as consumer {ConsumerId} with a prefetch of {Prefetch}: {MessageNames}.")]
     private static partial void LogEndpoint(ILogger logger, Type handler, string queue, int consumerId, ushort prefetch, string messageNames);

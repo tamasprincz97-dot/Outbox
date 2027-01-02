@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
@@ -13,7 +14,11 @@ namespace Princz.Messaging;
 
 /// <summary>One handler class with everything that a receiver needs. A prefetch of 0 leaves it to the receiver.</summary>
 internal sealed record HandlerEndpoint(Type Handler, string Queue, int ConsumerId, int GroupSize, int Concurrency, ushort Prefetch,
-    IReadOnlyDictionary<string, HandlerRoute> Routes, TimeSpan? Timeout, Func<GroupLimits, GroupProcessor> CreateProcessor);
+    IReadOnlyDictionary<string, HandlerRoute> Routes, TimeSpan? Timeout, Func<GroupLimits, GroupProcessor> CreateProcessor)
+{
+    /// <summary>Whether the class has <see cref="IHandleByKey{T,TKey}"/>, which is then for each of its messages.</summary>
+    internal bool HasKey => MessagingBuilder.KeysOf(Handler).Length > 0;
+}
 
 /// <summary>Builds the endpoints when the host starts, by reflection, so that a delivery needs none. Owns the handlers that are one instance.</summary>
 internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvider services) : IAsyncDisposable, IDisposable
@@ -115,10 +120,28 @@ internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvi
                 ? Activator.CreateInstance(typeof(ScopedHandlerRoute<>).MakeGenericType(message), handler, info)
                 : Activator.CreateInstance(typeof(HandlerRoute<>).MakeGenericType(message), instance, info))!;
         route.Decoder = decoder;
+        if (MessagingBuilder.KeysOf(handler).FirstOrDefault(type => type.GenericTypeArguments[0] == message) is { } keyed) route.KeyOf = KeyOf(handler, keyed);
         if (_filters.Length > 0) route.Filters = new(queue, _filters);
         if (messaging.SendsFaults && !MessagingNames.IsFault(message)) route.Fault = new(MessageTypeHelper.GetIdFromType(typeof(Faulted<>).MakeGenericType(message)), queue);
         return route;
     }
+
+    private Func<object, int?> KeyOf(Type handler, Type keyed) =>
+        (Func<object, int?>)typeof(HandlerEndpoints).GetMethod(nameof(HashOf), BindingFlags.NonPublic | BindingFlags.Static)!
+            .MakeGenericMethod([handler, .. keyed.GenericTypeArguments]).Invoke(null, [KeyHash.Seed(services.GetRequiredService<NpgsqlOutboxWriter>().Schema)])!;
+
+    // One for each type, so that no key is boxed.
+    private static Func<object, int?> HashOf<THandler, T, TKey>(uint seed) where THandler : IHandleByKey<T, TKey> => (Delegate)(Func<T, TKey>)THandler.KeyOf switch
+    {
+        Func<T, Guid> keyOf => message => KeyHash.Of(seed, keyOf((T)message)),
+        Func<T, Guid?> keyOf => message => keyOf((T)message) is { } key ? KeyHash.Of(seed, key) : null,
+        Func<T, int> keyOf => message => KeyHash.Of(seed, keyOf((T)message)),
+        Func<T, int?> keyOf => message => keyOf((T)message) is { } key ? KeyHash.Of(seed, key) : null,
+        Func<T, long> keyOf => message => KeyHash.Of(seed, keyOf((T)message)),
+        Func<T, long?> keyOf => message => keyOf((T)message) is { } key ? KeyHash.Of(seed, key) : null,
+        Func<T, string?> keyOf => message => keyOf((T)message) is { } key ? KeyHash.Of(seed, key) : null,
+        _ => throw new UnreachableException($"{typeof(TKey)} was refused at the registration."),
+    };
 
     // Null for a handler or a filter that needs a scope.
     private object? InstanceOf(Type handler)

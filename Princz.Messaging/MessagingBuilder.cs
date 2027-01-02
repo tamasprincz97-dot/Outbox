@@ -15,6 +15,8 @@ public sealed class MessagingBuilder
     // More than the different statements that one connection sees: the group itself has seven, and the handlers add theirs.
     private const string PreparedByDefault = "Max Auto Prepare=50;Auto Prepare Min Usages=2;";
 
+    private static readonly Type[] KeyTypes = [typeof(Guid), typeof(int), typeof(long), typeof(string)];
+
     private readonly List<Type> _handlers = [];
     private readonly HashSet<Type> _messages = [];
     private readonly List<Type> _filters = [];
@@ -145,7 +147,7 @@ public sealed class MessagingBuilder
     {
         ArgumentNullException.ThrowIfNull(assembly);
         foreach (var type in assembly.GetTypes())
-            if (type is { IsClass: true, IsAbstract: false, ContainsGenericParameters: false } && MessagesOf(type).Any()) AddHandler(type);
+            if (type is { IsClass: true, IsAbstract: false, ContainsGenericParameters: false } && (MessagesOf(type).Any() || KeysOf(type).Length > 0)) AddHandler(type);
         return AddMessages(assembly);
     }
 
@@ -191,6 +193,7 @@ public sealed class MessagingBuilder
         if (!inTransaction && settings.OwnIsolationLevel is not null) ThrowHelper.ThrowInvalidOperationException($"{handler}: [Handler(IsolationLevel = …)] needs IHandleInTransaction<T>. The statements of IHandle<T> are committed in one batch.");
         if (settings.IsolationLevel is not (IsolationLevel.ReadCommitted or IsolationLevel.RepeatableRead or IsolationLevel.Serializable or IsolationLevel.Snapshot))
             ThrowHelper.ThrowInvalidOperationException($"{handler}: [Handler(IsolationLevel = {settings.IsolationLevel})] must be ReadCommitted, RepeatableRead, Snapshot or Serializable.");
+        CheckKeys(handler, messages, settings);
         var groupSize = HandlerEndpoints.GroupSizeOf(handler, settings);
         if (settings.Queue is not null && string.IsNullOrWhiteSpace(settings.Queue)) ThrowHelper.ThrowInvalidOperationException($"{handler}: [Handler(Queue = …)] needs a name.");
         if (settings.GroupSize is < 1 or > 1_000) ThrowHelper.ThrowInvalidOperationException($"{handler}: [Handler(GroupSize = {settings.GroupSize})] must be from 1 to 1000.");
@@ -206,6 +209,27 @@ public sealed class MessagingBuilder
         _messages.UnionWith(messages);
         return this;
     }
+
+    // The receiver checks the time limit, which can come from the host.
+    private static void CheckKeys(Type handler, Type[] messages, HandlerAttribute settings)
+    {
+        var keyed = KeysOf(handler);
+        if (keyed.Length == 0) return;
+        Type[] keys = [.. keyed.Select(static type => Nullable.GetUnderlyingType(type.GenericTypeArguments[1]) ?? type.GenericTypeArguments[1]).Distinct()];
+        if (keys.Length > 1) ThrowHelper.ThrowInvalidOperationException($"{handler} has keys of the types {string.Join(" and ", keys.AsEnumerable())}, which are never equal. Use one type.");
+        if (!KeyTypes.Contains(keys[0])) ThrowHelper.ThrowInvalidOperationException($"{handler} has a key of the type {keys[0]}. It must be a Guid, an int, a long or a string. For an id type of your own, return its value.");
+        foreach (var message in messages)
+            if (keyed.Count(type => type.GenericTypeArguments[0] == message) != 1)
+                ThrowHelper.ThrowInvalidOperationException($"{handler} needs exactly one IHandleByKey<{message.Name}, …>, because a class has a key for each of its messages or for none. Let KeyOf return null for a message that need not wait.");
+        foreach (var type in keyed)
+            if (!messages.Contains(type.GenericTypeArguments[0]))
+                ThrowHelper.ThrowInvalidOperationException($"{handler} has a key for {type.GenericTypeArguments[0]}, which it does not handle. It needs IHandle<T> or IHandleInTransaction<T> for it.");
+        if (settings.IsolationLevel != IsolationLevel.ReadCommitted)
+            ThrowHelper.ThrowInvalidOperationException($"{handler}: [Handler(IsolationLevel = {settings.IsolationLevel})] must be ReadCommitted for a class with IHandleByKey<T, TKey>. A stricter level can read what was there before the message got its key.");
+    }
+
+    /// <summary>Each <see cref="IHandleByKey{T,TKey}"/> of the class.</summary>
+    internal static Type[] KeysOf(Type handler) => Array.FindAll(handler.GetInterfaces(), static type => type.IsGenericType && type.GetGenericTypeDefinition() == typeof(IHandleByKey<,>));
 
     internal static IEnumerable<Type> MessagesOf(Type handler) => HandledBy(handler, typeof(IHandle<>)).Concat(HandledBy(handler, typeof(IHandleInTransaction<>)));
 
