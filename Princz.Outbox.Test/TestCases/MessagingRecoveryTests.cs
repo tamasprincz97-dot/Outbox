@@ -34,7 +34,7 @@ public sealed partial class MessagingRecoveryTests(TestDbInDockerFixture fixture
         await using (var channel = await connection.CreateChannelAsync())
         {
             // The queues of the last test would get the messages of this one.
-            foreach (var exchange in new[] { "recovery.recorded.v1", "recovery.transaction.v1", "recovery.done.v1", "recovery.recorded.v1.faulted", "recovery.transaction.v1.faulted" }) await channel.ExchangeDeleteAsync(exchange);
+            foreach (var exchange in new[] { "recovery.recorded.v1", "recovery.transaction.v1", "recovery.done.v1", "recovery.recorded.v1.faulted", "recovery.transaction.v1.faulted", "recovery.fragile.v1", "recovery.fragile.v1.faulted" }) await channel.ExchangeDeleteAsync(exchange);
         }
         // Never started: it writes events, and sends none.
         _producer = RecoveryHost.Create(broker.ConnectionString, TestDbContextFactory.ConnectionString, _service, new(), receives: false);
@@ -44,6 +44,8 @@ public sealed partial class MessagingRecoveryTests(TestDbInDockerFixture fixture
     {
         _producer.Dispose();
         await _database.DisposeAsync();
+        // PublishFaults allows a fault to have no subscriber, which a later test with a publisher would meet.
+        MessageTypeHelper.ForgetNoSubscribers();
     }
 
     [Theory]
@@ -265,9 +267,9 @@ public sealed partial class MessagingRecoveryTests(TestDbInDockerFixture fixture
         }
     }
 
-    private async Task<IHost> HostAsync(RecoveryHost.Behaviour? behaviour = null, string? database = null, bool faults = false)
+    private async Task<IHost> HostAsync(RecoveryHost.Behaviour? behaviour = null, string? database = null, string? brokerUri = null, bool faults = false)
     {
-        var host = RecoveryHost.Create(broker.ConnectionString, database ?? TestDbContextFactory.ConnectionString, _service, behaviour ?? new(), faults: faults);
+        var host = RecoveryHost.Create(brokerUri ?? broker.ConnectionString, database ?? TestDbContextFactory.ConnectionString, _service, behaviour ?? new(), faults: faults);
         await host.StartAsync();
         return host;
     }
@@ -355,6 +357,15 @@ public sealed partial class MessagingRecoveryTests(TestDbInDockerFixture fixture
         {
             var read = await _process.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(60));
             Assert.True(read == line, $"The process said '{read}' and not '{line}'. {(read is null ? await _errors : "")}");
+        }
+
+        /// <summary>A read of the output that must not end in time. The process must outlive it.</summary>
+        public async Task ExpectSilenceAsync(TimeSpan howLong)
+        {
+            string? read;
+            try { read = await _process.StandardOutput.ReadLineAsync().WaitAsync(new CancellationTokenSource(howLong).Token); }
+            catch (OperationCanceledException) { return; }
+            Assert.Fail(read is null ? $"The process ended. {await _errors}" : $"The process said '{read}' and nothing was expected.");
         }
 
         public async Task KillAsync()

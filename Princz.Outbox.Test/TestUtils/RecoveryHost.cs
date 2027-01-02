@@ -19,6 +19,12 @@ internal static class RecoveryHost
     internal const string Ready = "ready", Holding = "holding";
     internal const string Recorded = "recorded", InTransaction = "in transaction", Both = "both";
 
+    /// <summary>The kind of the handler that fails, and the word its process says at each of its calls.</summary>
+    internal const string Fragile = "fragile", Failing = "failing";
+
+    /// <summary>The queues of the handler that fails and of the one that hears its faults.</summary>
+    internal const string FailQueue = "fail-work", HearQueue = "hear-fault";
+
     /// <summary>For the handler with recorded statements, in groups.</summary>
     [Message("recovery.recorded.v1")]
     public sealed record RecordedWork(Guid Order, int Number, string Note);
@@ -30,6 +36,10 @@ internal static class RecoveryHost
     [Message("recovery.done.v1")]
     public sealed record WorkDone(Guid Order, string Note);
 
+    /// <summary>Its handler fails, so the message ends as a dead letter, with a fault when the host publishes them.</summary>
+    [Message("recovery.fragile.v1")]
+    public sealed record FragileWork(Guid Order, int Number);
+
     /// <summary>What the handlers do besides their work.</summary>
     public sealed class Behaviour
     {
@@ -37,6 +47,9 @@ internal static class RecoveryHost
         public string? Held { get; init; }
 
         public int DelayMilliseconds { get; init; }
+
+        /// <summary>Each call of a handler, with its kind.</summary>
+        public Action<string> Report { get; init; } = static _ => { };
 
         /// <summary>No handler goes on before this ends.</summary>
         public Task Gate { get; init; } = Task.CompletedTask;
@@ -65,6 +78,7 @@ internal static class RecoveryHost
         internal async ValueTask BeginAsync(string kind, Guid order, int number, CancellationToken ct)
         {
             Interlocked.Increment(ref _calls);
+            Report(kind);
             var run = _runs.AddOrUpdate(order, 1, static (_, before) => before + 1);
             await Gate.WaitAsync(ct);
             if (run == 1 && number < FailsOnce) throw new FormatException("The first delivery fails.");
@@ -100,6 +114,25 @@ internal static class RecoveryHost
             };
             await insert.ExecuteNonQueryAsync(ct);
             context.Publish(new WorkDone(message.Order, message.Note));
+        }
+    }
+
+    public sealed class FailWork(Behaviour behaviour) : IHandle<FragileWork>
+    {
+        public async ValueTask HandleAsync(FragileWork message, MessageContext context, CancellationToken ct)
+        {
+            await behaviour.BeginAsync(Fragile, message.Order, message.Number, ct);
+            throw new FormatException("It fails.");
+        }
+    }
+
+    /// <summary>A row for each fault. Its marker keeps a second copy of one fault, which has one message id, from making a second row.</summary>
+    public sealed class HearFault : IHandle<Faulted<FragileWork>>
+    {
+        public ValueTask HandleAsync(Faulted<FragileWork> message, MessageContext context, CancellationToken ct)
+        {
+            context.Execute($"INSERT INTO recovery_effects (message_id, order_id, what) VALUES ({context.MessageId}, {message.FaultedMessageId}, 'fault')");
+            return ValueTask.CompletedTask;
         }
     }
 
@@ -142,7 +175,8 @@ internal static class RecoveryHost
                 options.ReconnectMinimum = TimeSpan.FromMilliseconds(50);
                 if (faults) options.DeliveryLimit = 1;
             });
-            if (faults) m.PublishFaults().AddHandler<NoteFault>();
+            if (faults) m.PublishFaults().AddHandler<NoteFault>().AddHandler<FailWork>().AddHandler<HearFault>();
+            else m.AddMessage<FragileWork>();
             if (receives) m.AddHandler<RecordWork>().AddHandler<TransactWork>().AddHandler<FinishWork>();
             else m.AddMessage<RecordedWork>().AddMessage<TransactionWork>().AddMessage<WorkDone>();
         });
@@ -167,6 +201,12 @@ internal static class RecoveryHost
                     if (ready) Console.Out.WriteLine(Holding);
                     else holding++;
                 }
+            },
+            // A handler holds after its call began, so a holder says the word of the call first and then that it holds.
+            Report = kind =>
+            {
+                if (kind != Fragile) return;
+                lock (gate) if (ready) Console.Out.WriteLine(Failing);
             },
         }, faults: faults);
         await host.StartAsync();
