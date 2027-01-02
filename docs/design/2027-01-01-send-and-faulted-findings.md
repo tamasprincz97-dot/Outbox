@@ -103,7 +103,8 @@ and host tests and three receiver tests; on RabbitMQ 4.3 the tests of replay, sp
 With whole hosts and processes that are killed, in `MessagingRecoveryTests.Faults.cs` and `MessagingRecoveryTests.LastAttempt.cs`: a process killed in
 the last attempt, before and after the fault is stored, and also at the spare delivery; a lost answer of the fault insert; a lost broker connection at
 both attempts; hosts that stop while the database is away. `MessagingHostTests.Partitioned.cs` has `Send`, schedule and `Faulted<T>` with a partitioned
-outbox, and `RabbitMqIsolationClusterTests` a hanging queue for rows that name their queue.
+outbox, and `RabbitMqIsolationClusterTests` a hanging queue for rows that name their queue. The allocation gate with a fault target is a case of
+`WarmReceiver_StaysInsideItsAllocationGate`.
 
 ### Still without a test
 

@@ -145,6 +145,8 @@ public sealed partial class MessagingRecoveryTests
         }
         await child.ExpectSilenceAsync(TimeSpan.FromSeconds(3));
         await child.KillAsync();
+        // The proxy still holds the connection of the process, and the broker would only miss its heartbeats after a minute.
+        toBroker.Cut();
 
         await host.StartAsync();
         await EndedAsync(host, id, FaultReason.ConnectionLost);
