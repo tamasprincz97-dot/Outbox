@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Data;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using Princz.Messaging;
@@ -637,7 +638,7 @@ public sealed partial class TransactionHandlerTests(TestDbInDockerFixture fixtur
     private HandlerRoute _route = null!;
 
     private GroupProcessor Processor(NpgsqlDataSource source, Func<Job, TransactionContext, CancellationToken, ValueTask> handle,
-        GroupLimits? limits = null, IsolationLevel level = IsolationLevel.ReadCommitted)
+        GroupLimits? limits = null, IsolationLevel level = IsolationLevel.ReadCommitted, KeyWaitLog? keys = null, ILogger? logger = null, TimeProvider? time = null)
     {
         _route = new TransactionRoute<Job>(new Handler((job, context, ct) =>
         {
@@ -645,7 +646,7 @@ public sealed partial class TransactionHandlerTests(TestDbInDockerFixture fixtur
             return handle(job, context, ct);
         }), (JsonTypeInfo<Job>)JsonSerializerOptions.Default.GetTypeInfo(typeof(Job)), level);
         return new(source, new NpgsqlOutboxWriter(NpgsqlOutboxWriterTests.Serializer, TimeProvider.System, null, TestLayout.Current,
-            schema: TestSchema.Current), ConsumerId, limits, TimeProvider.System, NullLogger.Instance);
+            schema: TestSchema.Current), ConsumerId, limits, time ?? TimeProvider.System, logger ?? NullLogger.Instance, keyWaits: keys);
     }
 
     private List<Delivery> Group(int count, int first = 0) => [.. Enumerable.Range(first, count).Select(number => new Delivery

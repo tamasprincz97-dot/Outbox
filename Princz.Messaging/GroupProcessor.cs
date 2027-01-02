@@ -11,7 +11,7 @@ namespace Princz.Messaging;
 /// <summary>The limits of a <see cref="GroupProcessor"/>.</summary>
 internal sealed record GroupLimits
 {
-    /// <summary>How long a marker in another open transaction is waited for.</summary>
+    /// <summary>How long a marker or a key in another open transaction is waited for.</summary>
     internal TimeSpan MarkerWait { get; init; } = TimeSpan.FromSeconds(5);
 
     /// <summary>After this time a group is not sent again, and no further message is tried alone; the rest goes back to the broker.
@@ -57,6 +57,7 @@ internal sealed partial class GroupProcessor : IDisposable
     private readonly MessageContext _context;
     private readonly List<Guid> _ids = new(16);
     private readonly IServiceScopeFactory? _scopes;
+    private readonly KeyWaitLog? _keyWaits;
     private readonly HandlerWatch _watch;
     private AsyncServiceScope? _scope;
     // Why the group goes back to the broker, once that is decided, and whether to wait before it does.
@@ -74,11 +75,13 @@ internal sealed partial class GroupProcessor : IDisposable
     /// <param name="logger">Gets each failed message and each returned group.</param>
     /// <param name="scopes">For handlers that need a scope: one for each group, and a new one when a message is tried alone.</param>
     /// <param name="enlistments">What can join the transaction of <see cref="IHandleInTransaction{T}"/>.</param>
+    /// <param name="keyWaits">For a class with a key, one for all workers of its queue. Null for a class without one.</param>
     internal GroupProcessor(NpgsqlDataSource source, NpgsqlOutboxWriter writer, int consumerId, GroupLimits? limits, TimeProvider time, ILogger logger,
-        IServiceScopeFactory? scopes = null, TransactionEnlistments? enlistments = null)
+        IServiceScopeFactory? scopes = null, TransactionEnlistments? enlistments = null, KeyWaitLog? keyWaits = null)
     {
         EnsureNamesFailedCommands(source, nameof(source));
         _scopes = scopes;
+        _keyWaits = keyWaits;
         _source = source;
         _writer = writer;
         _limits = limits ?? new();
@@ -90,7 +93,7 @@ internal sealed partial class GroupProcessor : IDisposable
         _transactional = new(writer, enlistments?.All ?? [], enlistments is null ? null : () => BeginScope(enlistments.Scopes));
         // PostgreSQL ends the transaction of a handler that was left behind.
         _claim = new(writer.Schema, consumerId, markerWait, _limits.HandlerTimeout == Timeout.InfiniteTimeSpan ? null
-            : (int)Math.Min(int.MaxValue, (_limits.HandlerTimeout + _limits.HandlerAbort).TotalMilliseconds));
+            : (int)Math.Min(int.MaxValue, (_limits.HandlerTimeout + _limits.HandlerAbort).TotalMilliseconds), keyWaits is not null);
         _watch = new(_limits.HandlerTimeout, _limits.HandlerAbort, time);
     }
 

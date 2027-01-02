@@ -1,6 +1,7 @@
 using System.Data;
 using System.Runtime.CompilerServices;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Npgsql;
 using Princz.Outbox;
 using Princz.Outbox.Persistence.Npgsql;
@@ -60,7 +61,7 @@ internal sealed partial class GroupProcessor
         {
             connection = await _source.OpenConnectionAsync(ct);
             transaction = await connection.BeginTransactionAsync(((TransactionRoute)delivery.Route).IsolationLevel, ct);
-            if (!await _claim.TryClaimAsync(connection, transaction, delivery.MessageId, ct))
+            if (!await _claim.TryClaimAsync(connection, transaction, delivery.MessageId, delivery.Key, ct))
             {
                 SetDone(delivery);
                 return null;
@@ -180,6 +181,12 @@ internal sealed partial class GroupProcessor
         else if (answer is not null && _transactional.ScheduleError is { } own && IsDeploymentFault(own)
             && (ReferenceEquals(answer, own) || answer.SqlState == PostgresErrorCodes.InFailedSqlTransaction)) GoBack(error, outage: true);
         else if (step == Step.Handle) delivery.Failure = error;
+        // A busy key is normal, and each of its messages would write the line of GoBack. A table that a migration locks gives the same error.
+        else if (step == Step.Claim && _keyWaits is not null && error is PostgresException { SqlState: PostgresErrorCodes.LockNotAvailable })
+        {
+            (_returned, _error) = (true, _error ?? error);
+            LogWaited(delivery);
+        }
         // It has only ids: it waited too long, or the inbox table itself is the problem.
         else if (step == Step.Claim) GoBack(error, outage: error is not PostgresException { SqlState: PostgresErrorCodes.LockNotAvailable });
         // The handler caught an SQL error, and PostgreSQL has aborted the transaction.
@@ -193,6 +200,16 @@ internal sealed partial class GroupProcessor
         else GoBack(error, outage: true);
         return null;
     }
+
+    private void LogWaited(Delivery delivery)
+    {
+        if (!_keyWaits!.Allows(_time)) return;
+        try { LogKeyWait(_logger, delivery.MessageId, delivery.Route.HandlerType, _limits.MarkerWait); }
+        catch (Exception) { /* As for the other lines. */ }
+    }
+
+    [LoggerMessage(7, LogLevel.Warning, "Message {MessageId} of {Handler} waited {Wait} for its key or for the inbox table, and goes back to the broker, which does not count the attempt. This is logged at most once a minute for each queue.")]
+    private static partial void LogKeyWait(ILogger logger, Guid messageId, Type handler, TimeSpan wait);
 
     // EF Core wraps it. Not below a timeout: that is why the handler failed.
     private static PostgresException? AnswerIn(Exception? error)

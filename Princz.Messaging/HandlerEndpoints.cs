@@ -92,9 +92,10 @@ internal sealed class HandlerEndpoints(MessagingBuilder messaging, IServiceProvi
         var logger = services.GetRequiredService<ILoggerFactory>().CreateLogger(handler);
         var scopes = instance is null || Array.Exists(_filters, static filter => filter.Instance is null) ? services.GetRequiredService<IServiceScopeFactory>() : null;
         var enlistments = _enlistments.Length > 0 && MessagingBuilder.IsInTransaction(handler) ? new TransactionEnlistments(_enlistments, services.GetRequiredService<IServiceScopeFactory>()) : null;
+        var keyWaits = MessagingBuilder.KeysOf(handler).Length > 0 ? new KeyWaitLog() : null;
         var time = services.GetRequiredService<TimeProvider>();
         return new(handler, queue, consumerId, GroupSizeOf(handler, settings), settings.Concurrency, (ushort)settings.Prefetch, routes, settings.OwnTimeout,
-            limits => new GroupProcessor(source, writer, consumerId, limits, time, logger, scopes, enlistments));
+            limits => new GroupProcessor(source, writer, consumerId, limits, time, logger, scopes, enlistments, keyWaits));
     }
 
     private string QueueOf(Type handler)

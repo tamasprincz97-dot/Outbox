@@ -10,10 +10,11 @@ public sealed partial class TransactionHandlerTests
 {
     // The claim with BEGIN, the handler's statement, and the end: the events travel with the COMMIT.
     [Theory]
-    [InlineData(0)]
-    [InlineData(1)]
-    [InlineData(3)]
-    public async Task WarmMessage_IsThreeRoundTrips_WithAndWithoutEvents(int events)
+    [InlineData(0, false)]
+    [InlineData(1, false)]
+    [InlineData(3, false)]
+    [InlineData(1, true)]
+    public async Task WarmMessage_IsThreeRoundTrips_WithAndWithoutEvents(int events, bool key)
     {
         const int Messages = 20;
         var frames = new PostgresFrames();
@@ -30,13 +31,14 @@ public sealed partial class TransactionHandlerTests
             };
             await insert.ExecuteNonQueryAsync(ct);
             for (var i = 0; i < events; i++) context.Publish(new JobDone(context.MessageId));
-        });
-        for (var i = 0; i < 4; i++) await processor.ProcessAsync(Group(1), default);
+        }, keys: key ? new() : null);
+        for (var i = 0; i < 4; i++) await processor.ProcessAsync(Keyed(Group(1), key ? i : null), default);
 
         var parsed = frames['P'];
+        // A null key must not be another statement.
         for (var i = 0; i < Messages; i++)
         {
-            var group = Group(1);
+            var group = Keyed(Group(1), key && i % 2 == 0 ? i : null);
             var before = frames.Sent;
             await processor.ProcessAsync(group, default);
             // The reset of the pool and BEGIN travel in front of the claim.
